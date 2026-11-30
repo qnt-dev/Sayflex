@@ -62,9 +62,9 @@ impl SpeechGate {
     pub fn load(path: &Path) -> Result<Self> {
         verify_model(path)?;
         let mut parameters = WhisperVadContextParams::new();
-        // A few milliseconds of CPU per recording; never compete with the
-        // GPU backend for device memory.
-        parameters.set_n_threads(2);
+        // Avoid oversubscribing a worker restricted to one logical CPU.
+        // Keep VAD on the CPU to leave device memory to the GPU backend.
+        parameters.set_n_threads(crate::engine::inference_threads().min(2));
         parameters.set_use_gpu(false);
         let path = path
             .to_str()

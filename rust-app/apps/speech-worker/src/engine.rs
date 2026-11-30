@@ -491,7 +491,7 @@ unsafe extern "C" fn abort_callback(user_data: *mut c_void) -> bool {
     unsafe { &*user_data.cast::<AbortGeneration>() }.was_cancelled()
 }
 
-fn inference_threads() -> i32 {
+pub(crate) fn inference_threads() -> i32 {
     let available = std::thread::available_parallelism().map_or(8, usize::from);
     #[cfg(windows)]
     let available = rust_platform_windows::current_process_affinity_count()

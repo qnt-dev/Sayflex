@@ -165,6 +165,7 @@ mod support_action;
 #[cfg(feature = "screen-translation")]
 mod translation_editor;
 mod translation_view;
+mod translator_copy;
 mod translator_direction;
 mod translator_status;
 mod visualizer;
@@ -841,6 +842,7 @@ fn confirm_queued_model_install(runtime: &RuntimeUi) {
     match origin {
         TranslationOrigin::Translator => {
             if let Some(translator) = runtime.translator.upgrade() {
+                settings_view::invalidate_translator_copy(&translator, &runtime.state);
                 translator.set_model_offer_visible(false);
                 translator.set_model_offer_action("".into());
                 translator.set_processing(true);
@@ -997,6 +999,7 @@ struct AppState {
     pending_selection_captures: HashMap<RequestId, u64>,
     selection_release_gates: HashMap<RequestId, SelectionReleaseGate>,
     pending_translations: HashMap<RequestId, PendingTranslation>,
+    translator_copy: translator_copy::TranslatorCopy,
     translator_direction: translator_direction::TranslatorDirection,
     /// A "Clear history" request waiting for both workers to answer.
     history_clear: Option<HistoryClear>,
@@ -1127,6 +1130,7 @@ impl AppState {
             pending_selection_captures: HashMap::new(),
             selection_release_gates: HashMap::new(),
             pending_translations: HashMap::new(),
+            translator_copy: translator_copy::TranslatorCopy::default(),
             translator_direction: translator_direction::TranslatorDirection::default(),
             history_clear: None,
             #[cfg(feature = "screen-translation")]
@@ -1613,7 +1617,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(feature = "screen-translation")]
     let screen_result_windows = Rc::new(RefCell::new(ScreenResultWindowRegistry::default()));
     let translator = TranslatorWindow::new()?;
-    settings_view::release_native_window_on_close(&translator);
     let tray = AppTray::new()?;
     precreate_indicator(
         &recording_overlays.panel.indicator,
@@ -5024,22 +5027,28 @@ fn handle_worker_exit(
     for (request_id, pending) in orphaned_translations {
         fail_orphaned_translation(request_id, pending, runtime);
     }
-    #[cfg(feature = "screen-translation")]
     if kind == WorkerKind::Input {
-        let copies = runtime
-            .state
-            .borrow()
-            .screen_copy_requests
-            .keys()
-            .copied()
-            .collect::<Vec<_>>();
-        for request_id in copies {
-            finish_screen_copy(
-                request_id,
-                false,
-                &runtime.screen_result_windows,
-                &runtime.state,
-            );
+        settings_view::fail_translator_copy_on_worker_exit(
+            runtime.translator.upgrade().as_ref(),
+            &runtime.state,
+        );
+        #[cfg(feature = "screen-translation")]
+        {
+            let copies = runtime
+                .state
+                .borrow()
+                .screen_copy_requests
+                .keys()
+                .copied()
+                .collect::<Vec<_>>();
+            for request_id in copies {
+                finish_screen_copy(
+                    request_id,
+                    false,
+                    &runtime.screen_result_windows,
+                    &runtime.state,
+                );
+            }
         }
     }
     #[cfg(feature = "screen-translation")]
@@ -6716,6 +6725,14 @@ speculative_reuse={} method={} delivery={}",
             set_indicator_status(settings, state_text(state, UiText::ReplacementSent));
         }
         InputHostEvent::TextCopied { request_id } => {
+            if settings_view::finish_translator_copy(
+                runtime.translator.upgrade().as_ref(),
+                state,
+                request_id,
+                true,
+            ) {
+                return;
+            }
             set_indicator_status(settings, state_text(state, UiText::CopiedToClipboard));
             #[cfg(feature = "screen-translation")]
             finish_screen_copy(
@@ -6733,6 +6750,21 @@ speculative_reuse={} method={} delivery={}",
             code,
             message,
         } => {
+            rust_app_core::diagnostics::log_line(&format!(
+                "input_host_action result=failed session={session_id:?} code={code} message={message}"
+            ));
+            if session_id.is_none()
+                && code == "copy_text"
+                && let Some(request_id) = request_id
+                && settings_view::finish_translator_copy(
+                    runtime.translator.upgrade().as_ref(),
+                    state,
+                    request_id,
+                    false,
+                )
+            {
+                return;
+            }
             #[cfg(feature = "screen-translation")]
             if let Some(request_id) = request_id {
                 finish_screen_copy(
@@ -6744,9 +6776,6 @@ speculative_reuse={} method={} delivery={}",
             }
             #[cfg(not(feature = "screen-translation"))]
             let _ = request_id;
-            rust_app_core::diagnostics::log_line(&format!(
-                "input_host_action result=failed session={session_id:?} code={code} message={message}"
-            ));
             let owns_indicator = {
                 let mut state = state.borrow_mut();
                 if session_id.is_some() && state.indicator_session == session_id {
@@ -9010,6 +9039,7 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
             match origin {
                 TranslationOrigin::Translator => {
                     if let Some(translator) = translator.upgrade() {
+                        settings_view::invalidate_translator_copy(&translator, state);
                         translator.set_result_text(translated_text.into());
                         let status = if chunk_count > 1 {
                             state_message(
@@ -9944,6 +9974,7 @@ fn route_translation_result(
                     &result.translated_text,
                     (result.source_language, result.target_language),
                 );
+                settings_view::invalidate_translator_copy(&translator, state);
                 translator.set_result_text(result.translated_text.into());
                 let status = fallback_notice.as_ref().map_or_else(
                     || {

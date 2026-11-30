@@ -1387,6 +1387,8 @@ export component TranslatorWindow inherits Window {
     in-out property <string> result-text;
     in-out property <string> status-text: @tr("Choose a translation model in Settings.");
     in-out property <bool> processing: false;
+    // See translator_copy::CopyFeedback.
+    in property <int> copy-state: 0;
     // 0 idle, 1 processing, 2 result, 3 fallback result, 4 terminal error.
     in-out property <int> presentation-state: 0;
     in-out property <string> notice-headline;
@@ -1573,12 +1575,18 @@ export component TranslatorWindow inherits Window {
                         wrap: word-wrap;
                         overflow: elide;
                     }
+                    if root.copy-state >= 2 : Text {
+                        text: root.copy-state == 2 ? @tr("Copied to clipboard.") : @tr("Copy failed");
+                        color: root.copy-state == 3 ? Sheet.signal-text : Sheet.muted;
+                        font-size: Sheet.label-size;
+                        overflow: elide;
+                    }
                 }
             }
             IconAction {
                 source: @image-url("../assets/action-copy.svg");
                 label: @tr("Copy result");
-                enabled: !root.processing && root.result-text != "";
+                enabled: !root.processing && root.result-text != "" && root.copy-state != 1;
                 clicked => { root.copy-result(); }
             }
             if root.model-offer-visible: RowAction {

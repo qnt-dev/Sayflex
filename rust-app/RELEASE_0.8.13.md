@@ -22,6 +22,8 @@
 - Reverse the last translation's language pair when swapping its fields.
   Editing the source returns to automatic language detection.
 - Improve Russian and Ukrainian detection in short sentences.
+- Confirm copying only after Windows accepts the text. Keep the translation
+  available for another attempt if copying fails.
 
 ## Windows and dictation
 
@@ -29,3 +31,5 @@
   and settings during upgrade. The other recording indicators remain available.
 - Use a Windows clipboard owner when copying text or restoring the previous
   clipboard after dictation.
+- Use one speech-detection thread when Windows limits the speech worker to
+  one logical processor.

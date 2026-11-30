@@ -61,6 +61,7 @@ use crate::{
     slint_window_handle,
     speech_backend::SpeechBackendPreference,
     translation_view::{TranslationPreviewRegistry, adaptive_text_panel_height},
+    translator_copy::{CopyFeedback, CopyReceipt},
     unix_ms,
     visualizer::{
         BroadcastMicPalette, CircularSpectrumPalette, IndicatorAnimation, VisualizerStyle,
@@ -3282,12 +3283,22 @@ pub(crate) fn wire_translator(
         translator.on_close_requested(move || {
             discard_matching_queued_model_translation(&state, QueuedModelMatch::Translator);
             if let Some(translator) = translator_weak.upgrade() {
+                invalidate_translator_copy(&translator, &state);
                 translator.set_model_offer_visible(false);
                 translator.set_model_offer_action("".into());
                 hide_releasing_native_window_later(&translator);
             }
         });
     }
+    let translator_weak = translator.as_weak();
+    let translator_state = Rc::clone(state);
+    translator.window().on_close_requested(move || {
+        if let Some(translator) = translator_weak.upgrade() {
+            invalidate_translator_copy(&translator, &translator_state);
+            hide_releasing_native_window_later(&translator);
+        }
+        slint::CloseRequestResponse::KeepWindowShown
+    });
     {
         let translator_weak = translator.as_weak();
         let state = Rc::clone(state);
@@ -3296,6 +3307,7 @@ pub(crate) fn wire_translator(
             let Some(translator) = translator_weak.upgrade() else {
                 return;
             };
+            invalidate_translator_copy(&translator, &state);
             discard_matching_queued_model_translation(&state, QueuedModelMatch::Translator);
             // Ctrl+Enter restarts a running translation with the current
             // text. The request it replaces must not reset the window when
@@ -3434,20 +3446,26 @@ pub(crate) fn wire_translator(
         let state = Rc::clone(state);
         let workers = Rc::clone(workers);
         translator.on_copy_result(move || {
-            let Some(translator) = translator_weak.upgrade() else {
+            let Some(translator) = translator_weak
+                .upgrade()
+                .filter(|window| !window.get_processing())
+            else {
                 return;
             };
-            let result_text = translator.get_result_text().to_string();
-            if !result_text.trim().is_empty() {
-                let _ = workers.input.send(&InputHostCommand::CopyText {
-                    request_id: RequestId::new(),
-                    text: result_text,
-                });
-                let locale = active_locale(state.borrow().ui_locale);
-                translator.set_presentation_state(2);
-                translator.set_notice_headline("".into());
-                translator.set_notice_detail("".into());
-                translator.set_status_text(text(locale, UiText::CopiedToClipboard).into());
+            let displayed = translator.get_result_text();
+            let request_id = state.borrow_mut().translator_copy.start(displayed.as_str());
+            let Some(request_id) = request_id else {
+                return;
+            };
+            translator.set_copy_state(CopyFeedback::Pending as i32);
+            if let Err(error) = workers.input.send(&InputHostCommand::CopyText {
+                request_id,
+                text: displayed.to_string(),
+            }) {
+                rust_app_core::diagnostics::log_line(&format!(
+                    "translator_copy request={request_id} dispatch=failed error={error}"
+                ));
+                finish_translator_copy(Some(&translator), &state, request_id, false);
             }
         });
     }
@@ -3456,6 +3474,7 @@ pub(crate) fn wire_translator(
         let state = Rc::clone(state);
         translator.on_swap_text(move || {
             if let Some(translator) = translator_weak.upgrade() {
+                invalidate_translator_copy(&translator, &state);
                 let source = translator.get_source_text();
                 let result = translator.get_result_text();
                 let direction = state
@@ -3480,6 +3499,55 @@ pub(crate) fn wire_translator(
             }
         });
     }
+}
+
+pub(crate) fn invalidate_translator_copy(translator: &TranslatorWindow, state: &RefCell<AppState>) {
+    state.borrow_mut().translator_copy.invalidate();
+    translator.set_copy_state(CopyFeedback::Idle as i32);
+}
+
+pub(crate) fn finish_translator_copy(
+    translator: Option<&TranslatorWindow>,
+    state: &RefCell<AppState>,
+    request_id: RequestId,
+    copied: bool,
+) -> bool {
+    let displayed = translator_copy_text(translator);
+    let receipt = state.borrow_mut().translator_copy.receive(
+        request_id,
+        displayed.as_ref().map(SharedString::as_str),
+        copied,
+    );
+    match receipt {
+        CopyReceipt::Unrelated => false,
+        CopyReceipt::Superseded => true,
+        CopyReceipt::Current(feedback) => {
+            if let Some(translator) = translator {
+                translator.set_copy_state(feedback as i32);
+            }
+            true
+        }
+    }
+}
+
+pub(crate) fn fail_translator_copy_on_worker_exit(
+    translator: Option<&TranslatorWindow>,
+    state: &RefCell<AppState>,
+) {
+    let displayed = translator_copy_text(translator);
+    let feedback = state
+        .borrow_mut()
+        .translator_copy
+        .worker_stopped(displayed.as_ref().map(SharedString::as_str));
+    if let Some((translator, feedback)) = translator.zip(feedback) {
+        translator.set_copy_state(feedback as i32);
+    }
+}
+
+fn translator_copy_text(translator: Option<&TranslatorWindow>) -> Option<SharedString> {
+    translator
+        .filter(|window| !window.get_processing())
+        .map(TranslatorWindow::get_result_text)
 }
 
 pub(crate) fn install_translator_keyboard_shortcut(translator: &TranslatorWindow) {
