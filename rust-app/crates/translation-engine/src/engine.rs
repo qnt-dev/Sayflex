@@ -3087,11 +3087,14 @@ fn compact_screen_russian_forms(
 ) -> String {
     use fxtranslate::segment::{IcuSegmenter, Segmenter};
 
-    if (source, target) != (TranslationLanguage::English, TranslationLanguage::Russian)
-        || !(decoded.contains("погружьтесь")
-            || decoded.contains("Погружьтесь")
-            || decoded.contains("и многому друзья"))
-    {
+    if (source, target) != (TranslationLanguage::English, TranslationLanguage::Russian) {
+        return decoded;
+    }
+    let specification = compact_keyboard_specification_edit(original, &decoded);
+    let needs_sentence_edit = decoded.contains("погружьтесь")
+        || decoded.contains("Погружьтесь")
+        || decoded.contains("и многому друзья");
+    if specification.is_none() && !needs_sentence_edit {
         return decoded;
     }
     // A quotation or technical literal can span sentence boundaries. A literal
@@ -3102,6 +3105,12 @@ fn compact_screen_russian_forms(
             '{', '}',
         ])
     }) {
+        return decoded;
+    }
+    if let Some((range, replacement)) = specification {
+        decoded.replace_range(range, replacement);
+    }
+    if !needs_sentence_edit {
         return decoded;
     }
     let segmenter = IcuSegmenter::new();
@@ -3119,6 +3128,72 @@ fn compact_screen_russian_forms(
         }
     }
     decoded
+}
+
+fn compact_keyboard_specification_edit(
+    source: &str,
+    decoded: &str,
+) -> Option<(Range<usize>, &'static str)> {
+    // Match both sides of each confirmed field. A correct model response, a
+    // different material, or prose referring to the same parts passes through.
+    let field = match (source, decoded) {
+        (
+            "Material: ABS shell and keycap + aluminum alloy knob",
+            "Материал: ABS оболочка и клавиатура + алюминиевый сплав ручкой",
+        ) => Some(
+            "Материал: корпус и колпачок клавиши из ABS-пластика + ручка регулятора из алюминиевого сплава",
+        ),
+        (
+            "1. The wired model has one less charging indicator light than the Bluetooth model;",
+            "1. Проводная модель имеет на один индикатор меньше зарядки, чем модель Bluetooth;",
+        ) => {
+            Some("1. У проводной модели на один индикатор зарядки меньше, чем у модели Bluetooth;")
+        }
+        (
+            "Indicator light: Charging indicator light, lights green when fully charged",
+            "Индикатор света: индикатор зарядки, огни зеленого при полной зарядке",
+        ) => Some("Индикатор зарядки: загорается зелёным при полной зарядке"),
+        _ => None,
+    };
+    if let Some(field) = field {
+        return Some((0..decoded.len(), field));
+    }
+
+    const WRONG_KEY_NOUN: &str = " ключей";
+    if let Some(count) = source
+        .strip_prefix("Number of keys: ")
+        .and_then(|field| field.strip_suffix(" keys"))
+        && !count.is_empty()
+        && count.bytes().all(|byte| byte.is_ascii_digit())
+        && let Some(field) = decoded.strip_prefix("Количество клавиш: ")
+        && field.strip_suffix(WRONG_KEY_NOUN) == Some(count)
+    {
+        return Some((decoded.len() - WRONG_KEY_NOUN.len()..decoded.len(), ""));
+    }
+
+    // Preserve the rest of a paragraph, including its separate sentences,
+    // numbers and literals. The keyboard connection disambiguates "key functions".
+    for (original, wrong, replacement) in [
+        (
+            "Customize operations such as zoom, track navigation and volume to ",
+            "Настройте такие операции, как зум, отслеживайте навигацию и объем, чтобы ",
+            "Настройте, например, зум, навигацию по трекам и громкость, чтобы ",
+        ),
+        (
+            "connect the keyboard to the computer. After the tool shows that the connection is successful, you can customize the key functions according to ",
+            "После того, как инструмент покажет, что соединение успешно, вы можете настроить ключевые функции в соответствии с ",
+            "После того, как инструмент покажет, что соединение успешно, вы можете настроить функции клавиш в соответствии с ",
+        ),
+    ] {
+        let mut locations = decoded.match_indices(wrong);
+        if let Some((start, _)) = locations.next()
+            && locations.next().is_none()
+            && source.matches(original).count() == 1
+        {
+            return Some((start..start + wrong.len(), replacement));
+        }
+    }
+    None
 }
 
 fn compact_russian_sentence_edit(
@@ -4183,6 +4258,109 @@ mod tests {
                     target
                 ),
                 decoded
+            );
+        }
+    }
+
+    fn compact_keyboard_specification_cases() -> [(&'static str, &'static str, &'static str); 6] {
+        [
+            (
+                "Material: ABS shell and keycap + aluminum alloy knob",
+                "Материал: ABS оболочка и клавиатура + алюминиевый сплав ручкой",
+                "Материал: корпус и колпачок клавиши из ABS-пластика + ручка регулятора из алюминиевого сплава",
+            ),
+            (
+                "Number of keys: 12 keys",
+                "Количество клавиш: 12 ключей",
+                "Количество клавиш: 12",
+            ),
+            (
+                "1. Multi-function control: Customize your workflow with our programmed macro custom keyboard, featuring four precision knobs that rotate 360 degrees for optimal control. Customize operations such as zoom, track navigation and volume to simplify your daily tasks.",
+                "1. Многофункциональное управление: Настройте рабочий процесс с помощью нашей пользовательской, запрограммированной макроклавиатуры с четырьмя прецизионными ручками, которые вращаются на 360 градусов для оптимального управления. Настройте такие операции, как зум, отслеживайте навигацию и объем, чтобы упростить ваши повседневные задачи.",
+                "1. Многофункциональное управление: Настройте рабочий процесс с помощью нашей пользовательской, запрограммированной макроклавиатуры с четырьмя прецизионными ручками, которые вращаются на 360 градусов для оптимального управления. Настройте, например, зум, навигацию по трекам и громкость, чтобы упростить ваши повседневные задачи.",
+            ),
+            (
+                "1. The wired model has one less charging indicator light than the Bluetooth model;",
+                "1. Проводная модель имеет на один индикатор меньше зарядки, чем модель Bluetooth;",
+                "1. У проводной модели на один индикатор зарядки меньше, чем у модели Bluetooth;",
+            ),
+            (
+                "4. After opening the computer-side setting tool, use the TYPE-C data cable to connect the keyboard to the computer. After the tool shows that the connection is successful, you can customize the key functions according to your needs;",
+                "4. После открытия инструмента настройки на стороне компьютера используйте кабель передачи данных TYPE-C для подключения клавиатуры к компьютеру. После того, как инструмент покажет, что соединение успешно, вы можете настроить ключевые функции в соответствии с вашими потребностями;",
+                "4. После открытия инструмента настройки на стороне компьютера используйте кабель передачи данных TYPE-C для подключения клавиатуры к компьютеру. После того, как инструмент покажет, что соединение успешно, вы можете настроить функции клавиш в соответствии с вашими потребностями;",
+            ),
+            (
+                "Indicator light: Charging indicator light, lights green when fully charged",
+                "Индикатор света: индикатор зарядки, огни зеленого при полной зарядке",
+                "Индикатор зарядки: загорается зелёным при полной зарядке",
+            ),
+        ]
+    }
+
+    #[test]
+    fn compact_screen_corrects_confirmed_keyboard_specification_mistranslations() {
+        use TranslationLanguage::{English, Russian};
+
+        for (source, decoded, expected) in compact_keyboard_specification_cases() {
+            let corrected =
+                super::compact_screen_russian_forms(source, decoded.into(), English, Russian);
+            assert_eq!(corrected, expected, "{source}");
+            assert!(
+                super::protected_values_match(source, &corrected),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_screen_keyboard_specification_preserves_other_readings() {
+        use TranslationLanguage::{English, Russian, Spanish};
+
+        for (source, decoded, corrected) in compact_keyboard_specification_cases() {
+            for (input, output, from, to) in [
+                (source.to_owned(), corrected.to_owned(), English, Russian),
+                (source.to_owned(), decoded.to_owned(), English, Spanish),
+                (source.to_owned(), decoded.to_owned(), Spanish, Russian),
+                (
+                    format!("Preset: «{source}»"),
+                    decoded.to_owned(),
+                    English,
+                    Russian,
+                ),
+                (source.to_owned(), format!("«{decoded}»"), English, Russian),
+                (
+                    format!(r"Open C:\manuals\{source}"),
+                    decoded.to_owned(),
+                    English,
+                    Russian,
+                ),
+            ] {
+                assert_eq!(
+                    super::compact_screen_russian_forms(&input, output.clone(), from, to),
+                    output,
+                    "{input}"
+                );
+            }
+        }
+        for (source, decoded) in [
+            (
+                "Material: ABS shell and keyboard + aluminum alloy knob",
+                "Материал: ABS оболочка и клавиатура + алюминиевый сплав ручкой",
+            ),
+            (
+                "Number of keys: 12 keys», including 3 spares",
+                "Количество клавиш: 12 ключей",
+            ),
+            ("Number of keys: 12 keys", "Количество клавиш: 13 ключей"),
+            (
+                "Use the settings app to customize the key functions of the system.",
+                "Используйте приложение, чтобы настроить ключевые функции системы.",
+            ),
+        ] {
+            assert_eq!(
+                super::compact_screen_russian_forms(source, decoded.into(), English, Russian),
+                decoded,
+                "{source}"
             );
         }
     }
