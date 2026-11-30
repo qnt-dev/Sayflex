@@ -1920,7 +1920,7 @@ mod tests {
             ] {
                 assert!(matches!(
                     error,
-                    ScreenshotStoreError::Io(ref error)
+                    super::ScreenshotStoreError::Io(ref error)
                         if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
                 ));
             }
