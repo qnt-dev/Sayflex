@@ -77,8 +77,8 @@ pub struct ClipboardApartment {
     initialized: bool,
 }
 
-/// A capture owns only fully materialized data. Its private message-only
-/// window distinguishes our CloseClipboard format synthesis from a new Copy.
+/// A capture or explicit copy owns only fully materialized data. Its private
+/// message-only window also distinguishes capture restoration from a new Copy.
 struct ClipboardCaptureOwner {
     hwnd: HWND,
 }
@@ -393,7 +393,7 @@ impl ClipboardPasteHost {
         let mut formats = snapshot.prepare_restore()?;
         let active_generation = self.state.generation;
         let host_window = self.hwnd as usize as u64;
-        with_open_clipboard(|| {
+        with_open_clipboard_owner(self.hwnd, || {
             restore_preserved_formats_if_publication_owned(
                 &mut formats,
                 publication,
@@ -664,7 +664,7 @@ impl Drop for ClipboardApartment {
 
 pub fn set_text(text: &str) -> Result<(), ClipboardError> {
     let _transaction = begin_clipboard_transaction()?;
-    set_text_unlocked(text)
+    set_text_unlocked(&ClipboardCaptureOwner::create()?, text)
 }
 
 fn set_private_text_if_current(
@@ -728,13 +728,14 @@ fn set_private_text_if_current(
     settled.ok_or(ClipboardError::Superseded)
 }
 
-fn set_text_unlocked(text: &str) -> Result<(), ClipboardError> {
+fn set_text_unlocked(owner: &ClipboardCaptureOwner, text: &str) -> Result<(), ClipboardError> {
     let mut payloads = vec![(
         u32::from(CF_UNICODETEXT),
         GlobalAllocation::from_utf16(text)?,
     )];
 
-    with_open_clipboard(|| {
+    // EmptyClipboard gives ownership to the window passed to OpenClipboard.
+    with_open_clipboard_owner(owner.hwnd, || {
         if unsafe { EmptyClipboard() } == 0 {
             return Err(ClipboardError::Busy);
         }
@@ -886,7 +887,7 @@ fn get_target_copied_text(
     target: TargetSnapshot,
     owned_sequence: &mut Option<u32>,
 ) -> Result<(String, u32), ClipboardError> {
-    with_open_clipboard(|| {
+    with_read_only_clipboard(|| {
         let owner = unsafe { GetClipboardOwner() };
         let mut owner_pid = 0;
         let owner_root = if owner.is_null() {
@@ -1529,7 +1530,7 @@ impl ClipboardSnapshot {
     }
 
     fn capture() -> Result<Self, ClipboardError> {
-        with_open_clipboard(|| {
+        with_read_only_clipboard(|| {
             let mut advertised_formats = Vec::new();
             let mut previous = 0;
             loop {
@@ -1629,7 +1630,7 @@ impl ClipboardSnapshot {
     }
 }
 
-fn with_open_clipboard<T>(
+fn with_read_only_clipboard<T>(
     operation: impl FnOnce() -> Result<T, ClipboardError>,
 ) -> Result<T, ClipboardError> {
     with_open_clipboard_owner(ptr::null_mut(), operation)

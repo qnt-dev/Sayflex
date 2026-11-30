@@ -3224,10 +3224,18 @@ mod screen_progress_tests {
 
     #[test]
     fn mixed_screen_provider_rows_retain_each_failure_and_translate_the_tail() {
+        const TRANSLATED_LINK: &str = "См. (https://example.test/wiki/Thing_(game))!";
         let mut plan = provider_plan();
-        for id in ["c", "d", "e"] {
+        for (id, source) in [
+            ("c", "Damage 25"),
+            ("d", "Damage 25"),
+            ("percent", "Damage: 15%. Speed: 10%."),
+            ("url", "Read (https://example.test/wiki/Thing_(game))."),
+            ("e", "Damage 25"),
+        ] {
             let mut block = plan.blocks[0].clone();
             block.block_id = id.into();
+            block.source_text = source.into();
             plan.blocks.push(block);
         }
         let (events, received) = mpsc::channel();
@@ -3262,10 +3270,11 @@ mod screen_progress_tests {
                 }
                 Routed::Translated {
                     provider: "deepl".into(),
-                    text: if block.block_id.as_str() == "b" {
-                        "Урон 26"
-                    } else {
-                        "Урон 25"
+                    text: match block.block_id.as_str() {
+                        "b" => "Урон 26",
+                        "percent" => "Урон: 10%. Скорость: 15%.",
+                        "url" => TRANSLATED_LINK,
+                        _ => "Урон 25",
                     }
                     .into(),
                     attempts: Vec::new(),
@@ -3286,9 +3295,9 @@ mod screen_progress_tests {
         .unwrap();
         assert_eq!(
             routed.iter().map(ScreenBlockId::as_str).collect::<Vec<_>>(),
-            ["a", "b", "c", "d", "e"]
+            ["a", "b", "c", "d", "percent", "url", "e"]
         );
-        for id in ["a", "e"] {
+        for id in ["a", "url", "e"] {
             assert!(matches!(
                 received.try_recv(),
                 Ok(TranslationWorkerEvent::ScreenBlockPartial { request_id, block_id, .. })
@@ -3325,6 +3334,13 @@ mod screen_progress_tests {
                 ),
                 ("c", BlockCompletion::Failed, Some("operation_deadline"), ""),
                 ("d", BlockCompletion::Failed, Some("empty_response"), ""),
+                (
+                    "percent",
+                    BlockCompletion::Failed,
+                    Some("protected_values_changed"),
+                    "",
+                ),
+                ("url", BlockCompletion::Completed, None, TRANSLATED_LINK),
                 ("e", BlockCompletion::Completed, None, "Урон 25"),
             ]
         );

@@ -115,6 +115,13 @@ fn roles_by_percentage<'a>(
         let Some(between) = text.get(*left_end..*right_start) else {
             continue;
         };
+        if let Some((left, right)) =
+            sentence_percentage_roles(before(*left_start), between, after(*right_end))
+        {
+            roles[index] = Some(left);
+            roles[index + 1] = Some(right);
+            continue;
+        }
         let Some((offset, word)) = between.unicode_word_indices().find(|(_, word)| {
             ["and", "et", "y"]
                 .iter()
@@ -149,6 +156,33 @@ fn roles_by_percentage<'a>(
         }
     }
     result
+}
+
+fn sentence_percentage_roles(
+    before: &str,
+    between: &str,
+    after: &str,
+) -> Option<(PercentageRole, PercentageRole)> {
+    fn sentence_dots(text: &str) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        text.match_indices('.').filter_map(move |(offset, _)| {
+            (!text[..offset].ends_with('.') && text[offset + 1..].starts_with(char::is_whitespace))
+                .then_some(offset)
+        })
+    }
+    // A single full stop separates these adjacent percentages only when each
+    // side is a complete named item. Decimal points and dots inside URLs do not
+    // end an item. Surrounding sentences do not belong to either label.
+    let mut dots = sentence_dots(between);
+    let dot = dots.next()?;
+    if dots.next().is_some() {
+        return None;
+    }
+    let left = sentence_dots(before).next_back().map_or(before, |i| &before[i + 1..]);
+    let right = sentence_dots(after).next().map_or(after, |i| &after[..i]);
+    Some((
+        percentage_role(left, &between[..dot])?,
+        percentage_role(&between[dot + 1..], right)?,
+    ))
 }
 
 fn percentage_role(before: &str, after: &str) -> Option<PercentageRole> {
@@ -497,6 +531,27 @@ mod tests {
     }
 
     #[test]
+    fn sentence_separated_percentage_labels_keep_their_own_values() {
+        for (source, swapped, reordered) in [
+            ("Damage: 15%. Speed: 10%.", "Урон: 10%. Скорость: 15%.", "Скорость: 10%. Урон: 15%."),
+            ("15.5% Damage. 10.25% Speed.", "10,25% урона. 15,5% скорости.", "10,25% скорости. 15,5% урона."),
+            ("Damage: 15%. Speed: 10%. Armor: 5%.", "Урон: 15%. Скорость: 5%. Броня: 10%.",
+             "Броня: 5%. Скорость: 10%. Урон: 15%."),
+        ] {
+            assert!(!protected_values_match(source, swapped), "{source} -> {swapped}");
+            assert!(protected_values_match(source, reordered), "{source} -> {reordered}");
+        }
+
+        for ambiguous in ["Damage and speed: 15%. Bonus: 10%.", "Damage: 15%... Speed: 10%."] {
+            assert!(super::roles_by_percentage(ambiguous, &super::scan(ambiguous))
+                .values().all(|roles| roles.named.is_empty()), "{ambiguous}");
+        }
+        let link = "GET https://example.test/v1.2/Speed?rate=15%";
+        assert!(protected_values_match(link, link));
+        assert!(!protected_values_match(link, "GET https://example.test/v1.2/Damage?rate=15%"));
+    }
+
+    #[test]
     fn armor_percentages_stay_with_armor_when_items_move() {
         for (source, reordered, swapped) in [
             (
@@ -714,6 +769,10 @@ mod tests {
 
     #[test]
     fn balanced_url_delimiters_are_required_in_translations_and_request_targets() {
+        assert!(protected_values_match(
+            "Read (https://example.test/wiki/Thing_(game)).",
+            "См. (https://example.test/wiki/Thing_(game))!"
+        ));
         for (source, translated, damaged) in [
             ("Open https://example.test/wiki/Thing_(game)", "Откройте (https://example.test/wiki/Thing_(game))",
              "Откройте https://example.test/wiki/Thing_(game"),

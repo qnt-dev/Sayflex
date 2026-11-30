@@ -218,15 +218,22 @@ fn url_in_prose(token: &str) -> Option<&str> {
     if !is_url(url) {
         return None;
     }
-    let ordinary = url.trim_end_matches(EDGE);
-    if !url[ordinary.len()..].contains([')', ']']) {
+    // An explicit prose wrapper can put a sentence period after the last closer.
+    let leading = &token[..token.len() - url.len()];
+    let address = if leading.ends_with('(') && url.ends_with(").") {
+        &url[..url.len() - 1]
+    } else {
+        url
+    };
+    let ordinary = address.trim_end_matches(EDGE);
+    if !address[ordinary.len()..].contains([')', ']']) {
         return Some(ordinary);
     }
     // Only an opening delimiter inside the address can own a trailing closer.
     // Track both kinds so an outer citation wrapper remains outside the URL.
     let (mut round, mut square) = (0_usize, 0_usize);
     let mut end = ordinary.len();
-    for (offset, byte) in url.bytes().enumerate() {
+    for (offset, byte) in address.bytes().enumerate() {
         match byte {
             b'(' => round += 1,
             b'[' => square += 1,
@@ -241,7 +248,8 @@ fn url_in_prose(token: &str) -> Option<&str> {
             _ => {}
         }
     }
-    Some(&url[..end])
+    // If the URL owns the last closer, keep its terminal period as well.
+    Some(if end == address.len() { url } else { &address[..end] })
 }
 
 /// A single leading slash followed by a path component. Keep URL-template
@@ -466,6 +474,34 @@ mod tests {
             let spans = super::technical_literal_spans(source);
             let start = source.find(expected).unwrap();
             assert_eq!(spans, [(start, start + expected.len())], "{source}");
+        }
+    }
+
+    #[test]
+    fn period_after_a_parenthesized_url_stays_outside_its_address() {
+        for (source, expected) in [
+            ("Open https://example.test/trailing.", "https://example.test/trailing."),
+            (
+                "Open https://example.test/wiki/Thing_(game).",
+                "https://example.test/wiki/Thing_(game).",
+            ),
+            (
+                "See (https://example.test/wiki/Thing_(game).",
+                "https://example.test/wiki/Thing_(game).",
+            ),
+            (
+                "See (https://example.test/wiki/Thing_(game)).",
+                "https://example.test/wiki/Thing_(game)",
+            ),
+            ("See (https://example.test/trailing.).", "https://example.test/trailing."),
+            ("See ((https://example.test/plain)).", "https://example.test/plain"),
+        ] {
+            let start = source.find(expected).unwrap();
+            assert_eq!(
+                super::technical_literal_spans(source),
+                [(start, start + expected.len())],
+                "{source}",
+            );
         }
     }
 
