@@ -138,8 +138,10 @@ impl PpOcrAdapter {
             .collect();
         let mut windows = 0;
         let mut recovered_language: Option<Option<String>> = None;
-        let Proposals { words: mut candidates, tiny_ones } =
-            proposals(rgb, &claimed, cancellation, mode)?;
+        let Proposals {
+            words: mut candidates,
+            tiny_ones,
+        } = proposals(rgb, &claimed, cancellation, mode)?;
         if mode == Recovery::Faint {
             candidates.retain(|p| (8..=FAINT_PEAK_MAX).contains(&p.peak));
         }
@@ -499,7 +501,10 @@ fn proposals(
             && area.height() <= 4 * CELL_H
             && let Some(candidate) = tiny_one::measure_candidate(image, area, paper)
             && !claimed.iter().any(|b| b.overlaps(candidate.ink))
-            && !result.tiny_ones.iter().any(|p| p.ink.overlaps(candidate.ink))
+            && !result
+                .tiny_ones
+                .iter()
+                .any(|p| p.ink.overlaps(candidate.ink))
         {
             result.tiny_ones.push(candidate);
         }
@@ -593,12 +598,16 @@ mod tests {
         let first = glyphs(&mut image, 51, 48);
         let second = glyphs(&mut image, 51, 74);
         let token = CancellationToken::new();
-        let all = proposals(&image, &[], &token, Recovery::Native).unwrap().words;
+        let all = proposals(&image, &[], &token, Recovery::Native)
+            .unwrap()
+            .words;
         assert_eq!(all.len(), 2);
         assert!(all.iter().any(|item| item.ink == first));
         assert!(all.iter().any(|item| item.ink == second));
         let claimed = first.padded(3, 3, image.width(), image.height());
-        let missing = proposals(&image, &[claimed], &token, Recovery::Native).unwrap().words;
+        let missing = proposals(&image, &[claimed], &token, Recovery::Native)
+            .unwrap()
+            .words;
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].ink, second);
         assert!(
@@ -717,8 +726,9 @@ mod tests {
                     *pixel = Rgb([pen; 3]);
                 }
             }
-            let regions =
-                proposals(&image, &[], &CancellationToken::new(), Recovery::Faint).unwrap().words;
+            let regions = proposals(&image, &[], &CancellationToken::new(), Recovery::Faint)
+                .unwrap()
+                .words;
             assert_eq!(regions.len(), 2);
             for y in [48, 74] {
                 assert!(
@@ -742,7 +752,8 @@ mod tests {
             &CancellationToken::new(),
             Recovery::Faint,
         )
-        .unwrap().words;
+        .unwrap()
+        .words;
         assert_eq!(regions.len(), 1);
         assert_eq!(regions[0].ink, second);
         assert!(!regions[0].ink.overlaps(claimed));

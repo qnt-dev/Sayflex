@@ -971,8 +971,13 @@ mod tests {
                 UiLocale::from_code(language).unwrap(),
                 super::ScreenTranslationOutcome::LanguageUnavailable,
             );
-            let page = entries.get("Translation").expect("settings navigation label");
-            assert!(language_hint.contains(page.as_str()), "{language}: {language_hint}");
+            let page = entries
+                .get("Translation")
+                .expect("settings navigation label");
+            assert!(
+                language_hint.contains(page.as_str()),
+                "{language}: {language_hint}"
+            );
         }
     }
 
@@ -981,14 +986,33 @@ mod tests {
         use super::{ScreenTranslationOutcome, screen_translation_outcome_text};
 
         for (locale, zoom, select, settings, models) in [
-            (UiLocale::English, "Zoom in", "select the area again", "Settings → Translation", "Models"),
-            (UiLocale::Russian, "Увеличьте", "выделите область заново", "Настройки → Перевод", "Модели"),
+            (
+                UiLocale::English,
+                "Zoom in",
+                "select the area again",
+                "Settings → Translation",
+                "Models",
+            ),
+            (
+                UiLocale::Russian,
+                "Увеличьте",
+                "выделите область заново",
+                "Настройки → Перевод",
+                "Модели",
+            ),
         ] {
             let no_text = screen_translation_outcome_text(locale, ScreenTranslationOutcome::NoText);
-            assert!(no_text.contains(zoom) && no_text.contains(select), "{no_text}");
-            let language = screen_translation_outcome_text(locale, ScreenTranslationOutcome::LanguageUnavailable);
+            assert!(
+                no_text.contains(zoom) && no_text.contains(select),
+                "{no_text}"
+            );
+            let language = screen_translation_outcome_text(
+                locale,
+                ScreenTranslationOutcome::LanguageUnavailable,
+            );
             assert!(language.contains(settings), "{language}");
-            let missing_model = screen_translation_outcome_text(locale, ScreenTranslationOutcome::ModelUnavailable);
+            let missing_model =
+                screen_translation_outcome_text(locale, ScreenTranslationOutcome::ModelUnavailable);
             assert!(missing_model.contains(models), "{missing_model}");
         }
     }

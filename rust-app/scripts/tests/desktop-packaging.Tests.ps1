@@ -67,6 +67,7 @@ Describe 'Screen translation release tests' {
         'compact_spanish::tests::spanish_price_emphasis_repairs_the_attested_sentence_without_changing_its_neighbors'
         'direction_tests::english_specification_table_routes_to_installed_compact_without_french_pivot'
         'compact_pivot::tests::each_leg_rejects_changed_numbers_and_paths_before_their_output_can_escape'
+        'screen_progress_tests::automatic_compact_review_reports_missing_direct_pack_instead_of_changing_languages'
         'screen_progress_tests::automatic_game_labels_choose_english_before_provider_routing_with_or_without_russian_chrome'
         'screen_progress_tests::isolated_numeric_counter_keeps_mixed_menu_direction_and_unchanged_partial'
     )

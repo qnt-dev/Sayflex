@@ -67,7 +67,8 @@ pub(crate) struct ScreenshotMetadata {
 
 impl ScreenshotMetadata {
     fn requested_target(&self) -> Option<TranslationLanguage> {
-        self.target_language.filter(|_| self.source_language.is_none())
+        self.target_language
+            .filter(|_| self.source_language.is_none())
     }
 
     fn matches_document_path(&self, path: &Path) -> bool {
@@ -274,10 +275,13 @@ impl ScreenshotStore {
         snapshot: &ScreenResultSnapshot,
         languages: Option<(TranslationLanguage, TranslationLanguage)>,
     ) -> Result<Option<PathBuf>, ScreenshotStoreError> {
-        let direction = languages.map(|(source_language, target_language)| ScreenTranslationDirection {
-            source_language,
-            target_language,
-        });
+        let direction =
+            languages.map(
+                |(source_language, target_language)| ScreenTranslationDirection {
+                    source_language,
+                    target_language,
+                },
+            );
         self.persist_snapshot_version(snapshot, direction, None, None)
     }
 
@@ -306,7 +310,9 @@ impl ScreenshotStore {
                 request_id: snapshot.capture_id,
                 revision: snapshot.revision,
                 checkpoint_blocks,
-                route_capabilities: snapshot.route_capabilities.filter(|_| checkpoint_blocks.is_none()),
+                route_capabilities: snapshot
+                    .route_capabilities
+                    .filter(|_| checkpoint_blocks.is_none()),
                 crop_x: snapshot.crop_rect.x,
                 crop_y: snapshot.crop_rect.y,
                 width: snapshot.crop_rect.width,
@@ -337,7 +343,9 @@ impl ScreenshotStore {
                     .collect(),
                 context: snapshot.context.clone(),
                 source_language: direction.map(|pair| pair.source_language),
-                target_language: direction.map(|pair| pair.target_language).or(requested_target),
+                target_language: direction
+                    .map(|pair| pair.target_language)
+                    .or(requested_target),
                 created_unix_ms: snapshot.created_unix_ms,
                 expires_unix_ms: snapshot.expires_unix_ms,
                 crop_filename: String::new(),
@@ -423,7 +431,10 @@ impl ScreenshotStore {
             );
         let document = ScreenTranslationDocument::restore(PersistedScreenResult {
             request_id: stored.metadata.request_id,
-            route_capabilities: stored.metadata.route_capabilities.filter(|_| stored.metadata.checkpoint_blocks.is_none()),
+            route_capabilities: stored
+                .metadata
+                .route_capabilities
+                .filter(|_| stored.metadata.checkpoint_blocks.is_none()),
             crop: std::sync::Arc::new(stored.crop),
             blocks: stored.metadata.blocks,
             translations: stored.metadata.translations,
@@ -433,7 +444,11 @@ impl ScreenshotStore {
             expires_unix_ms: stored.metadata.expires_unix_ms,
         })
         .map_err(ScreenshotStoreError::Document)?;
-        Ok(RestoredScreenTranslation { document, direction, requested_target })
+        Ok(RestoredScreenTranslation {
+            document,
+            direction,
+            requested_target,
+        })
     }
 
     pub(crate) fn load_latest_result(
@@ -1285,7 +1300,9 @@ mod tests {
             let store =
                 ScreenshotStore::open_at(directory.path(), ScreenshotRetention::default()).unwrap();
             store.persist_crop(capture.clone(), &frame(7)).unwrap();
-            store.persist_checkpoint(&first, Some(direction), 1).unwrap();
+            store
+                .persist_checkpoint(&first, Some(direction), 1)
+                .unwrap();
             // The asynchronous OCR-only writer may finish after the first checkpoint.
             store.persist_crop(capture, &frame(7)).unwrap();
         }
@@ -1317,8 +1334,12 @@ mod tests {
             ]))
             .unwrap();
         second.crop = Some(Arc::new(frame(137)));
-        store.persist_checkpoint(&second, Some(direction), 2).unwrap();
-        store.persist_checkpoint(&first, Some(direction), 1).unwrap();
+        store
+            .persist_checkpoint(&second, Some(direction), 2)
+            .unwrap();
+        store
+            .persist_checkpoint(&first, Some(direction), 1)
+            .unwrap();
         assert_eq!(fs::read(&png).unwrap(), original_png);
         assert_eq!(
             store
@@ -1350,7 +1371,9 @@ mod tests {
                 Some((direction.source_language, direction.target_language)),
             )
             .unwrap();
-        store.persist_checkpoint(&second, Some(direction), 2).unwrap();
+        store
+            .persist_checkpoint(&second, Some(direction), 2)
+            .unwrap();
         let final_result = store.load_result(id).unwrap().unwrap();
         assert_eq!(
             final_result.document.copy_text().unwrap(),
@@ -1723,12 +1746,18 @@ mod tests {
             .open(&destination)
             .unwrap();
         assert!(save_frame_permanent(&frame(35), &destination).is_err());
-        assert_eq!(super::read_png(&destination, frame(7).rect).unwrap(), frame(7));
+        assert_eq!(
+            super::read_png(&destination, frame(7).rect).unwrap(),
+            frame(7)
+        );
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
 
         drop(locked);
         save_frame_permanent(&frame(35), &destination).unwrap();
-        assert_eq!(super::read_png(&destination, frame(35).rect).unwrap(), frame(35));
+        assert_eq!(
+            super::read_png(&destination, frame(35).rect).unwrap(),
+            frame(35)
+        );
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
@@ -1904,8 +1933,14 @@ mod tests {
         let stem = super::request_stem(latest);
         let image = directory.path().join(format!("{stem}.png"));
         let document = directory.path().join(format!("{stem}.json"));
-        let recoveries = ["png.previous", "png.tmp", "png.rollback", "json.previous", "json.tmp"]
-            .map(|suffix| directory.path().join(format!("{stem}.{suffix}")));
+        let recoveries = [
+            "png.previous",
+            "png.tmp",
+            "png.rollback",
+            "json.previous",
+            "json.tmp",
+        ]
+        .map(|suffix| directory.path().join(format!("{stem}.{suffix}")));
         let image_bytes = fs::read(&image).unwrap();
         let document_bytes = fs::read(&document).unwrap();
         for path in &recoveries {

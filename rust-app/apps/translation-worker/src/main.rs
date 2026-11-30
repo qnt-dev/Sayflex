@@ -34,15 +34,15 @@ use rust_model_manager::{BundleInstaller, CancelToken, HttpFetcher, ModelInstall
 use rust_protocol::{
     BlockCompletion, GlossaryOrigin, PROTOCOL_VERSION, RequestId, ScreenBlockId, ScreenTextBlock,
     ScreenTranslationDirection, SourceContext, TranslatedScreenBlock, TranslationAttemptReport,
-    TranslationBackendCapabilities,
-    TranslationFailureKind, TranslationFailureReport, TranslationHistoryEntry, TranslationLanguage,
-    TranslationLanguagePolicy, TranslationModelSummary, TranslationProviderEntry,
-    TranslationResult, TranslationTier, TranslationWorkerCommand, TranslationWorkerEvent,
+    TranslationBackendCapabilities, TranslationFailureKind, TranslationFailureReport,
+    TranslationHistoryEntry, TranslationLanguage, TranslationLanguagePolicy,
+    TranslationModelSummary, TranslationProviderEntry, TranslationResult, TranslationTier,
+    TranslationWorkerCommand, TranslationWorkerEvent,
 };
 use rust_translation_engine::{
     TRANSLATION_OPERATION_TIMEOUT, TranslationCancelled, TranslationCatalog, TranslationEngine,
-    TranslationPackDescriptor, detect_language_with_policy, same_script,
-    screen_has_english_interface_labels, screen_text_already_in_target,
+    TranslationPackDescriptor, detect_language_with_policy, latin_function_word_language,
+    same_script, screen_has_english_interface_labels, screen_text_already_in_target,
 };
 
 use crate::providers::{Providers, Routed};
@@ -668,6 +668,30 @@ impl WorkerState {
             policy,
             |candidate| self.model_installed(candidate),
         )
+    }
+
+    fn local_screen_direction(
+        &self,
+        blocks: &[ScreenTextBlock],
+        detected: (TranslationLanguage, TranslationLanguage),
+        source_named: bool,
+        target_named: Option<TranslationLanguage>,
+        policy: TranslationLanguagePolicy,
+    ) -> (TranslationLanguage, TranslationLanguage) {
+        let fallback = self.local_direction(detected, source_named, target_named, policy);
+        // An installed same-script pack can rescue ambiguous labels. When the
+        // review's grammar confirms a catalogued direct pair, offer its missing pack.
+        if fallback != detected
+            && self.selected_tier == Some(TranslationTier::Compact)
+            && self
+                .catalog
+                .compact_for_pair(detected.0, detected.1)
+                .is_some()
+            && latin_function_word_language(&screen_source_text(blocks)) == Some(detected.0)
+        {
+            return detected;
+        }
+        fallback
     }
 
     fn request_engine(
@@ -1481,9 +1505,20 @@ fn resolve_screen_direction(
     {
         return Ok((English, Russian));
     }
-    let combined = blocks.iter().map(|block| block.source_text.as_str())
-        .collect::<Vec<_>>().join("\n");
-    resolve_direction(&combined, source_language, target_language, language_policy)
+    resolve_direction(
+        &screen_source_text(blocks),
+        source_language,
+        target_language,
+        language_policy,
+    )
+}
+
+fn screen_source_text(blocks: &[ScreenTextBlock]) -> String {
+    blocks
+        .iter()
+        .map(|block| block.source_text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn translate_request(
@@ -1752,8 +1787,8 @@ fn translate_blocks_request(
 ) -> Result<()> {
     let started = Instant::now();
     let (source, target) =
-        resolve_screen_direction(&blocks, source_language, target_language, language_policy).map_err(
-            |error| {
+        resolve_screen_direction(&blocks, source_language, target_language, language_policy)
+            .map_err(|error| {
                 eprintln!(
                     "{}",
                     screen_diagnostics::direction_failure_diagnostic(request_id, &error)
@@ -1763,8 +1798,7 @@ fn translate_blocks_request(
                     error.to_string(),
                     Vec::new(),
                 )
-            },
-        )?;
+            })?;
     if !is_current() {
         return Err(TranslationCancelled.into());
     }
@@ -1863,7 +1897,8 @@ fn translate_blocks_request(
         let (source, target) = if retained_directional_blocks {
             (source, target)
         } else {
-            state.local_direction(
+            state.local_screen_direction(
+                &plan.blocks,
                 (source, target),
                 source_language.is_some(),
                 target_language,
@@ -2057,7 +2092,9 @@ fn translate_compact_screen_plan(
                 let model_input =
                     compact_spanish::screen_model_input(text, source, target, original_block);
                 input.source_text.clear();
-                input.source_text.push_str(model_input.as_deref().unwrap_or(text));
+                input
+                    .source_text
+                    .push_str(model_input.as_deref().unwrap_or(text));
                 let mut row = translate_compact_screen_fragment(
                     &mut engine,
                     &input,
@@ -2067,7 +2104,10 @@ fn translate_compact_screen_plan(
                 )?;
                 if row.completion == BlockCompletion::Completed
                     && let Some(repaired) = compact_spanish::repair_screen_translation(
-                        text, &row.translated_text, source, target,
+                        text,
+                        &row.translated_text,
+                        source,
+                        target,
                     )
                 {
                     row.translated_text = repaired;
@@ -2639,6 +2679,95 @@ mod screen_progress_tests {
     }
 
     #[test]
+    fn automatic_compact_review_reports_missing_direct_pack_instead_of_changing_languages() {
+        use TranslationLanguage::{English, Russian, Spanish};
+
+        let text = "Las instrucciones, tal como explican en la descripción.";
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("glossary.json");
+        let context = SourceContext::default();
+        // This entry can incorrectly complete the request only if the language
+        // pair changes to EN→RU. Neither branch needs real model weights.
+        let mut store = glossary::GlossaryStore::empty(path.clone());
+        store
+            .save(
+                rust_protocol::GlossaryEntryDraft {
+                    source_phrase: text.into(),
+                    approved_translation: "Подтверждено для другой пары.".into(),
+                    source_language: English,
+                    target_language: Russian,
+                    context: context.clone(),
+                    example: text.into(),
+                    origin: GlossaryOrigin::Confirmed,
+                },
+                1,
+            )
+            .unwrap();
+        let (glossary, glossary_thread) = GlossaryActor::start(path).unwrap();
+        let (history, history_thread) =
+            TranslationHistoryActor::start(root.path().join("history.json")).unwrap();
+        let mut worker = WorkerState::new(history.clone()).unwrap();
+        worker.selected_tier = Some(TranslationTier::Compact);
+        worker.selected_catalog_id = Some("firefox-ru-en-v3.1".into());
+        worker.installer = BundleInstaller::new(root.path().join("models"));
+        write_stub_compact_pack(&mut worker, "firefox-ru-en-v3.1");
+        let mut block = provider_plan().blocks.remove(0);
+        block.source_text = text.into();
+        let policy = TranslationLanguagePolicy::default();
+        // "Gift" occurs in both English and German. With no grammatical
+        // evidence for a provisional German reading, keep the installed fallback.
+        let ambiguous = ScreenTextBlock {
+            source_text: "Gift".into(),
+            ..block.clone()
+        };
+        assert_eq!(
+            worker.local_screen_direction(
+                &[ambiguous],
+                (TranslationLanguage::German, English),
+                false,
+                None,
+                policy,
+            ),
+            (English, Russian)
+        );
+        assert_eq!(
+            resolve_screen_direction(std::slice::from_ref(&block), None, None, policy).unwrap(),
+            (Spanish, English)
+        );
+        let (events, received) = mpsc::channel();
+        let result = translate_blocks_request(
+            &Arc::new(Mutex::new(worker)),
+            None,
+            &EventWriter { events },
+            RequestId::new(),
+            1,
+            vec![block],
+            context,
+            None,
+            None,
+            policy,
+            &glossary,
+            || true,
+        );
+        glossary.shutdown();
+        glossary_thread.join().unwrap();
+        history.shutdown();
+        history_thread.join().unwrap();
+        let error = result.expect_err("a Spanish review requires its missing Spanish package");
+        let failure = &error.downcast_ref::<TranslationRequestFailure>().unwrap().0;
+        assert_eq!(failure.kind, TranslationFailureKind::LocalModelMissing);
+        assert_eq!(
+            failure.required_catalog_id.as_deref(),
+            Some("firefox-es-en-v3")
+        );
+        assert!(!received.try_iter().any(|event| matches!(
+            event,
+            TranslationWorkerEvent::ScreenBlockPartial { .. }
+                | TranslationWorkerEvent::ScreenBlocksCompleted { .. }
+        )));
+    }
+
+    #[test]
     fn compact_pivot_emits_only_one_assembled_partial_for_a_glossary_sentence() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("glossary.json");
@@ -2935,7 +3064,10 @@ mod screen_progress_tests {
         assert_eq!(emitted.len(), 3, "two partials and final completion only");
         assert!(emitted[..2].iter().all(|event| matches!(
             event,
-            TranslationWorkerEvent::ScreenBlockPartial { direction: None, .. }
+            TranslationWorkerEvent::ScreenBlockPartial {
+                direction: None,
+                ..
+            }
         )));
         let TranslationWorkerEvent::ScreenBlocksCompleted { blocks, .. } = emitted.last().unwrap()
         else {
@@ -3038,22 +3170,43 @@ mod screen_progress_tests {
         let policy = TranslationLanguagePolicy::default();
         let mut plan = provider_plan();
         let template = plan.blocks[0].clone();
-        plan.blocks = ["New Game", "Save Changes", "Damage", "Анонимный пользователь",
-            "25 февраля 2025", "Читать ещё", "2"].into_iter().enumerate()
-            .map(|(index, text)| ScreenTextBlock {
-                block_id: format!("screen-block-{index:04}").into(),
-                source_text: text.into(),
-                ..template.clone()
-            }).collect();
+        plan.blocks = [
+            "New Game",
+            "Save Changes",
+            "Damage",
+            "Анонимный пользователь",
+            "25 февраля 2025",
+            "Читать ещё",
+            "2",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, text)| ScreenTextBlock {
+            block_id: format!("screen-block-{index:04}").into(),
+            source_text: text.into(),
+            ..template.clone()
+        })
+        .collect();
         for target in [Some(Russian), None] {
-            assert_eq!(resolve_screen_direction(&plan.blocks, None, target, policy).unwrap(),
-                (English, Russian));
+            assert_eq!(
+                resolve_screen_direction(&plan.blocks, None, target, policy).unwrap(),
+                (English, Russian)
+            );
         }
-        assert_eq!(resolve_screen_direction(&plan.blocks, Some(Russian), Some(English), policy).unwrap(),
-            (Russian, English));
+        assert_eq!(
+            resolve_screen_direction(&plan.blocks, Some(Russian), Some(English), policy).unwrap(),
+            (Russian, English)
+        );
         let (events, received) = mpsc::channel();
         let mut published = HashMap::new();
-        publish_numeric_screen_blocks(&plan, &EventWriter { events }, context(), &mut published, &|| true).unwrap();
+        publish_numeric_screen_blocks(
+            &plan,
+            &EventWriter { events },
+            context(),
+            &mut published,
+            &|| true,
+        )
+        .unwrap();
         let counter_id = &plan.blocks[6].block_id;
         assert_eq!(published.get(counter_id).map(String::as_str), Some("2"));
         let emitted = received.try_iter().collect::<Vec<_>>();
@@ -3062,73 +3215,131 @@ mod screen_progress_tests {
                 if block_id == counter_id && translated_text == "2"));
 
         plan.blocks[0].source_text = "Я сохранил игру и начал проходить следующий уровень.".into();
-        assert_eq!(resolve_screen_direction(&plan.blocks, None, Some(English), policy).unwrap(),
-            (Russian, English));
-        assert!(matches!(resolve_screen_direction(&plan.blocks, None, Some(Russian), policy),
-            Err(DirectionError::SourceAndTargetSame)));
+        assert_eq!(
+            resolve_screen_direction(&plan.blocks, None, Some(English), policy).unwrap(),
+            (Russian, English)
+        );
+        assert!(matches!(
+            resolve_screen_direction(&plan.blocks, None, Some(Russian), policy),
+            Err(DirectionError::SourceAndTargetSame)
+        ));
         assert!(!screen_has_english_interface_labels(&plan.blocks[6..]));
     }
 
     #[test]
-    fn automatic_game_labels_choose_english_before_provider_routing_with_or_without_russian_chrome() {
+    fn automatic_game_labels_choose_english_before_provider_routing_with_or_without_russian_chrome()
+    {
         use TranslationLanguage::{English, Russian, Spanish};
 
         let template = provider_plan().blocks[0].clone();
         let blocks = |texts: &[&str]| -> Vec<_> {
-            texts.iter().enumerate().map(|(index, text)| ScreenTextBlock {
-                block_id: format!("row-{index}").into(),
-                source_text: (*text).to_owned(),
-                ..template.clone()
-            }).collect()
+            texts
+                .iter()
+                .enumerate()
+                .map(|(index, text)| ScreenTextBlock {
+                    block_id: format!("row-{index}").into(),
+                    source_text: (*text).to_owned(),
+                    ..template.clone()
+                })
+                .collect()
         };
-        let mixed = blocks(&["New Game", "Save Changes", "Damage", "Анонимный пользователь", "25 февраля 2025", "Читать ещё"]);
+        let mixed = blocks(&[
+            "New Game",
+            "Save Changes",
+            "Damage",
+            "Анонимный пользователь",
+            "25 февраля 2025",
+            "Читать ещё",
+        ]);
         for policy in [
-            TranslationLanguagePolicy { primary: English, secondary: Russian },
-            TranslationLanguagePolicy { primary: Russian, secondary: English },
+            TranslationLanguagePolicy {
+                primary: English,
+                secondary: Russian,
+            },
+            TranslationLanguagePolicy {
+                primary: Russian,
+                secondary: English,
+            },
         ] {
             for rows in [
                 blocks(&["New Game"]),
                 blocks(&["Save Changes"]),
                 blocks(&["Damage", "Cooldown", "Mana Cost"]),
                 blocks(&["+ 15% Debuff Duration"]),
-                blocks(&["+ 15% Debuff Duration", "+ 10% Spell Amplification Timeless"]),
+                blocks(&[
+                    "+ 15% Debuff Duration",
+                    "+ 10% Spell Amplification Timeless",
+                ]),
                 mixed.clone(),
             ] {
-                assert_eq!(resolve_screen_direction(&rows, None, None, policy).unwrap(),
-                    (English, Russian), "{rows:?}");
+                assert_eq!(
+                    resolve_screen_direction(&rows, None, None, policy).unwrap(),
+                    (English, Russian),
+                    "{rows:?}"
+                );
                 let fixed = resolve_screen_direction(&rows, None, Some(Russian), policy);
                 assert!(
                     matches!(fixed, Ok((English, Russian))),
                     "expected EN→RU with a fixed Russian target, got {fixed:?} for {rows:?}",
                 );
             }
-            let russian = blocks(&["New Game", "Анонимный пользователь", "Сегодня я сохранил игру и начал проходить следующий уровень.", "Читать ещё"]);
-            assert_eq!(resolve_screen_direction(&russian, None, None, policy).unwrap(), (Russian, English));
+            let russian = blocks(&[
+                "New Game",
+                "Анонимный пользователь",
+                "Сегодня я сохранил игру и начал проходить следующий уровень.",
+                "Читать ещё",
+            ]);
+            assert_eq!(
+                resolve_screen_direction(&russian, None, None, policy).unwrap(),
+                (Russian, English)
+            );
             assert!(matches!(
                 resolve_screen_direction(&russian, None, Some(Russian), policy),
                 Err(DirectionError::SourceAndTargetSame)
             ));
-            assert_eq!(resolve_screen_direction(&mixed, Some(Russian), Some(English), policy).unwrap(),
-                (Russian, English));
-            assert_eq!(resolve_screen_direction(&mixed, Some(Russian), None, policy).unwrap(),
-                (Russian, English));
-            assert_eq!(resolve_screen_direction(&mixed, Some(Spanish), Some(Russian), policy).unwrap(),
-                (Spanish, Russian));
-            let explicit_target = resolve_screen_direction(&mixed, None, Some(English), policy).unwrap();
+            assert_eq!(
+                resolve_screen_direction(&mixed, Some(Russian), Some(English), policy).unwrap(),
+                (Russian, English)
+            );
+            assert_eq!(
+                resolve_screen_direction(&mixed, Some(Russian), None, policy).unwrap(),
+                (Russian, English)
+            );
+            assert_eq!(
+                resolve_screen_direction(&mixed, Some(Spanish), Some(Russian), policy).unwrap(),
+                (Spanish, Russian)
+            );
+            let explicit_target =
+                resolve_screen_direction(&mixed, None, Some(English), policy).unwrap();
             assert_eq!(explicit_target, (Russian, English));
         }
         let policy = TranslationLanguagePolicy::default();
-        let other_pair = TranslationLanguagePolicy { primary: Spanish, secondary: English };
+        let other_pair = TranslationLanguagePolicy {
+            primary: Spanish,
+            secondary: English,
+        };
         assert_eq!(
             resolve_screen_direction(&mixed, None, None, other_pair).unwrap(),
-            resolve_direction(&mixed.iter().map(|row| row.source_text.as_str()).collect::<Vec<_>>().join("\n"),
-                None, None, other_pair).unwrap()
+            resolve_direction(
+                &mixed
+                    .iter()
+                    .map(|row| row.source_text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                None,
+                None,
+                other_pair
+            )
+            .unwrap()
         );
         for texts in [
             &["Новая игра", "Сохранить изменения", "Урон"][..],
             &["Анонимный пользователь", "25 февраля 2025", "Читать ещё"][..],
             &["Nueva partida", "Guardar cambios", "Daño"][..],
-            &["New Game", "El juego tiene un modo nuevo para jugar con tus amigos."][..],
+            &[
+                "New Game",
+                "El juego tiene un modo nuevo para jugar con tus amigos.",
+            ][..],
             &["Damage"][..],
             &["Damage", "Damage", "Cooldown"][..],
             &["The game will save changes automatically."][..],
@@ -3138,8 +3349,11 @@ mod screen_progress_tests {
         ] {
             let rows = blocks(texts);
             assert!(!screen_has_english_interface_labels(&rows), "{texts:?}");
-            assert_eq!(resolve_screen_direction(&rows, None, None, policy).unwrap(),
-                resolve_direction(&texts.join("\n"), None, None, policy).unwrap(), "{texts:?}");
+            assert_eq!(
+                resolve_screen_direction(&rows, None, None, policy).unwrap(),
+                resolve_direction(&texts.join("\n"), None, None, policy).unwrap(),
+                "{texts:?}"
+            );
         }
     }
 
@@ -4112,7 +4326,9 @@ mod direction_tests {
         );
         assert_eq!(direction(french), (French, Russian));
         assert_eq!(
-            direction("Para configurar el teclado hay que asignar tecla por tecla y guardar el perfil."),
+            direction(
+                "Para configurar el teclado hay que asignar tecla por tecla y guardar el perfil."
+            ),
             (Spanish, Russian),
         );
         assert_eq!(

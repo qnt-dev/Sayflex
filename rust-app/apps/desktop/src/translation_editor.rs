@@ -172,7 +172,9 @@ mod tests {
         assert!(editor.accepts_action(session));
         assert!(!editor.can_switch_block("Alpha", "Ручная правка"));
         assert_eq!(editor.translation(), "Ручная правка");
-        let retry = editor.begin_retry().expect("retry after the worker restarts");
+        let retry = editor
+            .begin_retry()
+            .expect("retry after the worker restarts");
         assert_ne!(retry, sending);
         assert_eq!(editor.key().block_id.as_str(), "alpha");
     }

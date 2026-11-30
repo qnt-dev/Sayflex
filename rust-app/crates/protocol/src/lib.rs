@@ -1095,7 +1095,11 @@ impl ScreenBlockId {
         let split = value.strip_prefix("ocr-split-").is_some_and(|uuid| {
             uuid.len() == 36 && RequestId::parse(uuid).is_some_and(|id| id.to_string() == uuid)
         });
-        if generated || split { value } else { "external" }
+        if generated || split {
+            value
+        } else {
+            "external"
+        }
     }
 }
 
@@ -2003,12 +2007,12 @@ mod tests {
         HotkeyBindings, HotkeyConfiguration, HotkeySpec, InputHostCommand, InputHostEvent,
         InsertionDelivery, InsertionMethod, OcrLanguagePolicy, OcrPixelFormat, OcrWorkerCommand,
         OcrWorkerEvent, PhysicalRect, RequestId, ScreenBlockId, ScreenTextBlock,
-        ScreenTranslationDirection,
-        SelectionCaptureTiming, SessionId, SourceContext, SpeechWorkerCommand, SpeechWorkerEvent,
-        TargetSnapshot, TextActionIntent, Transcript, TranscriptionLatency,
-        TranslationAttemptReport, TranslationCommandValidationError, TranslationFailureKind,
-        TranslationFailureReport, TranslationLanguage, TranslationLanguagePolicy,
-        TranslationResult, TranslationTier, TranslationWorkerCommand, TranslationWorkerEvent,
+        ScreenTranslationDirection, SelectionCaptureTiming, SessionId, SourceContext,
+        SpeechWorkerCommand, SpeechWorkerEvent, TargetSnapshot, TextActionIntent, Transcript,
+        TranscriptionLatency, TranslationAttemptReport, TranslationCommandValidationError,
+        TranslationFailureKind, TranslationFailureReport, TranslationLanguage,
+        TranslationLanguagePolicy, TranslationResult, TranslationTier, TranslationWorkerCommand,
+        TranslationWorkerEvent,
     };
 
     fn round_trip<T>(value: T)
@@ -2079,7 +2083,10 @@ mod tests {
                 direction,
             };
             let wire = serde_json::to_value(&event).unwrap();
-            assert_eq!(wire["payload"].get("direction").is_some(), direction.is_some());
+            assert_eq!(
+                wire["payload"].get("direction").is_some(),
+                direction.is_some()
+            );
             round_trip(event);
         }
     }

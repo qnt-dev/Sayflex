@@ -56,8 +56,12 @@ pub(super) fn is_five_icon_row(image: &RgbaImage, line: &OcrLine) -> bool {
                 }
                 // The confirmed strip has one flat neutral fill, clear margins and low contrast.
                 if !(8..=32).contains(&contrast(pixel))
-                    || pixel[0] != pixel[1] || pixel[1] != pixel[2]
-                    || dx == 0 || dy == 0 || dx + 1 == width || dy + 1 == height
+                    || pixel[0] != pixel[1]
+                    || pixel[1] != pixel[2]
+                    || dx == 0
+                    || dy == 0
+                    || dx + 1 == width
+                    || dy + 1 == height
                     || hexagon_fill.is_some_and(|fill| fill != pixel)
                 {
                     return false;
@@ -84,11 +88,21 @@ pub(super) fn is_five_icon_row(image: &RgbaImage, line: &OcrLine) -> bool {
     let pitch = starts[1] - starts[0];
     let shape_at = |start: usize| columns[start..].split(|&bits| bits == 0).next().unwrap();
     let first = shape_at(starts[0]);
-    let max_gap = if hexagons { first.len() } else { first.len() / 2 };
+    let max_gap = if hexagons {
+        first.len()
+    } else {
+        first.len() / 2
+    };
     pitch - first.len() <= max_gap
-        && starts.windows(2).all(|pair| (pair[1] - pair[0]).abs_diff(pitch) <= 1)
+        && starts
+            .windows(2)
+            .all(|pair| (pair[1] - pair[0]).abs_diff(pitch) <= 1)
         && starts[1..].iter().all(|&start| shape_at(start) == first)
-        && if hexagons { is_solid_hexagon(first) } else { is_filled_star(first) }
+        && if hexagons {
+            is_solid_hexagon(first)
+        } else {
+            is_filled_star(first)
+        }
 }
 
 fn is_solid_hexagon(columns: &[u64]) -> bool {
@@ -117,14 +131,19 @@ fn is_solid_hexagon(columns: &[u64]) -> bool {
             return false;
         }
         let x = x as u32;
-        let edge = if 2 * x < last { columns[0] } else { columns[last as usize] };
+        let edge = if 2 * x < last {
+            columns[0]
+        } else {
+            columns[last as usize]
+        };
         let distance = (2 * x).abs_diff(last);
         for (depth, cap) in [
             (first_ink - top, edge.trailing_zeros() - top),
             (bottom - last_ink, bottom - (63 - edge.leading_zeros())),
         ] {
             // A flat vertical side joins two straight slopes ending at the central tips.
-            if cap * 5 < height || cap * 5 > 2 * height
+            if cap * 5 < height
+                || cap * 5 > 2 * height
                 || (depth * last).abs_diff(cap * distance) * 4 > last * 3
             {
                 return false;
@@ -137,8 +156,15 @@ fn is_solid_hexagon(columns: &[u64]) -> bool {
 fn is_filled_star(columns: &[u64]) -> bool {
     // Five points, a filled centre and a notch between the two lower tips.
     const SILHOUETTE: [&[u8; 9]; 9] = [
-        b"....#....", b"....#....", b"...###...", b"#########", b".#######.",
-        b"..#####..", b"..#####..", b"..##.##..", b".##...##.",
+        b"....#....",
+        b"....#....",
+        b"...###...",
+        b"#########",
+        b".#######.",
+        b"..#####..",
+        b"..#####..",
+        b"..##.##..",
+        b".##...##.",
     ];
     let rows = columns.iter().fold(0u64, |rows, &column| rows | column);
     let top = rows.trailing_zeros() as usize;
@@ -152,8 +178,8 @@ fn is_filled_star(columns: &[u64]) -> bool {
     for (x, &column) in columns.iter().enumerate() {
         for y in 0..height {
             let actual = column & (1u64 << (top + y)) != 0;
-            let expected = SILHOUETTE[(2 * y + 1) * 9 / (2 * height)]
-                [(2 * x + 1) * 9 / (2 * width)] == b'#';
+            let expected =
+                SILHOUETTE[(2 * y + 1) * 9 / (2 * height)][(2 * x + 1) * 9 / (2 * width)] == b'#';
             both += usize::from(actual && expected);
             either += usize::from(actual || expected);
         }

@@ -8,6 +8,8 @@
   corrections in the archive and through retries.
 - Improve recognition of small, faint, mixed-language, and rotated text. Filter
   decorative symbols while retaining actual text and counters.
+- When a local language pack is missing, keep the recognized language and show
+  which pack to install.
 - Protect numbers, percentage labels, links, paths, and file names during
   translation.
 - Improve line wrapping and spacing on the image. Keep failure markers clear of

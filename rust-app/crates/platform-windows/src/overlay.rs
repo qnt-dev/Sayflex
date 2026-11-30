@@ -1325,10 +1325,16 @@ pub fn restore_screen_result_window_bounds(
     }
     if unsafe {
         SetWindowPos(
-            hwnd, null_mut(), position.0, position.1, width, height,
+            hwnd,
+            null_mut(),
+            position.0,
+            position.1,
+            width,
+            height,
             SWP_NOACTIVATE | SWP_NOZORDER,
         )
-    } == 0 {
+    } == 0
+    {
         return Err("could not restore screen-result window bounds".to_owned());
     }
     Ok(())

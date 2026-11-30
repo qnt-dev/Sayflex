@@ -638,7 +638,10 @@ impl OverlayPresenter {
         let Some(ticket) = ticket else {
             return Ok(None);
         };
-        let surface = CaptureExcludedOverlay { presenter: self.clone(), ticket };
+        let surface = CaptureExcludedOverlay {
+            presenter: self.clone(),
+            ticket,
+        };
         // DwmFlush can fail after the cloak has already been applied. Include
         // that surface in rollback even if this call cannot confirm exclusion.
         capture_gate::defer_restore(&surface);
@@ -838,7 +841,10 @@ impl OverlayPresenter {
     /// wait be satisfied by a drawing of the old text.
     pub(crate) fn content_changed(&self, window: &slint::Window, ready: bool) {
         let (revision, waiting, invalidated_reveal) = {
-            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let invalidated = matches!(state.phase, PresentationPhase::RevealQueued(_));
             let (revision, waiting) = state.content_changed(ready);
             (revision, waiting, invalidated)
@@ -953,8 +959,13 @@ fn reveal_revealable(
     recovered: Option<&str>,
 ) {
     let (can_reveal, translation_surface) = {
-        let state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        (state.can_reveal(ticket), matches!(state.policy, ContentPolicy::RequiresContent))
+        let state = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            state.can_reveal(ticket),
+            matches!(state.policy, ContentPolicy::RequiresContent),
+        )
     };
     if !can_reveal {
         // The content moved while this was queued, so the show is waiting for a
@@ -962,17 +973,27 @@ fn reveal_revealable(
         // get it out if that frame never comes.
         return;
     }
-    if translation_surface && capture_gate::defer_reveal(state, || {
-        let state = Arc::downgrade(state);
-        let callback = callback.clone();
-        let failed_callback = Arc::clone(failed_callback);
-        let recovered = recovered.map(str::to_owned);
-        Box::new(move || {
-            if let Some(state) = state.upgrade() {
-                reveal_revealable(&state, name, contract, ticket, &callback, &failed_callback, recovered.as_deref());
-            }
+    if translation_surface
+        && capture_gate::defer_reveal(state, || {
+            let state = Arc::downgrade(state);
+            let callback = callback.clone();
+            let failed_callback = Arc::clone(failed_callback);
+            let recovered = recovered.map(str::to_owned);
+            Box::new(move || {
+                if let Some(state) = state.upgrade() {
+                    reveal_revealable(
+                        &state,
+                        name,
+                        contract,
+                        ticket,
+                        &callback,
+                        &failed_callback,
+                        recovered.as_deref(),
+                    );
+                }
+            })
         })
-    }) {
+    {
         return;
     }
     disarm_watchdog(ticket);

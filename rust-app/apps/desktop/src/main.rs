@@ -24,14 +24,14 @@ use preview_modes::{
 };
 use providers_view::sync_providers;
 use pulse_matrix::PulseMatrixPalette;
+#[cfg(feature = "screen-translation")]
+use rust_app_core::worker_stream::{JsonWriter, SendError};
 use rust_app_core::{
     BeginDisposition, EndDisposition, LayoutCandidate, SessionPhase, SessionRegistry,
     dictation::{CompletionDelivery, HistoryUpdate, plan_completion},
     hotkeys::format_hotkey,
     provider_drafts::ProviderDraftStore,
 };
-#[cfg(feature = "screen-translation")]
-use rust_app_core::worker_stream::{JsonWriter, SendError};
 #[cfg(feature = "screen-translation")]
 use rust_ocr_engine::reconstruct_text;
 #[cfg(feature = "screen-translation")]
@@ -66,12 +66,12 @@ use screen_result_window::{
 };
 #[cfg(feature = "screen-translation")]
 use screen_translation::ScreenTranslationBegin;
-#[cfg(feature = "screen-translation")]
-use screen_translation::{ScreenSnapshotIo, SelectionFailure};
 use screen_translation::{
     DesktopScreenSelectionCoordinator, DesktopSelectionEnvironment, ScreenSelectionCoordinator,
     ScreenTranslationCancellation, ScreenTranslationCoordinator, SelectionTerminal,
 };
+#[cfg(feature = "screen-translation")]
+use screen_translation::{ScreenSnapshotIo, SelectionFailure};
 #[cfg(feature = "screen-translation")]
 use screenshot_store::{
     RestoredScreenTranslation, ScreenshotRetention, ScreenshotStore, ScreenshotStoreError,
@@ -100,8 +100,7 @@ use slint::{
 use source_context::ContextCollector;
 #[cfg(feature = "screen-translation")]
 use translation_editor::{
-    EditorDraftKey, EditorPhase, TranslationEditorState,
-    host_editor_should_close,
+    EditorDraftKey, EditorPhase, TranslationEditorState, host_editor_should_close,
 };
 use translation_view::{
     StableParagraphStream, TranslationPreviewRegistry, TranslationPreviewSlot,
@@ -526,7 +525,10 @@ enum ScreenEditorAction {
     Confirm,
     Cancel,
     Retry,
-    Split { cut_fragment: usize, confirmed_source: String },
+    Split {
+        cut_fragment: usize,
+        confirmed_source: String,
+    },
     Merge,
 }
 
@@ -2068,7 +2070,10 @@ fn drive_screen_replay(runtime: &RuntimeUi) {
         OpenCrashCheckpoint,
         PartialResume(screen_replay::ResumeAction),
         DeliverHeld(Vec<TranslationWorkerEvent>),
-        ExportDialog { handle: u64, step: screen_replay::ExportReplayAction },
+        ExportDialog {
+            handle: u64,
+            step: screen_replay::ExportReplayAction,
+        },
     }
     let Some(probe) = runtime.screen_replay.as_ref() else {
         return;
@@ -2144,7 +2149,10 @@ fn drive_screen_replay(runtime: &RuntimeUi) {
                 if probe.index == 0 {
                     probe.record(format!("provider={provider} selected_model={selected_model:?} loaded_model={loaded_model:?} tier={selected_tier:?}"));
                 }
-                let crash_capture = probe.partial_resume.as_ref().and_then(|resume| resume.reopening_capture());
+                let crash_capture = probe
+                    .partial_resume
+                    .as_ref()
+                    .and_then(|resume| resume.reopening_capture());
                 let request_id = crash_capture.unwrap_or_else(RequestId::new);
                 probe.request_id = Some(request_id);
                 #[cfg(windows)]
@@ -2158,7 +2166,11 @@ fn drive_screen_replay(runtime: &RuntimeUi) {
                 probe.record(format!(
                     "step={step_number} kind={step:?} request={request_id} started"
                 ));
-                action = Some(if crash_capture.is_some() { Action::OpenCrashCheckpoint } else { Action::Start(request_id) });
+                action = Some(if crash_capture.is_some() {
+                    Action::OpenCrashCheckpoint
+                } else {
+                    Action::Start(request_id)
+                });
             }
             ReplayPhase::Awaiting(since) => {
                 let request_id = probe.request_id.expect("active replay request");
@@ -2174,7 +2186,12 @@ fn drive_screen_replay(runtime: &RuntimeUi) {
                             probe.finish(Err(format!("partial resume worker failed: {failure}")));
                             return;
                         }
-                        match probe.partial_resume.as_mut().expect("partial resume mode").poll(runtime) {
+                        match probe
+                            .partial_resume
+                            .as_mut()
+                            .expect("partial resume mode")
+                            .poll(runtime)
+                        {
                             Ok(Some((next, message))) => {
                                 probe.record(message);
                                 action = Some(Action::PartialResume(next));
@@ -2202,9 +2219,10 @@ fn drive_screen_replay(runtime: &RuntimeUi) {
                                 return;
                             }
                         }
-                        let hold_for_export = probe.export.as_ref().is_some_and(
-                            screen_replay::ExportReplay::holds_partial_result,
-                        );
+                        let hold_for_export = probe
+                            .export
+                            .as_ref()
+                            .is_some_and(screen_replay::ExportReplay::holds_partial_result);
                         #[cfg(windows)]
                         let (spaced_paint, ready_to_finish) = if probe.checks_spaced_paint() {
                             let mut finished = false;
@@ -2214,7 +2232,9 @@ fn drive_screen_replay(runtime: &RuntimeUi) {
                                     Ok(screen_replay::SpacedPaintAction::Deliver(event)) => {
                                         action = Some(Action::DeliverHeld(vec![event]));
                                     }
-                                    Ok(screen_replay::SpacedPaintAction::Complete) => finished = true,
+                                    Ok(screen_replay::SpacedPaintAction::Complete) => {
+                                        finished = true
+                                    }
                                     Err(error) => {
                                         probe.finish(Err(error));
                                         return;
@@ -2338,7 +2358,10 @@ fn drive_screen_replay(runtime: &RuntimeUi) {
             }
             ReplayPhase::HoldingResult { since, handle } => {
                 if probe.export.is_some() {
-                    let slot = runtime.screen_result_windows.borrow().slot_by_handle(handle);
+                    let slot = runtime
+                        .screen_result_windows
+                        .borrow()
+                        .slot_by_handle(handle);
                     let Some(slot) = slot else {
                         probe.finish(Err("export result window was closed".into()));
                         return;
@@ -2375,7 +2398,11 @@ fn drive_screen_replay(runtime: &RuntimeUi) {
                     }
                 } else {
                     #[cfg(windows)]
-                    if let Some(slot) = runtime.screen_result_windows.borrow().slot_by_handle(handle) {
+                    if let Some(slot) = runtime
+                        .screen_result_windows
+                        .borrow()
+                        .slot_by_handle(handle)
+                    {
                         probe.observe_result_window(&slot);
                         if probe.final_result.is_some() {
                             return;
@@ -2383,10 +2410,15 @@ fn drive_screen_replay(runtime: &RuntimeUi) {
                     }
                     #[cfg(windows)]
                     if probe.checks_terminal_editor() {
-                        let target = runtime.screen_result_windows.borrow().slot_by_handle(handle);
+                        let target = runtime
+                            .screen_result_windows
+                            .borrow()
+                            .slot_by_handle(handle);
                         match target
                             .as_ref()
-                            .ok_or_else(|| "terminal result closed before opening the editor".to_owned())
+                            .ok_or_else(|| {
+                                "terminal result closed before opening the editor".to_owned()
+                            })
                             .and_then(|slot| probe.terminal_editor_target(slot))
                         {
                             Ok(block_index) => {
@@ -2428,8 +2460,15 @@ fn drive_screen_replay(runtime: &RuntimeUi) {
                 }
             }
             #[cfg(windows)]
-            ReplayPhase::CheckingTerminalEditor { since, handle, block_index } => {
-                let slot = runtime.screen_result_windows.borrow().slot_by_handle(handle);
+            ReplayPhase::CheckingTerminalEditor {
+                since,
+                handle,
+                block_index,
+            } => {
+                let slot = runtime
+                    .screen_result_windows
+                    .borrow()
+                    .slot_by_handle(handle);
                 match slot
                     .as_ref()
                     .ok_or_else(|| "terminal result closed during editor check".to_owned())
@@ -2506,48 +2545,83 @@ fn drive_screen_replay(runtime: &RuntimeUi) {
             handle,
             step: screen_replay::ExportReplayAction::SelectMode(mode),
         }) => handle_runtime_event(
-            RuntimeEvent::ScreenViewModeChanged { window_handle: handle, mode },
+            RuntimeEvent::ScreenViewModeChanged {
+                window_handle: handle,
+                mode,
+            },
             runtime,
         ),
-        Some(Action::ExportDialog { handle, step: screen_replay::ExportReplayAction::Open(kind) }) => {
+        Some(Action::ExportDialog {
+            handle,
+            step: screen_replay::ExportReplayAction::Open(kind),
+        }) => {
             if kind == "translated" {
                 handle_runtime_event(
-                    RuntimeEvent::ScreenViewModeChanged { window_handle: handle, mode: 2 },
+                    RuntimeEvent::ScreenViewModeChanged {
+                        window_handle: handle,
+                        mode: 2,
+                    },
                     runtime,
                 );
             }
-            let slot = runtime.screen_result_windows.borrow().slot_by_handle(handle);
+            let slot = runtime
+                .screen_result_windows
+                .borrow()
+                .slot_by_handle(handle);
             if let Some(slot) = slot {
                 slot.window.invoke_screen_save_file_requested(kind.into());
             }
         }
-        Some(Action::ExportDialog { step: screen_replay::ExportReplayAction::Finished, .. }) => {
+        Some(Action::ExportDialog {
+            step: screen_replay::ExportReplayAction::Finished,
+            ..
+        }) => {
             probe.borrow_mut().finish(Ok(()));
         }
-        Some(Action::OpenCrashCheckpoint) => handle_runtime_event(RuntimeEvent::OpenLatestScreenTranslation, runtime),
+        Some(Action::OpenCrashCheckpoint) => {
+            handle_runtime_event(RuntimeEvent::OpenLatestScreenTranslation, runtime)
+        }
         Some(Action::PartialResume(screen_replay::ResumeAction::AwaitExternalStop)) => {}
         Some(Action::PartialResume(screen_replay::ResumeAction::CloseAndOpen(handle))) => {
             let original = probe.borrow().request_id.expect("active original replay");
             handle_runtime_event(RuntimeEvent::DismissTranslationPreview(handle), runtime);
-            if runtime.screen_result_windows.borrow().slot_for_request(original).is_some()
-                || runtime.screen_translation.borrow().display_snapshot(original).is_ok()
+            if runtime
+                .screen_result_windows
+                .borrow()
+                .slot_for_request(original)
+                .is_some()
+                || runtime
+                    .screen_translation
+                    .borrow()
+                    .display_snapshot(original)
+                    .is_ok()
             {
-                probe.borrow_mut().finish(Err("close retained the live result; restore would bypass disk".into()));
+                probe.borrow_mut().finish(Err(
+                    "close retained the live result; restore would bypass disk".into(),
+                ));
                 return;
             }
             handle_runtime_event(RuntimeEvent::OpenLatestScreenTranslation, runtime);
         }
         Some(Action::PartialResume(screen_replay::ResumeAction::Retry(handle))) => {
             handle_runtime_event(
-                RuntimeEvent::ScreenTranslationRetryRequested { window_handle: handle },
+                RuntimeEvent::ScreenTranslationRetryRequested {
+                    window_handle: handle,
+                },
                 runtime,
             );
             #[cfg(windows)]
             {
-                let check = probe.borrow().partial_resume.as_ref()
-                    .expect("partial resume mode").confirm_retry_waiting(runtime);
+                let check = probe
+                    .borrow()
+                    .partial_resume
+                    .as_ref()
+                    .expect("partial resume mode")
+                    .confirm_retry_waiting(runtime);
                 match check {
-                    Ok(true) => probe.borrow_mut().record("retry_predecessor_visible=true retiring_commands_detached=true"),
+                    Ok(true) => probe
+                        .borrow_mut()
+                        .record("retry_predecessor_visible=true retiring_commands_detached=true"),
                     Ok(false) => {}
                     Err(error) => {
                         probe.borrow_mut().finish(Err(error));
@@ -2555,14 +2629,21 @@ fn drive_screen_replay(runtime: &RuntimeUi) {
                     }
                 }
             }
-            let delayed = probe.borrow_mut().partial_resume.as_mut().expect("partial resume mode").take_stale_events();
+            let delayed = probe
+                .borrow_mut()
+                .partial_resume
+                .as_mut()
+                .expect("partial resume mode")
+                .take_stale_events();
             match delayed {
                 Ok(events) => {
                     let count = events.len();
                     for event in events {
                         handle_translation_event(event, runtime);
                     }
-                    probe.borrow_mut().record(format!("stale_original_events_delivered={count}"));
+                    probe
+                        .borrow_mut()
+                        .record(format!("stale_original_events_delivered={count}"));
                 }
                 Err(error) => probe.borrow_mut().finish(Err(error)),
             }
@@ -3212,7 +3293,10 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
             mode,
         } => reflow_screen_result_view(window_handle, mode, runtime),
         #[cfg(feature = "screen-translation")]
-        RuntimeEvent::ScreenTargetLanguageRequested { window_handle, code } => {
+        RuntimeEvent::ScreenTargetLanguageRequested {
+            window_handle,
+            code,
+        } => {
             change_screen_translation_language(window_handle, &code, runtime);
         }
         #[cfg(feature = "screen-translation")]
@@ -3225,7 +3309,11 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
         }
         #[cfg(feature = "screen-translation")]
         RuntimeEvent::ScreenPartialRefresh(request_id) => {
-            if runtime.screen_translation.borrow_mut().take_partial_refresh(request_id) {
+            if runtime
+                .screen_translation
+                .borrow_mut()
+                .take_partial_refresh(request_id)
+            {
                 refresh_screen_partial(request_id, runtime);
             }
         }
@@ -3241,7 +3329,10 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
                 .slot_for_request(request_id)
                 .is_some_and(|slot| slot.is_current_presentation(presentation));
             if presented {
-                runtime.screen_result_windows.borrow_mut().finish_handoff(request_id, "replacement_presented");
+                runtime
+                    .screen_result_windows
+                    .borrow_mut()
+                    .finish_handoff(request_id, "replacement_presented");
                 retire_terminal_compact_for_screen_result(request_id, previous_compact, runtime);
             }
         }
@@ -3268,11 +3359,18 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
             }
         }
         #[cfg(feature = "screen-translation")]
-        RuntimeEvent::ScreenSaveFileRequested { window_handle, kind } => {
+        RuntimeEvent::ScreenSaveFileRequested {
+            window_handle,
+            kind,
+        } => {
             save_screen_translation_file(window_handle, kind, runtime);
         }
         #[cfg(feature = "screen-translation")]
-        RuntimeEvent::ScreenTranslatedImagePrepared { request_id, previous_notice, result } => {
+        RuntimeEvent::ScreenTranslatedImagePrepared {
+            request_id,
+            previous_notice,
+            result,
+        } => {
             finish_prepare_translated_image(request_id, &previous_notice, result, runtime);
         }
         #[cfg(feature = "screen-translation")]
@@ -3300,7 +3398,9 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
                 .is_some_and(|active| active.state.accepts_action(session_id));
             if accepted {
                 match action {
-                    ScreenEditorAction::Commit | ScreenEditorAction::Split { .. } | ScreenEditorAction::Merge => {
+                    ScreenEditorAction::Commit
+                    | ScreenEditorAction::Split { .. }
+                    | ScreenEditorAction::Merge => {
                         edit_screen_translation_document(action, runtime);
                     }
                     ScreenEditorAction::Confirm => save_screen_glossary(false, runtime),
@@ -3641,13 +3741,17 @@ fn open_screen_translation_editor(window_handle: u64, block_index: i32, runtime:
         width: i32::try_from(rect.width).unwrap_or(i32::MAX),
         height: i32::try_from(rect.height).unwrap_or(i32::MAX),
     };
-    slot.window.set_screen_editor_split_options(slint::ModelRc::new(slint::VecModel::from(
-        boundaries.into_iter().map(|boundary| ScreenSplitBoundary {
-            cut_fragment: boundary.cut_fragment as i32,
-            before: clip(boundary.before),
-            after: clip(boundary.after),
-        }).collect::<Vec<_>>(),
-    )));
+    slot.window
+        .set_screen_editor_split_options(slint::ModelRc::new(slint::VecModel::from(
+            boundaries
+                .into_iter()
+                .map(|boundary| ScreenSplitBoundary {
+                    cut_fragment: boundary.cut_fragment as i32,
+                    before: clip(boundary.before),
+                    after: clip(boundary.after),
+                })
+                .collect::<Vec<_>>(),
+        )));
     slot.window.set_screen_editor_can_merge(can_merge);
 
     slot.set_selected_block(block_index);
@@ -3740,8 +3844,10 @@ fn edit_screen_translation_document(action: ScreenEditorAction, runtime: &Runtim
         ScreenEditorAction::Commit if !translation_changed => {
             Some(OcrBlockEdit::Replace(draft_source.trim().to_owned()))
         }
-        ScreenEditorAction::Split { cut_fragment, confirmed_source }
-            if !translation_changed && confirmed_source == draft_source.as_str() => {
+        ScreenEditorAction::Split {
+            cut_fragment,
+            confirmed_source,
+        } if !translation_changed && confirmed_source == draft_source.as_str() => {
             let Some((first, second)) = screen_result::parse_ocr_split(draft_source.as_str())
             else {
                 unavailable();
@@ -4104,7 +4210,10 @@ fn finish_prepare_translated_image(
     result: Result<Option<screen_image_export::TranslatedImage>, String>,
     runtime: &RuntimeUi,
 ) {
-    let slot = runtime.screen_result_windows.borrow().slot_for_request(request_id);
+    let slot = runtime
+        .screen_result_windows
+        .borrow()
+        .slot_for_request(request_id);
     let Some(slot) = slot else {
         return;
     };
@@ -4170,10 +4279,7 @@ fn write_screen_png(
             let result = save_frame_permanent(&frame, &destination)
                 .map(|()| coverage)
                 .map_err(|error| error.to_string());
-            dispatch_runtime_event(RuntimeEvent::StoredScreenshotSaved {
-                request_id,
-                result,
-            });
+            dispatch_runtime_event(RuntimeEvent::StoredScreenshotSaved { request_id, result });
         })
     {
         finish_save_screen_translation_file(request_id, Err(error.to_string()), runtime);
@@ -4201,7 +4307,10 @@ fn finish_save_screen_translation_file(
     result: Result<Option<screen_image_export::OverlayCoverage>, String>,
     runtime: &RuntimeUi,
 ) {
-    let slot = runtime.screen_result_windows.borrow().slot_for_request(request_id);
+    let slot = runtime
+        .screen_result_windows
+        .borrow()
+        .slot_for_request(request_id);
     if let Some(slot) = slot {
         slot.window.set_screen_saving_file(false);
         match result {
@@ -4238,11 +4347,7 @@ fn delete_screen_translation_image(window_handle: u64, runtime: &RuntimeUi) {
         return;
     }
     let request_id = slot.request_id();
-    let Some(capture_id) = runtime
-        .screen_translation
-        .borrow()
-        .capture_id(request_id)
-    else {
+    let Some(capture_id) = runtime.screen_translation.borrow().capture_id(request_id) else {
         return;
     };
     let Some(store) = runtime.screenshot_store.as_ref().map(Arc::clone) else {
@@ -4322,7 +4427,9 @@ fn finish_open_latest_screen_translation(
         .latest_live_capture(now, &was_deleted);
     let newest = match (result, live) {
         (Ok(stored), Some((request_id, key)))
-            if stored.as_ref().is_none_or(|stored| key >= stored.document.capture_order()) =>
+            if stored
+                .as_ref()
+                .is_none_or(|stored| key >= stored.document.capture_order()) =>
         {
             Some(request_id)
         }
@@ -4424,7 +4531,10 @@ fn finish_open_latest_screen_translation(
 
 #[cfg(feature = "screen-translation")]
 fn invalidate_screen_result_pixels(request_id: RequestId, runtime: &RuntimeUi) {
-    runtime.screen_result_windows.borrow_mut().expire_predecessor_pixels(request_id);
+    runtime
+        .screen_result_windows
+        .borrow_mut()
+        .expire_predecessor_pixels(request_id);
     let (request_id, cancellation) = runtime
         .screen_translation
         .borrow_mut()
@@ -4444,7 +4554,10 @@ fn invalidate_screen_result_pixels(request_id: RequestId, runtime: &RuntimeUi) {
     if let Some(cancellation) = cancellation {
         apply_screen_translation_cancellation(cancellation, runtime);
         if let Some(slot) = take_terminal_compact_for_screen_result(
-            &runtime.translation_previews, request_id, None, |_| false,
+            &runtime.translation_previews,
+            request_id,
+            None,
+            |_| false,
         ) {
             retire_runtime_translation_preview(&slot, "pixels_expired", runtime);
         }
@@ -4910,19 +5023,34 @@ fn handle_worker_exit(
     }
     #[cfg(feature = "screen-translation")]
     if kind == WorkerKind::Input {
-        let copies = runtime.state.borrow().screen_copy_requests.keys().copied().collect::<Vec<_>>();
+        let copies = runtime
+            .state
+            .borrow()
+            .screen_copy_requests
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
         for request_id in copies {
-            finish_screen_copy(request_id, false, &runtime.screen_result_windows, &runtime.state);
+            finish_screen_copy(
+                request_id,
+                false,
+                &runtime.screen_result_windows,
+                &runtime.state,
+            );
         }
     }
     #[cfg(feature = "screen-translation")]
     if kind == WorkerKind::Translation {
-        let editor_host = runtime.active_screen_editor.borrow_mut().as_mut().and_then(|active| {
-            active
-                .state
-                .fail_pending_save(state_text(&runtime.state, UiText::WorkerUnavailable).into())
-                .then_some(active.host_window_handle)
-        });
+        let editor_host = runtime
+            .active_screen_editor
+            .borrow_mut()
+            .as_mut()
+            .and_then(|active| {
+                active
+                    .state
+                    .fail_pending_save(state_text(&runtime.state, UiText::WorkerUnavailable).into())
+                    .then_some(active.host_window_handle)
+            });
         if let Some(host) = editor_host
             && let Some(slot) = runtime.screen_result_windows.borrow().slot_by_handle(host)
         {
@@ -5494,12 +5622,18 @@ fn handle_ocr_event(instance_id: u64, event: OcrWorkerEvent, runtime: &RuntimeUi
                                     Some(TranslationLanguage::English),
                                 )
                             } else {
-                                (None, runtime.state.borrow().screen_translation_target_language)
+                                (
+                                    None,
+                                    runtime.state.borrow().screen_translation_target_language,
+                                )
                             }
                         }
                         #[cfg(not(all(feature = "inspect", feature = "screen-translation")))]
                         {
-                            (None, runtime.state.borrow().screen_translation_target_language)
+                            (
+                                None,
+                                runtime.state.borrow().screen_translation_target_language,
+                            )
                         }
                     };
                     if let Some(store) = runtime.screenshot_store.as_ref() {
@@ -5645,7 +5779,9 @@ fn begin_screen_translation(request: ScreenTranslationRequest, runtime: &Runtime
         show_screen_translation_error(request_id, anchor, &message, runtime);
         return false;
     };
-    screen_translation.borrow_mut().set_requested_target(request_id, target_language);
+    screen_translation
+        .borrow_mut()
+        .set_requested_target(request_id, target_language);
     let text = blocks
         .iter()
         .map(|block| block.source_text.as_str())
@@ -5795,8 +5931,7 @@ fn observe_screen_replay_dispatch(
             }
             return;
         }
-        if probe.request_id != Some(request_id)
-            || !matches!(probe.phase, ReplayPhase::Awaiting(_))
+        if probe.request_id != Some(request_id) || !matches!(probe.phase, ReplayPhase::Awaiting(_))
         {
             return;
         }
@@ -5971,13 +6106,21 @@ fn handle_input_event(event: InputHostEvent, runtime: &RuntimeUi) {
                 return;
             }
             let physical_capture = overlay_presenter::PhysicalCapture::begin();
-            let excluded = cloak_compact_previews_owned(&runtime.translation_previews)
-                .and_then(|_| runtime.screen_result_windows.borrow().cloak_presented_for_capture());
+            let excluded =
+                cloak_compact_previews_owned(&runtime.translation_previews).and_then(|_| {
+                    runtime
+                        .screen_result_windows
+                        .borrow()
+                        .cloak_presented_for_capture()
+                });
             if let Err(error) = excluded {
                 drop(physical_capture);
                 runtime.screen_translation.borrow_mut().complete(request_id);
                 show_screen_translation_outcome(
-                    request_id, None, ScreenTranslationOutcome::CaptureUnavailable, runtime,
+                    request_id,
+                    None,
+                    ScreenTranslationOutcome::CaptureUnavailable,
+                    runtime,
                 );
                 rust_app_core::diagnostics::log_line(&format!(
                     "screen_translation request={request_id} stage=capture_exclusion result=failed error={error}"
@@ -6572,7 +6715,12 @@ speculative_reuse={} method={} delivery={}",
         InputHostEvent::TextCopied { request_id } => {
             set_indicator_status(settings, state_text(state, UiText::CopiedToClipboard));
             #[cfg(feature = "screen-translation")]
-            finish_screen_copy(request_id, true, &runtime.screen_result_windows, &runtime.state);
+            finish_screen_copy(
+                request_id,
+                true,
+                &runtime.screen_result_windows,
+                &runtime.state,
+            );
             #[cfg(not(feature = "screen-translation"))]
             let _ = request_id;
         }
@@ -7063,7 +7211,11 @@ fn change_screen_translation_language(window_handle: u64, code: &str, runtime: &
         };
         Some(language)
     };
-    retranslate_screen_result(window_handle, ScreenRetranslation::NewTarget(target), runtime);
+    retranslate_screen_result(
+        window_handle,
+        ScreenRetranslation::NewTarget(target),
+        runtime,
+    );
 }
 
 #[cfg(feature = "screen-translation")]
@@ -7182,14 +7334,23 @@ fn start_screen_result_replacement(
             let previous_compact = runtime.translation_previews.borrow().current_request;
             let next_slot = create_screen_result_window(request_id, previous_compact)?;
             next_slot.inherit_view(&view);
-            runtime.screen_result_windows.borrow_mut()
-                .start_handoff(slot, &next_slot, slot.is_presented());
+            runtime.screen_result_windows.borrow_mut().start_handoff(
+                slot,
+                &next_slot,
+                slot.is_presented(),
+            );
             update_screen_result_surface(&next_slot, anchor, &snapshot, true, runtime, || {
-                next_slot.restore_selection_and_scroll(&view, selected_block.map(rust_protocol::ScreenBlockId::as_str));
+                next_slot.restore_selection_and_scroll(
+                    &view,
+                    selected_block.map(rust_protocol::ScreenBlockId::as_str),
+                );
             })
         });
     if let Err(error) = prepared {
-        runtime.screen_result_windows.borrow_mut().retire(old_id, reason);
+        runtime
+            .screen_result_windows
+            .borrow_mut()
+            .retire(old_id, reason);
         fail_screen_result_presentation(request_id, anchor, &error, runtime);
     }
     let dispatched = begin_screen_translation(request, runtime);
@@ -7233,9 +7394,15 @@ fn show_screen_translation_error(
             coordinator.can_retry(request_id),
         )
     };
-    if slot.as_ref().is_none_or(|slot| slot.window.get_screen_translating())
+    if slot
+        .as_ref()
+        .is_none_or(|slot| slot.window.get_screen_translating())
         && let Some(snapshot) = terminal.as_ref()
-        && (direction.is_some() || snapshot.blocks.iter().any(|row| row.copyable_translation().is_some()))
+        && (direction.is_some()
+            || snapshot
+                .blocks
+                .iter()
+                .any(|row| row.copyable_translation().is_some()))
     {
         persist_completed_screen_snapshot(snapshot, direction, runtime);
     }
@@ -7243,8 +7410,7 @@ fn show_screen_translation_error(
         if slot.window.get_screen_translating()
             && let Some(snapshot) = terminal.as_ref()
         {
-            if let Err(error) = apply_screen_image_snapshot(&slot, snapshot, false, can_retry)
-            {
+            if let Err(error) = apply_screen_image_snapshot(&slot, snapshot, false, can_retry) {
                 fail_screen_result_presentation(request_id, anchor, &error, runtime);
                 return;
             }
@@ -7252,7 +7418,9 @@ fn show_screen_translation_error(
         slot.window.set_screen_translating(false);
         screen_result_view::apply_route_capabilities(
             &slot.window,
-            terminal.as_ref().and_then(|snapshot| snapshot.route_capabilities),
+            terminal
+                .as_ref()
+                .and_then(|snapshot| snapshot.route_capabilities),
         );
         slot.window.set_pin_enabled(terminal.is_some());
         slot.window
@@ -7333,7 +7501,9 @@ fn show_screen_image_result(
                 return;
             }
         };
-    if let Err(error) = update_screen_result_surface(&slot, anchor, snapshot, translating, runtime, || {}) {
+    if let Err(error) =
+        update_screen_result_surface(&slot, anchor, snapshot, translating, runtime, || {})
+    {
         fail_screen_result_presentation(request_id, anchor, &error, runtime);
     }
 }
@@ -7349,7 +7519,12 @@ fn update_screen_result_surface(
 ) -> Result<(), String> {
     let request_id = slot.request_id();
     sync_screen_languages(&slot.window, request_id, runtime);
-    apply_screen_image_snapshot(slot, snapshot, translating, runtime.screen_translation.borrow().can_retry(request_id))?;
+    apply_screen_image_snapshot(
+        slot,
+        snapshot,
+        translating,
+        runtime.screen_translation.borrow().can_retry(request_id),
+    )?;
     after_layout();
     present_screen_result(slot, anchor)?;
     #[cfg(all(feature = "inspect", windows))]
@@ -7360,21 +7535,34 @@ fn update_screen_result_surface(
 }
 
 #[cfg(feature = "screen-translation")]
-fn sync_screen_languages(window: &ScreenTranslationWindow, request_id: RequestId, runtime: &RuntimeUi) {
+fn sync_screen_languages(
+    window: &ScreenTranslationWindow,
+    request_id: RequestId,
+    runtime: &RuntimeUi,
+) {
     use slint::Model;
 
     let (direction, requested_target) = {
         let coordinator = runtime.screen_translation.borrow();
-        (coordinator.language_direction(request_id), coordinator.requested_target(request_id))
+        (
+            coordinator.language_direction(request_id),
+            coordinator.requested_target(request_id),
+        )
     };
     let source = direction.map(|direction| direction.source_language);
-    let target = direction.map(|direction| direction.target_language).or(requested_target);
-    let source_label = source.map_or_else(String::new, |language| language.code().to_ascii_uppercase());
+    let target = direction
+        .map(|direction| direction.target_language)
+        .or(requested_target);
+    let source_label =
+        source.map_or_else(String::new, |language| language.code().to_ascii_uppercase());
     let target_code = target.map_or("", TranslationLanguage::code);
     let auto_label = state_text(&runtime.state, UiText::AutoDetect);
     if window.get_screen_source_language_label().as_str() == source_label
         && window.get_screen_target_language_code().as_str() == target_code
-        && window.get_screen_target_language_options().row_data(0).is_some_and(|option| option.label.as_str() == auto_label)
+        && window
+            .get_screen_target_language_options()
+            .row_data(0)
+            .is_some_and(|option| option.label.as_str() == auto_label)
     {
         return;
     }
@@ -7392,7 +7580,11 @@ fn sync_screen_languages(window: &ScreenTranslationWindow, request_id: RequestId
         }
         options.push(MenuOption {
             value: language.code().into(),
-            label: state_text(&runtime.state, settings_view::translation_language_text(language)).into(),
+            label: state_text(
+                &runtime.state,
+                settings_view::translation_language_text(language),
+            )
+            .into(),
             ..Default::default()
         });
     }
@@ -7484,7 +7676,10 @@ fn persist_completed_screen_snapshot(
     runtime: &RuntimeUi,
 ) {
     if let Some(store) = &runtime.screenshot_store {
-        let requested_target = runtime.screen_translation.borrow().requested_target(snapshot.request_id);
+        let requested_target = runtime
+            .screen_translation
+            .borrow()
+            .requested_target(snapshot.request_id);
         runtime.screen_snapshot_io.persist_completed(
             Arc::clone(store),
             snapshot.clone(),
@@ -8886,7 +9081,13 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
                 if !coordinator.is_active_work_request(request_id) {
                     return;
                 }
-                coordinator.apply_partial(request_id, base_revision, block_id, translated_text, direction)
+                coordinator.apply_partial(
+                    request_id,
+                    base_revision,
+                    block_id,
+                    translated_text,
+                    direction,
+                )
             };
             match accepted {
                 Ok(_) => {
@@ -8899,7 +9100,10 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
                     if !has_result {
                         // Create the first result before a terminal error can arrive.
                         refresh_screen_partial(request_id, runtime);
-                    } else if screen_translation.borrow_mut().queue_partial_refresh(request_id) {
+                    } else if screen_translation
+                        .borrow_mut()
+                        .queue_partial_refresh(request_id)
+                    {
                         // Layout and pixel repair cover the whole image. Coalesce
                         // later rows while accepting them immediately in the document.
                         Timer::single_shot(std::time::Duration::from_millis(100), move || {
@@ -9064,9 +9268,12 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
                     .borrow()
                     .as_ref()
                     .map(|editor| editor.host_window_handle);
-                if let Some(slot) =
-                    host.and_then(|handle| runtime.screen_result_windows.borrow().slot_by_handle(handle))
-                {
+                if let Some(slot) = host.and_then(|handle| {
+                    runtime
+                        .screen_result_windows
+                        .borrow()
+                        .slot_by_handle(handle)
+                }) {
                     slot.window.set_screen_editor_saving(false);
                     slot.window.set_screen_save_error(false);
                     slot.window.set_screen_saved(true);
@@ -9174,7 +9381,8 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
                 }
                 if probe.request_id == Some(request_id) {
                     probe.failure_kind = Some(failure.kind.clone());
-                    let mut reason = format!("kind={:?} provider={:?}", failure.kind, failure.provider_id);
+                    let mut reason =
+                        format!("kind={:?} provider={:?}", failure.kind, failure.provider_id);
                     if probe.partial_resume.is_none() {
                         let detail: String = failure.detail.chars().take(512).collect();
                         reason.push_str(&format!(" detail={detail:?}"));
@@ -11154,9 +11362,9 @@ mod translation_failure_transition_tests {
         CompactInstallOffer, PendingTranslation, ScreenTranslationCancellation,
         ScreenTranslationCoordinator, ScreenTranslationDocument, TranslationOrigin,
         TranslationPreview, TranslationPreviewRegistry, TranslationPreviewSlot,
-        apply_screen_image_snapshot, save_screen_translation_edit,
-        cloak_compact_previews_owned, close_screen_translation_request,
-        completed_screen_result_snapshot, finish_screen_translation_failure,
+        apply_screen_image_snapshot, cloak_compact_previews_owned,
+        close_screen_translation_request, completed_screen_result_snapshot,
+        finish_screen_translation_failure, save_screen_translation_edit,
         screen_translation::ScreenTranslationBegin, show_translation_preview_at,
         take_pending_translation_install_offer, take_superseded_screen_compact,
         take_terminal_compact_for_screen_result,
@@ -11401,7 +11609,9 @@ mod translation_failure_transition_tests {
         window.set_screen_view_mode(0);
         window.show().unwrap();
         window.window().set_size(LogicalSize::new(600., 400.));
-        window.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+        window
+            .window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
         i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
         let find = |label: &str| {
             ElementHandle::find_by_accessible_label(window, label)
@@ -11410,8 +11620,12 @@ mod translation_failure_transition_tests {
         };
         let press = |key: Key| {
             let text = slint::SharedString::from(key);
-            window.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
-            window.window().dispatch_event(WindowEvent::KeyReleased { text });
+            window
+                .window()
+                .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            window
+                .window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
             i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
         };
         let alpha = find("Альфа");
@@ -11435,7 +11649,10 @@ mod translation_failure_transition_tests {
 
     #[test]
     fn copy_uses_displayed_rows_until_queued_partial_refresh() {
-        use crate::{RuntimeEvent, screen_result_window::{ScreenResultWindowRegistry, ScreenResultWindowSlot}};
+        use crate::{
+            RuntimeEvent,
+            screen_result_window::{ScreenResultWindowRegistry, ScreenResultWindowSlot},
+        };
 
         i_slint_backend_testing::init_no_event_loop();
         let coordinator = Rc::new(RefCell::new(ScreenTranslationCoordinator::default()));
@@ -11462,13 +11679,19 @@ mod translation_failure_transition_tests {
         assert!(coordinator.borrow_mut().queue_partial_refresh(id));
 
         let click = |mode: &str| slot.window.invoke_screen_copy_text_requested(mode.into());
-        let delivered_texts = || events.borrow_mut().drain(..).map(|event| match event {
-            RuntimeEvent::ScreenCopyTextRequested { owner, text, .. } => {
-                assert_eq!(owner.current_slot(&windows).unwrap().request_id(), id);
-                text
-            }
-            _ => panic!("unexpected event from the copy menu"),
-        }).collect::<Vec<_>>();
+        let delivered_texts = || {
+            events
+                .borrow_mut()
+                .drain(..)
+                .map(|event| match event {
+                    RuntimeEvent::ScreenCopyTextRequested { owner, text, .. } => {
+                        assert_eq!(owner.current_slot(&windows).unwrap().request_id(), id);
+                        text
+                    }
+                    _ => panic!("unexpected event from the copy menu"),
+                })
+                .collect::<Vec<_>>()
+        };
         assert_eq!(slot.window.get_screen_copy_ready_blocks(), 1);
         for mode in ["selected", "translation", "original", "both"] {
             click(mode);
@@ -11478,20 +11701,31 @@ mod translation_failure_transition_tests {
         let second = coordinator.borrow().display_snapshot(id).unwrap();
         apply_screen_image_snapshot(&slot, &second, true, true).unwrap();
         assert_eq!(slot.window.get_screen_copy_ready_blocks(), 2);
-        assert_eq!(delivered_texts(), [
-            "Beta".to_owned(),
-            "Альфа".to_owned(),
-            "Alpha\n\nBeta".to_owned(),
-            format!("Alpha\nАльфа\n\nBeta\n{not_translated}"),
-        ]);
+        assert_eq!(
+            delivered_texts(),
+            [
+                "Beta".to_owned(),
+                "Альфа".to_owned(),
+                "Alpha\n\nBeta".to_owned(),
+                format!("Alpha\nАльфа\n\nBeta\n{not_translated}"),
+            ]
+        );
         for mode in ["selected", "translation", "original", "both"] {
             click(mode);
         }
-        assert_eq!(delivered_texts(), [
-            "Бета", "Альфа\n\nБета", "Alpha\n\nBeta", "Alpha\nАльфа\n\nBeta\nБета",
-        ]);
+        assert_eq!(
+            delivered_texts(),
+            [
+                "Бета",
+                "Альфа\n\nБета",
+                "Alpha\n\nBeta",
+                "Alpha\nАльфа\n\nBeta\nБета",
+            ]
+        );
         click("selected");
-        let RuntimeEvent::ScreenCopyTextRequested { owner, .. } = events.borrow_mut().pop().unwrap() else {
+        let RuntimeEvent::ScreenCopyTextRequested { owner, .. } =
+            events.borrow_mut().pop().unwrap()
+        else {
             panic!("expected a copy request");
         };
         windows.retire(id, "test");
@@ -11509,7 +11743,8 @@ mod translation_failure_transition_tests {
         use slint::{ComponentHandle, LogicalSize};
 
         use crate::{
-            AppState, JsonWriter, PendingScreenCopy, RuntimeEvent, SavedSettings, SpeechBackend, finish_screen_copy,
+            AppState, JsonWriter, PendingScreenCopy, RuntimeEvent, SavedSettings, SpeechBackend,
+            finish_screen_copy,
             screen_result_window::{ScreenResultWindowRegistry, ScreenResultWindowSlot},
             submit_screen_copy,
         };
@@ -11585,8 +11820,13 @@ mod translation_failure_transition_tests {
             else {
                 panic!("expected a screen copy action");
             };
-            submit_screen_copy(PendingScreenCopy { owner, mode, text }, &windows, &state, &input)
-                .unwrap();
+            submit_screen_copy(
+                PendingScreenCopy { owner, mode, text },
+                &windows,
+                &state,
+                &input,
+            )
+            .unwrap();
         };
         let command = |expected: &str| {
             let InputHostCommand::CopyText { request_id, text } =
@@ -11598,27 +11838,28 @@ mod translation_failure_transition_tests {
             request_id
         };
         let finish = |request, copied| finish_screen_copy(request, copied, &windows, &state);
-        let assert_status = |slot: &ScreenResultWindowSlot, pending: bool, failed: bool, copied: bool| {
-            let window = &*slot.window;
-            i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
-            assert_eq!(window.get_screen_copy_pending(), pending);
-            assert_eq!(window.get_screen_copy_failed(), failed);
-            assert_eq!(window.get_screen_copied(), copied);
-            #[cfg(debug_assertions)]
-            {
-                let label = if failed {
-                    "Copy failed"
-                } else if copied {
-                    "COPIED"
-                } else {
-                    "COPY TEXT"
-                };
-                let menu = ElementHandle::find_by_accessible_label(window, label)
-                    .next()
-                    .unwrap_or_else(|| panic!("missing copy menu label: {label}"));
-                assert_eq!(menu.accessible_enabled(), Some(!pending));
-            }
-        };
+        let assert_status =
+            |slot: &ScreenResultWindowSlot, pending: bool, failed: bool, copied: bool| {
+                let window = &*slot.window;
+                i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+                assert_eq!(window.get_screen_copy_pending(), pending);
+                assert_eq!(window.get_screen_copy_failed(), failed);
+                assert_eq!(window.get_screen_copied(), copied);
+                #[cfg(debug_assertions)]
+                {
+                    let label = if failed {
+                        "Copy failed"
+                    } else if copied {
+                        "COPIED"
+                    } else {
+                        "COPY TEXT"
+                    };
+                    let menu = ElementHandle::find_by_accessible_label(window, label)
+                        .next()
+                        .unwrap_or_else(|| panic!("missing copy menu label: {label}"));
+                    assert_eq!(menu.accessible_enabled(), Some(!pending));
+                }
+            };
 
         let original = open_window();
         assert_status(&original, false, false, false);
@@ -11659,9 +11900,16 @@ mod translation_failure_transition_tests {
         apply_screen_image_snapshot(&reopened, &snapshot, true, false).unwrap();
         assert_status(&reopened, false, false, true);
         let advance = |number, text: &str| {
-            coordinator.borrow_mut().apply_partial(
-                id, 0, ScreenBlockId::from(format!("block-{number}")), text.into(), None,
-            ).unwrap();
+            coordinator
+                .borrow_mut()
+                .apply_partial(
+                    id,
+                    0,
+                    ScreenBlockId::from(format!("block-{number}")),
+                    text.into(),
+                    None,
+                )
+                .unwrap();
             let next = coordinator.borrow().display_snapshot(id).unwrap();
             apply_screen_image_snapshot(&reopened, &next, true, false).unwrap();
             assert_eq!(reopened.window.get_screen_copy_ready_blocks(), number);
@@ -11676,18 +11924,36 @@ mod translation_failure_transition_tests {
         copy(&reopened, "original");
         finish(command("Alpha\n\nBeta\n\nGamma\n\nDelta"), true);
         change_locale("ru");
-        assert_eq!(reopened.window.get_screen_untranslated_label(), "Не переведено");
-        assert!(reopened.window.get_screen_copied(), "the original text did not change");
+        assert_eq!(
+            reopened.window.get_screen_untranslated_label(),
+            "Не переведено"
+        );
+        assert!(
+            reopened.window.get_screen_copied(),
+            "the original text did not change"
+        );
         change_locale("en");
 
         copy(&reopened, "both");
-        finish(command("Alpha\nАльфа\n\nBeta\nБета\n\nGamma\nNot translated\n\nDelta\nNot translated"), true);
+        finish(
+            command("Alpha\nАльфа\n\nBeta\nБета\n\nGamma\nNot translated\n\nDelta\nNot translated"),
+            true,
+        );
         assert_status(&reopened, false, false, true);
         change_locale("ru");
-        assert_eq!(reopened.window.get_screen_untranslated_label(), "Не переведено");
-        assert!(!reopened.window.get_screen_copied(), "the localized clipboard text changed");
+        assert_eq!(
+            reopened.window.get_screen_untranslated_label(),
+            "Не переведено"
+        );
+        assert!(
+            !reopened.window.get_screen_copied(),
+            "the localized clipboard text changed"
+        );
         copy(&reopened, "both");
-        finish(command("Alpha\nАльфа\n\nBeta\nБета\n\nGamma\nНе переведено\n\nDelta\nНе переведено"), true);
+        finish(
+            command("Alpha\nАльфа\n\nBeta\nБета\n\nGamma\nНе переведено\n\nDelta\nНе переведено"),
+            true,
+        );
         assert!(reopened.window.get_screen_copied());
         change_locale("en");
         assert_status(&reopened, false, false, false);
@@ -11857,8 +12123,7 @@ mod translation_failure_transition_tests {
 
         let (snapshot, _, _) = completed_screen_result_snapshot(&coordinator, screen_b).unwrap();
         assert!(
-            take_terminal_compact_for_screen_result(&previews, screen_b, None, |_| false)
-                .is_none(),
+            take_terminal_compact_for_screen_result(&previews, screen_b, None, |_| false).is_none(),
             "a delayed result must keep a compact preview shown by a different request"
         );
         let retired = take_terminal_compact_for_screen_result(
@@ -12053,13 +12318,13 @@ mod translation_failure_transition_tests {
         let before = coordinator.borrow().result_snapshot(request_id).unwrap().0;
         let id = ScreenBlockId::from("block-1");
         let revision = save_screen_translation_edit(
-                &coordinator,
-                request_id,
-                &id,
-                before.revision,
-                "Исправленная строка".into(),
-            )
-            .unwrap();
+            &coordinator,
+            request_id,
+            &id,
+            before.revision,
+            "Исправленная строка".into(),
+        )
+        .unwrap();
         let after = coordinator.borrow().result_snapshot(request_id).unwrap().0;
         assert!(revision > before.revision);
         assert_eq!(after.blocks[0].translation, "Исправленная строка");

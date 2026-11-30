@@ -66,7 +66,11 @@ pub(crate) enum DocumentError {
 
 pub(crate) enum OcrBlockEdit {
     Replace(String),
-    Split { first: String, second: String, cut_fragment: usize },
+    Split {
+        first: String,
+        second: String,
+        cut_fragment: usize,
+    },
     MergeNext,
 }
 
@@ -205,7 +209,8 @@ impl ScreenResultSnapshot {
         selected: Option<usize>,
         not_translated: &str,
     ) -> Option<String> {
-        self.copy_snapshot().contents(mode, selected, not_translated)
+        self.copy_snapshot()
+            .contents(mode, selected, not_translated)
     }
 }
 
@@ -512,11 +517,22 @@ impl ScreenTranslationDocument {
         if self.blocks.len() >= rust_protocol::MAX_SCREEN_BLOCKS {
             return Vec::new();
         }
-        let cuts = self.blocks.get(block_id).and_then(split_boundaries).unwrap_or_default();
-        let pixels = PhysicalRect { x: 0, y: 0, ..self.crop_rect };
-        if cuts.len() > 1 && cuts.iter().any(|c| {
-            !physical_rect_contains(pixels, c.before) || !physical_rect_contains(pixels, c.after)
-        }) {
+        let cuts = self
+            .blocks
+            .get(block_id)
+            .and_then(split_boundaries)
+            .unwrap_or_default();
+        let pixels = PhysicalRect {
+            x: 0,
+            y: 0,
+            ..self.crop_rect
+        };
+        if cuts.len() > 1
+            && cuts.iter().any(|c| {
+                !physical_rect_contains(pixels, c.before)
+                    || !physical_rect_contains(pixels, c.after)
+            })
+        {
             return Vec::new();
         }
         cuts
@@ -555,8 +571,14 @@ impl ScreenTranslationDocument {
                 state.source = source;
                 state.ocr_readings_disagree = false;
             }
-            OcrBlockEdit::Split { first, second, cut_fragment } => {
-                let split = self.ocr_split_boundaries(block_id).into_iter()
+            OcrBlockEdit::Split {
+                first,
+                second,
+                cut_fragment,
+            } => {
+                let split = self
+                    .ocr_split_boundaries(block_id)
+                    .into_iter()
                     .find(|boundary| boundary.cut_fragment == cut_fragment)
                     .map(|boundary| boundary.cut_fragment)
                     .ok_or(DocumentError::InvalidOcrEdit)?;
@@ -1047,12 +1069,20 @@ fn split_boundaries(block: &ScreenBlockState) -> Option<Vec<OcrSplitBoundary>> {
         }
         let mut horizontal = geometry[start..end].to_vec();
         horizontal.sort_by_key(|rect| rect.x);
-        if horizontal.iter().any(|&rect| !same_row(geometry[start], rect))
-            || horizontal.windows(2).any(|p| !adjacent_ocr_regions(p[0], p[1]))
+        if horizontal
+            .iter()
+            .any(|&rect| !same_row(geometry[start], rect))
+            || horizontal
+                .windows(2)
+                .any(|p| !adjacent_ocr_regions(p[0], p[1]))
         {
             return None;
         }
-        rows.push((start, fragment_bounds(&horizontal)?, fragment_bounds(&fragments[start..end])?));
+        rows.push((
+            start,
+            fragment_bounds(&horizontal)?,
+            fragment_bounds(&fragments[start..end])?,
+        ));
         start = end;
     }
     let mut boundaries = Vec::new();
@@ -1065,13 +1095,19 @@ fn split_boundaries(block: &ScreenBlockState) -> Option<Vec<OcrSplitBoundary>> {
         if rows.len() > 2 {
             let (x1, _, r1, _) = rect_edges(upper);
             let (x2, _, r2, _) = rect_edges(lower);
-            let shift = (x1 - x2).abs().min((r1 - r2).abs())
+            let shift = (x1 - x2)
+                .abs()
+                .min((r1 - r2).abs())
                 .min((x1 + r1 - x2 - r2).abs() / 2);
             if shift > i64::from(upper.height.min(lower.height)) {
                 return None;
             }
         }
-        boundaries.push(OcrSplitBoundary { cut_fragment, before, after });
+        boundaries.push(OcrSplitBoundary {
+            cut_fragment,
+            before,
+            after,
+        });
     }
     Some(boundaries)
 }
@@ -1089,26 +1125,35 @@ fn split_reading_geometry(block: &ScreenBlockState) -> Option<Vec<PhysicalRect>>
         (x / length, y / length)
     };
     let (ux, uy) = axis(first);
-    block.fragment_quads.iter().map(|quad| {
-        let (vx, vy) = axis(quad);
-        let alignment = ux * vx + uy * vy;
-        if !alignment.is_finite() || alignment < 5_f64.to_radians().cos() {
-            return None;
-        }
-        let project = |dx: f64, dy: f64| {
-            let points = quad.points.map(|p| {
-                let x = f64::from(p.x) - f64::from(first.points[0].x);
-                let y = f64::from(p.y) - f64::from(first.points[0].y);
-                (x * dx + y * dy).round() as i64
-            });
-            let start = points.iter().min().copied()?;
-            let extent = u32::try_from(points.iter().max().copied()? - start).ok()?;
-            (extent > 0).then_some((i32::try_from(start).ok()?, extent))
-        };
-        let (x, width) = project(ux, uy)?;
-        let (y, height) = project(-uy, ux)?;
-        Some(PhysicalRect { x, y, width, height })
-    }).collect()
+    block
+        .fragment_quads
+        .iter()
+        .map(|quad| {
+            let (vx, vy) = axis(quad);
+            let alignment = ux * vx + uy * vy;
+            if !alignment.is_finite() || alignment < 5_f64.to_radians().cos() {
+                return None;
+            }
+            let project = |dx: f64, dy: f64| {
+                let points = quad.points.map(|p| {
+                    let x = f64::from(p.x) - f64::from(first.points[0].x);
+                    let y = f64::from(p.y) - f64::from(first.points[0].y);
+                    (x * dx + y * dy).round() as i64
+                });
+                let start = points.iter().min().copied()?;
+                let extent = u32::try_from(points.iter().max().copied()? - start).ok()?;
+                (extent > 0).then_some((i32::try_from(start).ok()?, extent))
+            };
+            let (x, width) = project(ux, uy)?;
+            let (y, height) = project(-uy, ux)?;
+            Some(PhysicalRect {
+                x,
+                y,
+                width,
+                height,
+            })
+        })
+        .collect()
 }
 
 fn physical_rect_contains(outer: PhysicalRect, inner: PhysicalRect) -> bool {
@@ -1417,39 +1462,92 @@ mod tests {
 
     #[test]
     fn four_line_review_splits_only_the_selected_geometry_and_preserves_the_link() {
-        let rect = |x, y, width, height| PhysicalRect { x, y, width, height };
+        let rect = |x, y, width, height| PhysicalRect {
+            x,
+            y,
+            width,
+            height,
+        };
         let fragments = [
-            rect(14, 94, 393, 18), rect(14, 110, 403, 18),
-            rect(15, 128, 398, 15), rect(14, 141, 330, 20),
+            rect(14, 94, 393, 18),
+            rect(14, 110, 403, 18),
+            rect(15, 128, 398, 15),
+            rect(14, 141, 330, 20),
         ];
         let first = "Software is downloaded through a QR code. The software UI is basic and isn't intuitive, however, the instructions that come with";
         let second = "the device will help. This thing is AMAZiNG! I copied the .exe file to my work computer (scanned it for viruses before d";
         let quads = [
-            [(14,94),(407,94),(407,112),(14,112)], [(14,110),(417,110),(417,128),(14,128)],
-            [(15,128),(413,128),(413,143),(15,143)], [(14,142),(344,141),(344,160),(14,161)],
-        ].map(|points| rust_protocol::PhysicalQuad {
-            points: points.map(|(x,y)| rust_protocol::PhysicalPoint { x, y }),
+            [(14, 94), (407, 94), (407, 112), (14, 112)],
+            [(14, 110), (417, 110), (417, 128), (14, 128)],
+            [(15, 128), (413, 128), (413, 143), (15, 143)],
+            [(14, 142), (344, 141), (344, 160), (14, 161)],
+        ]
+        .map(|points| rust_protocol::PhysicalQuad {
+            points: points.map(|(x, y)| rust_protocol::PhysicalPoint { x, y }),
         });
         let review = ScreenTextBlock {
             bounds: super::fragment_bounds(&fragments).unwrap(),
-            fragments: fragments.to_vec(), fragment_quads: quads.to_vec(),
+            fragments: fragments.to_vec(),
+            fragment_quads: quads.to_vec(),
             ..block("review", &format!("{first} {second}"), 990)
         };
-        let link = ScreenTextBlock { bounds: rect(344, 141, 83, 19), ..block("link", "Читать ещё", 990) };
+        let link = ScreenTextBlock {
+            bounds: rect(344, 141, 83, 19),
+            ..block("link", "Читать ещё", 990)
+        };
         let id = RequestId::new();
-        let frame = Arc::new(RgbaFrame::try_new(rect(970,1000,439,222), 439*4, vec![255;439*222*4]).unwrap());
-        let mut doc = ScreenTranslationDocument::new(id, frame, vec![review, link], SourceContext::default(), 100, 200).unwrap();
-        doc.apply_machine_blocks(id, 0, vec![translated("review", "Отзыв"), translated("link", "Читать ещё")]).unwrap();
+        let frame = Arc::new(
+            RgbaFrame::try_new(rect(970, 1000, 439, 222), 439 * 4, vec![255; 439 * 222 * 4])
+                .unwrap(),
+        );
+        let mut doc = ScreenTranslationDocument::new(
+            id,
+            frame,
+            vec![review, link],
+            SourceContext::default(),
+            100,
+            200,
+        )
+        .unwrap();
+        doc.apply_machine_blocks(
+            id,
+            0,
+            vec![
+                translated("review", "Отзыв"),
+                translated("link", "Читать ещё"),
+            ],
+        )
+        .unwrap();
         let review_id = ScreenBlockId::from("review");
         let boundaries = doc.ocr_split_boundaries(&review_id);
-        assert_eq!(boundaries.iter().map(|cut| cut.cut_fragment).collect::<Vec<_>>(), [1, 2, 3]);
-        assert_eq!((boundaries[1].before, boundaries[1].after), (fragments[1], fragments[2]));
-        let split = |revision, cut_fragment| doc.retry_after_ocr_edit(
-            RequestId::new(), revision, &review_id,
-            OcrBlockEdit::Split { first: first.into(), second: second.into(), cut_fragment },
+        assert_eq!(
+            boundaries
+                .iter()
+                .map(|cut| cut.cut_fragment)
+                .collect::<Vec<_>>(),
+            [1, 2, 3]
         );
+        assert_eq!(
+            (boundaries[1].before, boundaries[1].after),
+            (fragments[1], fragments[2])
+        );
+        let split = |revision, cut_fragment| {
+            doc.retry_after_ocr_edit(
+                RequestId::new(),
+                revision,
+                &review_id,
+                OcrBlockEdit::Split {
+                    first: first.into(),
+                    second: second.into(),
+                    cut_fragment,
+                },
+            )
+        };
         assert_eq!(split(0, 2).unwrap_err(), DocumentError::RevisionMismatch);
-        assert_eq!(split(doc.revision(), 4).unwrap_err(), DocumentError::InvalidOcrEdit);
+        assert_eq!(
+            split(doc.revision(), 4).unwrap_err(),
+            DocumentError::InvalidOcrEdit
+        );
         let mut next = split(doc.revision(), 2).unwrap();
         let rows = next.machine_input_blocks();
         assert_eq!(rows.len(), 2);
@@ -1459,38 +1557,83 @@ mod tests {
         assert_eq!(rows[1].fragment_quads, quads[2..]);
         assert_eq!(rows[0].source_text, first);
         assert_eq!(rows[1].source_text, second);
-        next.apply_machine_blocks(next.request_id(), next.revision(), vec![
-            translated(rows[0].block_id.as_str(), "Первая"), translated(rows[1].block_id.as_str(), "Вторая"),
-        ]).unwrap();
+        next.apply_machine_blocks(
+            next.request_id(),
+            next.revision(),
+            vec![
+                translated(rows[0].block_id.as_str(), "Первая"),
+                translated(rows[1].block_id.as_str(), "Вторая"),
+            ],
+        )
+        .unwrap();
         assert_eq!(next.copy_text().unwrap(), "Первая\n\nВторая\n\nЧитать ещё");
         assert_eq!(next.source_blocks()[2].bounds, rect(344, 141, 83, 19));
     }
 
     #[test]
     fn legacy_multiline_splits_keep_whole_rows_and_reject_disconnected_columns() {
-        let rect = |x, y, width| PhysicalRect { x, y, width, height: 16 };
+        let rect = |x, y, width| PhysicalRect {
+            x,
+            y,
+            width,
+            height: 16,
+        };
         let cuts = |fragments: &[PhysicalRect]| {
             let combined = ScreenTextBlock {
-                bounds: super::fragment_bounds(fragments).unwrap(), fragments: fragments.to_vec(),
+                bounds: super::fragment_bounds(fragments).unwrap(),
+                fragments: fragments.to_vec(),
                 ..block("a", "Several saved rows", 980)
             };
-            let frame = Arc::new(RgbaFrame::try_new(
-                PhysicalRect { x: 800, y: 200, width: 772, height: 294 },
-                772 * 4, vec![255; 772 * 294 * 4],
-            ).unwrap());
-            let doc = ScreenTranslationDocument::new(RequestId::new(), frame, vec![combined],
-                SourceContext::default(), 100, 200).unwrap();
-            doc.ocr_split_boundaries(&ScreenBlockId::from("a")).into_iter()
-                .map(|b| b.cut_fragment).collect::<Vec<_>>()
+            let frame = Arc::new(
+                RgbaFrame::try_new(
+                    PhysicalRect {
+                        x: 800,
+                        y: 200,
+                        width: 772,
+                        height: 294,
+                    },
+                    772 * 4,
+                    vec![255; 772 * 294 * 4],
+                )
+                .unwrap(),
+            );
+            let doc = ScreenTranslationDocument::new(
+                RequestId::new(),
+                frame,
+                vec![combined],
+                SourceContext::default(),
+                100,
+                200,
+            )
+            .unwrap();
+            doc.ocr_split_boundaries(&ScreenBlockId::from("a"))
+                .into_iter()
+                .map(|b| b.cut_fragment)
+                .collect::<Vec<_>>()
         };
-        let rows: Vec<_> = (0..8).flat_map(|i| [
-            rect(12, 10 + 18*i, 40), rect(56, 10 + 18*i, 30)
-        ]).collect();
+        let rows: Vec<_> = (0..8)
+            .flat_map(|i| [rect(12, 10 + 18 * i, 40), rect(56, 10 + 18 * i, 30)])
+            .collect();
         assert_eq!(cuts(&rows), [2, 4, 6, 8, 10, 12, 14]);
         let spanish = [
-            PhysicalRect { x: 158, y: 109, width: 581, height: 23 },
-            PhysicalRect { x: 159, y: 131, width: 567, height: 18 },
-            PhysicalRect { x: 160, y: 151, width: 510, height: 18 },
+            PhysicalRect {
+                x: 158,
+                y: 109,
+                width: 581,
+                height: 23,
+            },
+            PhysicalRect {
+                x: 159,
+                y: 131,
+                width: 567,
+                height: 18,
+            },
+            PhysicalRect {
+                x: 160,
+                y: 151,
+                width: 510,
+                height: 18,
+            },
         ];
         assert_eq!(cuts(&spanish), [1, 2]);
         let mut columns = rows.clone();

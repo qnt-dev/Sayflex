@@ -39,12 +39,28 @@ fn fingerprint<T: Hash + ?Sized>(value: &T) -> u64 {
 }
 
 impl Witness {
-    fn from_snapshot(snapshot: &ScreenResultSnapshot, accepted_id: &ScreenBlockId, text: &str) -> Result<Self, String> {
+    fn from_snapshot(
+        snapshot: &ScreenResultSnapshot,
+        accepted_id: &ScreenBlockId,
+        text: &str,
+    ) -> Result<Self, String> {
         let crop = snapshot.crop.as_ref().ok_or("crash replay crop missing")?;
-        let ocr = snapshot.blocks.iter().map(|b| (
-            &b.block_id, &b.source, b.bounds, &b.fragments, b.quad, &b.fragment_quads,
-            b.confidence_milli, b.ocr_readings_disagree,
-        )).collect::<Vec<_>>();
+        let ocr = snapshot
+            .blocks
+            .iter()
+            .map(|b| {
+                (
+                    &b.block_id,
+                    &b.source,
+                    b.bounds,
+                    &b.fragments,
+                    b.quad,
+                    &b.fragment_quads,
+                    b.confidence_milli,
+                    b.ocr_readings_disagree,
+                )
+            })
+            .collect::<Vec<_>>();
         Ok(Self {
             pid: std::process::id(),
             capture_id: snapshot.capture_id,
@@ -58,22 +74,45 @@ impl Witness {
         })
     }
 
-    pub(super) fn write(path: &Path, snapshot: &ScreenResultSnapshot, id: &ScreenBlockId, text: &str) -> Result<(), String> {
+    pub(super) fn write(
+        path: &Path,
+        snapshot: &ScreenResultSnapshot,
+        id: &ScreenBlockId,
+        text: &str,
+    ) -> Result<(), String> {
         let witness = Self::from_snapshot(snapshot, id, text)?;
         let pending = path.with_extension("tmp");
-        std::fs::write(&pending, serde_json::to_vec(&witness).map_err(|e| e.to_string())?)
-            .and_then(|()| std::fs::rename(pending, path)).map_err(|e| e.to_string())
+        std::fs::write(
+            &pending,
+            serde_json::to_vec(&witness).map_err(|e| e.to_string())?,
+        )
+        .and_then(|()| std::fs::rename(pending, path))
+        .map_err(|e| e.to_string())
     }
 
-    pub(super) fn verify_restored(&self, snapshot: &ScreenResultSnapshot) -> Result<(ScreenBlockId, String), String> {
-        let text = snapshot.blocks.iter().find(|b| b.block_id == self.accepted_id)
-            .and_then(|b| b.copyable_translation()).ok_or("reopened crash checkpoint lost the accepted row")?;
+    pub(super) fn verify_restored(
+        &self,
+        snapshot: &ScreenResultSnapshot,
+    ) -> Result<(ScreenBlockId, String), String> {
+        let text = snapshot
+            .blocks
+            .iter()
+            .find(|b| b.block_id == self.accepted_id)
+            .and_then(|b| b.copyable_translation())
+            .ok_or("reopened crash checkpoint lost the accepted row")?;
         let actual = Self::from_snapshot(snapshot, &self.accepted_id, text)?;
-        if actual.pid == self.pid || actual.capture_id != self.capture_id || actual.block_ids != self.block_ids
-            || actual.crop_rect != self.crop_rect || actual.created_unix_ms != self.created_unix_ms
-            || actual.pixel_hash != self.pixel_hash || actual.ocr_hash != self.ocr_hash || actual.translated_hash != self.translated_hash
+        if actual.pid == self.pid
+            || actual.capture_id != self.capture_id
+            || actual.block_ids != self.block_ids
+            || actual.crop_rect != self.crop_rect
+            || actual.created_unix_ms != self.created_unix_ms
+            || actual.pixel_hash != self.pixel_hash
+            || actual.ocr_hash != self.ocr_hash
+            || actual.translated_hash != self.translated_hash
         {
-            return Err("reopened crash checkpoint does not match the producer's visible partial".into());
+            return Err(
+                "reopened crash checkpoint does not match the producer's visible partial".into(),
+            );
         }
         Ok((self.accepted_id.clone(), text.to_owned()))
     }

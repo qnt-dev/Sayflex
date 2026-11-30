@@ -241,10 +241,12 @@ impl InsertionService {
     pub fn copy_text(&self, request_id: RequestId, text: String) -> std::io::Result<()> {
         self.commands
             .send(InsertionCommand::CopyText { request_id, text })
-            .map_err(|_| std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "the input dispatcher is unavailable",
-            ))
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "the input dispatcher is unavailable",
+                )
+            })
     }
 
     pub fn replace_selection(&self, request_id: RequestId, target: TargetSnapshot, text: String) {

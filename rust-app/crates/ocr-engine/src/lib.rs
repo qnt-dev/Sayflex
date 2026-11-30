@@ -117,9 +117,9 @@ impl OcrEngine {
         let mut document = self
             .adapter
             .recognize(image, language_policy, cancellation)?;
-        document
-            .lines
-            .retain(|line| cancellation.is_cancelled() || !rating_stars::is_five_icon_row(image, line));
+        document.lines.retain(|line| {
+            cancellation.is_cancelled() || !rating_stars::is_five_icon_row(image, line)
+        });
         if !cancellation.is_cancelled() {
             repeated_menu::omit_confirmed_controls(image, &mut document.lines);
             avatar_icons::omit_picture_fragments(image, &mut document.lines);
@@ -262,14 +262,31 @@ mod tests {
     #[test]
     fn only_a_row_of_five_filled_rating_icons_is_removed_from_ocr() {
         let star = [
-            "......#.......", "......##......", "......##......", ".....###......",
-            ".....####.....", "##############", "#############.", "..##########..",
-            "...########...", "...#######....", "...########...", "...###.####...",
-            "..###....##...", "..##......##..",
+            "......#.......",
+            "......##......",
+            "......##......",
+            ".....###......",
+            ".....####.....",
+            "##############",
+            "#############.",
+            "..##########..",
+            "...########...",
+            "...#######....",
+            "...########...",
+            "...###.####...",
+            "..###....##...",
+            "..##......##..",
         ];
         let asterisk = [
-            "....##....", ".#..##..#.", ".##.##.##.", "..######..", "....##....",
-            "..######..", ".##.##.##.", ".#..##..#.", "....##....",
+            "....##....",
+            ".#..##..#.",
+            ".##.##.##.",
+            "..######..",
+            "....##....",
+            "..######..",
+            ".##.##.##.",
+            ".#..##..#.",
+            "....##....",
         ];
         let mut image = RgbaImage::from_pixel(88, 64, Rgba([252, 252, 253, 255]));
         for (top, pitch, glyph) in [(3, 16, star.as_slice()), (27, 11, asterisk.as_slice())] {
@@ -289,7 +306,12 @@ mod tests {
         }
         let line = |text: &str, y| OcrLine {
             text: text.to_owned(),
-            bounds: PhysicalRect { x: 1, y, width: 82, height: 20 },
+            bounds: PhysicalRect {
+                x: 1,
+                y,
+                width: 82,
+                height: 20,
+            },
             quad: None,
             confidence_milli: 667,
             ocr_readings_disagree: false,
@@ -302,7 +324,12 @@ mod tests {
         }
         image.put_pixel(11, 49, Rgba([36, 36, 36, 255]));
         let digit = OcrLine {
-            bounds: PhysicalRect { x: 10, y: 47, width: 4, height: 9 },
+            bounds: PhysicalRect {
+                x: 10,
+                y: 47,
+                width: 4,
+                height: 9,
+            },
             confidence_milli: 440,
             ..line("1", 47)
         };
@@ -321,9 +348,19 @@ mod tests {
 
     // Ink of one 11 × 13 symbol in the low-contrast capture.
     const SOLID_HEXAGON: [&str; 13] = [
-        ".....#.....", "....###....", "...#####...", ".#########.", "###########",
-        "###########", "###########", "###########", "###########", "###########",
-        "..#######..", "...#####...", ".....#.....",
+        ".....#.....",
+        "....###....",
+        "...#####...",
+        ".#########.",
+        "###########",
+        "###########",
+        "###########",
+        "###########",
+        "###########",
+        "###########",
+        "..#######..",
+        "...#####...",
+        ".....#.....",
     ];
 
     fn symbol_strip(shape: &[&str], paper: u8, ink: u8) -> RgbaImage {
@@ -332,8 +369,11 @@ mod tests {
             for (y, row) in shape.iter().enumerate() {
                 for (x, byte) in row.bytes().enumerate() {
                     if byte == b'#' {
-                        image.put_pixel(4 + slot * 18 + x as u32, 5 + y as u32,
-                            Rgba([ink, ink, ink, 255]));
+                        image.put_pixel(
+                            4 + slot * 18 + x as u32,
+                            5 + y as u32,
+                            Rgba([ink, ink, ink, 255]),
+                        );
                     }
                 }
             }
@@ -344,14 +384,20 @@ mod tests {
     fn recognize_strip(image: &RgbaImage, reading: &str, confidence_milli: u16) -> Vec<OcrLine> {
         let line = OcrLine {
             text: reading.to_owned(),
-            bounds: PhysicalRect { x: 0, y: 0, width: 91, height: 22 },
+            bounds: PhysicalRect {
+                x: 0,
+                y: 0,
+                width: 91,
+                height: 22,
+            },
             quad: None,
             confidence_milli,
             ocr_readings_disagree: false,
         };
         engine_with(vec![line])
             .recognize(image, &OcrLanguagePolicy::Auto, &CancellationToken::new())
-            .unwrap().lines
+            .unwrap()
+            .lines
     }
 
     #[test]
@@ -369,20 +415,45 @@ mod tests {
 
     #[test]
     fn printed_zeroes_round_bullets_and_incomplete_hexagons_are_kept() {
-        let zero = [ // Segoe UI Bold 18 px, thresholded to the same two tones as the symbols.
-            "..####...", ".#######.", "###..###.", "###...##.", "###...###",
-            "##....###", "##....###", "##....###", "###...###", "###...##.",
-            "###..###.", ".######..", "..####...",
+        let zero = [
+            // Segoe UI Bold 18 px, thresholded to the same two tones as the symbols.
+            "..####...",
+            ".#######.",
+            "###..###.",
+            "###...##.",
+            "###...###",
+            "##....###",
+            "##....###",
+            "##....###",
+            "###...###",
+            "###...##.",
+            "###..###.",
+            ".######..",
+            "..####...",
         ];
         let bullet = [
-            "....###....", "..#######..", ".#########.", ".#########.", "###########",
-            "###########", "###########", "###########", "###########", ".#########.",
-            ".#########.", "..#######..", "....###....",
+            "....###....",
+            "..#######..",
+            ".#########.",
+            ".#########.",
+            "###########",
+            "###########",
+            "###########",
+            "###########",
+            "###########",
+            ".#########.",
+            ".#########.",
+            "..#######..",
+            "....###....",
         ];
         let mut hollow = SOLID_HEXAGON;
         hollow[6] = "#####.#####";
-        for (shape, reading) in [(&zero, "00000"), (&bullet, "•••••"), (&hollow, "00000")] {
-            assert_eq!(recognize_strip(&symbol_strip(shape, 247, 235), reading, 998).len(), 1);
+        for (shape, reading) in [(&zero, "00000"), (&bullet, "•••••"), (&hollow, "00000")]
+        {
+            assert_eq!(
+                recognize_strip(&symbol_strip(shape, 247, 235), reading, 998).len(),
+                1
+            );
         }
         let mut incomplete = symbol_strip(&SOLID_HEXAGON, 247, 235);
         incomplete.put_pixel(4 + 4 * 18 + 5, 5, Rgba([247, 247, 247, 255]));

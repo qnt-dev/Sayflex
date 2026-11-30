@@ -97,6 +97,19 @@ function Get-InstallerArtifactFailures {
     return $failures
 }
 
+function Test-SayFlexWitnessedTimestamp {
+    param([AllowNull()][object]$Value)
+
+    $witnessed = [DateTimeOffset]::MinValue
+    return $Value -is [DateTime] -or $Value -is [DateTimeOffset] -or
+        ($Value -is [string] -and [DateTimeOffset]::TryParse(
+            $Value,
+            [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::RoundtripKind,
+            [ref]$witnessed
+        ))
+}
+
 function Get-SmokeEvidenceFailures {
     [CmdletBinding()]
     param(
@@ -149,8 +162,7 @@ function Get-SmokeEvidenceFailures {
         [StringComparison]::OrdinalIgnoreCase)) {
         $failures.Add('smoke evidence installer SHA-256 does not match the exact installer')
     }
-    $witnessed = [DateTimeOffset]::MinValue
-    if (-not [DateTimeOffset]::TryParse("$($Evidence.witnessed_utc)", [ref]$witnessed)) {
+    if (-not (Test-SayFlexWitnessedTimestamp $Evidence.witnessed_utc)) {
         $failures.Add("smoke evidence witnessed_utc '$($Evidence.witnessed_utc)' is invalid")
     }
 
@@ -230,16 +242,7 @@ function Get-DelayedClipboardImageReceiptFailures {
     if ("$($Receipt.input_host_sha256)" -notmatch '^[0-9A-Fa-f]{64}$') {
         $failures.Add('delayed-image receipt has an invalid input-host SHA-256')
     }
-    $witnessed = [DateTimeOffset]::MinValue
-    $timestampIsValid = $Receipt.witnessed_utc -is [DateTime] -or
-        $Receipt.witnessed_utc -is [DateTimeOffset] -or
-        [DateTimeOffset]::TryParse(
-            "$($Receipt.witnessed_utc)",
-            [Globalization.CultureInfo]::InvariantCulture,
-            [Globalization.DateTimeStyles]::RoundtripKind,
-            [ref]$witnessed
-        )
-    if (-not $timestampIsValid) {
+    if (-not (Test-SayFlexWitnessedTimestamp $Receipt.witnessed_utc)) {
         $failures.Add("delayed-image receipt witnessed_utc '$($Receipt.witnessed_utc)' is invalid")
     }
 

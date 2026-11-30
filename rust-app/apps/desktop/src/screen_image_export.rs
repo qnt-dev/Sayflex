@@ -263,8 +263,7 @@ mod tests {
             ocr_readings_disagree: false,
         };
         let tilted = PhysicalQuad {
-            points: [(30, 27), (80, 40), (74, 63), (24, 50)]
-                .map(|(x, y)| PhysicalPoint { x, y }),
+            points: [(30, 27), (80, 40), (74, 63), (24, 50)].map(|(x, y)| PhysicalPoint { x, y }),
         };
         let mut snapshot = ScreenResultSnapshot {
             route_capabilities: None,

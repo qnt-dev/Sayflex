@@ -12,7 +12,9 @@ use crate::screen_inpaint::{
 };
 use crate::screen_result::ScreenResultSnapshot;
 use crate::screen_source_warning::faded_ending_preview;
-use crate::{ScreenBlockOverlay, ScreenConnectorOverlay, ScreenTranslationWindow, ScreenWarningOcclusion};
+use crate::{
+    ScreenBlockOverlay, ScreenConnectorOverlay, ScreenTranslationWindow, ScreenWarningOcclusion,
+};
 
 const MIN_FONT_SIZE: f32 = 12.0;
 const MAX_FONT_SIZE: f32 = 120.0;
@@ -2484,9 +2486,11 @@ pub(crate) fn apply_snapshot(
                 let rect = (row.x, row.y, row.width, row.height);
                 occupied.push((index, painted_label_bounds(rect, row.angle)));
             } else {
-                occupied.extend(row.text_lines.iter().map(|&(rect, _)| {
-                    (index, painted_label_bounds(rect, row.angle))
-                }));
+                occupied.extend(
+                    row.text_lines
+                        .iter()
+                        .map(|&(rect, _)| (index, painted_label_bounds(rect, row.angle))),
+                );
             }
         }
     }
@@ -2517,11 +2521,16 @@ pub(crate) fn apply_snapshot(
                         (source_pixel_width as f32 * sx - 3.0).max(1.0),
                         source_pixel_height as f32 * sy,
                     ),
-                    _ => (block.source_x, block.source_y, block.source_width, block.source_height),
+                    _ => (
+                        block.source_x,
+                        block.source_y,
+                        block.source_width,
+                        block.source_height,
+                    ),
                 };
-                let neighbours = occupied.iter().filter_map(|&(other, rect)| {
-                    (other != index).then_some(rect)
-                });
+                let neighbours = occupied
+                    .iter()
+                    .filter_map(|&(other, rect)| (other != index).then_some(rect));
                 source_warning_occlusion(rect, neighbours)
             } else {
                 ScreenWarningOcclusion::default()
@@ -4446,9 +4455,6 @@ mod tests {
 
     #[test]
     fn failed_outline_keeps_safe_edges_around_a_nearby_translation() {
-        use std::{cell::Cell, rc::Rc};
-
-        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
         use slint::{
             Color, ComponentHandle, Image, LogicalSize, ModelRc, Rgba8Pixel, SharedPixelBuffer,
             VecModel,
@@ -4515,14 +4521,22 @@ mod tests {
             <[u8; 4]>::try_from(&image.as_bytes()[offset..offset + 4]).unwrap()
         };
         assert!(
-            (38..130).filter(|&x| pixel(&partial, x, 78)[0] < 128).count() >= 3,
+            (38..130)
+                .filter(|&x| pixel(&partial, x, 78)[0] < 128)
+                .count()
+                >= 3,
             "expected visible ink on the overlaid outline lane"
         );
 
         failed.failed = true;
         failed.not_placeable = true;
         failed.warning_occlusion = super::source_warning_occlusion(
-            (failed.source_x, failed.source_y, failed.source_width, failed.source_height),
+            (
+                failed.source_x,
+                failed.source_y,
+                failed.source_width,
+                failed.source_height,
+            ),
             [(prior.x, prior.y, prior.width, prior.height)].into_iter(),
         );
         assert!(failed.warning_occlusion.top && failed.warning_occlusion.right);
@@ -4537,14 +4551,21 @@ mod tests {
         assert_eq!(pixel(&terminal, 32, 90), [215, 164, 91, 255]);
         assert_eq!(pixel(&terminal, 80, 100), [215, 164, 91, 255]);
 
-        let edited = Rc::new(Cell::new(-1));
-        let observed = edited.clone();
-        window.on_screen_block_edit_requested(move |index| observed.set(index));
-        ElementHandle::find_by_accessible_label(&window, "Not translated: Color: white")
-            .find(|element| element.accessible_role() == Some(AccessibleRole::Button))
-            .expect("failed row must retain its accessible editor action")
-            .invoke_accessible_default_action();
-        assert_eq!(edited.get(), 1);
+        #[cfg(debug_assertions)]
+        {
+            use std::{cell::Cell, rc::Rc};
+
+            use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+
+            let edited = Rc::new(Cell::new(-1));
+            let observed = edited.clone();
+            window.on_screen_block_edit_requested(move |index| observed.set(index));
+            ElementHandle::find_by_accessible_label(&window, "Not translated: Color: white")
+                .find(|element| element.accessible_role() == Some(AccessibleRole::Button))
+                .expect("failed row must retain its accessible editor action")
+                .invoke_accessible_default_action();
+            assert_eq!(edited.get(), 1);
+        }
     }
 
     #[test]
@@ -4817,7 +4838,10 @@ mod tests {
                 "",
             ),
             ("screen translation interrupted (backend_failure)", ""),
-            ("screen translation interrupted (operation_deadline private)", ""),
+            (
+                "screen translation interrupted (operation_deadline private)",
+                "",
+            ),
         ] {
             assert_eq!(super::screen_block_failure_code(Some(diagnostic)), expected);
         }
@@ -5113,10 +5137,12 @@ mod tests {
                 position,
                 button: PointerEventButton::Left,
             });
-            window.window().dispatch_event(WindowEvent::PointerReleased {
-                position,
-                button: PointerEventButton::Left,
-            });
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerReleased {
+                    position,
+                    button: PointerEventButton::Left,
+                });
             assert_eq!(window.get_screen_selected_block(), 0);
             assert!(window.get_screen_editor_visible());
             assert_eq!(
@@ -5638,8 +5664,8 @@ mod tests {
             "макроклавиатурой, которая предлагает настраиваемую подсветку RGB ",
             "для привлекательной и атмосферной настройки.",
         );
-        let block = |id: &str, source: &str, translation: &str, bounds, fragments| {
-            BlockLayoutInput {
+        let block =
+            |id: &str, source: &str, translation: &str, bounds, fragments| BlockLayoutInput {
                 block_id: ScreenBlockId::from(id.to_owned()),
                 source: source.into(),
                 translation: translation.into(),
@@ -5649,8 +5675,7 @@ mod tests {
                 fragment_quads: vec![],
                 complete: true,
                 confidence_milli: 999,
-            }
-        };
+            };
         let blocks = [
             block(
                 "item-2",
@@ -5761,7 +5786,10 @@ mod tests {
             for (index, rect) in fixed {
                 let row = &plan.blocks[index];
                 assert_eq!((row.x, row.y, row.width, row.height), rect);
-                assert_eq!(row.display_translation, base.blocks[index].display_translation);
+                assert_eq!(
+                    row.display_translation,
+                    base.blocks[index].display_translation
+                );
                 assert!(row.placed && row.replace_source);
             }
             let item = &plan.blocks[1];

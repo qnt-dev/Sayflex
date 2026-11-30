@@ -396,6 +396,33 @@ Describe 'SayFlex witnessed smoke evidence validation' {
         $failures | Should BeNullOrEmpty
     }
 
+    It 'accepts a deserialized timestamp under a non-US culture and rejects invalid text' {
+        $previousCulture = [Threading.Thread]::CurrentThread.CurrentCulture
+        try {
+            [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('de-DE')
+            foreach ($case in @(
+                @{ Timestamp = [DateTime]::new(2026, 11, 30, 19, 22, 51, [DateTimeKind]::Utc); Valid = $true }
+                @{ Timestamp = [DateTimeOffset]::new(2026, 11, 30, 19, 22, 51, [TimeSpan]::FromHours(1)); Valid = $true }
+                @{ Timestamp = '2026-11-30T19:22:51+01:00'; Valid = $true }
+                @{ Timestamp = 'not-a-timestamp'; Valid = $false }
+            )) {
+                $script:evidence.witnessed_utc = $case.Timestamp
+                $arguments = @{
+                    Evidence = $script:evidence
+                    ExpectedVersion = '0.7.0'
+                    ExpectedCommit = 'a' * 40
+                    ExpectedInstallerSha256 = 'b' * 64
+                    AllowedChecks = $script:allowed
+                }
+                $failures = @(Get-SmokeEvidenceFailures @arguments)
+                if ($case.Valid) { $failures | Should BeNullOrEmpty }
+                else { ($failures -join "`n") | Should Match 'witnessed_utc' }
+            }
+        } finally {
+            [Threading.Thread]::CurrentThread.CurrentCulture = $previousCulture
+        }
+    }
+
     It 'rejects stale evidence even when every claimed check passes' {
         $script:evidence.version = '0.6.3'
         $script:evidence.git_commit = ('c' * 40)

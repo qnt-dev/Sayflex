@@ -504,17 +504,32 @@ mod tests {
                 !left.trim().is_empty() && !right.trim().is_empty() && !right.contains('\n')
             })
         });
-        let options = |values: &[i32]| slint::ModelRc::new(slint::VecModel::from(
-            values.iter().map(|&cut_fragment| crate::ScreenSplitBoundary {
-                cut_fragment,
-                before: crate::ScreenOcrRowClip { x: 1, y: 1, width: 15, height: 3 },
-                after: crate::ScreenOcrRowClip { x: 1, y: 5, width: 15, height: 3 },
-            }).collect::<Vec<_>>()
-        ));
+        let options = |values: &[i32]| {
+            slint::ModelRc::new(slint::VecModel::from(
+                values
+                    .iter()
+                    .map(|&cut_fragment| crate::ScreenSplitBoundary {
+                        cut_fragment,
+                        before: crate::ScreenOcrRowClip {
+                            x: 1,
+                            y: 1,
+                            width: 15,
+                            height: 3,
+                        },
+                        after: crate::ScreenOcrRowClip {
+                            x: 1,
+                            y: 5,
+                            width: 15,
+                            height: 3,
+                        },
+                    })
+                    .collect::<Vec<_>>(),
+            ))
+        };
         window.set_screen_editor_split_options(options(&[1]));
-        window.set_screen_crop_image(slint::Image::from_rgba8(
-            slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(20, 10),
-        ));
+        window.set_screen_crop_image(slint::Image::from_rgba8(slint::SharedPixelBuffer::<
+            slint::Rgba8Pixel,
+        >::new(20, 10)));
         window.set_screen_editor_can_merge(true);
         window.set_screen_editor_original("First second".into());
         window.set_screen_editor_block_source("First second".into());
@@ -522,8 +537,11 @@ mod tests {
         window.set_screen_editor_baseline("Baseline".into());
         window.set_screen_editor_visible(true);
         window.show().unwrap();
-        let find = |label: &str| ElementHandle::find_by_accessible_label(&window, label)
-            .next().unwrap_or_else(|| panic!("missing {label}"));
+        let find = |label: &str| {
+            ElementHandle::find_by_accessible_label(&window, label)
+                .next()
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
         let save = find("Save");
         let glossary = find("Save to glossary");
         let split = find("Split at line break");
@@ -554,8 +572,12 @@ mod tests {
         let press = |key: slint::platform::Key| {
             use slint::platform::WindowEvent;
             let text = slint::SharedString::from(key);
-            window.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
-            window.window().dispatch_event(WindowEvent::KeyReleased { text });
+            window
+                .window()
+                .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            window
+                .window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
         };
         split.invoke_accessible_default_action();
         press(slint::platform::Key::Return);
@@ -583,7 +605,10 @@ mod tests {
         window.set_screen_editor_saving(true);
         assert_eq!(glossary.accessible_enabled(), Some(false));
         assert_eq!(save.accessible_enabled(), Some(false));
-        assert_eq!(&*calls.borrow(), &["merge", "save", "split", "split", "glossary", "save"]);
+        assert_eq!(
+            &*calls.borrow(),
+            &["merge", "save", "split", "split", "glossary", "save"]
+        );
     }
 
     #[test]
@@ -598,11 +623,13 @@ mod tests {
         i_slint_backend_testing::init_no_event_loop();
         let window = crate::ScreenTranslationWindow::new().unwrap();
         slint::select_bundled_translation("en").unwrap();
-        let options = [("", "Automatic"), ("ru", "Russian"), ("de", "German")]
-            .map(|(value, label)| crate::MenuOption {
-                value: value.into(),
-                label: label.into(),
-                ..Default::default()
+        let options =
+            [("", "Automatic"), ("ru", "Russian"), ("de", "German")].map(|(value, label)| {
+                crate::MenuOption {
+                    value: value.into(),
+                    label: label.into(),
+                    ..Default::default()
+                }
             });
         window.set_screen_target_language_options(ModelRc::new(VecModel::from(Vec::from(options))));
         window.set_screen_source_language_label("EN".into());
@@ -650,8 +677,12 @@ mod tests {
         menu.mock_single_click(PointerEventButton::Left);
         for key in [Key::DownArrow, Key::Return] {
             let text = slint::SharedString::from(key);
-            window.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
-            window.window().dispatch_event(WindowEvent::KeyReleased { text });
+            window
+                .window()
+                .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            window
+                .window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
             i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
         }
         assert_eq!(&*received.borrow(), &["de"]);
@@ -662,11 +693,17 @@ mod tests {
         window.set_screen_editor_translation("Unsaved draft".into());
         window.set_screen_editor_visible(true);
         assert_eq!(menu.accessible_enabled(), Some(false));
-        if let Some(stale_choice) = ElementHandle::find_by_accessible_label(&window, "German").next() {
+        if let Some(stale_choice) =
+            ElementHandle::find_by_accessible_label(&window, "German").next()
+        {
             stale_choice.invoke_accessible_default_action();
         }
         menu.invoke_accessible_default_action();
-        assert!(ElementHandle::find_by_accessible_label(&window, "German").next().is_none());
+        assert!(
+            ElementHandle::find_by_accessible_label(&window, "German")
+                .next()
+                .is_none()
+        );
         assert_eq!(window.get_screen_editor_translation(), "Unsaved draft");
         assert_eq!(&*received.borrow(), &["de", ""]);
         window.set_screen_editor_visible(false);
@@ -684,7 +721,10 @@ mod tests {
         use crate::screen_result_view::apply_route_capabilities;
         use i_slint_backend_testing::ElementHandle;
         use rust_protocol::TranslationBackendCapabilities;
-        use slint::{ComponentHandle, LogicalSize, SharedString, platform::{Key, WindowEvent}};
+        use slint::{
+            ComponentHandle, LogicalSize, SharedString,
+            platform::{Key, WindowEvent},
+        };
 
         i_slint_backend_testing::init_no_event_loop();
         let window = crate::ScreenTranslationWindow::new().unwrap();
@@ -702,9 +742,14 @@ mod tests {
         assert_eq!(read(), "Waiting for this attempt to finish.");
         window.set_screen_translating(false);
         let footer = window.get_screen_notice_height();
-        apply_route_capabilities(&window, Some(TranslationBackendCapabilities {
-            structured_blocks: true, context_instructions: false, glossary_guidance: false,
-        }));
+        apply_route_capabilities(
+            &window,
+            Some(TranslationBackendCapabilities {
+                structured_blocks: true,
+                context_instructions: false,
+                glossary_guidance: false,
+            }),
+        );
         let mixed = read();
         assert!(mixed.contains("Structured text blocks — Supported"));
         assert!(mixed.contains("Context instructions — Not confirmed"));
@@ -712,8 +757,12 @@ mod tests {
         assert!(mixed.contains("An exact glossary match can still apply to a whole block."));
         let key = |key: Key| {
             let text = SharedString::from(key);
-            window.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
-            window.window().dispatch_event(WindowEvent::KeyReleased { text });
+            window
+                .window()
+                .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            window
+                .window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
             i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
         };
         button.invoke_accessible_default_action();

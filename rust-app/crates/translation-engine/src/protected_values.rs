@@ -177,7 +177,9 @@ fn sentence_percentage_roles(
     if dots.next().is_some() {
         return None;
     }
-    let left = sentence_dots(before).next_back().map_or(before, |i| &before[i + 1..]);
+    let left = sentence_dots(before)
+        .next_back()
+        .map_or(before, |i| &before[i + 1..]);
     let right = sentence_dots(after).next().map_or(after, |i| &after[..i]);
     Some((
         percentage_role(left, &between[..dot])?,
@@ -533,22 +535,49 @@ mod tests {
     #[test]
     fn sentence_separated_percentage_labels_keep_their_own_values() {
         for (source, swapped, reordered) in [
-            ("Damage: 15%. Speed: 10%.", "Урон: 10%. Скорость: 15%.", "Скорость: 10%. Урон: 15%."),
-            ("15.5% Damage. 10.25% Speed.", "10,25% урона. 15,5% скорости.", "10,25% скорости. 15,5% урона."),
-            ("Damage: 15%. Speed: 10%. Armor: 5%.", "Урон: 15%. Скорость: 5%. Броня: 10%.",
-             "Броня: 5%. Скорость: 10%. Урон: 15%."),
+            (
+                "Damage: 15%. Speed: 10%.",
+                "Урон: 10%. Скорость: 15%.",
+                "Скорость: 10%. Урон: 15%.",
+            ),
+            (
+                "15.5% Damage. 10.25% Speed.",
+                "10,25% урона. 15,5% скорости.",
+                "10,25% скорости. 15,5% урона.",
+            ),
+            (
+                "Damage: 15%. Speed: 10%. Armor: 5%.",
+                "Урон: 15%. Скорость: 5%. Броня: 10%.",
+                "Броня: 5%. Скорость: 10%. Урон: 15%.",
+            ),
         ] {
-            assert!(!protected_values_match(source, swapped), "{source} -> {swapped}");
-            assert!(protected_values_match(source, reordered), "{source} -> {reordered}");
+            assert!(
+                !protected_values_match(source, swapped),
+                "{source} -> {swapped}"
+            );
+            assert!(
+                protected_values_match(source, reordered),
+                "{source} -> {reordered}"
+            );
         }
 
-        for ambiguous in ["Damage and speed: 15%. Bonus: 10%.", "Damage: 15%... Speed: 10%."] {
-            assert!(super::roles_by_percentage(ambiguous, &super::scan(ambiguous))
-                .values().all(|roles| roles.named.is_empty()), "{ambiguous}");
+        for ambiguous in [
+            "Damage and speed: 15%. Bonus: 10%.",
+            "Damage: 15%... Speed: 10%.",
+        ] {
+            assert!(
+                super::roles_by_percentage(ambiguous, &super::scan(ambiguous))
+                    .values()
+                    .all(|roles| roles.named.is_empty()),
+                "{ambiguous}"
+            );
         }
         let link = "GET https://example.test/v1.2/Speed?rate=15%";
         assert!(protected_values_match(link, link));
-        assert!(!protected_values_match(link, "GET https://example.test/v1.2/Damage?rate=15%"));
+        assert!(!protected_values_match(
+            link,
+            "GET https://example.test/v1.2/Damage?rate=15%"
+        ));
     }
 
     #[test]
@@ -774,14 +803,26 @@ mod tests {
             "См. (https://example.test/wiki/Thing_(game))!"
         ));
         for (source, translated, damaged) in [
-            ("Open https://example.test/wiki/Thing_(game)", "Откройте (https://example.test/wiki/Thing_(game))",
-             "Откройте https://example.test/wiki/Thing_(game"),
-            ("GET https://example.test/wiki/Thing_(game)", "Запрос: GET https://example.test/wiki/Thing_(game)",
-             "Запрос: GET https://example.test/wiki/Thing_(game"),
-            ("Open http://[2001:db8::1]", "Откройте http://[2001:db8::1]",
-             "Откройте http://[2001:db8::1"),
+            (
+                "Open https://example.test/wiki/Thing_(game)",
+                "Откройте (https://example.test/wiki/Thing_(game))",
+                "Откройте https://example.test/wiki/Thing_(game",
+            ),
+            (
+                "GET https://example.test/wiki/Thing_(game)",
+                "Запрос: GET https://example.test/wiki/Thing_(game)",
+                "Запрос: GET https://example.test/wiki/Thing_(game",
+            ),
+            (
+                "Open http://[2001:db8::1]",
+                "Откройте http://[2001:db8::1]",
+                "Откройте http://[2001:db8::1",
+            ),
         ] {
-            assert!(!protected_values_match(source, damaged), "accepted damaged URL: {damaged}");
+            assert!(
+                !protected_values_match(source, damaged),
+                "accepted damaged URL: {damaged}"
+            );
             assert!(protected_values_match(source, translated), "{translated}");
         }
     }

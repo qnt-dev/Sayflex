@@ -213,7 +213,9 @@ fn is_url(text: &str) -> bool {
 }
 
 fn url_in_prose(token: &str) -> Option<&str> {
-    const EDGE: &[char] = &['(', ')', '[', ']', '<', '>', '"', '“', '”', '«', '»', ',', ';', '!', '?'];
+    const EDGE: &[char] = &[
+        '(', ')', '[', ']', '<', '>', '"', '“', '”', '«', '»', ',', ';', '!', '?',
+    ];
     let url = token.trim_start_matches(EDGE);
     if !is_url(url) {
         return None;
@@ -249,7 +251,11 @@ fn url_in_prose(token: &str) -> Option<&str> {
         }
     }
     // If the URL owns the last closer, keep its terminal period as well.
-    Some(if end == address.len() { url } else { &address[..end] })
+    Some(if end == address.len() {
+        url
+    } else {
+        &address[..end]
+    })
 }
 
 /// A single leading slash followed by a path component. Keep URL-template
@@ -465,11 +471,23 @@ mod tests {
     #[test]
     fn balanced_url_delimiters_keep_the_address_and_exclude_outer_prose() {
         for (source, expected) in [
-            ("Open https://example.test/wiki/Thing_(game)", "https://example.test/wiki/Thing_(game)"),
-            ("See (https://example.test/wiki/Thing_(game))!", "https://example.test/wiki/Thing_(game)"),
-            ("See (https://example.test/wiki/Thing_(one_(two)))", "https://example.test/wiki/Thing_(one_(two))"),
+            (
+                "Open https://example.test/wiki/Thing_(game)",
+                "https://example.test/wiki/Thing_(game)",
+            ),
+            (
+                "See (https://example.test/wiki/Thing_(game))!",
+                "https://example.test/wiki/Thing_(game)",
+            ),
+            (
+                "See (https://example.test/wiki/Thing_(one_(two)))",
+                "https://example.test/wiki/Thing_(one_(two))",
+            ),
             ("See [http://[2001:db8::1]]", "http://[2001:db8::1]"),
-            ("See (https://example.test/plain)", "https://example.test/plain"),
+            (
+                "See (https://example.test/plain)",
+                "https://example.test/plain",
+            ),
         ] {
             let spans = super::technical_literal_spans(source);
             let start = source.find(expected).unwrap();
@@ -480,7 +498,10 @@ mod tests {
     #[test]
     fn period_after_a_parenthesized_url_stays_outside_its_address() {
         for (source, expected) in [
-            ("Open https://example.test/trailing.", "https://example.test/trailing."),
+            (
+                "Open https://example.test/trailing.",
+                "https://example.test/trailing.",
+            ),
             (
                 "Open https://example.test/wiki/Thing_(game).",
                 "https://example.test/wiki/Thing_(game).",
@@ -493,8 +514,14 @@ mod tests {
                 "See (https://example.test/wiki/Thing_(game)).",
                 "https://example.test/wiki/Thing_(game)",
             ),
-            ("See (https://example.test/trailing.).", "https://example.test/trailing."),
-            ("See ((https://example.test/plain)).", "https://example.test/plain"),
+            (
+                "See (https://example.test/trailing.).",
+                "https://example.test/trailing.",
+            ),
+            (
+                "See ((https://example.test/plain)).",
+                "https://example.test/plain",
+            ),
         ] {
             let start = source.find(expected).unwrap();
             assert_eq!(

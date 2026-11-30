@@ -2220,7 +2220,11 @@ mod tests {
                 if crossing.is_some() { 32 } else { 255 },
                 "a pale in-glyph connection only counts across a clear seam"
             );
-            assert_eq!(pixel(27, 22), 32, "keep the unconnected icon in the overlap");
+            assert_eq!(
+                pixel(27, 22),
+                32,
+                "keep the unconnected icon in the overlap"
+            );
             assert_eq!(
                 pixel(16, 25),
                 if crossing == Some(16) { 32 } else { 236 },

@@ -1017,9 +1017,15 @@ mod settings_document_tests {
 
     #[test]
     fn fixed_screen_target_round_trips_and_older_documents_keep_automatic() {
-        assert_eq!(parse_settings(b"{}").screen_translation_target_language, None);
+        assert_eq!(
+            parse_settings(b"{}").screen_translation_target_language,
+            None
+        );
         let settings = parse_settings(br#"{"screen_translation_target_language":"russian"}"#);
-        assert_eq!(settings.screen_translation_target_language, Some(TranslationLanguage::Russian));
+        assert_eq!(
+            settings.screen_translation_target_language,
+            Some(TranslationLanguage::Russian)
+        );
         let state = AppState::new(
             "whisper-large-v3-turbo".to_owned(),
             SpeechOutputMode::OriginalLanguage,
@@ -1027,7 +1033,10 @@ mod settings_document_tests {
             &settings,
         );
         let saved = serde_json::to_vec(&SavedSettings::from_state(&state)).unwrap();
-        assert_eq!(parse_settings(&saved).screen_translation_target_language, settings.screen_translation_target_language);
+        assert_eq!(
+            parse_settings(&saved).screen_translation_target_language,
+            settings.screen_translation_target_language
+        );
     }
 
     #[test]

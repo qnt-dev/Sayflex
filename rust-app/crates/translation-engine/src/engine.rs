@@ -1030,18 +1030,25 @@ pub fn screen_has_english_interface_labels(blocks: &[ScreenTextBlock]) -> bool {
             continue;
         }
         let row = block.source_text.trim().to_lowercase();
+        if ["анонимный пользователь", "читать ещё", "читать еще"].contains(&row.as_str())
+        {
+            continue;
+        }
         match row.as_str() {
-            "анонимный пользователь" | "читать ещё" | "читать еще" => continue,
             "mana cost" => has_mana_cost = true,
             "damage" | "cooldown" => has_other_stat = true,
             _ if localized_cyrillic_date(&row, TranslationLanguage::Russian) => continue,
-            _ if matches!(row.split_once(' '),
+            _ if matches!(
+                row.split_once(' '),
                 Some(("new", "game" | "file" | "project" | "tab"))
-                | Some(("save", "changes" | "file" | "project" | "settings"))) => {
+                    | Some(("save", "changes" | "file" | "project" | "settings"))
+            ) =>
+            {
                 has_compound_label = true;
             }
             _ => {
-                let Some(amount) = row.strip_suffix(" debuff duration")
+                let Some(amount) = row
+                    .strip_suffix(" debuff duration")
                     .or_else(|| row.strip_suffix(" spell amplification"))
                 else {
                     return false;
@@ -1238,7 +1245,10 @@ fn language_script(language: TranslationLanguage) -> whatlang::Script {
     }
 }
 
-fn latin_function_word_language(text: &str) -> Option<TranslationLanguage> {
+/// Returns a language only when grammatical words independently support it
+/// across most of the prose. Short shared-script labels may have no evidence.
+#[must_use]
+pub fn latin_function_word_language(text: &str) -> Option<TranslationLanguage> {
     use std::collections::HashSet;
 
     // Small grammatical vocabularies, deliberately excluding UI/content words.
@@ -3068,7 +3078,11 @@ fn compact_rotary_control_input(text: &str) -> Option<String> {
     };
     if !matches!(
         purpose,
-        "confirm" | "confirm selection" | "confirm settings" | "customize functions" | "customize settings"
+        "confirm"
+            | "confirm selection"
+            | "confirm settings"
+            | "customize functions"
+            | "customize settings"
     ) {
         return None;
     }
@@ -3093,7 +3107,10 @@ fn compact_keyboard_compound_input(text: &str) -> Cow<'_, str> {
         return Cow::Borrowed(text);
     }
     let prefix = text[..start].strip_suffix(' ').unwrap_or_default();
-    let determiner = prefix.rsplit(char::is_whitespace).next().unwrap_or_default();
+    let determiner = prefix
+        .rsplit(char::is_whitespace)
+        .next()
+        .unwrap_or_default();
     if !matches!(determiner, "a" | "the" | "our" | "your" | "my" | "their") {
         return Cow::Borrowed(text);
     }
@@ -3194,7 +3211,11 @@ fn compact_game_label_edit(
     ]
     .into_iter()
     .find_map(|(label, wrong, repair)| {
-        Some((source.strip_suffix(label)?, decoded.strip_suffix(wrong)?, repair))
+        Some((
+            source.strip_suffix(label)?,
+            decoded.strip_suffix(wrong)?,
+            repair,
+        ))
     })?;
     // Replace the known mistranslated label only after matching the entire
     // number, including its sign. Other quantities and ordinary prose pass through.
@@ -3289,7 +3310,9 @@ fn compact_wired_model_comparison(
     let (model, punctuation) = other.split_once(" model")?;
     if !matches!(punctuation, "" | "." | ";")
         || !model.starts_with(|c: char| c.is_ascii_uppercase())
-        || !model.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || !model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         || model.ends_with('-')
     {
         return None;
@@ -3303,7 +3326,9 @@ fn compact_wired_model_comparison(
     }
     let noun = match (part, bad_count) {
         ("toggle switch", "один переключатели меньше") => "переключатель",
-        ("charging indicator light", "на один индикатор меньше зарядки") => "индикатор зарядки",
+        ("charging indicator light", "на один индикатор меньше зарядки") => {
+            "индикатор зарядки"
+        }
         _ => return None,
     };
     // Keep the original item number, exact model identifier and punctuation.
@@ -4419,7 +4444,8 @@ mod tests {
 
         let source = "2. The wired model has one less toggle switch than the Bluetooth model;";
         let decoded = "2. Проводная модель имеет один переключатели меньше, чем модель Bluetooth;";
-        let corrected = "2. У проводной модели на один переключатель меньше, чем у модели Bluetooth;";
+        let corrected =
+            "2. У проводной модели на один переключатель меньше, чем у модели Bluetooth;";
         for (source, decoded, expected) in [
             (source, decoded, corrected),
             (
@@ -4433,15 +4459,22 @@ mod tests {
                 "12. У проводной модели на один индикатор зарядки меньше, чем у модели Bluetooth;",
             ),
         ] {
-            let result = super::compact_screen_russian_forms(source, decoded.into(), English, Russian);
+            let result =
+                super::compact_screen_russian_forms(source, decoded.into(), English, Russian);
             assert_eq!(result, expected);
             assert!(super::protected_values_match(source, &result));
         }
         for (source, decoded) in [
             (source.to_owned(), corrected.to_owned()),
             (source.replace("one less", "two fewer"), decoded.to_owned()),
-            (source.replace("toggle switch", "charging indicator light"), decoded.to_owned()),
-            (source.replace("The wired model", "The wireless model"), decoded.to_owned()),
+            (
+                source.replace("toggle switch", "charging indicator light"),
+                decoded.to_owned(),
+            ),
+            (
+                source.replace("The wired model", "The wireless model"),
+                decoded.to_owned(),
+            ),
             (source.to_owned(), decoded.replace("один", "два")),
             (source.to_owned(), decoded.replace("Bluetooth", "USB-C")),
             (source.to_owned(), decoded.replace("2. ", "3. ")),
@@ -4453,7 +4486,10 @@ mod tests {
             );
         }
         for (from, to) in [(English, Spanish), (Spanish, Russian)] {
-            assert_eq!(super::compact_screen_russian_forms(source, decoded.into(), from, to), decoded);
+            assert_eq!(
+                super::compact_screen_russian_forms(source, decoded.into(), from, to),
+                decoded
+            );
         }
     }
 
@@ -4486,7 +4522,10 @@ mod tests {
         }
 
         for (source, decoded) in [
-            ("Property damage is covered.", "Ущерб имуществу покрывается."),
+            (
+                "Property damage is covered.",
+                "Ущерб имуществу покрывается.",
+            ),
             ("Damage", "Повреждение"),
             ("Damage report", "Дата повреждены"),
             (
@@ -4501,14 +4540,8 @@ mod tests {
                 "example 15% Debuff Duration",
                 "example 15% Протяжение Debuff Продолжительность",
             ),
-            (
-                "+ 10% Spell Amplification",
-                "+ 11% Усиление очка",
-            ),
-            (
-                "+ 10% Spell Amplification Timeless",
-                "+ 10% Усиление очка",
-            ),
+            ("+ 10% Spell Amplification", "+ 11% Усиление очка"),
+            ("+ 10% Spell Amplification Timeless", "+ 10% Усиление очка"),
         ] {
             assert_eq!(
                 super::compact_screen_russian_forms(source, decoded.into(), English, Russian),
@@ -4613,22 +4646,34 @@ mod tests {
     fn compact_screen_rotary_controls_skip_other_fields_agents_and_literals() {
         use TranslationLanguage::{English, Russian, Spanish};
 
-        let source = "Knobs: 4 knobs (The knob can be turned in either direction and pressed to confirm)";
+        let source =
+            "Knobs: 4 knobs (The knob can be turned in either direction and pressed to confirm)";
         for (from, to) in [
-            ("Knobs:", "Volume:"), ("Knobs:", "KNOBS:"), ("Knobs:", "Ports:"),
-            ("4 knobs", "4 dials"), ("4 knobs", "04 knobs"), ("4 knobs", "1 knobs"),
-            ("4 knobs", "4 KN-4 knobs"), ("The knob", "The dial"),
-            ("can be turned", "may be turned"), ("in either direction", "clockwise by the motor"),
+            ("Knobs:", "Volume:"),
+            ("Knobs:", "KNOBS:"),
+            ("Knobs:", "Ports:"),
+            ("4 knobs", "4 dials"),
+            ("4 knobs", "04 knobs"),
+            ("4 knobs", "1 knobs"),
+            ("4 knobs", "4 KN-4 knobs"),
+            ("The knob", "The dial"),
+            ("can be turned", "may be turned"),
+            ("in either direction", "clockwise by the motor"),
             ("pressed to confirm", "pressed by a motor"),
             ("pressed to confirm", "pressed to confirm automatically"),
-            ("confirm", "confirm USB3"), ("confirm", "confirm {mode}"),
-            ("confirm", r"confirm C:\settings"), ("confirm", "select objects like a button"),
+            ("confirm", "confirm USB3"),
+            ("confirm", "confirm {mode}"),
+            ("confirm", r"confirm C:\settings"),
+            ("confirm", "select objects like a button"),
         ] {
             let other = source.replace(from, to);
-            assert!(matches!(
-                super::compact_screen_model_input(&other, English, Russian),
-                std::borrow::Cow::Borrowed(_)
-            ), "{other}");
+            assert!(
+                matches!(
+                    super::compact_screen_model_input(&other, English, Russian),
+                    std::borrow::Cow::Borrowed(_)
+                ),
+                "{other}"
+            );
         }
         for original in [
             "Ports: 2 ports (Both ports support USB 3.0)",
@@ -4637,9 +4682,15 @@ mod tests {
             "Knobs: Model 4 (KN-4)",
             "The shaft may be turned by the motor.",
         ] {
-            assert_eq!(super::compact_screen_model_input(original, English, Russian), original);
+            assert_eq!(
+                super::compact_screen_model_input(original, English, Russian),
+                original
+            );
         }
-        assert_eq!(super::compact_screen_model_input(source, English, Spanish), source);
+        assert_eq!(
+            super::compact_screen_model_input(source, English, Spanish),
+            source
+        );
     }
 
     #[test]
@@ -4763,8 +4814,14 @@ mod tests {
             );
         }
         let source = "Use our programmed macro custom keyboard for 12 functions.";
-        assert_eq!(super::compact_screen_model_input(source, English, Spanish), source);
-        assert_eq!(super::compact_screen_model_input(source, Spanish, Russian), source);
+        assert_eq!(
+            super::compact_screen_model_input(source, English, Spanish),
+            source
+        );
+        assert_eq!(
+            super::compact_screen_model_input(source, Spanish, Russian),
+            source
+        );
     }
 
     #[test]

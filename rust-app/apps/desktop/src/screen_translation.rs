@@ -1,10 +1,10 @@
+#[cfg(feature = "screen-translation")]
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 use std::{
     cell::Cell,
     rc::Rc,
     time::{Duration, Instant},
 };
-#[cfg(feature = "screen-translation")]
-use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use rust_platform_windows::{
     region_selection::{MonitorRegion, PointerEvent, RegionSelectionMonitor},
@@ -13,8 +13,8 @@ use rust_platform_windows::{
 use rust_protocol::{InputHostCommand, PhysicalRect, RequestId};
 #[cfg(feature = "screen-translation")]
 use rust_protocol::{
-    ScreenBlockId, ScreenTextBlock, ScreenTranslationDirection, SourceContext, TranslatedScreenBlock,
-    TranslationBackendCapabilities, TranslationLanguage,
+    ScreenBlockId, ScreenTextBlock, ScreenTranslationDirection, SourceContext,
+    TranslatedScreenBlock, TranslationBackendCapabilities, TranslationLanguage,
 };
 use slint::winit_030::WinitWindowAccessor;
 use slint::{
@@ -221,12 +221,9 @@ impl ScreenSnapshotIo {
     ) {
         let request_id = snapshot.request_id;
         if let Err(error) = self.submit(move || {
-            if let Err(error) = store.persist_snapshot_version(
-                &snapshot,
-                direction,
-                requested_target,
-                Some(blocks),
-            ) {
+            if let Err(error) =
+                store.persist_snapshot_version(&snapshot, direction, requested_target, Some(blocks))
+            {
                 rust_app_core::diagnostics::log_line(&format!(
                     "screen_snapshot request={request_id} result=checkpoint_failed error={error}"
                 ));
@@ -325,7 +322,11 @@ impl ScreenTranslationCoordinator {
                 .get(&request_id)
                 .filter(|(revision, _)| *revision == document.revision())
                 .map(|(_, partials)| {
-                    recoverable_partials(document, partials, self.languages.contains_key(&request_id))
+                    recoverable_partials(
+                        document,
+                        partials,
+                        self.languages.contains_key(&request_id),
+                    )
                 });
             match document.retain_interrupted_translation(partials.as_deref()) {
                 Ok(true) => {
@@ -594,14 +595,15 @@ impl ScreenTranslationCoordinator {
         request_id: RequestId,
         block_id: &ScreenBlockId,
     ) -> (Vec<crate::screen_result::OcrSplitBoundary>, bool) {
-        self.documents
-            .get(&request_id)
-            .map_or_else(|| (Vec::new(), false), |document| {
+        self.documents.get(&request_id).map_or_else(
+            || (Vec::new(), false),
+            |document| {
                 (
                     document.ocr_split_boundaries(block_id),
                     document.can_merge_ocr_block(block_id),
                 )
-            })
+            },
+        )
     }
 
     #[cfg(feature = "screen-translation")]
@@ -686,7 +688,10 @@ impl ScreenTranslationCoordinator {
             return Err(DocumentError::ConflictingPartial);
         }
         if let Some(direction) = direction {
-            if self.requested_target(request_id).is_some_and(|target| target != direction.target_language) {
+            if self
+                .requested_target(request_id)
+                .is_some_and(|target| target != direction.target_language)
+            {
                 return Err(DocumentError::DirectionMismatch);
             }
             let stored = self.languages.entry(request_id).or_insert(direction);
@@ -717,9 +722,16 @@ impl ScreenTranslationCoordinator {
         target_language: rust_protocol::TranslationLanguage,
         capabilities: TranslationBackendCapabilities,
     ) -> Result<ScreenTranslationProjection, DocumentError> {
-        let direction = ScreenTranslationDirection { source_language, target_language };
-        if self.requested_target(request_id).is_some_and(|target| target != target_language)
-            || self.language_direction(request_id).is_some_and(|accepted| accepted != direction)
+        let direction = ScreenTranslationDirection {
+            source_language,
+            target_language,
+        };
+        if self
+            .requested_target(request_id)
+            .is_some_and(|target| target != target_language)
+            || self
+                .language_direction(request_id)
+                .is_some_and(|accepted| accepted != direction)
         {
             return Err(DocumentError::DirectionMismatch);
         }
@@ -788,11 +800,18 @@ impl ScreenTranslationCoordinator {
         let direction = self
             .language_direction(request_id)
             .ok_or(DocumentError::LanguageDirectionUnavailable)?;
-        Ok((snapshot, direction.source_language, direction.target_language))
+        Ok((
+            snapshot,
+            direction.source_language,
+            direction.target_language,
+        ))
     }
 
     #[cfg(feature = "screen-translation")]
-    pub(crate) fn language_direction(&self, request_id: RequestId) -> Option<ScreenTranslationDirection> {
+    pub(crate) fn language_direction(
+        &self,
+        request_id: RequestId,
+    ) -> Option<ScreenTranslationDirection> {
         self.languages.get(&request_id).copied()
     }
 
@@ -810,7 +829,10 @@ impl ScreenTranslationCoordinator {
     }
 
     #[cfg(feature = "screen-translation")]
-    pub(crate) fn requested_target(&self, request_id: RequestId) -> Option<rust_protocol::TranslationLanguage> {
+    pub(crate) fn requested_target(
+        &self,
+        request_id: RequestId,
+    ) -> Option<rust_protocol::TranslationLanguage> {
         self.requested_targets.get(&request_id).copied()
     }
 
@@ -827,7 +849,9 @@ impl ScreenTranslationCoordinator {
 
     #[cfg(feature = "screen-translation")]
     pub(crate) fn queue_partial_refresh(&mut self, request_id: RequestId) -> bool {
-        if !self.is_active_work_request(request_id) || self.queued_partial_refresh == Some(request_id) {
+        if !self.is_active_work_request(request_id)
+            || self.queued_partial_refresh == Some(request_id)
+        {
             return false;
         }
         self.queued_partial_refresh = Some(request_id);
@@ -937,7 +961,12 @@ impl ScreenTranslationCoordinator {
         }
         let snapshot = document.partial_snapshot(&partials).ok()?;
         self.checkpoint.as_mut()?.submitted_blocks = blocks;
-        Some((snapshot, direction, blocks, self.requested_target(request_id)))
+        Some((
+            snapshot,
+            direction,
+            blocks,
+            self.requested_target(request_id),
+        ))
     }
 
     #[cfg(feature = "screen-translation")]
@@ -947,7 +976,10 @@ impl ScreenTranslationCoordinator {
     ) -> Result<ScreenResultSnapshot, DocumentError> {
         self.partial_result_snapshot(request_id).or_else(|_| {
             if self.is_active_work_request(request_id) {
-                let document = self.documents.get(&request_id).ok_or(DocumentError::RequestMismatch)?;
+                let document = self
+                    .documents
+                    .get(&request_id)
+                    .ok_or(DocumentError::RequestMismatch)?;
                 document.partial_snapshot(&HashMap::new())
             } else {
                 self.finished_snapshot(request_id)
@@ -1842,8 +1874,8 @@ mod tests {
     };
     #[cfg(feature = "screen-translation")]
     use rust_protocol::{
-        BlockCompletion, ScreenBlockId, ScreenTextBlock, ScreenTranslationDirection,
-        SourceContext, TranslatedScreenBlock, TranslationBackendCapabilities, TranslationLanguage,
+        BlockCompletion, ScreenBlockId, ScreenTextBlock, ScreenTranslationDirection, SourceContext,
+        TranslatedScreenBlock, TranslationBackendCapabilities, TranslationLanguage,
     };
     use rust_protocol::{PhysicalRect, RequestId};
     #[cfg(feature = "screen-translation")]
@@ -2448,7 +2480,13 @@ mod tests {
         coordinator.recognized(request_id);
         coordinator.insert_document(document(request_id));
         coordinator
-            .apply_partial(request_id, 0, ScreenBlockId::from("a"), "Урон 25".into(), None)
+            .apply_partial(
+                request_id,
+                0,
+                ScreenBlockId::from("a"),
+                "Урон 25".into(),
+                None,
+            )
             .unwrap();
 
         let snapshot = coordinator.partial_result_snapshot(request_id).unwrap();
@@ -2540,7 +2578,13 @@ mod tests {
             Err(DocumentError::RequestMismatch)
         ));
         assert_eq!(
-            coordinator.apply_partial(retry, base - 1, ScreenBlockId::from("b"), "stale".into(), None),
+            coordinator.apply_partial(
+                retry,
+                base - 1,
+                ScreenBlockId::from("b"),
+                "stale".into(),
+                None
+            ),
             Err(DocumentError::RevisionMismatch)
         );
     }
@@ -2590,7 +2634,13 @@ mod tests {
         let mut coordinator = ScreenTranslationCoordinator::default();
         coordinator.insert_document(document(request_id));
         coordinator
-            .apply_partial(request_id, 0, ScreenBlockId::from("a"), "Урон 25".into(), None)
+            .apply_partial(
+                request_id,
+                0,
+                ScreenBlockId::from("a"),
+                "Урон 25".into(),
+                None,
+            )
             .unwrap();
         assert_eq!(
             coordinator.apply_partial(request_id, 0, ScreenBlockId::from("a"), " \n".into(), None),
@@ -2623,7 +2673,13 @@ mod tests {
         let mut coordinator = ScreenTranslationCoordinator::default();
         coordinator.insert_document(document(request_id));
         coordinator
-            .apply_partial(request_id, 0, ScreenBlockId::from("a"), "Урон 25".into(), None)
+            .apply_partial(
+                request_id,
+                0,
+                ScreenBlockId::from("a"),
+                "Урон 25".into(),
+                None,
+            )
             .unwrap();
         assert_eq!(
             coordinator.display_snapshot(request_id).unwrap().blocks[0].translation,
@@ -2943,7 +2999,13 @@ mod tests {
 
         assert!(
             coordinator
-                .apply_partial(original_id, 0, ScreenBlockId::from("a"), "stale".to_owned(), None)
+                .apply_partial(
+                    original_id,
+                    0,
+                    ScreenBlockId::from("a"),
+                    "stale".to_owned(),
+                    None
+                )
                 .is_err()
         );
         assert!(
@@ -2965,7 +3027,13 @@ mod tests {
         assert_eq!(before.blocks[0].translation, "Урон 25");
         assert_eq!(before.blocks[1].completion, BlockCompletion::Failed);
         assert_eq!(
-            coordinator.apply_partial(retry_id, 0, ScreenBlockId::from("a"), "stale".to_owned(), None),
+            coordinator.apply_partial(
+                retry_id,
+                0,
+                ScreenBlockId::from("a"),
+                "stale".to_owned(),
+                None
+            ),
             Err(crate::screen_result::DocumentError::RevisionMismatch)
         );
         assert!(matches!(
@@ -2988,34 +3056,105 @@ mod tests {
         let id = RequestId::new();
         let mut coordinator = ScreenTranslationCoordinator::default();
         coordinator.insert_document(document(id));
-        coordinator.apply_completed(
-            id, 0, vec![translated("a", "Damage 25"), translated("b", "Cooldown")],
-            TranslationLanguage::Spanish, TranslationLanguage::English,
-            TranslationBackendCapabilities::limited(),
-        ).unwrap();
+        coordinator
+            .apply_completed(
+                id,
+                0,
+                vec![translated("a", "Damage 25"), translated("b", "Cooldown")],
+                TranslationLanguage::Spanish,
+                TranslationLanguage::English,
+                TranslationBackendCapabilities::limited(),
+            )
+            .unwrap();
         let revision = coordinator.finished_snapshot(id).unwrap().revision;
-        let revision = coordinator.save_user_edit(id, &ScreenBlockId::from("a"), revision, "Damage 25 (edited)".into()).unwrap();
+        let revision = coordinator
+            .save_user_edit(
+                id,
+                &ScreenBlockId::from("a"),
+                revision,
+                "Damage 25 (edited)".into(),
+            )
+            .unwrap();
         let original = coordinator.finished_snapshot(id).unwrap();
         let requested_target = TranslationLanguage::Russian;
-        let (translated_id, anchor) = coordinator.begin_language_change(id, revision, Some(requested_target), 150).unwrap();
+        let (translated_id, anchor) = coordinator
+            .begin_language_change(id, revision, Some(requested_target), 150)
+            .unwrap();
         assert_ne!(translated_id, id);
         assert_eq!(anchor, original.crop_rect);
         let (_, pending, _) = coordinator.translation_input(translated_id).unwrap();
-        assert_eq!(pending.iter().map(|row| row.block_id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(
+            pending
+                .iter()
+                .map(|row| row.block_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
         let latest = coordinator.display_snapshot(translated_id).unwrap();
-        assert!(std::sync::Arc::ptr_eq(original.crop.as_ref().unwrap(), latest.crop.as_ref().unwrap()));
+        assert!(std::sync::Arc::ptr_eq(
+            original.crop.as_ref().unwrap(),
+            latest.crop.as_ref().unwrap()
+        ));
         assert_eq!(original.expires_unix_ms, latest.expires_unix_ms);
         assert_ne!(original.capture_id, latest.capture_id);
         assert_eq!(original.blocks[0].translation, "Damage 25 (edited)");
         assert!(latest.blocks.iter().all(|row| row.translation.is_empty()));
-        assert_eq!(coordinator.requested_target(translated_id), Some(requested_target));
-        let wrong_direction = ScreenTranslationDirection { source_language: TranslationLanguage::Spanish, target_language: TranslationLanguage::English };
-        assert_eq!(coordinator.apply_partial(translated_id, 0, "a".into(), "Damage 25".into(), Some(wrong_direction)), Err(DocumentError::DirectionMismatch));
-        assert!(matches!(coordinator.apply_completed(translated_id, 0, vec![translated("a", "Damage 25"), translated("b", "Cooldown")], wrong_direction.source_language, wrong_direction.target_language, TranslationBackendCapabilities::limited()), Err(DocumentError::DirectionMismatch)));
-        assert_eq!(coordinator.apply_partial(id, 0, "a".into(), "old response".into(), Some(wrong_direction)), Err(DocumentError::RequestMismatch));
-        let direction = ScreenTranslationDirection { target_language: requested_target, ..wrong_direction };
-        coordinator.apply_partial(translated_id, 0, "a".into(), "Урон 25".into(), Some(direction)).unwrap();
-        assert_eq!(coordinator.language_direction(translated_id), Some(direction));
+        assert_eq!(
+            coordinator.requested_target(translated_id),
+            Some(requested_target)
+        );
+        let wrong_direction = ScreenTranslationDirection {
+            source_language: TranslationLanguage::Spanish,
+            target_language: TranslationLanguage::English,
+        };
+        assert_eq!(
+            coordinator.apply_partial(
+                translated_id,
+                0,
+                "a".into(),
+                "Damage 25".into(),
+                Some(wrong_direction)
+            ),
+            Err(DocumentError::DirectionMismatch)
+        );
+        assert!(matches!(
+            coordinator.apply_completed(
+                translated_id,
+                0,
+                vec![translated("a", "Damage 25"), translated("b", "Cooldown")],
+                wrong_direction.source_language,
+                wrong_direction.target_language,
+                TranslationBackendCapabilities::limited()
+            ),
+            Err(DocumentError::DirectionMismatch)
+        ));
+        assert_eq!(
+            coordinator.apply_partial(
+                id,
+                0,
+                "a".into(),
+                "old response".into(),
+                Some(wrong_direction)
+            ),
+            Err(DocumentError::RequestMismatch)
+        );
+        let direction = ScreenTranslationDirection {
+            target_language: requested_target,
+            ..wrong_direction
+        };
+        coordinator
+            .apply_partial(
+                translated_id,
+                0,
+                "a".into(),
+                "Урон 25".into(),
+                Some(direction),
+            )
+            .unwrap();
+        assert_eq!(
+            coordinator.language_direction(translated_id),
+            Some(direction)
+        );
     }
 
     #[cfg(feature = "screen-translation")]
@@ -3048,7 +3187,10 @@ mod tests {
                     coordinator.begin(other_id);
                 }
                 "expired" => {
-                    assert_eq!(coordinator.invalidate_capture_pixels(original_id), (original_id, None));
+                    assert_eq!(
+                        coordinator.invalidate_capture_pixels(original_id),
+                        (original_id, None)
+                    );
                 }
                 _ => {}
             }
@@ -3213,13 +3355,16 @@ mod tests {
             .unwrap();
         let (retry, _) = coordinator.begin_retry(id, 2).unwrap();
         coordinator
-            .apply_partial(retry, 3, ScreenBlockId::from("b"), "Перезарядка".into(), None)
+            .apply_partial(
+                retry,
+                3,
+                ScreenBlockId::from("b"),
+                "Перезарядка".into(),
+                None,
+            )
             .unwrap();
 
-        assert_eq!(
-            coordinator.restore_document(from_disk, direction),
-            retry
-        );
+        assert_eq!(coordinator.restore_document(from_disk, direction), retry);
         assert_eq!(coordinator.request_for_capture(id), Some(retry));
         assert_eq!(coordinator.capture_id(retry), Some(id));
         let snapshot = coordinator.display_snapshot(retry).unwrap();
@@ -3262,7 +3407,10 @@ mod tests {
         let mut coordinator = ScreenTranslationCoordinator::default();
         coordinator.restore_document(recovered, None);
         assert!(!coordinator.can_retry(id));
-        assert_eq!(coordinator.begin_retry(id, revision), Err(DocumentError::IncompleteBlock));
+        assert_eq!(
+            coordinator.begin_retry(id, revision),
+            Err(DocumentError::IncompleteBlock)
+        );
         assert_eq!(
             coordinator.display_snapshot(id).unwrap().blocks[0].translation,
             "Урон 25",
@@ -3283,7 +3431,13 @@ mod tests {
             target_language: TranslationLanguage::Russian,
         };
         coordinator
-            .apply_partial(id, 0, ScreenBlockId::from("a"), "Урон 25".into(), Some(direction))
+            .apply_partial(
+                id,
+                0,
+                ScreenBlockId::from("a"),
+                "Урон 25".into(),
+                Some(direction),
+            )
             .unwrap();
         assert_eq!(coordinator.schedule_checkpoint(id), Some(Duration::ZERO));
         assert_eq!(coordinator.schedule_checkpoint(id), None);
@@ -3293,14 +3447,29 @@ mod tests {
         assert_eq!(progress, 1);
         assert_eq!(coordinator.schedule_checkpoint(id), None);
         assert_eq!(
-            coordinator.apply_partial(id, 0, ScreenBlockId::from("a"), "Подмена 25".into(), Some(direction)),
+            coordinator.apply_partial(
+                id,
+                0,
+                ScreenBlockId::from("a"),
+                "Подмена 25".into(),
+                Some(direction)
+            ),
             Err(DocumentError::ConflictingPartial)
         );
 
         coordinator
-            .apply_partial(id, 0, ScreenBlockId::from("b"), "Перезарядка".into(), Some(direction))
+            .apply_partial(
+                id,
+                0,
+                ScreenBlockId::from("b"),
+                "Перезарядка".into(),
+                Some(direction),
+            )
             .unwrap();
-        assert_eq!(coordinator.schedule_checkpoint(id), Some(Duration::from_millis(250)));
+        assert_eq!(
+            coordinator.schedule_checkpoint(id),
+            Some(Duration::from_millis(250))
+        );
         coordinator.complete(id);
         assert!(coordinator.take_checkpoint(id, 150).is_none());
         assert_eq!(coordinator.copy_text(id).unwrap(), "Урон 25\n\nПерезарядка");
@@ -3325,9 +3494,8 @@ mod tests {
         use crate::screenshot_store::{ScreenshotRetention, ScreenshotStore};
 
         let path = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            ScreenshotStore::open(path.path(), ScreenshotRetention::default()).unwrap(),
-        );
+        let store =
+            Arc::new(ScreenshotStore::open(path.path(), ScreenshotRetention::default()).unwrap());
         let io = super::ScreenSnapshotIo::default();
         let read_latest = || {
             let (send, recv) = std::sync::mpsc::sync_channel(1);
@@ -3348,7 +3516,11 @@ mod tests {
         doc.created_unix_ms = now;
         doc.expires_unix_ms = now + 60_000;
         let anchor = doc.crop_rect();
-        let crop = doc.partial_snapshot(&Default::default()).unwrap().crop.unwrap();
+        let crop = doc
+            .partial_snapshot(&Default::default())
+            .unwrap()
+            .crop
+            .unwrap();
         io.persist_initial(Arc::clone(&store), &doc, crop, None);
         let mut coordinator = ScreenTranslationCoordinator::default();
         coordinator.begin(original_id);
@@ -3363,7 +3535,10 @@ mod tests {
             .unwrap();
         assert_ne!(id, original_id);
         store.register_capture(id);
-        assert!(store.load_result(id).unwrap().is_none(), "the changed target has no initial archive");
+        assert!(
+            store.load_result(id).unwrap().is_none(),
+            "the changed target has no initial archive"
+        );
         coordinator
             .apply_partial(id, 0, "b".into(), "Перезарядка".into(), None)
             .unwrap();
@@ -3373,7 +3548,10 @@ mod tests {
             .unwrap();
         assert_eq!(coordinator.schedule_checkpoint(id), Some(Duration::ZERO));
         let checkpoint = coordinator.take_checkpoint(id, now + 1).unwrap();
-        assert_eq!((checkpoint.1, checkpoint.2, checkpoint.3), (None, 1, target));
+        assert_eq!(
+            (checkpoint.1, checkpoint.2, checkpoint.3),
+            (None, 1, target)
+        );
         io.persist_checkpoint(Arc::clone(&store), checkpoint);
 
         let assert_numeric = |snapshot: &crate::screen_result::ScreenResultSnapshot| {
@@ -3422,7 +3600,10 @@ mod tests {
             )
             .unwrap();
         restored.complete(retry);
-        assert_eq!(restored.copy_text(retry).unwrap(), format!("{numeric}\n\nПерезарядка"));
+        assert_eq!(
+            restored.copy_text(retry).unwrap(),
+            format!("{numeric}\n\nПерезарядка")
+        );
     }
 
     #[cfg(feature = "screen-translation")]
@@ -3451,9 +3632,8 @@ mod tests {
         use crate::screenshot_store::{ScreenshotRetention, ScreenshotStore};
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            ScreenshotStore::open(dir.path(), ScreenshotRetention::default()).unwrap(),
-        );
+        let store =
+            Arc::new(ScreenshotStore::open(dir.path(), ScreenshotRetention::default()).unwrap());
         let io = super::ScreenSnapshotIo::default();
         let release = hold_snapshot_io(&io);
         let (deliver, reads) = std::sync::mpsc::channel();
@@ -3481,7 +3661,12 @@ mod tests {
         };
         doc.apply_machine_blocks(id, 0, vec![translated("a", "Урон 25"), failed("b")])
             .unwrap();
-        io.persist_completed(Arc::clone(&store), doc.result_snapshot().unwrap(), Some(direction), None);
+        io.persist_completed(
+            Arc::clone(&store),
+            doc.result_snapshot().unwrap(),
+            Some(direction),
+            None,
+        );
         open_latest();
         doc.save_user_edit(
             &ScreenBlockId::from("b"),
@@ -3489,7 +3674,12 @@ mod tests {
             UserTranslationEdit::new("Перезарядка"),
         )
         .unwrap();
-        io.persist_completed(Arc::clone(&store), doc.result_snapshot().unwrap(), Some(direction), None);
+        io.persist_completed(
+            Arc::clone(&store),
+            doc.result_snapshot().unwrap(),
+            Some(direction),
+            None,
+        );
         open_latest();
 
         assert!(store.load_result(id).unwrap().is_none());
@@ -3509,7 +3699,11 @@ mod tests {
         assert_eq!(ocr.document.request_id(), id);
         assert!(ocr.direction.is_none());
         let ocr = ocr.document.result_snapshot().unwrap();
-        assert!(ocr.blocks.iter().all(|block| block.completion == BlockCompletion::Failed));
+        assert!(
+            ocr.blocks
+                .iter()
+                .all(|block| block.completion == BlockCompletion::Failed)
+        );
         let terminal = next_result();
         assert_eq!(terminal.direction, Some(direction));
         let terminal = terminal.document.result_snapshot().unwrap();
@@ -3540,35 +3734,61 @@ mod tests {
             started.insert_document(document);
             started.set_requested_target(capture, target);
             let document = &started.documents[&capture];
-            let crop = document.partial_snapshot(&Default::default()).unwrap().crop.unwrap();
-            io.persist_initial(Arc::clone(&store), document, crop, started.requested_target(capture));
+            let crop = document
+                .partial_snapshot(&Default::default())
+                .unwrap()
+                .crop
+                .unwrap();
+            io.persist_initial(
+                Arc::clone(&store),
+                document,
+                crop,
+                started.requested_target(capture),
+            );
 
             let read_latest = || {
                 let (deliver, reads) = std::sync::mpsc::channel();
                 io.open_latest(Arc::clone(&store), move |result| {
                     deliver.send(result).unwrap();
-                }).unwrap();
-                reads.recv_timeout(Duration::from_secs(10)).unwrap().unwrap().unwrap()
+                })
+                .unwrap();
+                reads
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+                    .unwrap()
+                    .unwrap()
             };
-            let assert_restored_retry = |stored: crate::screenshot_store::RestoredScreenTranslation| {
-                assert!(stored.direction.is_none(), "OCR alone cannot establish the source language");
-                let mut reopened = ScreenTranslationCoordinator::default();
-                let restored = reopened.restore_archived_document(stored);
-                assert_eq!(restored, capture);
-                assert!(reopened.can_retry(restored));
-                let revision = reopened.finished_snapshot(restored).unwrap().revision;
-                let (retry, _) = reopened.begin_retry(restored, revision).unwrap();
-                assert_ne!(retry, capture);
-                assert!(reopened.language_direction(retry).is_none());
-                let (_, blocks, _) = reopened.translation_input(retry).unwrap();
-                assert_eq!(blocks, document.source_blocks());
-                assert_eq!(reopened.requested_target(retry), target, "retry must keep the captured target");
-            };
+            let assert_restored_retry =
+                |stored: crate::screenshot_store::RestoredScreenTranslation| {
+                    assert!(
+                        stored.direction.is_none(),
+                        "OCR alone cannot establish the source language"
+                    );
+                    let mut reopened = ScreenTranslationCoordinator::default();
+                    let restored = reopened.restore_archived_document(stored);
+                    assert_eq!(restored, capture);
+                    assert!(reopened.can_retry(restored));
+                    let revision = reopened.finished_snapshot(restored).unwrap().revision;
+                    let (retry, _) = reopened.begin_retry(restored, revision).unwrap();
+                    assert_ne!(retry, capture);
+                    assert!(reopened.language_direction(retry).is_none());
+                    let (_, blocks, _) = reopened.translation_input(retry).unwrap();
+                    assert_eq!(blocks, document.source_blocks());
+                    assert_eq!(
+                        reopened.requested_target(retry),
+                        target,
+                        "retry must keep the captured target"
+                    );
+                };
             assert_restored_retry(read_latest());
             if target.is_none() {
                 let path = dir.path().join(format!("{capture}.json"));
-                let mut legacy: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-                assert_eq!(legacy.as_object_mut().unwrap().remove("target_language"), Some(serde_json::Value::Null));
+                let mut legacy: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                assert_eq!(
+                    legacy.as_object_mut().unwrap().remove("target_language"),
+                    Some(serde_json::Value::Null)
+                );
                 std::fs::write(path, serde_json::to_vec(&legacy).unwrap()).unwrap();
                 assert_restored_retry(read_latest());
             }
@@ -3634,7 +3854,10 @@ mod tests {
                 .unwrap();
             assert_eq!(coordinator.schedule_checkpoint(id), Some(Duration::ZERO));
             let (first, _, count, _) = coordinator.take_checkpoint(id, now).unwrap();
-            io.persist_checkpoint(Arc::clone(&store), (first.clone(), Some(direction), count, None));
+            io.persist_checkpoint(
+                Arc::clone(&store),
+                (first.clone(), Some(direction), count, None),
+            );
             let release = hold_snapshot_io(&io);
             let timeout = Duration::from_secs(10);
 
@@ -3797,7 +4020,13 @@ mod tests {
             let (retry, _) = coordinator.begin_retry(id, 1).unwrap();
             if received_partial {
                 coordinator
-                    .apply_partial(retry, 2, ScreenBlockId::from("b"), "Перезарядка".into(), None)
+                    .apply_partial(
+                        retry,
+                        2,
+                        ScreenBlockId::from("b"),
+                        "Перезарядка".into(),
+                        None,
+                    )
                     .unwrap();
             }
             coordinator.complete(retry);
@@ -3809,7 +4038,10 @@ mod tests {
             if received_partial {
                 assert_eq!(current.blocks[1].translation, "Перезарядка");
                 assert_eq!(current.blocks[1].completion, BlockCompletion::Completed);
-                assert_eq!(coordinator.copy_text(retry).unwrap(), "Урон 25\n\nПерезарядка");
+                assert_eq!(
+                    coordinator.copy_text(retry).unwrap(),
+                    "Урон 25\n\nПерезарядка"
+                );
             } else {
                 assert_eq!(current.blocks[1].completion, BlockCompletion::Failed);
                 assert_eq!(
@@ -3841,7 +4073,11 @@ mod tests {
             let mut completed = document(other);
             completed.expires_unix_ms = expires + 60_000;
             completed
-                .apply_machine_blocks(other, 0, vec![translated("a", "Урон 25"), translated("b", "Перезарядка")])
+                .apply_machine_blocks(
+                    other,
+                    0,
+                    vec![translated("a", "Урон 25"), translated("b", "Перезарядка")],
+                )
                 .unwrap();
             coordinator.restore_document(completed, Some(pair));
             let (retry, _) = coordinator.begin_retry(capture, 1).unwrap();
@@ -3850,7 +4086,8 @@ mod tests {
                 .unwrap();
             assert!(coordinator.queue_partial_refresh(retry));
             assert!(coordinator.schedule_checkpoint(retry).is_some());
-            coordinator.on_discard_checkpoint(|_| panic!("invalidated capture produced a checkpoint"));
+            coordinator
+                .on_discard_checkpoint(|_| panic!("invalidated capture produced a checkpoint"));
             let invalidated_id = if timer_already_released_pixels {
                 assert_eq!(coordinator.expire_pixels(expires), vec![retry]);
                 retry
@@ -3860,9 +4097,17 @@ mod tests {
 
             assert_eq!(
                 coordinator.invalidate_capture_pixels(invalidated_id),
-                (retry, Some(ScreenTranslationCancellation::Translation(retry)))
+                (
+                    retry,
+                    Some(ScreenTranslationCancellation::Translation(retry))
+                )
             );
-            assert!(coordinator.invalidate_capture_pixels(invalidated_id).1.is_none());
+            assert!(
+                coordinator
+                    .invalidate_capture_pixels(invalidated_id)
+                    .1
+                    .is_none()
+            );
             assert!(!coordinator.is_active_work_request(retry));
             assert!(!coordinator.take_partial_refresh(retry));
             assert!(coordinator.take_checkpoint(retry, expires - 1).is_none());
@@ -3872,8 +4117,12 @@ mod tests {
             );
             assert!(matches!(
                 coordinator.apply_completed(
-                    retry, 2, vec![translated("b", "Поздний ответ")],
-                    pair.source_language, pair.target_language, TranslationBackendCapabilities::limited(),
+                    retry,
+                    2,
+                    vec![translated("b", "Поздний ответ")],
+                    pair.source_language,
+                    pair.target_language,
+                    TranslationBackendCapabilities::limited(),
                 ),
                 Err(DocumentError::RequestMismatch)
             ));
@@ -3881,7 +4130,10 @@ mod tests {
             assert!(coordinator.finished_snapshot(other).unwrap().crop.is_some());
             assert_eq!(coordinator.invalidate_capture_pixels(other), (other, None));
             assert!(coordinator.finished_snapshot(other).unwrap().crop.is_none());
-            assert_eq!(coordinator.copy_text(other).unwrap(), "Урон 25\n\nПерезарядка");
+            assert_eq!(
+                coordinator.copy_text(other).unwrap(),
+                "Урон 25\n\nПерезарядка"
+            );
         }
     }
 
@@ -3896,16 +4148,25 @@ mod tests {
             .unwrap();
         coordinator.restore_document(source, None);
         let target = TranslationLanguage::Spanish;
-        let (next, _) = coordinator.begin_language_change(original, 1, Some(target), 150).unwrap();
+        let (next, _) = coordinator
+            .begin_language_change(original, 1, Some(target), 150)
+            .unwrap();
 
-        assert_eq!(coordinator.invalidate_capture_pixels(original), (original, None));
+        assert_eq!(
+            coordinator.invalidate_capture_pixels(original),
+            (original, None)
+        );
         assert!(coordinator.is_active_work_request(next));
         assert_eq!(coordinator.capture_id(next), Some(next));
         assert!(coordinator.display_snapshot(next).unwrap().crop.is_some());
         coordinator
             .apply_completed(
-                next, 0, vec![translated("a", "Daño 25"), translated("b", "Espera")],
-                TranslationLanguage::English, target, TranslationBackendCapabilities::limited(),
+                next,
+                0,
+                vec![translated("a", "Daño 25"), translated("b", "Espera")],
+                TranslationLanguage::English,
+                target,
+                TranslationBackendCapabilities::limited(),
             )
             .unwrap();
         assert!(coordinator.complete(next).is_some());
