@@ -25,6 +25,16 @@ struct GroundTruth {
     retained_bounds: Vec<Option<PhysicalRect>>,
     /// Glyph extents in application reading order, with exclusive right/bottom edges.
     ink: Vec<[u32; 4]>,
+    /// Reading orientation of every line in a horizontal text fixture.
+    #[serde(default)]
+    horizontal_orientation: Option<HorizontalOrientation>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum HorizontalOrientation {
+    Upright,
+    UpsideDown,
 }
 
 pub(super) fn run(
@@ -94,6 +104,9 @@ pub(super) fn run(
                 case.ink_threshold.unwrap_or(60),
                 &case.retained_bounds,
             )?;
+            if let Some(orientation) = case.horizontal_orientation {
+                check_horizontal_orientation(&lines, orientation)?;
+            }
             Ok(
                 json!({"fixture":case.file, "policy":policy_name, "sha256":case.sha256, "passed":true,
                 "elapsed_ms":elapsed, "rows":rows}),
@@ -236,6 +249,24 @@ fn check(
         );
     }
     Ok(report)
+}
+
+fn check_horizontal_orientation(lines: &[OcrLine], expected: HorizontalOrientation) -> Result<()> {
+    ensure!(!lines.is_empty(), "horizontal fixture produced no lines");
+    for line in lines {
+        let quad = line
+            .quad
+            .context("missing OCR polygon for orientation fixture")?;
+        let [start, end, ..] = quad.points;
+        let dx = i64::from(end.x) - i64::from(start.x);
+        let dy = i64::from(end.y) - i64::from(start.y);
+        ensure!(
+            dx.abs() > dy.abs() && (dx > 0) == matches!(expected, HorizontalOrientation::Upright),
+            "{:?}: expected {expected:?} reading orientation, got leading edge ({dx}, {dy})",
+            line.text
+        );
+    }
+    Ok(())
 }
 
 fn region_scores(
@@ -409,6 +440,34 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn identical_text_and_ink_do_not_excuse_a_wrong_orientation() {
+        let image = image::load_from_memory(include_bytes!(
+            "../../../tests/fixtures/ocr-screen/orientation-zoom-180.png"
+        ))
+        .unwrap()
+        .to_rgba8();
+        let text = "ZOOM";
+        let ink = [[246, 22, 332, 43]];
+        let mut line = detection(text, [246, 22, 332, 43]);
+        let upright = HorizontalOrientation::Upright;
+        let upside_down = HorizontalOrientation::UpsideDown;
+
+        assert!(check_horizontal_orientation(std::slice::from_ref(&line), upright).is_ok());
+        assert!(check_horizontal_orientation(std::slice::from_ref(&line), upside_down).is_err());
+
+        line.quad.as_mut().unwrap().points.rotate_left(2);
+        let lines = std::slice::from_ref(&line);
+        assert!(check(&image, lines, text, &ink, true, 60, &[]).is_ok());
+        assert!(check_horizontal_orientation(lines, upside_down).is_ok());
+        assert!(check_horizontal_orientation(lines, upright).is_err());
+
+        line.quad.as_mut().unwrap().points.rotate_left(1);
+        let lines = std::slice::from_ref(&line);
+        assert!(check_horizontal_orientation(lines, upright).is_err());
+        assert!(check_horizontal_orientation(lines, upside_down).is_err());
     }
 
     #[test]

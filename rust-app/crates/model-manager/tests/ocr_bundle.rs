@@ -13,9 +13,9 @@ fn ocr_bundle_declares_every_verified_owned_artifact() {
         bundle
             .attribution
             .as_deref()
-            .is_some_and(|value| value.contains("RapidOCR"))
+            .is_some_and(|value| value.contains("RapidOCR") && value.contains("GreatV/oar-ocr"))
     );
-    assert_eq!(bundle.artifacts.len(), 15);
+    assert_eq!(bundle.artifacts.len(), 16);
     assert!(
         bundle
             .artifacts
@@ -34,6 +34,21 @@ fn ocr_bundle_declares_every_verified_owned_artifact() {
             .iter()
             .any(|artifact| artifact.relative_path == "dictionaries/ppocrv5_devanagari_dict.txt")
     );
+    let orientation = bundle
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.relative_path == "orientation/pp-lcnet_x0_25_textline_ori.onnx")
+        .expect("the text-line orientation model is required");
+    assert_eq!(
+        orientation.url,
+        "https://github.com/GreatV/oar-ocr/releases/download/v0.3.0/pp-lcnet_x0_25_textline_ori.onnx"
+    );
+    assert_eq!(orientation.bytes, 1_018_629);
+    assert_eq!(
+        orientation.sha256,
+        "fb402220f39b183d64a68cd48d4bd53267a21354b6fc39370c2a83fbdad85b10"
+    );
+    assert!(orientation.compression.is_none());
     bundle.validate().unwrap();
 }
 

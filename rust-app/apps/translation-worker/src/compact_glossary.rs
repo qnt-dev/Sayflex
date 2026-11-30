@@ -27,9 +27,15 @@ pub(super) enum CompactRow {
 pub(super) struct MaskedTerm {
     pub(super) input: String,
     source: String,
-    replacements: Vec<(String, String)>,
+    replacements: Vec<Replacement>,
     localized_command: Option<ProgramCommand>,
     key_press: Option<key_press::KeyPress>,
+}
+
+struct Replacement {
+    marker: String,
+    target: String,
+    source_span: Range<usize>,
 }
 
 struct ProgramCommand {
@@ -56,7 +62,8 @@ impl MaskedTerm {
         if !protected_values_match(&self.input, &row.translated_text) {
             return reject(row);
         }
-        for (marker, target) in &self.replacements {
+        for replacement in &self.replacements {
+            let marker = &replacement.marker;
             let mut hits = row.translated_text.match_indices(marker.as_str());
             let Some((start, _)) = hits.next() else {
                 return reject(row);
@@ -69,7 +76,16 @@ impl MaskedTerm {
             {
                 return reject(row);
             }
-            row.translated_text.replace_range(start..end, target);
+            if replacement.target == "ПО"
+                && matches!(
+                    &self.source[replacement.source_span.clone()],
+                    "el soft" | "el software"
+                )
+            {
+                restore_neuter_software_predicate(&mut row.translated_text, end);
+            }
+            row.translated_text
+                .replace_range(start..end, &replacement.target);
         }
         if !protected_values_match(&self.source, &row.translated_text) {
             return reject(row);
@@ -101,6 +117,20 @@ impl MaskedTerm {
             }
         }
         row
+    }
+}
+
+// A masked noun can make Compact choose a masculine predicate. In this
+// construction the subject is the software abbreviation being restored.
+fn restore_neuter_software_predicate(text: &mut String, marker_end: usize) {
+    let suffix = &text[marker_end..];
+    let predicate = suffix.strip_prefix(" и").unwrap_or(suffix);
+    let predicate = predicate.strip_prefix(" несколько").unwrap_or(predicate);
+    if let Some(after) = predicate.strip_prefix(" ограничен")
+        && (after.is_empty() || after.starts_with(['.', ',', '!', '?', ';', ':']))
+    {
+        let predicate_end = text.len() - after.len();
+        text.insert(predicate_end, 'о');
     }
 }
 
@@ -294,27 +324,36 @@ fn glossary_term<'a>(
 ) -> Option<(Range<usize>, &'a str)> {
     let mut term = None;
     for &entry in entries {
-        let mut spans = phrase_ranges(source, &entry.source_phrase);
-        let Some(span) = spans.next() else {
+        // Only these indeclinable abbreviations can be inserted verbatim inside
+        // a machine-translated sentence. Other terms still own overlapping text.
+        let can_insert = entry.target_language == TranslationLanguage::Russian
+            && matches!(
+                entry.approved_translation.as_str(),
+                "ПО" | "ОЗУ" | "ПЗУ" | "МФУ" | "ЧПУ" | "ЭБУ"
+            )
+            && entry
+                .source_phrase
+                .chars()
+                .all(|c| c.is_alphabetic() || c == ' ');
+        if !can_insert {
             continue;
-        };
-        if term.is_some() || spans.next().is_some() {
-            return None;
         }
-        term = Some((span, entry));
+        for span in phrase_ranges(source, &entry.source_phrase) {
+            if term.replace((span, entry)).is_some() {
+                return None;
+            }
+        }
     }
     let (span, entry) = term?;
-    // Confirmed entries can be inflected words. Only established indeclinable
-    // technical abbreviations can be inserted inside arbitrary Russian text.
-    if entry.target_language != TranslationLanguage::Russian
-        || !matches!(
-            entry.approved_translation.as_str(),
-            "ПО" | "ОЗУ" | "ПЗУ" | "МФУ" | "ЧПУ" | "ЭБУ"
-        )
-        || !entry
-            .source_phrase
-            .chars()
-            .all(|c| c.is_alphabetic() || c == ' ')
+    let overlaps = entries
+        .iter()
+        .filter(|other| other.source_phrase != entry.source_phrase)
+        .any(|other| {
+            phrase_ranges(source, &other.source_phrase)
+                .take_while(|matched| matched.start < span.end)
+                .any(|matched| span.start < matched.end)
+        });
+    if overlaps
         || rust_app_core::text_values::technical_literal_spans(source)
             .iter()
             .any(|&(start, end)| span.start < end && start < span.end)
@@ -401,8 +440,12 @@ fn mask_for(
             .expect("finite source cannot occupy all markers");
         input.push_str(&source[cursor..span.start]);
         input.push_str(&marker);
-        replacements.push((marker, target.to_owned()));
         cursor = span.end;
+        replacements.push(Replacement {
+            marker,
+            target: target.to_owned(),
+            source_span: span,
+        });
     }
     input.push_str(&source[cursor..]);
     Some(MaskedTerm {
@@ -498,7 +541,7 @@ mod tests {
         let CompactRow::Masked(mask) = prepare_row(&source, &candidates) else {
             panic!("expected term")
         };
-        let marker = mask.replacements[0].0.as_str();
+        let marker = mask.replacements[0].marker.as_str();
         let english = format!(
             r#"Although {} is somewhat limited. 25% in \Release."#,
             marker
@@ -528,6 +571,39 @@ mod tests {
                 prepare_row(&source, &candidates),
                 CompactRow::Plain
             ));
+        }
+    }
+
+    #[test]
+    fn software_abbreviation_keeps_predicate_in_neuter_when_restored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = GlossaryStore::empty(tmp.path().join("glossary.json"));
+        let entry = store.save(draft("el soft", "ПО", "keyboard"), 1).unwrap();
+        let source = row("Aunque el soft algo limitado. 25%, 10%.");
+        let CompactRow::Masked(mask) = prepare_row(&source, [&entry]) else {
+            panic!("the approved abbreviation must survive both model legs");
+        };
+        for (model, expected) in [
+            (
+                "Хотя {0} и несколько ограничен. 25%, 10%.",
+                "Хотя ПО и несколько ограничено. 25%, 10%.",
+            ),
+            (
+                "Хотя {0} несколько ограничено. 25%, 10%.",
+                "Хотя ПО несколько ограничено. 25%, 10%.",
+            ),
+            (
+                "Из-за {0} ограничен доступ. 25%, 10%.",
+                "Из-за ПО ограничен доступ. 25%, 10%.",
+            ),
+            (
+                "Хотя возможности {0} ограничены. 25%, 10%.",
+                "Хотя возможности ПО ограничены. 25%, 10%.",
+            ),
+        ] {
+            let restored = mask.restore(completed(model));
+            assert_eq!(restored.completion, BlockCompletion::Completed);
+            assert_eq!(restored.translated_text, expected);
         }
     }
 
@@ -684,6 +760,36 @@ mod tests {
             result.translated_text,
             format!("Особенно за такую цену. {target} USB")
         );
+    }
+
+    #[test]
+    fn compact_term_survives_an_unrelated_ineligible_glossary_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = GlossaryStore::empty(tmp.path().join("glossary.json"));
+        let term = store.save(draft("el soft", "ПО", "keyboard"), 1).unwrap();
+        let unrelated = store.save(draft("archivo", "файл", "keyboard"), 2).unwrap();
+        let overlap = store
+            .save(draft("soft", "программа", "keyboard"), 3)
+            .unwrap();
+        let second = store.save(draft("archivo", "ПЗУ", "other"), 4).unwrap();
+        let source = row("Use el soft para abrir el archivo con 25%.");
+        for candidates in [[&term, &unrelated], [&unrelated, &term]] {
+            let CompactRow::Masked(mask) = prepare_row(&source, candidates) else {
+                panic!("unrelated glossary entry suppressed the approved abbreviation");
+            };
+            assert_eq!(mask.input, "Use {0} para abrir el archivo con 25%.");
+            assert_eq!(
+                mask.restore(completed("Используйте {0}, чтобы открыть файл с 25%."))
+                    .translated_text,
+                "Используйте ПО, чтобы открыть файл с 25%."
+            );
+        }
+        for candidates in [[&term, &overlap], [&term, &second]] {
+            assert!(matches!(
+                prepare_row(&source, candidates),
+                CompactRow::Plain
+            ));
+        }
     }
 
     #[test]

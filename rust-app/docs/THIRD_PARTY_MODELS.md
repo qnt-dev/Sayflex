@@ -34,11 +34,15 @@ The exact URLs, compressed and installed sizes, and SHA-256 values used by the i
 ## Screen OCR bundle
 
 Unlike optional translation packs, the ordinary SayFlex payload includes the
-CPU-only `screen-ocr-ppocrv5-mobile-v3.9.2` bundle: one PP-OCRv5 detector,
-seven script-family recognizers, and their dictionaries distributed by
-RapidOCR under Apache-2.0. Every artifact has an exact byte length and SHA-256
-in `crates/model-manager/src/ocr_catalog.rs`; publishing creates and validates
-`bundle.verified.json`. OCR does not enable DirectML or CUDA.
+CPU-only `screen-ocr-ppocrv5-mobile-v3.9.2` bundle. The bundle contains one
+PP-OCRv5 detector, seven script-family recognizers, and their dictionaries from
+RapidOCR. It also contains the [PaddleOCR text-line orientation model](https://huggingface.co/PaddlePaddle/PP-LCNet_x0_25_textline_ori)
+in ONNX format from [GreatV/oar-ocr v0.3.0](https://github.com/GreatV/oar-ocr/releases/tag/v0.3.0).
+All 16 artifacts use Apache-2.0.
+
+The model catalog pins the byte length and SHA-256 of each file in
+`crates/model-manager/src/ocr_catalog.rs`. Publishing verifies those pins and
+writes `bundle.verified.json`. OCR runs on the CPU.
 
 The release benchmark drives the packaged `SayFlex.Ocr.exe` through the same
 versioned JSON protocol as the desktop. Current measurements and known small

@@ -1887,6 +1887,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                         probe.failure_replay,
                         Some(screen_replay::FailureReplay::MissingImage { .. })
                     )
+                    && !std::env::var("SAYFLEX_SCREEN_REPLAY_RETAIN_CAPTURES")
+                        .is_ok_and(|value| value == "1")
             }) {
                 None
             } else {
@@ -11102,6 +11104,130 @@ mod translation_failure_transition_tests {
         recognized_request(&coordinator, next_request);
         assert!(coordinator.borrow().has_active_work());
         assert_eq!(coordinator.borrow().anchor(next_request), Some(anchor));
+    }
+
+    #[test]
+    fn failed_screen_retry_keeps_the_manual_translation_from_the_saved_capture() {
+        use crate::{
+            screen_result_window::ScreenResultWindowSlot,
+            screenshot_store::{ScreenshotRetention, ScreenshotStore},
+        };
+        use rust_protocol::{
+            BlockCompletion, TranslatedScreenBlock, TranslationBackendCapabilities,
+            TranslationLanguage,
+        };
+        use slint::Model;
+
+        const MANUAL_TRANSLATION: &str = "Поправка пользователя";
+        let languages = (TranslationLanguage::English, TranslationLanguage::Russian);
+        let capture = RequestId::new();
+        let edited = ScreenBlockId::from("block-1");
+        let unresolved = ScreenBlockId::from("block-2");
+        let coordinator = Rc::new(RefCell::new(ScreenTranslationCoordinator::default()));
+        let anchor = recognized_request_with_sources(&coordinator, capture, &["Alpha", "Bravo"]);
+        coordinator
+            .borrow_mut()
+            .apply_completed(
+                capture,
+                0,
+                vec![
+                    TranslatedScreenBlock {
+                        block_id: edited.clone(),
+                        translated_text: "Альфа".into(),
+                        completion: BlockCompletion::Completed,
+                        failure_message: None,
+                    },
+                    TranslatedScreenBlock {
+                        block_id: unresolved.clone(),
+                        translated_text: String::new(),
+                        completion: BlockCompletion::Failed,
+                        failure_message: Some("operation_deadline".into()),
+                    },
+                ],
+                languages.0,
+                languages.1,
+                TranslationBackendCapabilities::limited(),
+            )
+            .unwrap();
+        let (initial, _, _) = completed_screen_result_snapshot(&coordinator, capture).unwrap();
+        let edited_revision = save_screen_translation_edit(
+            &coordinator,
+            capture,
+            &edited,
+            initial.revision,
+            MANUAL_TRANSLATION.into(),
+        )
+        .unwrap();
+        let saved = coordinator.borrow().finished_snapshot(capture).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            ScreenshotStore::open(directory.path(), ScreenshotRetention::default()).unwrap();
+        assert!(
+            store
+                .persist_snapshot(&saved, Some(languages))
+                .unwrap()
+                .is_some()
+        );
+        drop(coordinator);
+
+        let archived = store
+            .load_latest_result(saved.created_unix_ms)
+            .unwrap()
+            .unwrap();
+        let restored = Rc::new(RefCell::new(ScreenTranslationCoordinator::default()));
+        let reopened = restored
+            .borrow_mut()
+            .restore_document(archived.document, archived.direction);
+        assert_eq!(reopened, capture);
+        let (retry, _) = restored
+            .borrow_mut()
+            .begin_retry(reopened, edited_revision)
+            .unwrap();
+        assert_ne!(retry, reopened);
+        let (_, input, _) = restored.borrow().translation_input(retry).unwrap();
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0].block_id, unresolved);
+
+        i_slint_backend_testing::init_no_event_loop();
+        let slot = ScreenResultWindowSlot::test_slot(retry, 0);
+        let window = &slot.window;
+        window.set_screen_view_mode(0);
+        apply_screen_image_snapshot(
+            &slot,
+            &restored.borrow().display_snapshot(retry).unwrap(),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(window.get_screen_translating());
+
+        assert_eq!(
+            finish_screen_translation_failure(&restored, retry)
+                .unwrap()
+                .0,
+            anchor
+        );
+        let (result, source, target) = restored.borrow().result_snapshot(retry).unwrap();
+        assert_eq!(result.capture_id, capture);
+        assert_eq!((source, target), languages);
+        assert_eq!(
+            result.blocks[0].copyable_translation(),
+            Some(MANUAL_TRANSLATION)
+        );
+        assert_eq!(result.blocks[1].completion, BlockCompletion::Failed);
+        assert_eq!(
+            result.blocks[1].failure_message.as_deref(),
+            Some("operation_deadline")
+        );
+        let can_retry = restored.borrow().can_retry(retry);
+        assert!(can_retry);
+        apply_screen_image_snapshot(&slot, &result, false, can_retry).unwrap();
+
+        let rows = window.get_screen_blocks();
+        assert_eq!(rows.row_data(0).unwrap().translation, MANUAL_TRANSLATION);
+        assert!(rows.row_data(1).unwrap().failed);
+        assert!(!window.get_screen_translating());
+        assert!(window.get_screen_translation_retry_enabled());
     }
 
     #[test]

@@ -54,13 +54,18 @@ and expanded form, and are not bundled in the SayFlex installer.
 ## Screen translation OCR models
 
 Screen translation includes the PP-OCRv5 mobile ONNX detector, recognizers,
-and dictionaries distributed by RapidOCR. These model artifacts are licensed
-under Apache-2.0 and verified by size and SHA-256 before packaging. The shipped
-bundle identity is `screen-ocr-ppocrv5-mobile-v3.9.2`; recognition is CPU-only.
+and dictionaries distributed by RapidOCR. It also includes the PaddleOCR
+`PP-LCNet_x0_25_textline_ori` text-line orientation model in ONNX format from
+GreatV/oar-ocr v0.3.0. Copyright 2025 Wang Xin (GreatV) for the ONNX distribution.
+The artifacts use Apache-2.0. Publishing verifies their size and SHA-256.
+The CPU-only bundle identity is `screen-ocr-ppocrv5-mobile-v3.9.2`.
 HY-MT2 and other benchmark-only candidates are not shipped.
 
 - RapidOCR: <https://github.com/RapidAI/RapidOCR>
 - PaddleOCR: <https://github.com/PaddlePaddle/PaddleOCR>
+- PP-LCNet text-line orientation model: <https://huggingface.co/PaddlePaddle/PP-LCNet_x0_25_textline_ori>
+- GreatV/oar-ocr ONNX release: <https://github.com/GreatV/oar-ocr/releases/tag/v0.3.0>
+- GreatV/oar-ocr license: <https://github.com/GreatV/oar-ocr/blob/v0.3.0/LICENSE>
 
 ## Native components
 

@@ -22,5 +22,13 @@
   {"file":"faint-symbols.png","sha256":"acf6f6d2aea47bed5300efcef10b44ae89cdc72713db21b5c97c4cbfa451342b","ink":[]},
   {"file":"faint-symbols.png","sha256":"acf6f6d2aea47bed5300efcef10b44ae89cdc72713db21b5c97c4cbfa451342b","auto":true,"ink":[]},
   {"file":"protected-text.png","sha256":"e51d258929b5747504003205e8c6a8999ab16bb3181c798a0bbfad8a911d2e90","exact_text":true,"ink":[[106,60,616,87],[104,117,209,141],[104,174,259,201]]},
-  {"file":"protected-text.png","sha256":"e51d258929b5747504003205e8c6a8999ab16bb3181c798a0bbfad8a911d2e90","exact_text":true,"auto":true,"ink":[[106,60,616,87],[104,117,209,141],[104,174,259,201]]}
+  {"file":"protected-text.png","sha256":"e51d258929b5747504003205e8c6a8999ab16bb3181c798a0bbfad8a911d2e90","exact_text":true,"auto":true,"ink":[[106,60,616,87],[104,117,209,141],[104,174,259,201]]},
+  {"file":"orientation-zoom-000.png","sha256":"9eddfc81c741d58babd57465ca3a485ed22ecf7211651f753d984d962622018c","exact_text":true,"horizontal_orientation":"upright","ink":[[18,33,104,54]]},
+  {"file":"orientation-zoom-000.png","sha256":"9eddfc81c741d58babd57465ca3a485ed22ecf7211651f753d984d962622018c","exact_text":true,"auto":true,"horizontal_orientation":"upright","ink":[[18,33,104,54]]},
+  {"file":"orientation-zoom-180.png","sha256":"34c890ad8452334f9601e8910c44fee95f16b7afcf451c1b267100225f5928a2","exact_text":true,"horizontal_orientation":"upside_down","ink":[[246,22,332,43]]},
+  {"file":"orientation-zoom-180.png","sha256":"34c890ad8452334f9601e8910c44fee95f16b7afcf451c1b267100225f5928a2","exact_text":true,"auto":true,"horizontal_orientation":"upside_down","ink":[[246,22,332,43]]},
+  {"file":"orientation-snow-000.png","sha256":"33479ae178350a80570244e47ca9eb9933edc932569516777be65a4168c75635","exact_text":true,"horizontal_orientation":"upright","ink":[[19,33,106,54]]},
+  {"file":"orientation-snow-000.png","sha256":"33479ae178350a80570244e47ca9eb9933edc932569516777be65a4168c75635","exact_text":true,"auto":true,"horizontal_orientation":"upright","ink":[[19,33,106,54]]},
+  {"file":"orientation-snow-180.png","sha256":"074288ea0ba7f4b393f8b5722578dfcd5398481b43b0a3eb5072f26715882bf8","exact_text":true,"horizontal_orientation":"upside_down","ink":[[244,22,331,43]]},
+  {"file":"orientation-snow-180.png","sha256":"074288ea0ba7f4b393f8b5722578dfcd5398481b43b0a3eb5072f26715882bf8","exact_text":true,"auto":true,"horizontal_orientation":"upside_down","ink":[[244,22,331,43]]}
 ]

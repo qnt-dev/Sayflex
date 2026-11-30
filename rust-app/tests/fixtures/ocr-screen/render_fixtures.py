@@ -76,6 +76,12 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="sayflex-ocr-fixtures-") as temp_dir:
         temp = pathlib.Path(temp_dir)
         for fixture in manifest["fixtures"]:
+            if fixture["category"] == "screen-orientation":
+                # Preserve the original case images. Their bytes are pinned by
+                # the shipped OCR gate and are not produced by the Edge renderer.
+                if not (ROOT / fixture["file"]).is_file():
+                    raise RuntimeError(f"Missing pinned orientation fixture {fixture['file']}")
+                continue
             if fixture["category"] == "screen-small":
                 render_small_screen(fixture)
                 continue

@@ -262,6 +262,7 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
             $desktopReleaseTests = @(
                 'screen_image_export::saved_fixture::saved_png_replaces_the_middle_label_and_preserves_both_overlapping_neighbours'
                 'screen_image_export::tests::translated_export_checks_actual_placement_before_requesting_a_path'
+                'screen_result_view::tests::long_label_cannot_cross_a_neighbour_or_move_to_the_other_column'
                 'screen_translation::tests::provider_failure_keeps_unpaired_numeric_rows_through_archive_and_retry'
                 'screen_result_view::capitalized_overlay_preserves_case_sensitive_literals'
                 'screenshot_store::tests::interrupted_checkpoint_reopens_ready_rows_and_respects_save_order'
@@ -273,6 +274,11 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
             $translationReleaseTests = @(
                 'screen_progress_tests::mixed_screen_provider_rows_retain_each_failure_and_translate_the_tail'
                 'screen_progress_tests::slow_screen_provider_gets_per_block_time_and_resumes_after_timeout_or_cancel'
+                'compact_glossary::tests::software_abbreviation_keeps_predicate_in_neuter_when_restored'
+                'compact_glossary::tests::compact_term_survives_an_unrelated_ineligible_glossary_entry'
+                'screen_progress_tests::compact_glossary_sentence_keeps_program_context_for_its_neighbor'
+                'compact_spanish::tests::spanish_executable_instruction_does_not_translate_run_as_a_noun'
+                'compact_pivot::tests::each_leg_rejects_changed_numbers_and_paths_before_their_output_can_escape'
             )
             $releaseTestsByBinary = [ordered]@{
                 'sayflex-desktop' = $desktopReleaseTests

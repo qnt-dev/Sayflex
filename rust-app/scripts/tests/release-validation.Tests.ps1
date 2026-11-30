@@ -154,9 +154,12 @@ Describe 'SayFlex public repository presentation' {
         $publish | Should Match "SayFlex\.Ocr\.exe'\)[\s``]+-ArgumentList '--install-models'"
         $validator | Should Match "'SayFlex\.Ocr\.exe'"
         $validator | Should Match "ocr-models\\screen-ocr-ppocrv5-mobile-v3\.9\.2\\bundle\.verified\.json"
+        $validator | Should Match "ocr-models\\screen-ocr-ppocrv5-mobile-v3\.9\.2\\orientation\\pp-lcnet_x0_25_textline_ori\.onnx"
         $validator | Should Match '(?s)Every process that speaks the protocol.*SayFlex\.Ocr\.exe'
         $generator | Should Match 'screen-ocr-ppocrv5-mobile-v3\.9\.2'
         $notice | Should Match 'screen-ocr-ppocrv5-mobile-v3\.9\.2'
+        $generator | Should Match 'github\.com/GreatV/oar-ocr/releases/tag/v0\.3\.0'
+        $notice | Should Match 'github\.com/GreatV/oar-ocr/releases/tag/v0\.3\.0'
         $notice | Should Not Match '(?m)^## HY-MT2'
     }
 

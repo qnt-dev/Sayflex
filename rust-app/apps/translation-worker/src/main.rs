@@ -2029,11 +2029,16 @@ fn translate_compact_screen_plan(
             if !is_current() {
                 return Err(TranslationCancelled.into());
             }
+            // Glossary matching uses the original bytes. Use the full block only as
+            // local evidence when an approved sentence has split the model input.
+            let original_block =
+                matches!(&prepared, CompactRow::Sentences(_)).then_some(block.source_text.as_str());
             let mut input = block.clone();
             let mut translate = |text: &str| {
                 let source = direction.source_language;
                 let target = direction.target_language;
-                let model_input = compact_spanish::screen_model_input(text, source, target);
+                let model_input =
+                    compact_spanish::screen_model_input(text, source, target, original_block);
                 input.source_text.clear();
                 input.source_text.push_str(model_input.as_deref().unwrap_or(text));
                 let mut row = translate_compact_screen_fragment(
@@ -2699,6 +2704,67 @@ mod screen_progress_tests {
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].block_id, block_id);
         assert_eq!(blocks[0].translated_text, *translated_text);
+    }
+
+    #[test]
+    fn compact_glossary_sentence_keeps_program_context_for_its_neighbor() {
+        use compact_glossary::CompactRow;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut store = glossary::GlossaryStore::empty(root.path().join("glossary.json"));
+        let context = SourceContext {
+            document_name: Some("Keyboard review".into()),
+            ..Default::default()
+        };
+        let (source, target) = (TranslationLanguage::Spanish, TranslationLanguage::Russian);
+        let phrase = "Aunque el soft algo limitado.";
+        let instruction = r#"Ejecutar "Tools 2.exe" en \Release."#;
+        let approved = r#"Запустите "Tools 2.exe" из \Release."#;
+        store
+            .save(
+                rust_protocol::GlossaryEntryDraft {
+                    source_phrase: instruction.into(),
+                    approved_translation: approved.into(),
+                    source_language: source,
+                    target_language: target,
+                    context: context.clone(),
+                    example: instruction.into(),
+                    origin: GlossaryOrigin::Confirmed,
+                },
+                1,
+            )
+            .unwrap();
+        let mut block = provider_plan().blocks.remove(0);
+        block.source_text = format!("{phrase} {instruction}");
+        let candidates = store.ranked_matches(&block.source_text, source, target, &context);
+        let CompactRow::Sentences(plan) =
+            compact_glossary::prepare_row_for_pair(&block, candidates, source, target)
+        else {
+            panic!("the program instruction should be approved separately");
+        };
+
+        let mut requests = Vec::new();
+        let translated = "Хотя программное обеспечение несколько ограничено.";
+        let result = plan
+            .translate(&block, |fragment| {
+                let model_input = compact_spanish::screen_model_input(
+                    fragment,
+                    source,
+                    target,
+                    Some(&block.source_text),
+                );
+                requests.push(model_input.unwrap_or_else(|| fragment.to_owned()));
+                Ok(TranslatedScreenBlock {
+                    block_id: block.block_id.clone(),
+                    translated_text: translated.into(),
+                    completion: BlockCompletion::Completed,
+                    failure_message: None,
+                })
+            })
+            .unwrap();
+        assert_eq!(requests, ["Aunque el software algo limitado."]);
+        assert_eq!(result.completion, BlockCompletion::Completed);
+        assert_eq!(result.translated_text, format!("{translated} {approved}"));
     }
 
     #[test]

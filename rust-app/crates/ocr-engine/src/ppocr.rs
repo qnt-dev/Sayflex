@@ -14,7 +14,8 @@ use oar_ocr_core::{
     },
     domain::{
         adapters::{
-            TextDetectionAdapter, TextDetectionAdapterBuilder, TextRecognitionAdapter,
+            TextDetectionAdapter, TextDetectionAdapterBuilder, TextLineOrientationAdapter,
+            TextLineOrientationAdapterBuilder, TextRecognitionAdapter,
             TextRecognitionAdapterBuilder,
         },
         tasks::{TextDetectionConfig, TextRecognitionOutput},
@@ -27,6 +28,7 @@ use crate::reconstruct::{is_russian_read_more_label, quad_bounds};
 use crate::{CancellationToken, InferenceAdapter, OcrDocument, OcrError};
 
 mod isolated_row_reread;
+mod line_orientation;
 mod missing_lines;
 mod mixed_word_geometry;
 mod neighbour_ink;
@@ -126,6 +128,7 @@ impl ModelFamily {
 
 pub struct PpOcrAdapter {
     detector: TextDetectionAdapter,
+    orientation: Option<TextLineOrientationAdapter>,
     recognizers: Mutex<HashMap<ModelFamily, TextRecognitionAdapter>>,
     paths: PpOcrModelPaths,
 }
@@ -161,6 +164,7 @@ struct FamilyRecognition {
 }
 
 const ROTATION_RETRY_CONFIDENCE_MILLI: u16 = 800;
+const ROTATION_NONLETTER_RETRY_CONFIDENCE_MILLI: u16 = 600;
 const ROTATION_ACCEPT_CONFIDENCE_MILLI: u16 = 900;
 const ROTATION_CONFIDENCE_GAIN_MILLI: u16 = 120;
 const WORD_REREAD_LIMIT: usize = 16;
@@ -207,8 +211,17 @@ impl PpOcrAdapter {
             .with_config(detector_config)
             .build(detector)
             .map_err(|_| OcrError::Engine)?;
+        let orientation = TextLineOrientationAdapterBuilder::new()
+            .with_config(line_orientation::config())
+            .build(
+                paths
+                    .root
+                    .join("orientation/pp-lcnet_x0_25_textline_ori.onnx"),
+            )
+            .ok();
         Ok(Self {
             detector,
+            orientation,
             recognizers: Mutex::new(HashMap::new()),
             paths: paths.clone(),
         })
@@ -682,19 +695,29 @@ impl PpOcrAdapter {
         image_size: (u32, u32),
         cancellation: &CancellationToken,
     ) -> Result<(), OcrError> {
+        let confirmed = match &self.orientation {
+            Some(model) => line_orientation::confirmed_rotations(model, crops, cancellation)?,
+            None => HashMap::new(),
+        };
         let rotated = crops
             .iter()
             .zip(lines.iter())
             .enumerate()
-            .filter(|(_, (_, reading))| needs_rotation_retry(printed_line(reading)))
-            .map(|(index, (crop, _))| {
-                (
+            .filter_map(|(index, (crop, reading))| {
+                let image = match confirmed.get(&index) {
+                    Some(image) => Arc::clone(image),
+                    None if needs_rotation_retry(printed_line(reading)) => {
+                        Arc::new(image::imageops::rotate180(crop.image.as_ref()))
+                    }
+                    None => return None,
+                };
+                Some((
                     index,
                     CroppedLine {
                         bounds: crop.bounds.clone(),
-                        image: Arc::new(image::imageops::rotate180(crop.image.as_ref())),
+                        image,
                     },
-                )
+                ))
             })
             .collect::<Vec<_>>();
         if rotated.is_empty() {
@@ -709,7 +732,11 @@ impl PpOcrAdapter {
             let preferred = primary.contains(&family);
             let (indices, samples): (Vec<_>, Vec<_>) = rotated
                 .iter()
-                .filter(|(index, _)| preferred || printed_line(&lines[*index]).is_none())
+                .filter(|(index, _)| {
+                    preferred
+                        || (confirmed.contains_key(index) && replacements[*index].is_none())
+                        || printed_line(&lines[*index]).is_none()
+                })
                 .cloned()
                 .unzip();
             if indices.is_empty() {
@@ -729,7 +756,11 @@ impl PpOcrAdapter {
             for (index, result) in indices.into_iter().zip(reading.lines) {
                 if let Some(line) = result
                     && (preferred || is_recovered_script_line(family, &line))
-                    && convincing_rotation(printed_line(&lines[index]), &line)
+                    && convincing_rotation(
+                        printed_line(&lines[index]),
+                        &line,
+                        confirmed.contains_key(&index),
+                    )
                     && replacements[index]
                         .as_ref()
                         .is_none_or(|(_, current)| line.confidence_milli > current.confidence_milli)
@@ -761,23 +792,26 @@ fn printed_line(reading: &Option<(ModelFamily, OcrLine)>) -> Option<&OcrLine> {
 
 fn needs_rotation_retry(line: Option<&OcrLine>) -> bool {
     line.is_none_or(|line| {
-        line.confidence_milli < ROTATION_RETRY_CONFIDENCE_MILLI
-            && line.text.chars().any(char::is_alphabetic)
+        // An upside-down word can decode as a weak run of digits.
+        line.confidence_milli < ROTATION_NONLETTER_RETRY_CONFIDENCE_MILLI
+            || (line.confidence_milli < ROTATION_RETRY_CONFIDENCE_MILLI
+                && line.text.chars().any(char::is_alphabetic))
     })
 }
 
-fn convincing_rotation(original: Option<&OcrLine>, candidate: &OcrLine) -> bool {
+fn convincing_rotation(original: Option<&OcrLine>, candidate: &OcrLine, confirmed: bool) -> bool {
     let letter_count = |line: &OcrLine| line.text.chars().filter(|c| c.is_alphabetic()).count();
     let letters = letter_count(candidate);
     letters >= 2
         && candidate.confidence_milli >= ROTATION_ACCEPT_CONFIDENCE_MILLI
         && original.is_none_or(|line| {
-            candidate
-                .confidence_milli
-                .saturating_sub(line.confidence_milli)
-                >= ROTATION_CONFIDENCE_GAIN_MILLI
-                && candidate.text.trim() != line.text.trim()
-                && letters >= letter_count(line)
+            candidate.text.trim() != line.text.trim()
+                && (confirmed
+                    || (letters >= letter_count(line)
+                        && candidate
+                            .confidence_milli
+                            .saturating_sub(line.confidence_milli)
+                            >= ROTATION_CONFIDENCE_GAIN_MILLI))
         })
 }
 
@@ -1708,20 +1742,39 @@ mod tests {
         assert!(super::needs_rotation_retry(Some(&weak)));
         assert!(!super::needs_rotation_retry(Some(&stable)));
         assert!(!super::needs_rotation_retry(line("123", 780).as_ref()));
-        assert!(super::convincing_rotation(None, &words));
-        assert!(super::convincing_rotation(Some(&weak), &words));
-        assert!(!super::convincing_rotation(Some(&stable), &words));
+        assert!(super::needs_rotation_retry(line("9", 500).as_ref()));
+        assert!(super::needs_rotation_retry(line("08000", 547).as_ref()));
+        assert!(super::convincing_rotation(None, &words, false));
+        assert!(super::convincing_rotation(Some(&weak), &words, false));
+        assert!(!super::convincing_rotation(Some(&stable), &words, false));
+        let wrong = line("MONS", 1000).unwrap();
+        let corrected = line("SNOW", 990).unwrap();
+        assert!(!super::convincing_rotation(Some(&wrong), &corrected, false));
+        assert!(super::convincing_rotation(Some(&wrong), &corrected, true));
+        assert!(!super::convincing_rotation(
+            Some(&corrected),
+            &corrected,
+            true
+        ));
+        assert!(!super::convincing_rotation(
+            Some(&wrong),
+            &line("9", 990).unwrap(),
+            true
+        ));
         assert!(!super::convincing_rotation(
             Some(&weak),
-            &line(" B6", 999).unwrap()
+            &line(" B6", 999).unwrap(),
+            false,
         ));
         assert!(!super::convincing_rotation(
             None,
-            &line("123", 999).unwrap()
+            &line("123", 999).unwrap(),
+            false,
         ));
         assert!(!super::convincing_rotation(
             None,
-            &line("new text", 850).unwrap()
+            &line("new text", 850).unwrap(),
+            false,
         ));
     }
 

@@ -8,8 +8,11 @@ pub fn screen_ocr_bundle() -> BundleDescriptor {
         id: "screen-ocr-ppocrv5-mobile-v3.9.2".to_owned(),
         license: Some("Apache-2.0".to_owned()),
         attribution: Some(
-            "PP-OCRv5 model files distributed by the RapidOCR project; model architecture by PaddleOCR"
-                .to_owned(),
+            concat!(
+                "PaddleOCR PP-OCRv5 models distributed by RapidOCR. ",
+                "PaddleOCR PP-LCNet text-line orientation ONNX distributed by GreatV/oar-ocr."
+            )
+            .to_owned(),
         ),
         artifacts: vec![
             artifact(
@@ -102,6 +105,15 @@ pub fn screen_ocr_bundle() -> BundleDescriptor {
                 1_943,
                 "09c7440bfc5477e5c41052304b6b185aff8c4a5e8b2b4c23c1c706f6fe1ee9fc",
             ),
+            BundleArtifact {
+                relative_path: "orientation/pp-lcnet_x0_25_textline_ori.onnx".to_owned(),
+                url: "https://github.com/GreatV/oar-ocr/releases/download/v0.3.0/pp-lcnet_x0_25_textline_ori.onnx".to_owned(),
+                bytes: 1_018_629,
+                sha256: "fb402220f39b183d64a68cd48d4bd53267a21354b6fc39370c2a83fbdad85b10".to_owned(),
+                compression: None,
+                expanded_bytes: None,
+                expanded_sha256: None,
+            },
         ],
     }
 }

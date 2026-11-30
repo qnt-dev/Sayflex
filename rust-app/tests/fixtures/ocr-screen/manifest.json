@@ -34,6 +34,10 @@
     {"file":"faint-symbols.png","language":"auto","category":"screen-decorative","expected":"","font":"none"},
     {"file":"protected-text.png","language":"en","category":"screen-protected","expected":"Run \"MINI KeyBoard.exe\" after download.\n\\Release\n/v1/openFile","font":"Segoe UI","font_size":28,"colors":[247,23],"origin":[104,50],"dimensions":[1000,300],"line_step":57},
     {"file":"two-columns.png","language":"en","category":"columns","expected":"Left one\nLeft two\n\nRight one\nRight two","font":"Segoe UI"},
-    {"file":"blank.png","language":"auto","category":"blank","expected":"","font":"Segoe UI"}
+    {"file":"blank.png","language":"auto","category":"blank","expected":"","font":"Segoe UI"},
+    {"file":"orientation-zoom-000.png","language":"en","category":"screen-orientation","expected":"ZOOM"},
+    {"file":"orientation-zoom-180.png","language":"en","category":"screen-orientation","expected":"ZOOM"},
+    {"file":"orientation-snow-000.png","language":"en","category":"screen-orientation","expected":"SNOW"},
+    {"file":"orientation-snow-180.png","language":"en","category":"screen-orientation","expected":"SNOW"}
   ]
 }

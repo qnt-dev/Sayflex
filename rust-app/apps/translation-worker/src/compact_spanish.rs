@@ -15,13 +15,55 @@ pub(super) fn repair_screen_translation(
     let assignment =
         keyboard_assignment_translation(original, cursor.as_deref().unwrap_or(translated))
             .or(cursor);
+    let launch =
+        repair_program_launch(original, assignment.as_deref().unwrap_or(translated)).or(assignment);
     rotary_translation(
         original,
-        assignment.as_deref().unwrap_or(translated),
+        launch.as_deref().unwrap_or(translated),
         source,
         target,
     )
-    .or(assignment)
+    .or(launch)
+}
+
+// The local pivot can render a command to run an executable as the noun
+// "Бег". Require the same literal file immediately after both expressions.
+fn repair_program_launch(spanish: &str, russian: &str) -> Option<String> {
+    fn leading_executable<'a>(sentence: &'a str, instruction: &str) -> Option<&'a str> {
+        let (start, end) = rust_app_core::text_values::technical_literal_spans(sentence)
+            .into_iter()
+            .next()?;
+        let prefix = sentence[..start]
+            .trim_end_matches(['"', '«', '“'])
+            .trim_end();
+        let filename = &sentence[start..end];
+        (prefix.eq_ignore_ascii_case(instruction)
+            && filename.to_ascii_lowercase().ends_with(".exe"))
+        .then_some(filename)
+    }
+
+    let files: Vec<_> = rust_translation_engine::compact_sentence_ranges(spanish)
+        .into_iter()
+        .filter_map(|span| leading_executable(&spanish[span], "ejecutar"))
+        .collect();
+    if files.is_empty() {
+        return None;
+    }
+    const NOUN: &str = "Бег";
+    let mut result = None;
+    for span in rust_translation_engine::compact_sentence_ranges(russian)
+        .into_iter()
+        .rev()
+    {
+        if let Some(file) = leading_executable(&russian[span.clone()], NOUN)
+            && files.contains(&file)
+        {
+            result
+                .get_or_insert_with(|| russian.to_owned())
+                .replace_range(span.start..span.start + NOUN.len(), "Запустить");
+        }
+    }
+    result.filter(|candidate| protected_values_match(russian, candidate))
 }
 
 // Correct only the known erroneous phrase in the result. Changing the English
@@ -80,6 +122,7 @@ pub(super) fn screen_model_input(
     text: &str,
     source: TranslationLanguage,
     target: TranslationLanguage,
+    original_block: Option<&str>,
 ) -> Option<String> {
     if source != TranslationLanguage::Spanish
         || !matches!(
@@ -89,8 +132,14 @@ pub(super) fn screen_model_input(
     {
         return None;
     }
-    let navigation = navigation_model_input(text);
-    software_model_input(navigation.as_deref().unwrap_or(text)).or(navigation)
+    let contextual = original_block.and_then(|block| software_fragment_input(text, block));
+    let input = contextual.as_deref().unwrap_or(text);
+    let navigation = navigation_model_input(input);
+    let input = navigation.as_deref().unwrap_or(input);
+    software_shorthand(input)
+        .and_then(|term| expand_software(input, term.end))
+        .or(navigation)
+        .or(contextual)
 }
 
 struct CursorDirective {
@@ -218,7 +267,20 @@ fn repair_cursor_translation(original: &str, russian: &str) -> Option<String> {
     result.filter(|candidate| protected_values_match(russian, candidate))
 }
 
-fn software_model_input(text: &str) -> Option<String> {
+fn software_fragment_input(fragment: &str, original_block: &str) -> Option<String> {
+    let mut locations = original_block.match_indices(fragment);
+    let (start, _) = locations.next()?;
+    if locations.next().is_some() {
+        return None;
+    }
+    let term = software_shorthand(original_block)?;
+    if term.start < start || term.end > start + fragment.len() {
+        return None;
+    }
+    expand_software(fragment, term.end - start)
+}
+
+fn software_shorthand(text: &str) -> Option<Range<usize>> {
     let mut matches = super::glossary::phrase_ranges(text, "el soft");
     let term = matches.next()?;
     if matches.next().is_some() {
@@ -266,11 +328,12 @@ fn software_model_input(text: &str) -> Option<String> {
                         })
             })
     };
-    if !installed && !(assessment && executable()) {
-        return None;
-    }
+    (installed || (assessment && executable())).then_some(term)
+}
+
+fn expand_software(text: &str, end: usize) -> Option<String> {
     let mut input = text.to_owned();
-    input.insert_str(term.end, "ware");
+    input.insert_str(end, "ware");
     protected_values_match(text, &input).then_some(input)
 }
 
@@ -364,7 +427,7 @@ mod tests {
         ] {
             for target in [English, Russian] {
                 assert_eq!(
-                    screen_model_input(source, Spanish, target).as_deref(),
+                    screen_model_input(source, Spanish, target, None).as_deref(),
                     Some(normalized)
                 );
             }
@@ -377,7 +440,7 @@ mod tests {
             "Abre «Ayuda. Usa el cursor para bajar al teclado de la pantalla. Cerrar».",
         ] {
             assert!(
-                screen_model_input(source, Spanish, English).is_none(),
+                screen_model_input(source, Spanish, English, None).is_none(),
                 "{source}"
             );
         }
@@ -385,7 +448,8 @@ mod tests {
             screen_model_input(
                 "Usa el cursor para bajar al teclado de la pantalla.",
                 English,
-                Russian
+                Russian,
+                None,
             )
             .is_none()
         );
@@ -535,6 +599,33 @@ mod tests {
     }
 
     #[test]
+    fn spanish_executable_instruction_does_not_translate_run_as_a_noun() {
+        use TranslationLanguage::{Russian, Spanish};
+        let source = r#"Aunque el soft algo limitado. Ejecutar "Tools 2.exe" en \Release."#;
+        let translated = r#"Хотя ПО ограничено. Бег "Tools 2.exe" в \Release."#;
+        assert_eq!(
+            repair_screen_translation(source, translated, Spanish, Russian).as_deref(),
+            Some(r#"Хотя ПО ограничено. Запустить "Tools 2.exe" в \Release."#)
+        );
+        for other in [
+            r#"Describir el archivo "Tools 2.exe" en \Release."#,
+            r#"Ejecutar "Other.exe" en \Release."#,
+            r#"El título es «Ejecutar "Tools 2.exe" en \Release»."#,
+        ] {
+            assert!(repair_screen_translation(other, translated, Spanish, Russian).is_none());
+        }
+        assert!(
+            repair_screen_translation(
+                source,
+                r#"Бег на дорожке. Указан "Tools 2.exe" в \Release."#,
+                Spanish,
+                Russian
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn spanish_screen_software_shorthand_needs_program_context_and_keeps_literals() {
         for (source, expected) in [
             (
@@ -547,7 +638,7 @@ mod tests {
             ),
         ] {
             for target in [English, Russian] {
-                let input = screen_model_input(source, Spanish, target).unwrap();
+                let input = screen_model_input(source, Spanish, target, None).unwrap();
                 assert_eq!(input, expected);
                 assert!(protected_values_match(source, &input));
             }
@@ -565,7 +656,7 @@ mod tests {
             "Instalé el soft.exe para configurar el teclado.",
         ] {
             assert!(
-                screen_model_input(source, Spanish, Russian).is_none(),
+                screen_model_input(source, Spanish, Russian, None).is_none(),
                 "{source}"
             );
         }
@@ -573,9 +664,29 @@ mod tests {
             screen_model_input(
                 "Instalé el soft para configurar el teclado.",
                 English,
-                Russian
+                Russian,
+                None,
             )
             .is_none()
         );
+
+        let fragment = "Aunque el soft algo limitado.";
+        let program_block = r#"Aunque el soft algo limitado. Ejecutar "Tools 2.exe" en \Release."#;
+        assert!(
+            screen_model_input(
+                "Aunque {0} algo limitado.",
+                Spanish,
+                Russian,
+                Some(program_block),
+            )
+            .is_none()
+        );
+        for block in [
+            format!("{program_block} {fragment}"),
+            format!("{fragment} Otro tema. Nueva pregunta. Ejecutar \"Tools.exe\"."),
+            format!("La cita dice «{fragment}» Ejecutar \"Tools.exe\"."),
+        ] {
+            assert!(screen_model_input(fragment, Spanish, Russian, Some(&block)).is_none());
+        }
     }
 }

@@ -48,6 +48,7 @@ $required = @(
     'SayFlex.Translation.exe',
     'SayFlex.Ocr.exe',
     'ocr-models\screen-ocr-ppocrv5-mobile-v3.9.2\bundle.verified.json',
+    'ocr-models\screen-ocr-ppocrv5-mobile-v3.9.2\orientation\pp-lcnet_x0_25_textline_ori.onnx',
     'build-manifest.json',
     'speech-backends.json',
     'speech-vad\ggml-silero-v6.2.0.bin',

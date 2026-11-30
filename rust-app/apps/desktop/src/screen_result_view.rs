@@ -4797,7 +4797,7 @@ mod tests {
     }
 
     #[test]
-    fn choosing_another_row_leaves_the_editor_selection_for_the_host_to_confirm() {
+    fn double_clicking_another_row_leaves_the_editor_draft_for_the_host_to_confirm() {
         use rust_protocol::{
             BlockCompletion, RequestId, ScreenTextBlock, SourceContext, TranslatedScreenBlock,
         };
@@ -4805,7 +4805,7 @@ mod tests {
             ComponentHandle, LogicalPosition, LogicalSize, Model,
             platform::{PointerEventButton, WindowEvent},
         };
-        use std::{cell::Cell, rc::Rc, sync::Arc};
+        use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
         i_slint_backend_testing::init_no_event_loop();
         let crop_rect = PhysicalRect {
@@ -4868,9 +4868,9 @@ mod tests {
         assert_eq!(window.get_screen_selected_block(), 0);
         assert!(window.get_screen_editor_visible());
 
-        let requested = Rc::new(Cell::new(None));
+        let requested = Rc::new(RefCell::new(Vec::new()));
         let log = Rc::clone(&requested);
-        window.on_screen_block_edit_requested(move |index| log.set(Some(index)));
+        window.on_screen_block_edit_requested(move |index| log.borrow_mut().push(index));
         let row = window.get_screen_blocks().row_data(1).unwrap();
         assert!(row.placed);
         let position =
@@ -4878,22 +4878,30 @@ mod tests {
         window
             .window()
             .dispatch_event(WindowEvent::PointerMoved { position });
-        window.window().dispatch_event(WindowEvent::PointerPressed {
-            position,
-            button: PointerEventButton::Left,
-        });
-        window
-            .window()
-            .dispatch_event(WindowEvent::PointerReleased {
+        let click = || {
+            window.window().dispatch_event(WindowEvent::PointerPressed {
                 position,
                 button: PointerEventButton::Left,
             });
-        assert_eq!(requested.get(), Some(1));
-        assert_eq!(window.get_screen_selected_block(), 0);
-        assert_eq!(
-            window.get_screen_editor_translation().as_str(),
-            "Черновик Альфы"
-        );
+            window.window().dispatch_event(WindowEvent::PointerReleased {
+                position,
+                button: PointerEventButton::Left,
+            });
+            assert_eq!(window.get_screen_selected_block(), 0);
+            assert!(window.get_screen_editor_visible());
+            assert_eq!(
+                window.get_screen_editor_translation().as_str(),
+                "Черновик Альфы"
+            );
+        };
+
+        click();
+        assert_eq!(requested.borrow().as_slice(), [1]);
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(80));
+        click();
+        // Both single-click callbacks and the double-click callback ask the
+        // host to select another row. Slint leaves the draft untouched.
+        assert_eq!(requested.borrow().as_slice(), [1, 1, 1]);
     }
 
     #[test]
