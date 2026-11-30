@@ -2193,19 +2193,28 @@ fn drive_screen_replay(runtime: &RuntimeUi) {
                                 return;
                             }
                         }
-                        match probe.release_after_partial_frame() {
-                            Ok(Some(events)) => action = Some(Action::DeliverHeld(events)),
-                            Ok(None) => {}
-                            Err(error) => {
-                                probe.finish(Err(error));
-                                return;
+                        let hold_for_export = probe.export.as_ref().is_some_and(
+                            screen_replay::ExportReplay::holds_partial_result,
+                        );
+                        if !hold_for_export {
+                            match probe.release_after_partial_frame() {
+                                Ok(Some(events)) => action = Some(Action::DeliverHeld(events)),
+                                Ok(None) => {}
+                                Err(error) => {
+                                    probe.finish(Err(error));
+                                    return;
+                                }
                             }
                         }
-                        if probe.completed
-                            && probe.translation_dispatched
+                        if probe.translation_dispatched
                             && let Some(slot) = slot
                             && slot.window.get_prepared()
                             && slot.handle() != 0
+                            && (probe.completed
+                                || (hold_for_export
+                                    && slot.is_presented()
+                                    && slot.window.get_screen_translating()
+                                    && slot.window.get_screen_copy_ready_blocks() > 0))
                         {
                             probe.record(format!(
                                 "step={step_number} request={request_id} result_presented hwnd={}",
@@ -2302,16 +2311,35 @@ fn drive_screen_replay(runtime: &RuntimeUi) {
                         probe.finish(Err("export result window was closed".into()));
                         return;
                     };
-                    let output = probe.output.clone();
-                    match probe.export.as_mut().unwrap().poll(&slot, &output, runtime) {
-                        Ok(Some((next, message))) => {
-                            probe.record(message);
-                            if let Some(next) = next {
-                                action = Some(Action::ExportDialog { handle, step: next });
-                            }
+                    if probe
+                        .export
+                        .as_ref()
+                        .is_some_and(screen_replay::ExportReplay::partial_file_checks_complete)
+                    {
+                        if probe.completed && !slot.window.get_screen_translating() {
+                            probe.record(format!(
+                                "export completed owner={handle} translation_finished=true"
+                            ));
+                            probe.finish(Ok(()));
+                            return;
                         }
-                        Ok(None) => {}
-                        Err(error) => probe.finish(Err(error)),
+                        match probe.release_after_partial_frame() {
+                            Ok(Some(events)) => action = Some(Action::DeliverHeld(events)),
+                            Ok(None) => {}
+                            Err(error) => probe.finish(Err(error)),
+                        }
+                    } else {
+                        let output = probe.output.clone();
+                        match probe.export.as_mut().unwrap().poll(&slot, &output, runtime) {
+                            Ok(Some((next, message))) => {
+                                probe.record(message);
+                                if let Some(next) = next {
+                                    action = Some(Action::ExportDialog { handle, step: next });
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => probe.finish(Err(error)),
+                        }
                     }
                 } else {
                     #[cfg(windows)]
@@ -2402,6 +2430,13 @@ fn drive_screen_replay(runtime: &RuntimeUi) {
         }
     }
     match action {
+        Some(Action::ExportDialog {
+            handle,
+            step: screen_replay::ExportReplayAction::SelectMode(mode),
+        }) => handle_runtime_event(
+            RuntimeEvent::ScreenViewModeChanged { window_handle: handle, mode },
+            runtime,
+        ),
         Some(Action::ExportDialog { handle, step: screen_replay::ExportReplayAction::Open(kind) }) => {
             if kind == "translated" {
                 handle_runtime_event(
@@ -4038,10 +4073,17 @@ fn write_screen_png(
 
 #[cfg(feature = "screen-translation")]
 fn set_screen_action_notice(window: &ScreenTranslationWindow, text: &str) {
+    window.set_screen_file_save_failed(false);
     if window.get_screen_action_notice().as_str() != text {
         window.invoke_screen_keep_scroll_at_notice_change();
         window.set_screen_action_notice(text.into());
     }
+}
+
+#[cfg(feature = "screen-translation")]
+fn set_screen_file_save_failure(window: &ScreenTranslationWindow, text: &str) {
+    set_screen_action_notice(window, text);
+    window.set_screen_file_save_failed(true);
 }
 
 #[cfg(feature = "screen-translation")]
@@ -4064,7 +4106,7 @@ fn finish_save_screen_translation_file(
                 &slot.window,
                 state_text(&runtime.state, UiText::ScreenImageSaved),
             ),
-            Err(_) => set_screen_action_notice(
+            Err(_) => set_screen_file_save_failure(
                 &slot.window,
                 state_text(&runtime.state, UiText::ScreenImageSaveFailed),
             ),

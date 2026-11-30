@@ -4539,19 +4539,47 @@ mod tests {
     #[test]
     fn action_feedback_is_visible_without_discarding_the_translation_status() {
         use i_slint_backend_testing::ElementHandle;
-        use slint::{ComponentHandle, LogicalSize};
+        use slint::{ComponentHandle, Image, LogicalSize, Rgba8Pixel, SharedPixelBuffer};
 
         i_slint_backend_testing::init_no_event_loop();
         let window = crate::ScreenTranslationWindow::new().unwrap();
         window.show().unwrap();
         window.window().set_size(LogicalSize::new(500.0, 420.0));
-        let visible = |label| {
-            ElementHandle::find_by_accessible_label(&window, label)
-                .next()
-                .is_some()
-        };
+        window.set_screen_crop_image(Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::new(
+            32, 32,
+        )));
+        let find = |label| ElementHandle::find_by_accessible_label(&window, label).next();
+        let visible = |label| find(label).is_some();
         let file_failure = "Could not save the PNG. Check the destination and try again.";
-        crate::set_screen_action_notice(&window, file_failure);
+        let saved = "Original PNG saved.";
+        let progress = "Translating…";
+        for mode in [2, 3] {
+            window.set_screen_view_mode(mode);
+            window.set_screen_translating(true);
+            window.set_screen_saving_file(true);
+            crate::set_screen_action_notice(&window, "Saving the original PNG…");
+            assert!(visible(progress), "{mode}");
+            assert_eq!(find("Save file").unwrap().accessible_enabled(), Some(false));
+
+            window.set_screen_saving_file(false);
+            crate::set_screen_file_save_failure(&window, file_failure);
+            assert!(visible(file_failure), "{mode}");
+            assert!(window.get_screen_translating());
+            assert_eq!(find("Save file").unwrap().accessible_enabled(), Some(true));
+            assert_eq!(
+                find("Retry translation").unwrap().accessible_enabled(),
+                Some(false)
+            );
+
+            crate::set_screen_action_notice(&window, saved);
+            assert!(visible(progress), "{mode}");
+            assert!(!visible(saved));
+            window.set_screen_translating(false);
+            assert!(visible(saved), "{mode}");
+            crate::set_screen_action_notice(&window, "");
+        }
+
+        crate::set_screen_file_save_failure(&window, file_failure);
         assert_eq!(window.get_screen_notice_height(), 52.0);
         assert!(visible(file_failure));
         assert!(!visible("Retry translation"));

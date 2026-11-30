@@ -805,6 +805,7 @@ export component ScreenImageResult inherits Rectangle {
     in property <[MenuOption]> target-language-options;
     in property <string> translation-notice;
     in property <string> action-notice;
+    in property <bool> file-save-failed: false;
     in property <bool> saving-file: false;
     in property <bool> can-save-translated: false;
     in property <bool> translation-retry-enabled: true;
@@ -1036,7 +1037,8 @@ export component ScreenImageResult inherits Rectangle {
             x: 10px; y: 4px; width: parent.width - (root.show-translation-status ? 126px : 20px); height: parent.height - 8px;
             property <string> failure-code: root.selected-block >= 0 && root.selected-block < root.blocks.length
                 && root.blocks[root.selected-block].failed ? root.blocks[root.selected-block].failure-code : "";
-            text: root.translating ? @tr("Translating…")
+            text: root.translating && (!root.file-save-failed || root.action-notice == "")
+                ? @tr("Translating…")
                 : root.action-notice != "" ? root.action-notice
                 : root.translation-notice != "" ? root.translation-notice
                 : self.failure-code == "protected_values_changed" ? @tr("The translation changed a protected value.")
@@ -1461,6 +1463,7 @@ export component ScreenTranslationWindow inherits Window {
     in-out property <[MenuOption]> screen-target-language-options;
     in-out property <string> screen-translation-notice;
     in-out property <string> screen-action-notice;
+    in-out property <bool> screen-file-save-failed: false;
     in-out property <bool> screen-saving-file: false;
     in-out property <bool> screen-can-save-translated: false;
     in-out property <bool> screen-translation-retry-enabled: true;
@@ -1585,6 +1588,7 @@ export component ScreenTranslationWindow inherits Window {
         target-language-options: root.screen-target-language-options;
         translation-notice: root.screen-translation-notice;
         action-notice: root.screen-action-notice;
+        file-save-failed: root.screen-file-save-failed;
         saving-file: root.screen-saving-file;
         can-save-translated: root.screen-can-save-translated;
         translation-retry-enabled: root.screen-translation-retry-enabled;

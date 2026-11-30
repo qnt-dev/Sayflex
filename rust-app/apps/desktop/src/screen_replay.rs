@@ -466,6 +466,8 @@ impl ScreenReplayProbe {
             DesktopCapture::try_new(1, vec![output_frame]).map_err(|error| error.to_string())?;
         let partial_resume = PartialResume::from_environment(&output)?;
         let failure_replay = FailureReplay::from_environment(metadata.request_id)?;
+        let export = ExportReplay::from_environment();
+        let hold_export_translation = export.as_ref().is_some_and(ExportReplay::holds_partial_result);
         Ok(Self {
             #[cfg(windows)]
             presented_result: None,
@@ -481,12 +483,11 @@ impl ScreenReplayProbe {
                 == Some(std::ffi::OsStr::new("1")),
             partial_resume,
             failure_replay,
-            presentation: (std::env::var_os("SAYFLEX_SCREEN_REPLAY_VALIDATE_PARTIAL").as_deref()
-                == Some(std::ffi::OsStr::new("1")))
+            presentation: (hold_export_translation
+                || std::env::var_os("SAYFLEX_SCREEN_REPLAY_VALIDATE_PARTIAL").as_deref()
+                    == Some(std::ffi::OsStr::new("1")))
                 .then(presentation::PresentationReplay::default),
-            export: (std::env::var_os("SAYFLEX_SCREEN_REPLAY_EXPORT").as_deref()
-                == Some(std::ffi::OsStr::new("1")))
-            .then(ExportReplay::default),
+            export,
             request_id: None,
             phase: ReplayPhase::Ready,
             completed: false,

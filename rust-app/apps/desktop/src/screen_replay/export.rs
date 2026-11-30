@@ -1,37 +1,92 @@
 use std::{
+    ffi::OsStr,
     path::Path,
     time::{Duration, Instant},
 };
 
 use crate::{RuntimeUi, UiText, screen_result_window::ScreenResultWindowSlot, state_text};
 
+const STANDARD_CASES: &[&str] = &["cancel", "original", "translated", "cancel_translated"];
+const BLOCKED_ORIGINAL_CASES: &[&str] = &["blocked_original", "retry_original"];
+
 #[derive(Default)]
 pub(crate) struct ExportReplay {
     index: usize,
     started: Option<Instant>,
     previous_notice: String,
+    blocked_mode: Option<i32>,
+    #[cfg(windows)]
+    blocked_window: Option<super::PresentedResult>,
 }
 
 pub(crate) enum ExportReplayAction {
+    SelectMode(i32),
     Open(&'static str),
     Finished,
 }
 
 impl ExportReplay {
+    pub(crate) fn from_environment() -> Option<Self> {
+        let mode = std::env::var_os("SAYFLEX_SCREEN_REPLAY_EXPORT");
+        match mode.as_deref() {
+            Some(value) if value == OsStr::new("1") => Some(Self::default()),
+            #[cfg(windows)]
+            Some(value) if value == OsStr::new("blocked-dual") => Some(Self {
+                blocked_mode: Some(2),
+                ..Self::default()
+            }),
+            #[cfg(windows)]
+            Some(value) if value == OsStr::new("blocked-on-image") => Some(Self {
+                blocked_mode: Some(3),
+                ..Self::default()
+            }),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn holds_partial_result(&self) -> bool {
+        self.blocked_mode.is_some()
+    }
+
+    pub(crate) fn partial_file_checks_complete(&self) -> bool {
+        self.holds_partial_result() && self.index == BLOCKED_ORIGINAL_CASES.len()
+    }
+
     pub(crate) fn poll(
         &mut self,
         slot: &ScreenResultWindowSlot,
         output: &Path,
         runtime: &RuntimeUi,
     ) -> Result<Option<(Option<ExportReplayAction>, String)>, String> {
-        let Some(case) = ["cancel", "original", "translated", "cancel_translated"].get(self.index)
-        else {
+        let cases = if self.holds_partial_result() {
+            BLOCKED_ORIGINAL_CASES
+        } else {
+            STANDARD_CASES
+        };
+        let Some(case) = cases.get(self.index).copied() else {
             return Ok(Some((
                 Some(ExportReplayAction::Finished),
                 "export completed".into(),
             )));
         };
         let window = &slot.window;
+        if let Some(mode) = self.blocked_mode {
+            if window.get_screen_view_mode() != mode {
+                if self.started.is_some() || self.index != 0 {
+                    return Err(format!("export view changed during {case}"));
+                }
+                return Ok(Some((
+                    Some(ExportReplayAction::SelectMode(mode)),
+                    format!("export select_mode={mode} owner={}", slot.handle()),
+                )));
+            }
+            if !window.get_screen_translating() || window.get_screen_copy_ready_blocks() == 0 {
+                return Err(format!("export {case} has no active partial translation"));
+            }
+            if case == "retry_original" && !output.join("blocked-target-released").is_file() {
+                return Ok(None);
+            }
+        }
         let kind = if case.ends_with("translated") {
             "translated"
         } else {
@@ -49,10 +104,18 @@ impl ExportReplay {
             {
                 return Ok(None);
             }
-            let expected = match *case {
+            let expected = match case {
                 "cancel" | "cancel_translated" => notice.as_str() == self.previous_notice,
                 "original" => {
                     notice.as_str() == state_text(&runtime.state, UiText::ScreenImageSaved)
+                }
+                "retry_original" => {
+                    notice.as_str() == state_text(&runtime.state, UiText::ScreenImageSaved)
+                        && !window.get_screen_file_save_failed()
+                }
+                "blocked_original" => {
+                    notice.as_str() == state_text(&runtime.state, UiText::ScreenImageSaveFailed)
+                        && window.get_screen_file_save_failed()
                 }
                 "translated" => {
                     let template = state_text(&runtime.state, UiText::ScreenTranslatedImageSaved);
@@ -65,16 +128,47 @@ impl ExportReplay {
             if !expected {
                 return Ok(None);
             }
+            let message = format!(
+                "export result={case} owner={} notice={notice}",
+                slot.handle()
+            );
+            #[cfg(windows)]
+            let message = if let Some(mode) = self.blocked_mode {
+                let observed =
+                    native_export_window(slot)?.ok_or("export owner is hidden after dialog")?;
+                if self.blocked_window != Some(observed) || window.get_screen_notice_height() <= 0.0
+                {
+                    return Err(format!(
+                        "export result={case} changed its visible window: {observed:?}"
+                    ));
+                }
+                let image = format!("{case}-window.png");
+                save_result_frame(slot, &output.join(&image))?;
+                format!(
+                    "{message} mode={mode} translating=true saving=false visible=true frame={image} bounds={:?}",
+                    observed.bounds
+                )
+            } else {
+                message
+            };
             self.index += 1;
             self.started = None;
-            return Ok(Some((
-                None,
-                format!(
-                    "export result={case} owner={} notice={notice}",
-                    slot.handle()
-                ),
-            )));
+            return Ok(Some((None, message)));
         }
+
+        #[cfg(windows)]
+        if self.blocked_mode.is_some() {
+            let Some(observed) = native_export_window(slot)? else {
+                return Ok(None);
+            };
+            if case == "blocked_original" {
+                self.blocked_window = Some(observed);
+                save_result_frame(slot, &output.join("before-blocked-window.png"))?;
+            } else if self.blocked_window != Some(observed) {
+                return Err(format!("export window changed before retry: {observed:?}"));
+            }
+        }
+
         self.previous_notice = notice.to_string();
         self.started = Some(Instant::now());
         Ok(Some((
@@ -82,4 +176,42 @@ impl ExportReplay {
             format!("export dialog={case} owner={} kind={kind}", slot.handle()),
         )))
     }
+}
+
+#[cfg(windows)]
+fn native_export_window(
+    slot: &ScreenResultWindowSlot,
+) -> Result<Option<super::PresentedResult>, String> {
+    let handle = slot.handle();
+    rust_platform_windows::visible_overlay_bounds(handle).map(|bounds| {
+        bounds.map(|bounds| super::PresentedResult {
+            handle,
+            bounds,
+            crop_size: [
+                slot.window.get_screen_image_content_width(),
+                slot.window.get_screen_image_content_height(),
+            ],
+        })
+    })
+}
+
+#[cfg(windows)]
+fn save_result_frame(slot: &ScreenResultWindowSlot, path: &Path) -> Result<(), String> {
+    use slint::ComponentHandle;
+
+    // Render only this owned Slint component. No desktop capture is involved.
+    let pixels = slot
+        .window
+        .window()
+        .take_snapshot()
+        .map_err(|error| error.to_string())?;
+    let file = std::fs::File::create(path).map_err(|error| error.to_string())?;
+    let mut encoder = png::Encoder::new(file, pixels.width(), pixels.height());
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(|error| error.to_string())?;
+    writer
+        .write_image_data(pixels.as_bytes())
+        .map_err(|error| error.to_string())?;
+    writer.finish().map_err(|error| error.to_string())
 }
