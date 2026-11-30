@@ -1,0 +1,23 @@
+# SayFlex 0.8.13
+
+## Screen translation
+
+- Keep completed rows visible when one block fails. The result explains the
+  failure and can retry the remaining blocks.
+- Preserve the selected target language when reopening a capture. Keep manual
+  corrections in the archive and through retries.
+- Improve recognition of small, faint, mixed-language, and rotated text. Filter
+  decorative symbols while retaining actual text and counters.
+- Protect numbers, percentage labels, links, paths, and file names during
+  translation.
+- Improve line wrapping and spacing on the image. Keep failure markers clear of
+  adjacent translated text.
+- Copy a block, the original text, the translation, or both. Save the original
+  or translated image independently of temporary capture history.
+
+## Windows and dictation
+
+- Remove the bundled Companion Orb visualizer and clean up its obsolete files
+  and settings during upgrade. The other recording indicators remain available.
+- Use a Windows clipboard owner when copying text or restoring the previous
+  clipboard after dictation.

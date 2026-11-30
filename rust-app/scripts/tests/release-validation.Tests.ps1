@@ -10,7 +10,7 @@ Describe 'SayFlex public repository presentation' {
 
         $content | Should Match '(?m)^# SayFlex$'
         $content | Should Not Match '(?m)^# Keyboop for Windows$'
-        $content | Should Match '0\.8\.12'
+        $content | Should Match '0\.8\.13'
         $content | Should Match 'rust-app'
     }
 
@@ -22,17 +22,17 @@ Describe 'SayFlex public repository presentation' {
         $license | Should Match '(?m)^Copyright \(c\) 2026 SayFlex contributors\r?$'
     }
 
-    It 'keeps the 0.8.12 product version aligned across source installer and public notes' {
+    It 'keeps the 0.8.13 product version aligned across source installer and public notes' {
         $rustRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
         $repositoryReadme = Get-Content -LiteralPath (Join-Path $rustRoot '..\README.md') -Raw
         $workspace = Get-Content -LiteralPath (Join-Path $rustRoot 'Cargo.toml') -Raw
         $installer = Get-Content -LiteralPath (Join-Path $rustRoot 'installer\SayFlex.iss') -Raw
-        $releaseNotes = Join-Path $rustRoot 'RELEASE_0.8.12.md'
+        $releaseNotes = Join-Path $rustRoot 'RELEASE_0.8.13.md'
 
-        $workspace | Should Match '(?m)^version = "0\.8\.12"\r?$'
-        $installer | Should Match '(?m)^\s*#define AppVersion "0\.8\.12"\r?$'
-        $repositoryReadme | Should Match 'version \*\*0\.8\.12\*\*'
-        $repositoryReadme | Should Match 'rust-app/RELEASE_0\.8\.12\.md'
+        $workspace | Should Match '(?m)^version = "0\.8\.13"\r?$'
+        $installer | Should Match '(?m)^\s*#define AppVersion "0\.8\.13"\r?$'
+        $repositoryReadme | Should Match 'version \*\*0\.8\.13\*\*'
+        $repositoryReadme | Should Match 'rust-app/RELEASE_0\.8\.13\.md'
         $releaseNotes | Should Exist
     }
 

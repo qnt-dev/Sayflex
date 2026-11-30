@@ -45,6 +45,7 @@ Describe 'Screen translation release tests' {
         'screen_image_export::tests::translated_export_checks_actual_placement_before_requesting_a_path'
         'screen_result_view::tests::long_label_cannot_cross_a_neighbour_or_move_to_the_other_column'
         'screen_result_view::tests::a_dense_numbered_item_keeps_its_indent_when_two_lines_fit'
+        'screen_result_view::tests::failed_outline_keeps_safe_edges_around_a_nearby_translation'
         'screen_translation::tests::provider_failure_keeps_unpaired_numeric_rows_through_archive_and_retry'
         'screen_result_view::capitalized_overlay_preserves_case_sensitive_literals'
         'screenshot_store::tests::interrupted_checkpoint_reopens_ready_rows_and_respects_save_order'

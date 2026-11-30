@@ -11,6 +11,8 @@ export struct ScreenRouteCapabilities {
 export struct ScreenOcrRowClip { x: int, y: int, width: int, height: int }
 export struct ScreenSplitBoundary { cut-fragment: int, before: ScreenOcrRowClip, after: ScreenOcrRowClip }
 
+export struct ScreenWarningOcclusion { top: bool, bottom: bool, left: bool, right: bool }
+
 export struct ScreenBlockOverlay {
     block-id: string,
     logical-index: int,
@@ -39,6 +41,7 @@ export struct ScreenBlockOverlay {
     placed: bool,
     dual-pair: bool,
     not-placeable: bool,
+    warning-occlusion: ScreenWarningOcclusion,
     editable-source: bool,
     overflow: bool,
     callout: bool,
@@ -1177,16 +1180,29 @@ export component ScreenImageResult inherits Rectangle {
 
             // Keep the source pixels and make the full text available from
             // the same place when a translated label would cover its neighbours.
-            for block[index] in root.blocks: Rectangle {
+            for block[index] in root.blocks: warning := Rectangle {
                 visible: !root.use-fixture-blocks && root.view-mode != 1 && block.not-placeable;
+                property <bool> clipped: block.warning-occlusion.top || block.warning-occlusion.bottom
+                    || block.warning-occlusion.left || block.warning-occlusion.right;
+                property <length> stroke: min(1px, self.width, self.height);
                 x: block.source-may-be-cut ? root.cut-x(block) : block.source-x * 1px;
                 y: block.source-may-be-cut ? root.cut-y(block) : block.source-y * 1px;
                 width: block.source-may-be-cut ? root.cut-width(block) : block.source-width * 1px;
                 height: block.source-may-be-cut ? root.cut-height(block) : block.source-height * 1px;
                 background: transparent;
-                border-width: 1px;
+                border-width: self.clipped ? 0px : self.stroke;
                 border-color: #d7a45b;
                 border-radius: 2px;
+                for side in [0, 1, 2, 3]: Rectangle {
+                    visible: warning.clipped && !(side == 0 ? block.warning-occlusion.top
+                        : side == 1 ? block.warning-occlusion.bottom
+                        : side == 2 ? block.warning-occlusion.left : block.warning-occlusion.right);
+                    x: side == 3 ? warning.width - warning.stroke : 0px;
+                    y: side == 1 ? warning.height - warning.stroke : 0px;
+                    width: side < 2 ? warning.width : warning.stroke;
+                    height: side < 2 ? warning.stroke : warning.height;
+                    background: #d7a45b;
+                }
                 accessible-role: button;
                 accessible-label: block.failed ? @tr("Not translated") + ": " + block.source : block.translation;
                 accessible-action-default => { root.block-edit-requested(index); }

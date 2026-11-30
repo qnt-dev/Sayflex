@@ -12,7 +12,7 @@ use crate::screen_inpaint::{
 };
 use crate::screen_result::ScreenResultSnapshot;
 use crate::screen_source_warning::faded_ending_preview;
-use crate::{ScreenBlockOverlay, ScreenConnectorOverlay, ScreenTranslationWindow};
+use crate::{ScreenBlockOverlay, ScreenConnectorOverlay, ScreenTranslationWindow, ScreenWarningOcclusion};
 
 const MIN_FONT_SIZE: f32 = 12.0;
 const MAX_FONT_SIZE: f32 = 120.0;
@@ -2340,6 +2340,44 @@ pub(crate) fn apply_route_capabilities(
     });
 }
 
+fn painted_label_bounds((x, y, width, height): LayoutRect, angle: f32) -> LayoutRect {
+    if angle == 0.0 {
+        return (x, y, width, height);
+    }
+    // Slint rotates the label about its top-left corner.
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let (u, v) = (width * cos, -height * sin);
+    let (s, t) = (width * sin, height * cos);
+    (
+        x + u.min(0.0) + v.min(0.0),
+        y + s.min(0.0) + t.min(0.0),
+        u.abs() + v.abs(),
+        s.abs() + t.abs(),
+    )
+}
+
+fn source_warning_occlusion(
+    (x, y, width, height): LayoutRect,
+    neighbours: impl Iterator<Item = LayoutRect> + Clone,
+) -> ScreenWarningOcclusion {
+    let stroke = 1.0_f32.min(width).min(height);
+    if stroke <= 0.0 {
+        return ScreenWarningOcclusion::default();
+    }
+    let blocked = |edge| {
+        neighbours.clone().any(|(x, y, width, height)| {
+            // Keep bounds plus one logical pixel free for raster edge coverage.
+            rectangles_overlap(edge, (x - 1.0, y - 1.0, width + 2.0, height + 2.0))
+        })
+    };
+    ScreenWarningOcclusion {
+        top: blocked((x, y, width, stroke)),
+        bottom: blocked((x, y + height - stroke, width, stroke)),
+        left: blocked((x, y, stroke, height)),
+        right: blocked((x + width - stroke, y, stroke, height)),
+    }
+}
+
 pub(crate) fn apply_snapshot(
     preview: &ScreenTranslationWindow,
     snapshot: &ScreenResultSnapshot,
@@ -2439,10 +2477,24 @@ pub(crate) fn apply_snapshot(
             image
         });
     let layouts = &plan.blocks;
+    let mut occupied = Vec::new();
+    if layouts.iter().any(|row| row.not_placeable) {
+        for (index, row) in layouts.iter().enumerate().filter(|(_, row)| row.placed) {
+            if row.text_lines.is_empty() {
+                let rect = (row.x, row.y, row.width, row.height);
+                occupied.push((index, painted_label_bounds(rect, row.angle)));
+            } else {
+                occupied.extend(row.text_lines.iter().map(|&(rect, _)| {
+                    (index, painted_label_bounds(rect, row.angle))
+                }));
+            }
+        }
+    }
     let rows = layouts
         .iter()
         .zip(&snapshot.blocks)
-        .map(|(block, document_block)| {
+        .enumerate()
+        .map(|(index, (block, document_block))| {
             let background = block.source_background.or_else(|| {
                 frame.zip(scale).and_then(|(frame, scale)| {
                     surrounding_color(frame, (block.x, block.y, block.width, block.height), scale)
@@ -2455,6 +2507,25 @@ pub(crate) fn apply_snapshot(
             let source_bounds = block.cut_source_line.unwrap_or(document_block.bounds);
             let (source_pixel_x, source_pixel_y, source_pixel_width, source_pixel_height) =
                 source_preview_pixels(frame, source_bounds);
+            let not_placeable = block.not_placeable && !(translating && incomplete);
+            let warning_occlusion = if not_placeable {
+                let rect = match (block.cut_source_line, scale) {
+                    (Some(_), Some((sx, sy))) => (
+                        source_pixel_x as f32 * sx,
+                        source_pixel_y as f32 * sy,
+                        // Match the link clearance in ScreenImageResult.cut-width.
+                        (source_pixel_width as f32 * sx - 3.0).max(1.0),
+                        source_pixel_height as f32 * sy,
+                    ),
+                    _ => (block.source_x, block.source_y, block.source_width, block.source_height),
+                };
+                let neighbours = occupied.iter().filter_map(|&(other, rect)| {
+                    (other != index).then_some(rect)
+                });
+                source_warning_occlusion(rect, neighbours)
+            } else {
+                ScreenWarningOcclusion::default()
+            };
             ScreenBlockOverlay {
                 block_id: block.block_id.as_str().into(),
                 logical_index: 0,
@@ -2484,7 +2555,8 @@ pub(crate) fn apply_snapshot(
                 placed: block.placed,
                 dual_pair: block.dual_pair,
                 callout: block.callout,
-                not_placeable: block.not_placeable && !(translating && incomplete),
+                not_placeable,
+                warning_occlusion,
                 editable_source: block.editable_source,
                 overflow: block.overflow,
                 font_size: block.font_size,
@@ -4370,6 +4442,109 @@ mod tests {
         let original = window.window().take_snapshot().unwrap();
         assert!(!window.get_screen_use_repaired_image());
         assert_eq!(sample(&original, 190, 36 + 38), [30, 30, 30]);
+    }
+
+    #[test]
+    fn failed_outline_keeps_safe_edges_around_a_nearby_translation() {
+        use std::{cell::Cell, rc::Rc};
+
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        use slint::{
+            Color, ComponentHandle, Image, LogicalSize, ModelRc, Rgba8Pixel, SharedPixelBuffer,
+            VecModel,
+        };
+
+        slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+            i_slint_backend_testing::TestingBackendOptions {
+                mock_time: true,
+                threading: false,
+                renderer_name: Some("skia".into()),
+            },
+        )))
+        .unwrap();
+        let window = crate::ScreenTranslationWindow::new().unwrap();
+        window.set_screen_view_mode(3);
+        window.set_screen_selected_block(-1);
+        window.set_screen_image_content_width(520.);
+        window.set_screen_image_content_height(222.);
+        window.set_screen_total_content_height(222.);
+        window.set_screen_translation_notice("Translation result".into());
+
+        let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(520, 222);
+        pixels.make_mut_slice().fill([255; 4].into());
+        for pixel in &mut pixels.make_mut_slice()[90 * 520 + 80..90 * 520 + 101] {
+            *pixel = [45, 45, 45, 255].into();
+        }
+        window.set_screen_crop_image(Image::from_rgba8(pixels));
+
+        // Use the real paint and OCR rectangles from the five-row keyboard crop.
+        let prior = crate::ScreenBlockOverlay {
+            block_id: "ready".into(),
+            source: "Dimensions: 148*117*72*35mm".into(),
+            translation: "Размеры: 148*117*72*35мм".into(),
+            x: 34.,
+            y: 63.591,
+            width: 184.,
+            height: 21.,
+            placed: true,
+            replace_source: true,
+            copy_ready: true,
+            font_size: 14.1,
+            font_weight: super::REGULAR_WEIGHT,
+            ink: Color::from_rgb_u8(67, 67, 67),
+            ..Default::default()
+        };
+        let mut failed = crate::ScreenBlockOverlay {
+            block_id: "failed".into(),
+            source: "Color: white".into(),
+            source_x: 32.,
+            source_y: 78.,
+            source_width: 99.,
+            source_height: 23.,
+            ..Default::default()
+        };
+        let set_rows = |first, second| {
+            window.set_screen_blocks(ModelRc::new(VecModel::from(vec![first, second])));
+        };
+        set_rows(prior.clone(), failed.clone());
+        window.show().unwrap();
+        window.window().set_size(LogicalSize::new(520., 312.));
+        let partial = window.window().take_snapshot().unwrap();
+        let pixel = |image: &SharedPixelBuffer<Rgba8Pixel>, x: usize, y: usize| {
+            let offset = (((y + 38) * image.width() as usize) + x) * 4;
+            <[u8; 4]>::try_from(&image.as_bytes()[offset..offset + 4]).unwrap()
+        };
+        assert!(
+            (38..130).filter(|&x| pixel(&partial, x, 78)[0] < 128).count() >= 3,
+            "expected visible ink on the overlaid outline lane"
+        );
+
+        failed.failed = true;
+        failed.not_placeable = true;
+        failed.warning_occlusion = super::source_warning_occlusion(
+            (failed.source_x, failed.source_y, failed.source_width, failed.source_height),
+            [(prior.x, prior.y, prior.width, prior.height)].into_iter(),
+        );
+        assert!(failed.warning_occlusion.top && failed.warning_occlusion.right);
+        assert!(!failed.warning_occlusion.bottom && !failed.warning_occlusion.left);
+        set_rows(prior, failed);
+        let terminal = window.window().take_snapshot().unwrap();
+        assert!(
+            (38..130).all(|x| pixel(&partial, x, 78) == pixel(&terminal, x, 78)),
+            "failure outline repainted the neighbouring translation"
+        );
+        assert_eq!(pixel(&terminal, 90, 90), [45, 45, 45, 255]);
+        assert_eq!(pixel(&terminal, 32, 90), [215, 164, 91, 255]);
+        assert_eq!(pixel(&terminal, 80, 100), [215, 164, 91, 255]);
+
+        let edited = Rc::new(Cell::new(-1));
+        let observed = edited.clone();
+        window.on_screen_block_edit_requested(move |index| observed.set(index));
+        ElementHandle::find_by_accessible_label(&window, "Not translated: Color: white")
+            .find(|element| element.accessible_role() == Some(AccessibleRole::Button))
+            .expect("failed row must retain its accessible editor action")
+            .invoke_accessible_default_action();
+        assert_eq!(edited.get(), 1);
     }
 
     #[test]
@@ -6669,6 +6844,9 @@ mod tests {
                 _ => panic!("unknown sample view mode: {mode}"),
             };
             preview.set_screen_view_mode(mode);
+        }
+        if std::env::var("SAYFLEX_SCREEN_SAMPLE_TRANSLATING").as_deref() == Ok("1") {
+            preview.set_screen_translating(true);
         }
         let layouts = super::apply_snapshot(&preview, &snapshot)
             .expect("snapshot should bind to the real view");

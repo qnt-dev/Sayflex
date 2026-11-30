@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.8.12"
+  #define AppVersion "0.8.13"
 #endif
 
 #ifdef TestNvidia

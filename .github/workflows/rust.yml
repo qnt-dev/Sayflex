@@ -138,9 +138,7 @@ jobs:
           path: |
             rust-app/dist/SayFlex-*-win-x64-setup.exe
             rust-app/dist/SayFlex-*-win-x64-setup.exe.sha256
-            rust-app/dist/app/build-manifest.json
-            rust-app/dist/app/speech-backends.json
-            rust-app/dist/app/THIRD_PARTY_NOTICES.md
+            rust-app/dist/app/
             rust-app/scripts/smoke-evidence.schema.json
       - name: Install developer candidate silently
         if: github.event_name == 'workflow_dispatch'
@@ -186,7 +184,7 @@ jobs:
     needs: package
     # Configure this environment with required reviewers. While the job waits,
     # download the candidate from the package job, test that exact installer,
-    # and update SAYFLEX_SMOKE_EVIDENCE_BASE64 with evidence carrying its hash.
+    # and upload the witnessed evidence and delayed-image receipt as secrets.
     environment: sayflex-public
     defaults:
       run:
@@ -222,13 +220,21 @@ jobs:
       - name: Materialize evidence witnessed against this candidate
         env:
           SAYFLEX_SMOKE_EVIDENCE_BASE64: ${{ secrets.SAYFLEX_SMOKE_EVIDENCE_BASE64 }}
+          SAYFLEX_DELAYED_IMAGE_RECEIPT_BASE64: ${{ secrets.SAYFLEX_DELAYED_IMAGE_RECEIPT_BASE64 }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:SAYFLEX_SMOKE_EVIDENCE_BASE64)) {
             throw 'The protected public gate requires witnessed smoke evidence.'
           }
+          if ([string]::IsNullOrWhiteSpace($env:SAYFLEX_DELAYED_IMAGE_RECEIPT_BASE64)) {
+            throw 'The protected public gate requires the delayed-image clipboard receipt.'
+          }
           [System.IO.File]::WriteAllBytes(
             (Join-Path $env:RUNNER_TEMP 'sayflex-smoke-evidence.json'),
             [Convert]::FromBase64String($env:SAYFLEX_SMOKE_EVIDENCE_BASE64)
+          )
+          [System.IO.File]::WriteAllBytes(
+            (Join-Path $env:RUNNER_TEMP 'sayflex-delayed-image-receipt.json'),
+            [Convert]::FromBase64String($env:SAYFLEX_DELAYED_IMAGE_RECEIPT_BASE64)
           )
       - name: Verify installed bytes and witnessed behavior
         run: |
@@ -236,6 +242,7 @@ jobs:
             -StagedDirectory $env:SAYFLEX_CANDIDATE_STAGED `
             -InstallerPath $env:SAYFLEX_CANDIDATE_INSTALLER `
             -EvidencePath (Join-Path $env:RUNNER_TEMP 'sayflex-smoke-evidence.json') `
+            -DelayedImageReceiptPath (Join-Path $env:RUNNER_TEMP 'sayflex-delayed-image-receipt.json') `
             -ReceiptPath (Join-Path $PWD 'public-smoke-receipt.json') `
             -RequireComplete `
             -RequireSignature
