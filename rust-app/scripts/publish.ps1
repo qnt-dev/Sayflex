@@ -268,16 +268,28 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
                 'screenshot_store::tests::locked_capture_stays_in_history_until_delete_can_remove_every_copy'
                 'translation_failure_transition_tests::copy_uses_displayed_rows_until_queued_partial_refresh'
                 'screen_result::tests::four_line_review_splits_only_the_selected_geometry_and_preserves_the_link'
+                'settings_document::settings_document_tests::startup_scrubs_companion_in_installer_language_temporary_without_recovery'
             )
-            $testReport = @(& $cargoPath test --locked --target-dir $cpuTarget --profile $cargoProfile `
-                -p sayflex-desktop --bin sayflex-desktop -- @desktopReleaseTests --exact --test-threads=1 --format pretty --color never)
-            $testExitCode = $LASTEXITCODE
-            $testReport | ForEach-Object { Write-Host $_ }
-            if ($testExitCode -ne 0) { throw "The desktop screen translation tests exited with code $testExitCode." }
-            # Libtest can succeed when one of several exact filters matches nothing.
-            foreach ($testName in $desktopReleaseTests) {
-                if ($testReport -cnotcontains "test $testName ... ok") {
-                    throw "The desktop screen translation test did not pass: $testName"
+            $translationReleaseTests = @(
+                'screen_progress_tests::mixed_screen_provider_rows_retain_each_failure_and_translate_the_tail'
+                'screen_progress_tests::slow_screen_provider_gets_per_block_time_and_resumes_after_timeout_or_cancel'
+            )
+            $releaseTestsByBinary = [ordered]@{
+                'sayflex-desktop' = $desktopReleaseTests
+                'sayflex-translation-worker' = $translationReleaseTests
+            }
+            foreach ($binary in $releaseTestsByBinary.Keys) {
+                $testNames = $releaseTestsByBinary[$binary]
+                $testReport = @(& $cargoPath test --locked --target-dir $cpuTarget --profile $cargoProfile `
+                    -p $binary --bin $binary -- @testNames --exact --test-threads=1 --format pretty --color never)
+                $testExitCode = $LASTEXITCODE
+                $testReport | ForEach-Object { Write-Host $_ }
+                if ($testExitCode -ne 0) { throw "The $binary release tests exited with code $testExitCode." }
+                # Libtest can succeed when one of several exact filters matches nothing.
+                foreach ($testName in $testNames) {
+                    if ($testReport -cnotcontains "test $testName ... ok") {
+                        throw "The $binary release test did not pass: $testName"
+                    }
                 }
             }
         }

@@ -8,7 +8,7 @@
 use std::{
     error::Error,
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -115,27 +115,31 @@ impl SettingsStorage {
         for (path, bytes, modified) in candidates {
             // Recovery uses the ordinary settings files. Keep installer failures for diagnosis.
             let participates_in_recovery = path != installer_temporary;
-            match parse_settings_checked(&bytes) {
-                Ok((settings, migrated)) => {
-                    let bytes = if let Some(migrated) = migrated {
-                        if let Err(error) =
-                            Self::replace_migrated_candidate(&path, &migrated, modified)
-                        {
-                            rust_app_core::diagnostics::log_line(&format!(
-                                "settings migration=visualizer source={} retry=pending error={error}",
-                                path.display()
-                            ));
-                        }
-                        migrated
-                    } else {
-                        bytes
-                    };
-                    if participates_in_recovery {
-                        valid.push((path, bytes, modified, settings));
-                    }
+            let (settings, migrated) = match parse_settings_checked(&bytes) {
+                Ok((settings, migrated)) => (Some(settings), migrated),
+                Err(error) if participates_in_recovery => {
+                    invalid.push((path, error));
+                    continue;
                 }
-                Err(error) if participates_in_recovery => invalid.push((path, error)),
-                Err(_) => {}
+                Err(error) if error.is_eof() || bytes.ends_with(b"-") => (
+                    None,
+                    scrub_incomplete_installer_language_diagnostic(&bytes, error.is_eof()),
+                ),
+                Err(_) => continue,
+            };
+            let bytes = if let Some(migrated) = migrated {
+                if let Err(error) = Self::replace_migrated_candidate(&path, &migrated, modified) {
+                    rust_app_core::diagnostics::log_line(&format!(
+                        "settings migration=visualizer source={} retry=pending error={error}",
+                        path.display()
+                    ));
+                }
+                migrated
+            } else {
+                bytes
+            };
+            if let Some(settings) = settings.filter(|_| participates_in_recovery) {
+                valid.push((path, bytes, modified, settings));
             }
         }
         for (path, error) in invalid {
@@ -665,6 +669,115 @@ fn parse_settings_checked(
         None
     };
     Ok((SavedSettings::from_document(document).sanitized(), migrated))
+}
+
+// The installer writer can leave a JSON prefix if its write is interrupted.
+// Follow proven top-level fields and keep the rest of the diagnostic as written.
+fn scrub_incomplete_installer_language_diagnostic(
+    bytes: &[u8],
+    mut ended_at_eof: bool,
+) -> Option<Vec<u8>> {
+    let skip_whitespace = |offset: usize| {
+        offset
+            + bytes[offset..]
+                .iter()
+                .take_while(|&&byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+                .count()
+    };
+    let object_start = skip_whitespace(0);
+    if bytes.get(object_start) != Some(&b'{') {
+        return None;
+    }
+
+    let default_style = serde_json::to_vec(&DEFAULT_VISUALIZER_STYLE).ok()?;
+    let mut field_start = object_start + 1;
+    let mut previous_comma = None;
+    let mut migrated = Vec::new();
+    let mut copied = 0;
+
+    loop {
+        let key_start = skip_whitespace(field_start);
+        let mut keys =
+            serde_json::Deserializer::from_slice(&bytes[key_start..]).into_iter::<String>();
+        let Some(Ok(key)) = keys.next() else {
+            break;
+        };
+        let colon = skip_whitespace(key_start + keys.byte_offset());
+        if bytes.get(colon) != Some(&b':') {
+            break;
+        }
+
+        let value_start = skip_whitespace(colon + 1);
+        let mut values =
+            serde_json::Deserializer::from_slice(&bytes[value_start..]).into_iter::<Value>();
+        let (value_end, complete) = match values.next() {
+            Some(Ok(_)) => (value_start + values.byte_offset(), true),
+            Some(Err(error))
+                if error.is_eof() || key == RETIRED_COMPANION_POSITION && bytes.ends_with(b"-") =>
+            {
+                (bytes.len(), false)
+            }
+            None => (bytes.len(), false),
+            _ => break,
+        };
+        let next = skip_whitespace(value_end);
+        let delimiter = bytes.get(next).copied();
+        if !matches!(delimiter, Some(b',' | b'}') | None) {
+            break;
+        }
+
+        let value = &bytes[value_start..value_end];
+        let edit = match key.as_str() {
+            "visualizer_style" if value == br#""companion_orb""# => {
+                Some((value_start, value_end, default_style.as_slice()))
+            }
+            RETIRED_COMPANION_POSITION if is_legacy_companion_position(value, complete) => {
+                // Serde reports a number cut after its minus sign as a syntax error.
+                ended_at_eof |= !complete && value.ends_with(b"-");
+                let (start, end) = if delimiter == Some(b',') {
+                    (field_start, next + 1)
+                } else {
+                    (previous_comma.unwrap_or(field_start).max(copied), value_end)
+                };
+                Some((start, end, &[][..]))
+            }
+            _ => None,
+        };
+        if let Some((start, end, replacement)) = edit {
+            migrated.extend_from_slice(&bytes[copied..start]);
+            migrated.extend_from_slice(replacement);
+            copied = end;
+        }
+        if delimiter != Some(b',') {
+            break;
+        }
+        previous_comma = Some(next);
+        field_start = next + 1;
+    }
+
+    if !ended_at_eof || copied == 0 {
+        return None;
+    }
+    migrated.extend_from_slice(&bytes[copied..]);
+    Some(migrated)
+}
+
+fn is_legacy_companion_position(value: &[u8], complete: bool) -> bool {
+    if complete {
+        return serde_json::from_slice::<Option<(i32, i32)>>(value).is_ok();
+    }
+    if b"null".starts_with(value) {
+        return true;
+    }
+    if value.first() != Some(&b'[') {
+        return false;
+    }
+
+    // A cut inside either integer can end with its last digit or a minus sign.
+    // Try the missing tuple components in memory to identify the old format.
+    [b"]".as_slice(), b"1]", b",0]", b"1,0]"]
+        .into_iter()
+        .any(|suffix| serde_json::from_reader::<_, (i32, i32)>(value.chain(suffix)).is_ok())
 }
 
 pub(crate) fn load_settings() -> LoadedSettings {
@@ -1211,12 +1324,56 @@ mod settings_document_tests {
             serde_json::from_slice(&fs::read(&diagnostic).unwrap()).unwrap();
         assert_eq!(retained, expected_diagnostic);
 
-        let malformed = br#"{"visualizer_style":"companion_orb""#;
-        fs::write(&diagnostic, malformed).unwrap();
-        assert_eq!(storage.load_recovering_with_origin(), loaded);
-        assert_eq!(fs::read(&primary).unwrap(), active);
-        assert_eq!(fs::read(&diagnostic).unwrap(), malformed);
-        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+        let eof_cases: &[(&[u8], &[u8])] = &[
+            (
+                br#"{"visualizer_style":"companion_orb""#,
+                br#"{"visualizer_style":"flow_sphere""#,
+            ),
+            (
+                br#"{
+  "unknown": {"visualizer_style":"companion_orb","companion_home_position":[1,2]},
+  "note": "companion_orb",
+  "visualizer_style": "companion_orb",
+  "companion_home_position": [
+    -25,
+    75
+  ],
+  "unfinished": ["#,
+                br#"{
+  "unknown": {"visualizer_style":"companion_orb","companion_home_position":[1,2]},
+  "note": "companion_orb",
+  "visualizer_style": "flow_sphere",
+  "unfinished": ["#,
+            ),
+            (
+                br#"{
+  "history_enabled": true,
+  "companion_home_position": [
+    -25,
+    -"#,
+                br#"{
+  "history_enabled": true"#,
+            ),
+            (br#"{"companion_home_position":[17"#, b"{"),
+        ];
+        for &(incomplete, expected) in eof_cases {
+            fs::write(&diagnostic, incomplete).unwrap();
+            assert_eq!(storage.load_recovering_with_origin(), loaded);
+            assert_eq!(fs::read(&primary).unwrap(), active);
+            assert_eq!(fs::read(&diagnostic).unwrap(), expected);
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+        }
+
+        let unrecognized: &[&[u8]] = &[
+            br#"{"companion_home_position":{"note":"unrecognized shape"#,
+            br#"{"visualizer_style":"companion_orb","unfinished": [!-"#,
+        ];
+        for &original in unrecognized {
+            fs::write(&diagnostic, original).unwrap();
+            assert_eq!(storage.load_recovering_with_origin(), loaded);
+            assert_eq!(fs::read(&diagnostic).unwrap(), original);
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+        }
     }
 
     #[test]

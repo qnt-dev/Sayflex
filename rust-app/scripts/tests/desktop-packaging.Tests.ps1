@@ -40,7 +40,7 @@ Describe 'Desktop build feature isolation' {
 Describe 'Screen translation release tests' {
     $publish = [System.Management.Automation.Language.Parser]::ParseFile(
         (Join-Path $PSScriptRoot '..\publish.ps1'), [ref]$null, [ref]$null)
-    $fixtureNames = @(
+    $desktopFixtureNames = @(
         'screen_image_export::saved_fixture::saved_png_replaces_the_middle_label_and_preserves_both_overlapping_neighbours'
         'screen_image_export::tests::translated_export_checks_actual_placement_before_requesting_a_path'
         'screen_translation::tests::provider_failure_keeps_unpaired_numeric_rows_through_archive_and_retry'
@@ -49,10 +49,15 @@ Describe 'Screen translation release tests' {
         'screenshot_store::tests::locked_capture_stays_in_history_until_delete_can_remove_every_copy'
         'translation_failure_transition_tests::copy_uses_displayed_rows_until_queued_partial_refresh'
         'screen_result::tests::four_line_review_splits_only_the_selected_geometry_and_preserves_the_link'
+        'settings_document::settings_document_tests::startup_scrubs_companion_in_installer_language_temporary_without_recovery'
+    )
+    $translationFixtureNames = @(
+        'screen_progress_tests::mixed_screen_provider_rows_retain_each_failure_and_translate_the_tail'
+        'screen_progress_tests::slow_screen_provider_gets_per_block_time_and_resumes_after_timeout_or_cancel'
     )
     $literal = $publish.Find({ param($node)
         $node -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
-        $node.Value -ceq $fixtureNames[0]
+        $node.Value -ceq $desktopFixtureNames[0]
     }, $true)
     $guard = $literal
     while ($guard -and $guard -isnot [System.Management.Automation.Language.IfStatementAst]) {
@@ -73,24 +78,31 @@ Describe 'Screen translation release tests' {
         }
     }
 
-    It 'runs the exact desktop tests for a normal package after its isolated build and before copying binaries' {
+    It 'runs the exact desktop and translation worker tests for a normal package before copying binaries' {
         $guard | Should Not BeNullOrEmpty
         $guard.Clauses[0].Item1.Extent.Text | Should Be '-not $TestNvidia'
-        $assignment = $guard.Find({ param($node)
-            $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-            $node.Left.Extent.Text -eq '$desktopReleaseTests'
-        }, $true)
-        $actualNames = @($assignment.Right.FindAll({ param($node)
-            $node -is [System.Management.Automation.Language.StringConstantExpressionAst]
-        }, $true) | ForEach-Object { $_.Value })
-        ($actualNames -join ' ') | Should Be ($fixtureNames -join ' ')
+        $expectedLists = [ordered]@{
+            '$desktopReleaseTests' = $desktopFixtureNames
+            '$translationReleaseTests' = $translationFixtureNames
+        }
+        foreach ($name in $expectedLists.Keys) {
+            $assignment = $guard.Find({ param($node)
+                $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                $node.Left.Extent.Text -eq $name
+            }, $true)
+            $assignment | Should Not BeNullOrEmpty
+            $actualNames = @($assignment.Right.FindAll({ param($node)
+                $node -is [System.Management.Automation.Language.StringConstantExpressionAst]
+            }, $true) | ForEach-Object { $_.Value })
+            ($actualNames -join ' ') | Should Be ($expectedLists[$name] -join ' ')
+        }
         $cmd = $guard.Find({ param($node)
             $node -is [System.Management.Automation.Language.CommandAst] -and
             $node.CommandElements[0].Extent.Text -eq '$cargoPath'
         }, $true)
         (($cmd.CommandElements | ForEach-Object { $_.Extent.Text }) -join ' ') | Should Be (
-            '$cargoPath test --locked --target-dir $cpuTarget --profile $cargoProfile -p sayflex-desktop --bin sayflex-desktop ' +
-            '-- @desktopReleaseTests --exact --test-threads=1 --format pretty --color never')
+            '$cargoPath test --locked --target-dir $cpuTarget --profile $cargoProfile -p $binary --bin $binary ' +
+            '-- @testNames --exact --test-threads=1 --format pretty --color never')
         $build = $publish.Find({ param($node)
             $node -is [System.Management.Automation.Language.CommandAst] -and
             $node.Extent.Text -match '^& \$cargoPath build\b' -and
@@ -110,42 +122,85 @@ Describe 'Screen translation release tests' {
         $cpuTarget = $TestDrive
         $cargoProfile = 'release'
         $cargoPath = Join-Path $TestDrive 'cargo-fixture.cmd'
-        $passed = @($fixtureNames | ForEach-Object { "test $_ ... ok" })
+        $fixturesByBinary = [ordered]@{
+            'sayflex-desktop' = $desktopFixtureNames
+            'sayflex-translation-worker' = $translationFixtureNames
+        }
+        $desktopPassed = @($desktopFixtureNames | ForEach-Object { "test $_ ... ok" })
+        $workerPassed = @($translationFixtureNames | ForEach-Object { "test $_ ... ok" })
 
-        # Print a libtest success for each filter the native command actually received.
-        @(
+        $cargoArguments = @(
             '@echo off'
+            'setlocal'
+            'set "fixtureDirectory=%~dp0"'
             ':args'
             'if "%~1"=="" exit /b 1'
-            'if "%~1"=="--" goto filters'
+            'if "%~1"=="-p" goto package'
+            'if "%~1"=="--bin" goto binary'
+            'if "%~1"=="--" goto tests'
             'shift'
             'goto args'
+            ':package'
+            'shift'
+            'set "fixtureBinary=%~1"'
+            'shift'
+            'goto args'
+            ':binary'
+            'shift'
+            'if not "%~1"=="%fixtureBinary%" exit /b 1'
+            'shift'
+            'goto args'
+            ':tests'
+            'if not defined fixtureBinary exit /b 1'
+        )
+        # Record each actual filter for the binary that received it.
+        $cargoArguments + @(
             ':filters'
             'shift'
             'if "%~1"=="--exact" exit /b 0'
             'if "%~1"=="" exit /b 1'
+            'echo %~1>> "%fixtureDirectory%%fixtureBinary%-filters.txt"'
             'echo test %~1 ... ok'
             'goto filters'
         ) | Set-Content -LiteralPath $cargoPath -Encoding ascii
         & $run
-
-        $failures = @(
-            @{ Output = @('running 0 tests'); Exit = 0; Expected = "test did not pass: $($fixtureNames[0])" }
-            @{ Output = $passed; Exit = 101; Expected = 'exited with code 101' }
-        )
-        foreach ($name in $fixtureNames) {
-            $remaining = @($passed -cne "test $name ... ok")
-            $failures += @{
-                Output = $remaining + @("test $name ... ignored", 'test unrelated ... ok')
-                Exit = 0
-                Expected = "test did not pass: $name"
-            }
+        foreach ($binary in $fixturesByBinary.Keys) {
+            $recorded = Get-Content -LiteralPath (Join-Path $TestDrive "$binary-filters.txt")
+            ($recorded -join ' ') | Should Be ($fixturesByBinary[$binary] -join ' ')
         }
-        foreach ($result in $failures) {
-            $outputLines = @($result.Output | ForEach-Object { "echo $_" })
-            @('@echo off') + $outputLines + @('exit /b ' + $result.Exit) |
-                Set-Content -LiteralPath $cargoPath -Encoding ascii
-            { & $run } | Should Throw $result.Expected
+
+        foreach ($binary in $fixturesByBinary.Keys) {
+            $names = $fixturesByBinary[$binary]
+            $passed = @($names | ForEach-Object { "test $_ ... ok" })
+            $failures = @(
+                @{ Output = @('running 0 tests'); Exit = 0; Expected = "test did not pass: $($names[0])" }
+                @{ Output = $passed; Exit = 101; Expected = 'exited with code 101' }
+            )
+            foreach ($name in $names) {
+                $remaining = @($passed -cne "test $name ... ok")
+                $failures += @{
+                    Output = $remaining + @("test $name ... ignored", 'test unrelated ... ok')
+                    Exit = 0
+                    Expected = "test did not pass: $name"
+                }
+            }
+            foreach ($result in $failures) {
+                $desktopOutput = if ($binary -eq 'sayflex-desktop') { $result.Output } else { $desktopPassed }
+                $workerOutput = if ($binary -eq 'sayflex-translation-worker') { $result.Output } else { $workerPassed }
+                $desktopExit = if ($binary -eq 'sayflex-desktop') { $result.Exit } else { 0 }
+                $workerExit = if ($binary -eq 'sayflex-translation-worker') { $result.Exit } else { 0 }
+                $cargoArguments + @(
+                    'if "%fixtureBinary%"=="sayflex-desktop" goto desktop'
+                    'if "%fixtureBinary%"=="sayflex-translation-worker" goto translation'
+                    'exit /b 1'
+                    ':desktop'
+                ) + @($desktopOutput | ForEach-Object { "echo $_" }) + @(
+                    "exit /b $desktopExit"
+                    ':translation'
+                ) + @($workerOutput | ForEach-Object { "echo $_" }) + @("exit /b $workerExit") |
+                    Set-Content -LiteralPath $cargoPath -Encoding ascii
+                { & $run } | Should Throw $result.Expected
+            }
         }
     }
 }
