@@ -3108,7 +3108,7 @@ fn compact_screen_russian_forms(
         return decoded;
     }
     if let Some((range, replacement)) = specification {
-        decoded.replace_range(range, replacement);
+        decoded.replace_range(range, &replacement);
     }
     if !needs_sentence_edit {
         return decoded;
@@ -3133,7 +3133,7 @@ fn compact_screen_russian_forms(
 fn compact_keyboard_specification_edit(
     source: &str,
     decoded: &str,
-) -> Option<(Range<usize>, &'static str)> {
+) -> Option<(Range<usize>, Cow<'static, str>)> {
     // Match both sides of each confirmed field. A correct model response, a
     // different material, or prose referring to the same parts passes through.
     let field = match (source, decoded) {
@@ -3144,19 +3144,16 @@ fn compact_keyboard_specification_edit(
             "Материал: корпус и колпачок клавиши из ABS-пластика + ручка регулятора из алюминиевого сплава",
         ),
         (
-            "1. The wired model has one less charging indicator light than the Bluetooth model;",
-            "1. Проводная модель имеет на один индикатор меньше зарядки, чем модель Bluetooth;",
-        ) => {
-            Some("1. У проводной модели на один индикатор зарядки меньше, чем у модели Bluetooth;")
-        }
-        (
             "Indicator light: Charging indicator light, lights green when fully charged",
             "Индикатор света: индикатор зарядки, огни зеленого при полной зарядке",
         ) => Some("Индикатор зарядки: загорается зелёным при полной зарядке"),
         _ => None,
     };
     if let Some(field) = field {
-        return Some((0..decoded.len(), field));
+        return Some((0..decoded.len(), Cow::Borrowed(field)));
+    }
+    if let Some(comparison) = compact_wired_model_comparison(source, decoded) {
+        return Some(comparison);
     }
 
     const WRONG_KEY_NOUN: &str = " ключей";
@@ -3168,7 +3165,10 @@ fn compact_keyboard_specification_edit(
         && let Some(field) = decoded.strip_prefix("Количество клавиш: ")
         && field.strip_suffix(WRONG_KEY_NOUN) == Some(count)
     {
-        return Some((decoded.len() - WRONG_KEY_NOUN.len()..decoded.len(), ""));
+        return Some((
+            decoded.len() - WRONG_KEY_NOUN.len()..decoded.len(),
+            Cow::Borrowed(""),
+        ));
     }
 
     // Preserve the rest of a paragraph, including its separate sentences,
@@ -3190,10 +3190,49 @@ fn compact_keyboard_specification_edit(
             && locations.next().is_none()
             && source.matches(original).count() == 1
         {
-            return Some((start..start + wrong.len(), replacement));
+            return Some((start..start + wrong.len(), Cow::Borrowed(replacement)));
         }
     }
     None
+}
+
+fn compact_wired_model_comparison(
+    source: &str,
+    decoded: &str,
+) -> Option<(Range<usize>, Cow<'static, str>)> {
+    let (numbering, comparison) = source.split_once("The wired model has one less ")?;
+    if !numbering.is_empty()
+        && !numbering
+            .strip_suffix(". ")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let (part, other) = comparison.split_once(" than the ")?;
+    let (model, punctuation) = other.split_once(" model")?;
+    if !matches!(punctuation, "" | "." | ";")
+        || !model.starts_with(|c: char| c.is_ascii_uppercase())
+        || !model.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || model.ends_with('-')
+    {
+        return None;
+    }
+    let (bad_count, target_model) = decoded
+        .strip_prefix(numbering)?
+        .strip_prefix("Проводная модель имеет ")?
+        .split_once(", чем модель ")?;
+    if target_model.strip_suffix(punctuation) != Some(model) {
+        return None;
+    }
+    let noun = match (part, bad_count) {
+        ("toggle switch", "один переключатели меньше") => "переключатель",
+        ("charging indicator light", "на один индикатор меньше зарядки") => "индикатор зарядки",
+        _ => return None,
+    };
+    // Keep the original item number, exact model identifier and punctuation.
+    let range = numbering.len()..decoded.len() - target_model.len();
+    let replacement = format!("У проводной модели на один {noun} меньше, чем у модели ");
+    Some((range, Cow::Owned(replacement)))
 }
 
 fn compact_russian_sentence_edit(
@@ -4295,6 +4334,50 @@ mod tests {
                 "Индикатор зарядки: загорается зелёным при полной зарядке",
             ),
         ]
+    }
+
+    #[test]
+    fn compact_screen_repairs_one_less_wired_model_comparisons() {
+        use TranslationLanguage::{English, Russian, Spanish};
+
+        let source = "2. The wired model has one less toggle switch than the Bluetooth model;";
+        let decoded = "2. Проводная модель имеет один переключатели меньше, чем модель Bluetooth;";
+        let corrected = "2. У проводной модели на один переключатель меньше, чем у модели Bluetooth;";
+        for (source, decoded, expected) in [
+            (source, decoded, corrected),
+            (
+                "The wired model has one less toggle switch than the USB-C model.",
+                "Проводная модель имеет один переключатели меньше, чем модель USB-C.",
+                "У проводной модели на один переключатель меньше, чем у модели USB-C.",
+            ),
+            (
+                "12. The wired model has one less charging indicator light than the Bluetooth model;",
+                "12. Проводная модель имеет на один индикатор меньше зарядки, чем модель Bluetooth;",
+                "12. У проводной модели на один индикатор зарядки меньше, чем у модели Bluetooth;",
+            ),
+        ] {
+            let result = super::compact_screen_russian_forms(source, decoded.into(), English, Russian);
+            assert_eq!(result, expected);
+            assert!(super::protected_values_match(source, &result));
+        }
+        for (source, decoded) in [
+            (source.to_owned(), corrected.to_owned()),
+            (source.replace("one less", "two fewer"), decoded.to_owned()),
+            (source.replace("toggle switch", "charging indicator light"), decoded.to_owned()),
+            (source.replace("The wired model", "The wireless model"), decoded.to_owned()),
+            (source.to_owned(), decoded.replace("один", "два")),
+            (source.to_owned(), decoded.replace("Bluetooth", "USB-C")),
+            (source.to_owned(), decoded.replace("2. ", "3. ")),
+            (format!("«{source}»"), format!("«{decoded}»")),
+        ] {
+            assert_eq!(
+                super::compact_screen_russian_forms(&source, decoded.clone(), English, Russian),
+                decoded,
+            );
+        }
+        for (from, to) in [(English, Spanish), (Spanish, Russian)] {
+            assert_eq!(super::compact_screen_russian_forms(source, decoded.into(), from, to), decoded);
+        }
     }
 
     #[test]

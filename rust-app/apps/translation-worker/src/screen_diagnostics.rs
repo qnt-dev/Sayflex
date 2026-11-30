@@ -1,4 +1,6 @@
-use rust_protocol::{BlockCompletion, RequestId, TranslatedScreenBlock};
+use rust_protocol::{
+    BlockCompletion, RequestId, TranslatedScreenBlock, screen_translation_failure_code,
+};
 
 use crate::DirectionError;
 
@@ -10,45 +12,6 @@ pub(super) fn direction_failure_diagnostic(request: RequestId, error: &Direction
     format!("screen_translation request={request} stage=direction result=failed code={code}")
 }
 
-fn known_code(value: &str) -> Option<&'static str> {
-    const CODES: &[&str] = &[
-        "protected_values_changed",
-        "operation_deadline",
-        "empty_response",
-        "empty_translation",
-        "invalid_json_schema",
-        "block_count_mismatch",
-        "duplicate_block_id",
-        "missing_block_id",
-        "unexpected_block_id",
-        "mixed_script_token",
-        "invalid_source_word_reference",
-        "internal",
-        "backend_failure",
-        "limit_reached",
-    ];
-    CODES.iter().copied().find(|code| *code == value)
-}
-
-fn failure_code(value: &str) -> &'static str {
-    if let Some(inner) = value
-        .strip_prefix("translation validation failed after 2 retries (initial=")
-        .and_then(|v| v.strip_suffix(')'))
-        && let Some((initial, retry)) = inner.split_once("; retry=")
-        && known_code(initial).is_some()
-    {
-        return known_code(retry).unwrap_or("unknown");
-    }
-    let inner = [
-        "translation validation failed (",
-        "screen translation interrupted (",
-    ]
-    .into_iter()
-    .find_map(|prefix| value.strip_prefix(prefix)?.strip_suffix(')'))
-    .unwrap_or(value);
-    known_code(inner).unwrap_or("unknown")
-}
-
 fn terminal_diagnostic(
     request: RequestId,
     ordinal: usize,
@@ -58,7 +21,10 @@ fn terminal_diagnostic(
         BlockCompletion::Completed => return None,
         BlockCompletion::Failed => (
             "failed",
-            failure_code(row.failure_message.as_deref().unwrap_or("")),
+            row.failure_message
+                .as_deref()
+                .and_then(screen_translation_failure_code)
+                .unwrap_or("unknown"),
         ),
         BlockCompletion::LimitReached => ("limit_reached", "limit_reached"),
         BlockCompletion::Cancelled => ("cancelled", "cancelled"),

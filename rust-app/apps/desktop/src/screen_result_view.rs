@@ -2295,12 +2295,8 @@ fn rectangles_overlap(left: LayoutRect, right: LayoutRect) -> bool {
 // Saved rows may contain backend diagnostics. Only these known outcomes go
 // into the display model, which resolves their strings in the current locale.
 fn screen_block_failure_code(message: Option<&str>) -> &'static str {
-    match message {
-        Some(
-            "protected_values_changed" | "translation validation failed (protected_values_changed)",
-        ) => "protected_values_changed",
-        Some("operation_deadline") => "operation_deadline",
-        Some("empty_response") => "empty_response",
+    match message.and_then(rust_protocol::screen_translation_failure_code) {
+        Some(code @ ("protected_values_changed" | "operation_deadline" | "empty_response")) => code,
         _ => "",
     }
 }
@@ -4598,6 +4594,35 @@ mod tests {
     }
 
     #[test]
+    fn selected_failed_row_reason_does_not_use_an_initial_or_untrusted_diagnostic() {
+        for (diagnostic, expected) in [
+            ("operation_deadline", "operation_deadline"),
+            ("protected_values_changed", "protected_values_changed"),
+            (
+                "translation validation failed (protected_values_changed)",
+                "protected_values_changed",
+            ),
+            ("empty_response", "empty_response"),
+            (
+                "translation validation failed after 2 retries (initial=protected_values_changed; retry=invalid_json_schema)",
+                "",
+            ),
+            (
+                "translation validation failed after 2 retries (initial=private provider reply; retry=protected_values_changed)",
+                "",
+            ),
+            (
+                "translation validation failed after 2 retries (initial=block_count_mismatch; retry=protected_values_changed private)",
+                "",
+            ),
+            ("screen translation interrupted (backend_failure)", ""),
+            ("screen translation interrupted (operation_deadline private)", ""),
+        ] {
+            assert_eq!(super::screen_block_failure_code(Some(diagnostic)), expected);
+        }
+    }
+
+    #[test]
     fn selected_failed_row_shows_its_safe_reason_and_preserves_retry_while_translating() {
         use i_slint_backend_testing::ElementHandle;
         use rust_protocol::{BlockCompletion, RequestId, SourceContext};
@@ -4642,14 +4667,16 @@ mod tests {
                     "30",
                     "",
                     BlockCompletion::Failed,
-                    Some("protected_values_changed"),
+                    Some(
+                        "translation validation failed after 2 retries (initial=block_count_mismatch; retry=protected_values_changed)",
+                    ),
                 ),
                 (
                     "duration",
                     "8 s",
                     "",
                     BlockCompletion::Failed,
-                    Some("operation_deadline"),
+                    Some("screen translation interrupted (operation_deadline)"),
                 ),
                 (
                     "other",
@@ -4702,9 +4729,11 @@ mod tests {
         assert!(rows.row_data(1).unwrap().failed && rows.row_data(1).unwrap().not_placeable);
         assert_eq!(
             rows.row_data(1).unwrap().failure_code.as_str(),
-            super::screen_block_failure_code(Some(
-                "translation validation failed (protected_values_changed)"
-            ))
+            "protected_values_changed"
+        );
+        assert_eq!(
+            rows.row_data(2).unwrap().failure_code.as_str(),
+            "operation_deadline"
         );
         assert!(rows.row_data(3).unwrap().failure_code.is_empty());
         let count = Rc::new(Cell::new(0));

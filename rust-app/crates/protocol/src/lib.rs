@@ -1226,6 +1226,47 @@ pub struct TranslatedScreenBlock {
     pub failure_message: Option<String>,
 }
 
+/// Returns an allowlisted reason from a screen row failure message.
+/// For structured validation retries, the final attempt supplies the reason.
+pub fn screen_translation_failure_code(value: &str) -> Option<&'static str> {
+    fn known_code(value: &str) -> Option<&'static str> {
+        const CODES: &[&str] = &[
+            "protected_values_changed",
+            "operation_deadline",
+            "empty_response",
+            "empty_translation",
+            "invalid_json_schema",
+            "block_count_mismatch",
+            "duplicate_block_id",
+            "missing_block_id",
+            "unexpected_block_id",
+            "mixed_script_token",
+            "invalid_source_word_reference",
+            "internal",
+            "backend_failure",
+            "limit_reached",
+        ];
+        CODES.iter().copied().find(|code| *code == value)
+    }
+
+    if let Some(inner) = value
+        .strip_prefix("translation validation failed after 2 retries (initial=")
+        .and_then(|value| value.strip_suffix(')'))
+        && let Some((initial, retry)) = inner.split_once("; retry=")
+        && known_code(initial).is_some()
+    {
+        return known_code(retry);
+    }
+    let inner = [
+        "translation validation failed (",
+        "screen translation interrupted (",
+    ]
+    .into_iter()
+    .find_map(|prefix| value.strip_prefix(prefix)?.strip_suffix(')'))
+    .unwrap_or(value);
+    known_code(inner)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GlossaryOrigin {
