@@ -11,10 +11,19 @@ use slint::ComponentHandle;
 use super::{ReplayPhase, ScreenReplayProbe};
 use crate::{RuntimeUi, UiText, handle_input_event, slint_window_handle, state_text};
 
+#[cfg(windows)]
+pub(crate) mod manual_archive;
+
 #[derive(Clone, Copy)]
 pub(crate) enum FailureReplay {
     NoText,
-    MissingImage { older_capture: RequestId },
+    MissingImage {
+        older_capture: RequestId,
+    },
+    #[cfg(windows)]
+    ManualArchiveRetry {
+        capture: RequestId,
+    },
 }
 
 impl FailureReplay {
@@ -23,11 +32,20 @@ impl FailureReplay {
             Err(std::env::VarError::NotPresent) => Ok(None),
             Ok("no-text") => Ok(Some(Self::NoText)),
             Ok("missing-image") => Ok(Some(Self::MissingImage { older_capture })),
+            #[cfg(windows)]
+            Ok("manual-archive-retry") => Ok(Some(Self::ManualArchiveRetry {
+                capture: older_capture,
+            })),
             _ => Err("unknown screen replay failure scenario".into()),
         }
     }
 
     pub(crate) fn drive(self, runtime: &RuntimeUi, probe: &RefCell<ScreenReplayProbe>) {
+        #[cfg(windows)]
+        if let Self::ManualArchiveRetry { capture } = self {
+            manual_archive::drive(capture, runtime, probe);
+            return;
+        }
         let Some(settings) = runtime.settings.upgrade() else {
             return;
         };
@@ -63,6 +81,10 @@ impl FailureReplay {
                     replay.record("settings Open Latest invoked");
                     drop(replay);
                     settings.invoke_open_latest_screen_translation();
+                }
+                #[cfg(windows)]
+                Self::ManualArchiveRetry { .. } => {
+                    unreachable!("manual archive replay has its own driver")
                 }
             }
             return;
@@ -103,6 +125,10 @@ impl FailureReplay {
                     return;
                 }
                 state_text(&runtime.state, UiText::ScreenImageUnavailable)
+            }
+            #[cfg(windows)]
+            Self::ManualArchiveRetry { .. } => {
+                unreachable!("manual archive replay has its own driver")
             }
         };
         if settings.get_status_is_a_problem() && settings.get_indicator_status() == message {

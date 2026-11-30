@@ -2351,6 +2351,29 @@ fn drive_screen_replay(runtime: &RuntimeUi) {
                             return;
                         }
                     }
+                    #[cfg(windows)]
+                    if probe.checks_terminal_editor() {
+                        let target = runtime.screen_result_windows.borrow().slot_by_handle(handle);
+                        match target
+                            .as_ref()
+                            .ok_or_else(|| "terminal result closed before opening the editor".to_owned())
+                            .and_then(|slot| probe.terminal_editor_target(slot))
+                        {
+                            Ok(block_index) => {
+                                probe.phase = ReplayPhase::CheckingTerminalEditor {
+                                    since: Instant::now(),
+                                    handle,
+                                    block_index,
+                                };
+                                // This opt-in branch invokes the same Slint callback as a user edit.
+                                let slot = target.expect("verified terminal editor target");
+                                drop(probe);
+                                slot.window.invoke_screen_block_edit_requested(block_index);
+                            }
+                            Err(error) => probe.finish(Err(error)),
+                        }
+                        return;
+                    }
                     let first_result_hold_ms = std::env::var("SAYFLEX_SCREEN_REPLAY_FIRST_HOLD_MS")
                         .ok()
                         .and_then(|value| value.parse::<u64>().ok())
@@ -2372,6 +2395,23 @@ fn drive_screen_replay(runtime: &RuntimeUi) {
                         probe.phase = ReplayPhase::Closing(Instant::now());
                         action = Some(Action::Dismiss(handle));
                     }
+                }
+            }
+            #[cfg(windows)]
+            ReplayPhase::CheckingTerminalEditor { since, handle, block_index } => {
+                let slot = runtime.screen_result_windows.borrow().slot_by_handle(handle);
+                match slot
+                    .as_ref()
+                    .ok_or_else(|| "terminal result closed during editor check".to_owned())
+                    .and_then(|slot| probe.verify_terminal_editor(slot, block_index))
+                {
+                    Ok(true) => {
+                        probe.phase = ReplayPhase::Closing(Instant::now());
+                        action = Some(Action::Dismiss(handle));
+                    }
+                    Ok(false) if since.elapsed() < std::time::Duration::from_secs(5) => {}
+                    Ok(false) => probe.finish(Err("terminal row did not open its editor".into())),
+                    Err(error) => probe.finish(Err(error)),
                 }
             }
             ReplayPhase::Closing(since) | ReplayPhase::CancelClosing(since) => {
@@ -5666,6 +5706,10 @@ fn observe_screen_replay_dispatch(
     };
     let handle = {
         let mut probe = probe.borrow_mut();
+        #[cfg(windows)]
+        if probe.observe_manual_retry_dispatch(request_id, command) {
+            return;
+        }
         if let Some(resume) = probe.partial_resume.as_mut()
             && let TranslationWorkerCommand::TranslateBlocks { blocks, .. } = command
         {
@@ -8288,6 +8332,16 @@ fn finish_screen_translation_failure(
 }
 
 fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) {
+    #[cfg(all(windows, feature = "inspect", feature = "screen-translation"))]
+    let event = {
+        let mut event = event;
+        if let Some(probe) = runtime.screen_replay.as_ref()
+            && probe.borrow_mut().intercept_manual_retry_event(&mut event)
+        {
+            return;
+        }
+        event
+    };
     #[cfg(all(feature = "inspect", feature = "screen-translation"))]
     if runtime
         .screen_replay

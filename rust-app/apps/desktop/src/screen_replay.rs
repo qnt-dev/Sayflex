@@ -208,7 +208,10 @@ impl PartialResume {
         let done = self.retry.is_some();
         #[cfg(windows)]
         if done && let Some(view) = self.retry_view.take() {
-            return Ok(Some((ResumeAction::RetryRevealVerified, view.confirm_revealed(&slot)?)));
+            return Ok(Some((
+                ResumeAction::RetryRevealVerified,
+                view.confirm_revealed(&slot)?,
+            )));
         }
         if done && slot.window.get_screen_translating() {
             return Ok(None);
@@ -301,10 +304,13 @@ impl PartialResume {
             if let Some(crash::CrashStage::Produce(path)) = &self.crash {
                 crash::Witness::write(path, &snapshot, accepted_id, text)?;
                 self.crash = Some(crash::CrashStage::Held);
-                return Ok(Some((ResumeAction::AwaitExternalStop, format!(
-                    "crash_partial_visible request={original} hwnd={} ready=1 source_changed=true translating=true",
-                    slot.handle()
-                ))));
+                return Ok(Some((
+                    ResumeAction::AwaitExternalStop,
+                    format!(
+                        "crash_partial_visible request={original} hwnd={} ready=1 source_changed=true translating=true",
+                        slot.handle()
+                    ),
+                )));
             }
             self.before_close = Some(snapshot);
             self.restoring = true;
@@ -367,7 +373,16 @@ pub(crate) enum ReplayPhase {
     Ready,
     Awaiting(Instant),
     RestoredAfterTimeout(Instant),
-    HoldingResult { since: Instant, handle: u64 },
+    HoldingResult {
+        since: Instant,
+        handle: u64,
+    },
+    #[cfg(windows)]
+    CheckingTerminalEditor {
+        since: Instant,
+        handle: u64,
+        block_index: i32,
+    },
     Closing(Instant),
     CancelClosing(Instant),
 }
@@ -380,7 +395,10 @@ struct PresentedResult {
     crop_size: [f32; 2],
 }
 
+const TERMINAL_EDITOR_BLOCK: &str = "screen-block-0002";
+
 pub(crate) struct ScreenReplayProbe {
+    terminal_editor: bool,
     #[cfg(windows)]
     presented_result: Option<PresentedResult>,
     #[cfg(windows)]
@@ -467,8 +485,31 @@ impl ScreenReplayProbe {
         let partial_resume = PartialResume::from_environment(&output)?;
         let failure_replay = FailureReplay::from_environment(metadata.request_id)?;
         let export = ExportReplay::from_environment();
-        let hold_export_translation = export.as_ref().is_some_and(ExportReplay::holds_partial_result);
+        let validate_export_presentation = export
+            .as_ref()
+            .is_some_and(|replay| replay.holds_partial_result() || replay.checks_terminal_result());
+        let terminal_editor = std::env::var_os("SAYFLEX_SCREEN_REPLAY_EDITOR_TERMINAL").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        let normal_repeat_only = std::env::var_os("SAYFLEX_SCREEN_REPLAY_NORMAL_ONLY").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        let validate_partial = std::env::var_os("SAYFLEX_SCREEN_REPLAY_VALIDATE_PARTIAL")
+            .as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        if terminal_editor
+            && (!cfg!(windows)
+                || !normal_repeat_only
+                || !validate_partial
+                || partial_resume.is_some()
+                || failure_replay.is_some()
+                || export.is_some())
+        {
+            return Err(
+                "terminal editor replay needs normal-only Windows replay with partial validation"
+                    .into(),
+            );
+        }
         Ok(Self {
+            terminal_editor,
             #[cfg(windows)]
             presented_result: None,
             #[cfg(windows)]
@@ -479,13 +520,10 @@ impl ScreenReplayProbe {
             output,
             started: Instant::now(),
             index: 0,
-            normal_repeat_only: std::env::var_os("SAYFLEX_SCREEN_REPLAY_NORMAL_ONLY").as_deref()
-                == Some(std::ffi::OsStr::new("1")),
+            normal_repeat_only,
             partial_resume,
             failure_replay,
-            presentation: (hold_export_translation
-                || std::env::var_os("SAYFLEX_SCREEN_REPLAY_VALIDATE_PARTIAL").as_deref()
-                    == Some(std::ffi::OsStr::new("1")))
+            presentation: (validate_export_presentation || validate_partial)
                 .then(presentation::PresentationReplay::default),
             export,
             request_id: None,
@@ -532,35 +570,108 @@ impl ScreenReplayProbe {
         }
     }
 
+    pub(crate) fn checks_terminal_editor(&self) -> bool {
+        self.terminal_editor && self.index == 1
+    }
+
+    fn selected_failure(&self) -> Option<&'static str> {
+        (self.checks_terminal_editor()
+            || self
+                .export
+                .as_ref()
+                .is_some_and(ExportReplay::checks_terminal_result))
+        .then_some(TERMINAL_EDITOR_BLOCK)
+    }
+
     pub(crate) fn defer_presentation_event(&mut self, event: &TranslationWorkerEvent) -> bool {
         let request = match event {
             TranslationWorkerEvent::ScreenBlockPartial { request_id, .. }
             | TranslationWorkerEvent::ScreenBlocksCompleted { request_id, .. } => request_id,
             _ => return false,
         };
+        let selected_failure = self.selected_failure();
         self.request_id == Some(*request)
             && self.step() == Some(ReplayStep::Normal)
-            && self.presentation.as_mut().is_some_and(|probe| probe.hold(event))
+            && self
+                .presentation
+                .as_mut()
+                .is_some_and(|probe| probe.hold(event, selected_failure))
     }
 
     pub(crate) fn release_after_partial_frame(
         &mut self,
     ) -> Result<Option<Vec<TranslationWorkerEvent>>, String> {
         #[cfg(windows)]
+        let selected_failure = self.selected_failure();
+        #[cfg(windows)]
         if matches!(self.last_result_state, Some((true, ready)) if ready > 0)
             && let Some(replay) = self.presentation.as_mut()
         {
-            let events = replay.release(self.index == 1)?;
+            let controlled_failure = self.index == 1 || selected_failure.is_some();
+            let events = replay.release(controlled_failure, selected_failure)?;
             if let Some(events) = events.as_ref() {
                 self.record(format!(
-                    "partial_frame_observed=true terminal_delivery=true controlled_row_failure={} deferred_events={}",
-                    self.index == 1,
+                    "partial_frame_observed=true terminal_delivery=true controlled_row_failure={controlled_failure} deferred_events={}",
                     events.len(),
                 ));
             }
             return Ok(events);
         }
         Ok(None)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn terminal_editor_target(
+        &self,
+        slot: &ScreenResultWindowSlot,
+    ) -> Result<i32, String> {
+        if !self.completed || slot.window.get_screen_editor_visible() {
+            return Err("result is not ready to open the terminal editor".into());
+        }
+        let index = terminal_failure_index(slot)?;
+        export::save_result_frame(slot, &self.output.join("before-terminal-editor.png"), false)?;
+        i32::try_from(index).map_err(|_| "terminal editor block index overflow".into())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn verify_terminal_editor(
+        &mut self,
+        slot: &ScreenResultWindowSlot,
+        block_index: i32,
+    ) -> Result<bool, String> {
+        use slint::Model;
+
+        let window = &slot.window;
+        if !window.get_screen_editor_visible() {
+            return Ok(false);
+        }
+        let rows = window.get_screen_blocks();
+        let row = rows
+            .row_data(block_index as usize)
+            .ok_or("failed row disappeared while opening the editor")?;
+        if self.request_id != Some(slot.request_id())
+            || rust_platform_windows::visible_overlay_bounds(slot.handle())?.is_none()
+            || window.get_screen_selected_block() != block_index
+            || row.block_id.as_str() != TERMINAL_EDITOR_BLOCK
+            || !row.failed
+            || window.get_screen_copy_ready_blocks() != 4
+            || window.get_screen_editor_original() != row.source
+            || !window.get_screen_editor_translation().is_empty()
+            || window.get_screen_editor_direction().as_str() != "EN → RU"
+            || RequestId::parse(window.get_screen_editor_session_id().as_str()).is_none()
+        {
+            return Err(
+                "the visible editor did not preserve the failed row and the completed text".into(),
+            );
+        }
+        if !export::save_result_frame(slot, &self.output.join("terminal-editor.png"), true)? {
+            return Ok(false);
+        }
+        self.record(format!(
+            "terminal_editor_verified=true request={} hwnd={} block={} ready_blocks=4 failed_blocks=1",
+            slot.request_id(), slot.handle(), row.block_id,
+        ));
+        Ok(true)
     }
 
     #[cfg(windows)]
@@ -657,6 +768,29 @@ impl ScreenReplayProbe {
     }
 }
 
+#[cfg(windows)]
+fn terminal_failure_index(slot: &ScreenResultWindowSlot) -> Result<usize, String> {
+    use slint::Model;
+
+    let window = &slot.window;
+    let rows = window.get_screen_blocks();
+    if window.get_screen_translating()
+        || rows.row_count() != 5
+        || window.get_screen_failed_blocks() != 1
+        || window.get_screen_copy_ready_blocks() != 4
+    {
+        return Err("replay did not reach the expected terminal partial result".into());
+    }
+    rows.iter()
+        .position(|row| {
+            row.block_id.as_str() == TERMINAL_EDITOR_BLOCK
+                && row.failed
+                && row.failure_code.as_str() == "operation_deadline"
+                && row.source.as_str().starts_with("Software is downloaded")
+        })
+        .ok_or_else(|| "terminal replay did not fail the English review body".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -713,6 +847,7 @@ mod tests {
         let output = std::env::temp_dir().join(format!("sayflex-cancel-race-{request_id}"));
         std::fs::create_dir(&output).unwrap();
         let mut probe = ScreenReplayProbe {
+            terminal_editor: false,
             #[cfg(windows)]
             presented_result: None,
             #[cfg(windows)]

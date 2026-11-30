@@ -8,12 +8,20 @@ pub(super) struct PresentationReplay {
 }
 
 impl PresentationReplay {
-    pub(super) fn hold(&mut self, event: &TranslationWorkerEvent) -> bool {
+    pub(super) fn hold(
+        &mut self,
+        event: &TranslationWorkerEvent,
+        selected_failure: Option<&str>,
+    ) -> bool {
         if self.released {
             return false;
         }
         if self.first.is_none() {
             if let TranslationWorkerEvent::ScreenBlockPartial { block_id, .. } = event {
+                if selected_failure == Some(block_id.as_str()) {
+                    self.pending.push(event.clone());
+                    return true;
+                }
                 self.first = Some(block_id.clone());
             }
             return false;
@@ -25,6 +33,7 @@ impl PresentationReplay {
     pub(super) fn release(
         &mut self,
         controlled_failure: bool,
+        selected_failure: Option<&str>,
     ) -> Result<Option<Vec<TranslationWorkerEvent>>, String> {
         let Some(TranslationWorkerEvent::ScreenBlocksCompleted { blocks, .. }) =
             self.pending.last_mut()
@@ -39,6 +48,7 @@ impl PresentationReplay {
                 .find(|row| {
                     row.completion == BlockCompletion::Completed
                         && Some(&row.block_id) != self.first.as_ref()
+                        && selected_failure.is_none_or(|id| row.block_id.as_str() == id)
                 })
                 .ok_or("controlled row failure requires a second completed block")?;
             row.completion = BlockCompletion::Failed;

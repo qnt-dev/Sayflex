@@ -15,6 +15,7 @@ pub(crate) struct ExportReplay {
     started: Option<Instant>,
     previous_notice: String,
     blocked_mode: Option<i32>,
+    terminal: bool,
     #[cfg(windows)]
     blocked_window: Option<super::PresentedResult>,
 }
@@ -40,12 +41,22 @@ impl ExportReplay {
                 blocked_mode: Some(3),
                 ..Self::default()
             }),
+            #[cfg(windows)]
+            Some(value) if value == OsStr::new("terminal-blocked") => Some(Self {
+                blocked_mode: Some(3),
+                terminal: true,
+                ..Self::default()
+            }),
             _ => None,
         }
     }
 
     pub(crate) fn holds_partial_result(&self) -> bool {
-        self.blocked_mode.is_some()
+        self.blocked_mode.is_some() && !self.terminal
+    }
+
+    pub(crate) fn checks_terminal_result(&self) -> bool {
+        self.terminal
     }
 
     pub(crate) fn partial_file_checks_complete(&self) -> bool {
@@ -58,7 +69,7 @@ impl ExportReplay {
         output: &Path,
         runtime: &RuntimeUi,
     ) -> Result<Option<(Option<ExportReplayAction>, String)>, String> {
-        let cases = if self.holds_partial_result() {
+        let cases = if self.blocked_mode.is_some() {
             BLOCKED_ORIGINAL_CASES
         } else {
             STANDARD_CASES
@@ -80,7 +91,11 @@ impl ExportReplay {
                     format!("export select_mode={mode} owner={}", slot.handle()),
                 )));
             }
-            if !window.get_screen_translating() || window.get_screen_copy_ready_blocks() == 0 {
+            if self.terminal {
+                #[cfg(windows)]
+                super::terminal_failure_index(slot)?;
+            } else if !window.get_screen_translating() || window.get_screen_copy_ready_blocks() == 0
+            {
                 return Err(format!("export {case} has no active partial translation"));
             }
             if case == "retry_original" && !output.join("blocked-target-released").is_file() {
@@ -143,9 +158,12 @@ impl ExportReplay {
                     ));
                 }
                 let image = format!("{case}-window.png");
-                save_result_frame(slot, &output.join(&image))?;
+                if !save_result_frame(slot, &output.join(&image), self.terminal)? {
+                    return Ok(None);
+                }
                 format!(
-                    "{message} mode={mode} translating=true saving=false visible=true frame={image} bounds={:?}",
+                    "{message} mode={mode} translating={} saving=false visible=true frame={image} bounds={:?}",
+                    window.get_screen_translating(),
                     observed.bounds
                 )
             } else {
@@ -162,8 +180,14 @@ impl ExportReplay {
                 return Ok(None);
             };
             if case == "blocked_original" {
+                if !save_result_frame(
+                    slot,
+                    &output.join("before-blocked-window.png"),
+                    self.terminal,
+                )? {
+                    return Ok(None);
+                }
                 self.blocked_window = Some(observed);
-                save_result_frame(slot, &output.join("before-blocked-window.png"))?;
             } else if self.blocked_window != Some(observed) {
                 return Err(format!("export window changed before retry: {observed:?}"));
             }
@@ -196,15 +220,26 @@ fn native_export_window(
 }
 
 #[cfg(windows)]
-fn save_result_frame(slot: &ScreenResultWindowSlot, path: &Path) -> Result<(), String> {
+pub(super) fn save_result_frame(
+    slot: &ScreenResultWindowSlot,
+    path: &Path,
+    wait_for_pixels: bool,
+) -> Result<bool, String> {
     use slint::ComponentHandle;
 
     // Render only this owned Slint component. No desktop capture is involved.
-    let pixels = slot
-        .window
-        .window()
-        .take_snapshot()
-        .map_err(|error| error.to_string())?;
+    let window = slot.window.window();
+    let pixels = window.take_snapshot().map_err(|error| error.to_string())?;
+    if wait_for_pixels
+        && !pixels
+            .as_bytes()
+            .chunks_exact(4)
+            .any(|rgba| rgba[3] > 0 && rgba[..3].iter().any(|channel| *channel > 32))
+    {
+        // Resizing for the editor can leave its new buffer empty until redraw.
+        window.request_redraw();
+        return Ok(false);
+    }
     let file = std::fs::File::create(path).map_err(|error| error.to_string())?;
     let mut encoder = png::Encoder::new(file, pixels.width(), pixels.height());
     encoder.set_color(png::ColorType::Rgba);
@@ -213,5 +248,6 @@ fn save_result_frame(slot: &ScreenResultWindowSlot, path: &Path) -> Result<(), S
     writer
         .write_image_data(pixels.as_bytes())
         .map_err(|error| error.to_string())?;
-    writer.finish().map_err(|error| error.to_string())
+    writer.finish().map_err(|error| error.to_string())?;
+    Ok(true)
 }

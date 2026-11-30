@@ -4,11 +4,19 @@ use rust_protocol::{OcrLine, PhysicalRect};
 /// Propose a crop for an independent reread. The geometry alone never
 /// supplies a digit or changes the OCR result.
 pub(super) fn count_bounds(image: &RgbaImage, line: &OcrLine) -> Option<PhysicalRect> {
-    let suffix = line.text.trim().strip_prefix('1')?;
+    count_area(image, line.bounds, line.text.trim().strip_prefix('1')?)
+}
+
+fn count_area(image: &RgbaImage, bounds: PhysicalRect, suffix: &str) -> Option<PhysicalRect> {
     if suffix.is_empty() || suffix.len() > 4 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let PhysicalRect { x, y, width, height } = line.bounds;
+    let PhysicalRect {
+        x,
+        y,
+        width,
+        height,
+    } = bounds;
     if !(12..=48).contains(&height) || !(height..=height * 5).contains(&width) {
         return None;
     }
@@ -35,19 +43,27 @@ pub(super) fn count_bounds(image: &RgbaImage, line: &OcrLine) -> Option<Physical
     let first = columns.iter().position(|&bits| bits != 0)?;
     let last = columns.iter().rposition(|&bits| bits != 0)?;
     let gap = (height as usize / 4).max(3);
-    let space = first + columns[first..=last].windows(gap).position(|xs| xs.iter().all(|&x| x == 0))?;
+    let space = first
+        + columns[first..=last]
+            .windows(gap)
+            .position(|xs| xs.iter().all(|&x| x == 0))?;
     let number = space + columns[space..=last].iter().position(|&bits| bits != 0)?;
     let icon_peak = *peaks[first..space].iter().max()?;
     let number_peak = *peaks[number..=last].iter().max()?;
-    if number_peak < 120 || number_peak.saturating_sub(icon_peak) < 32
+    if number_peak < 120
+        || number_peak.saturating_sub(icon_peak) < 32
         || !is_thumb(&columns[first..space])
-        || columns[number..=last].windows(gap).any(|xs| xs.iter().all(|&x| x == 0))
-        || !has_button_outline(image, line.bounds, x + ((space + number) / 2) as u32, paper)
+        || columns[number..=last]
+            .windows(gap)
+            .any(|xs| xs.iter().all(|&x| x == 0))
+        || !has_button_outline(image, bounds, x + ((space + number) / 2) as u32, paper)
     {
         return None;
     }
 
-    let rows = columns[number..=last].iter().fold(0u64, |bits, &col| bits | col);
+    let rows = columns[number..=last]
+        .iter()
+        .fold(0u64, |bits, &col| bits | col);
     let top = rows.trailing_zeros();
     let bottom = 64 - rows.leading_zeros();
     let ink_height = bottom - top;
@@ -70,21 +86,98 @@ pub(super) fn count_bounds(image: &RgbaImage, line: &OcrLine) -> Option<Physical
     })
 }
 
+/// A detector can emit individual rows for the thumb and its already readable
+/// count. Drop only the low-confidence row whose pixels form the verified icon.
+pub(super) fn suppress_separated_icons(image: &RgbaImage, lines: &mut Vec<OcrLine>) {
+    let suppress = lines
+        .windows(2)
+        .map(|pair| separate_icon(image, &pair[0], &pair[1]))
+        .collect::<Vec<_>>();
+    let mut index = 0;
+    lines.retain(|_| {
+        let keep = !suppress.get(index).copied().unwrap_or(false);
+        index += 1;
+        keep
+    });
+}
+
+fn separate_icon(image: &RgbaImage, icon: &OcrLine, count: &OcrLine) -> bool {
+    if icon.confidence_milli > 550
+        || icon.text.trim().chars().count() > 2
+        || count.confidence_milli < 950
+    {
+        return false;
+    }
+    let left = icon.bounds;
+    let right = count.bounds;
+    let left_end = i64::from(left.x) + i64::from(left.width);
+    let gap = i64::from(right.x) - left_end;
+    let height = i64::from(left.height.max(right.height));
+    if !(0..=height).contains(&gap) {
+        return false;
+    }
+    let y = left.y.min(right.y);
+    let left_bottom = i64::from(left.y) + i64::from(left.height);
+    let right_bottom = i64::from(right.y) + i64::from(right.height);
+    let overlap = left_bottom.min(right_bottom) - i64::from(left.y.max(right.y));
+    if overlap * 3 < i64::from(left.height.min(right.height)) * 2 {
+        return false;
+    }
+    // Individually detected boxes can end closer to the ink than the joined
+    // box. Keep a two-pixel rim for the same four-sided outline check.
+    const RIM: i32 = 2;
+    let union_width = i64::from(right.x) + i64::from(right.width) - i64::from(left.x);
+    let union_height = left_bottom.max(right_bottom) - i64::from(y);
+    let (Some(x), Some(y), Ok(width), Ok(height)) = (
+        left.x.checked_sub(RIM),
+        y.checked_sub(RIM),
+        u32::try_from(union_width + i64::from(2 * RIM)),
+        u32::try_from(union_height + i64::from(2 * RIM)),
+    ) else {
+        return false;
+    };
+    let bounds = PhysicalRect {
+        x,
+        y,
+        width,
+        height,
+    };
+    count_area(image, bounds, count.text.trim()).is_some_and(|area| {
+        let center_x = i64::from(area.x) + i64::from(area.width / 2);
+        let center_y = i64::from(area.y) + i64::from(area.height / 2);
+        center_x >= i64::from(right.x)
+            && center_x < i64::from(right.x) + i64::from(right.width)
+            && center_y >= i64::from(right.y)
+            && center_y < right_bottom
+    })
+}
+
 fn distance(a: [u8; 4], b: [u8; 4]) -> u8 {
-    a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])).max(a[2].abs_diff(b[2]))
+    a[0].abs_diff(b[0])
+        .max(a[1].abs_diff(b[1]))
+        .max(a[2].abs_diff(b[2]))
 }
 
 fn is_thumb(columns: &[u64]) -> bool {
     // Raised thumb, broad palm, separate rectangular cuff on the lower left.
     const SHAPE: [&[u8; 9]; 9] = [
-        b".....#...", b"....##...", b"...###...", b"...#####.", b"##.######",
-        b"##.######", b"##.######", b"##.######", b"##.#####.",
+        b".....#...",
+        b"....##...",
+        b"...###...",
+        b"...#####.",
+        b"##.######",
+        b"##.######",
+        b"##.######",
+        b"##.######",
+        b"##.#####.",
     ];
     let rows = columns.iter().fold(0u64, |bits, &col| bits | col);
     let top = rows.trailing_zeros() as usize;
     let height = 64 - rows.leading_zeros() as usize - top;
     let width = columns.len();
-    if height < 8 || width * 4 < height * 3 || height * 4 < width * 3
+    if height < 8
+        || width * 4 < height * 3
+        || height * 4 < width * 3
         || !columns[1..width / 2].contains(&0)
     {
         return false;
@@ -94,7 +187,8 @@ fn is_thumb(columns: &[u64]) -> bool {
     for (x, &column) in columns.iter().enumerate() {
         for y in 0..height {
             let ink = column & (1u64 << (top + y)) != 0;
-            let thumb = SHAPE[(2 * y + 1) * 9 / (2 * height)][(2 * x + 1) * 9 / (2 * width)] == b'#';
+            let thumb =
+                SHAPE[(2 * y + 1) * 9 / (2 * height)][(2 * x + 1) * 9 / (2 * width)] == b'#';
             both += usize::from(ink && thumb);
             either += usize::from(ink || thumb);
         }
@@ -137,22 +231,29 @@ fn has_button_outline(image: &RgbaImage, rect: PhysicalRect, gap_x: u32, paper: 
     for step in 1..=3 {
         let cx = left + (right - left) * step / 4;
         let cy = top + (bottom - top) * step / 4;
-        if !near(cx, top, border) || !near(cx, bottom, border)
-            || !near(left, cy, border) || !near(right, cy, border)
+        if !near(cx, top, border)
+            || !near(cx, bottom, border)
+            || !near(left, cy, border)
+            || !near(right, cy, border)
         {
             return false;
         }
     }
     let radius = ((bottom - top) / 4).clamp(2, 8);
     [
-        (left, top, 1, 1), (right, top, -1, 1),
-        (left, bottom, 1, -1), (right, bottom, -1, -1),
-    ].into_iter().all(|(cx, cy, dx, dy)| {
-        near(cx, cy, paper) && (1..=radius).any(|k| {
-            near(cx + dx * k, cy + dy * k, border)
-                || near(cx + dx * (k + 1), cy + dy * k, border)
-                || near(cx + dx * k, cy + dy * (k + 1), border)
-        })
+        (left, top, 1, 1),
+        (right, top, -1, 1),
+        (left, bottom, 1, -1),
+        (right, bottom, -1, -1),
+    ]
+    .into_iter()
+    .all(|(cx, cy, dx, dy)| {
+        near(cx, cy, paper)
+            && (1..=radius).any(|k| {
+                near(cx + dx * k, cy + dy * k, border)
+                    || near(cx + dx * (k + 1), cy + dy * k, border)
+                    || near(cx + dx * k, cy + dy * (k + 1), border)
+            })
     })
 }
 
@@ -169,7 +270,12 @@ mod tests {
     fn line(text: &str) -> OcrLine {
         OcrLine {
             text: text.into(),
-            bounds: PhysicalRect { x: 8, y: 8, width: 42, height: 24 },
+            bounds: PhysicalRect {
+                x: 8,
+                y: 8,
+                width: 42,
+                height: 24,
+            },
             quad: None,
             confidence_milli: 730,
             ocr_readings_disagree: false,
@@ -194,9 +300,23 @@ mod tests {
             }
         }
         for (y, (left, right)) in [
-            (8, 8), (7, 8), (6, 8), (5, 8), (4, 11), (4, 12), (4, 12),
-            (4, 12), (4, 12), (4, 12), (4, 12), (4, 11), (4, 11),
-        ].into_iter().enumerate() {
+            (8, 8),
+            (7, 8),
+            (6, 8),
+            (5, 8),
+            (4, 11),
+            (4, 12),
+            (4, 12),
+            (4, 12),
+            (4, 12),
+            (4, 12),
+            (4, 12),
+            (4, 11),
+            (4, 11),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             for x in left..=right {
                 image.put_pixel(13 + x, 15 + y as u32, ICON);
             }
@@ -207,8 +327,8 @@ mod tests {
             }
         }
         let digit = [
-            "..####..", ".######.", ".##..##.", ".....##.", ".....##.",
-            "....##..", "...##...", "..##....", ".###....", "########",
+            "..####..", ".######.", ".##..##.", ".....##.", ".....##.", "....##..", "...##...",
+            "..##....", ".###....", "########",
         ];
         for (y, row) in digit.iter().enumerate() {
             for (x, value) in row.bytes().enumerate() {
@@ -229,6 +349,77 @@ mod tests {
         assert_eq!(super::count_bounds(&image, &line("2")), None);
         assert_eq!(super::count_bounds(&image, &line("1")), None);
         assert_eq!(super::count_bounds(&image, &line("23")), None);
+    }
+
+    #[test]
+    fn separate_icon_readings_are_removed_only_from_the_confirmed_reaction_button() {
+        let image = fixture();
+        for reading in ["7", "I7", "ь"] {
+            let icon = OcrLine {
+                bounds: PhysicalRect {
+                    x: 9,
+                    y: 10,
+                    width: 19,
+                    height: 21,
+                },
+                confidence_milli: 410,
+                ..line(reading)
+            };
+            let count = OcrLine {
+                bounds: PhysicalRect {
+                    x: 34,
+                    y: 10,
+                    width: 14,
+                    height: 21,
+                },
+                confidence_milli: 995,
+                ..line("2")
+            };
+            let mut rows = vec![icon.clone(), count.clone()];
+            super::suppress_separated_icons(&image, &mut rows);
+            assert_eq!(rows, vec![count.clone()]);
+            let mut unframed = image.clone();
+            for pixel in unframed.pixels_mut() {
+                if *pixel == EDGE {
+                    *pixel = PAPER;
+                }
+            }
+            let mut rows = vec![icon.clone(), count.clone()];
+            super::suppress_separated_icons(&unframed, &mut rows);
+            assert_eq!(rows, vec![icon.clone(), count.clone()]);
+
+            let control = match reading {
+                "7" => [
+                    "########", "......##", ".....##.", "....##..", "...##...", "..##....",
+                    ".##.....",
+                ],
+                "I7" => [
+                    "#..#####", "#......#", "#.....#.", "#....#..", "#...#...", "#..#....",
+                    "#.#.....",
+                ],
+                "ь" => [
+                    "##......", "##......", "##......", "######..", "##....#.", "##....#.",
+                    "######..",
+                ],
+                _ => unreachable!(),
+            };
+            let mut printed = image.clone();
+            for y in 15..28 {
+                for x in 13..26 {
+                    printed.put_pixel(x, y, PAPER);
+                }
+            }
+            for (y, glyph_row) in control.iter().enumerate() {
+                for (x, pixel) in glyph_row.bytes().enumerate() {
+                    if pixel == b'#' {
+                        printed.put_pixel(15 + x as u32, 18 + y as u32, ICON);
+                    }
+                }
+            }
+            let mut rows = vec![icon.clone(), count.clone()];
+            super::suppress_separated_icons(&printed, &mut rows);
+            assert_eq!(rows, vec![icon, count]);
+        }
     }
 
     #[test]

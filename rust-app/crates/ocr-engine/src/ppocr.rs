@@ -1438,6 +1438,7 @@ impl PpOcrAdapter {
         if cancellation.is_cancelled() {
             return Err(OcrError::Cancelled);
         }
+        reaction_count::suppress_separated_icons(image, &mut result);
         Ok(OcrDocument {
             lines: result,
             language,
