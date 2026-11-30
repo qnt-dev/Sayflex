@@ -31,6 +31,8 @@ use rust_app_core::{
     provider_drafts::ProviderDraftStore,
 };
 #[cfg(feature = "screen-translation")]
+use rust_app_core::worker_stream::{JsonWriter, SendError};
+#[cfg(feature = "screen-translation")]
 use rust_ocr_engine::reconstruct_text;
 #[cfg(feature = "screen-translation")]
 use rust_platform_windows::screen_capture::DesktopCaptureBackend as _;
@@ -2071,6 +2073,11 @@ fn drive_screen_replay(runtime: &RuntimeUi) {
     let Some(probe) = runtime.screen_replay.as_ref() else {
         return;
     };
+    #[cfg(windows)]
+    if probe.borrow().archive_source_edit.is_some() {
+        screen_replay::archive_source_edit::drive(runtime, probe);
+        return;
+    }
     let failure_replay = probe.borrow().failure_replay;
     if let Some(failure) = failure_replay {
         failure.drive(runtime, probe);
@@ -3930,32 +3937,62 @@ fn close_screen_translation_editor(runtime: &RuntimeUi) {
 
 #[cfg(feature = "screen-translation")]
 fn copy_screen_translation(owner: screen_result_window::ScreenCopyOwner, text: String, runtime: &RuntimeUi) {
-    let Some(slot) = owner.current_slot(&runtime.screen_result_windows.borrow()) else {
-        return;
+    if let Err(error) = submit_screen_copy(
+        owner,
+        text,
+        &runtime.screen_result_windows,
+        &runtime.state,
+        &runtime.workers.input,
+    ) {
+        set_status_problem(&runtime.settings, &error.to_string());
+    }
+}
+
+#[cfg(feature = "screen-translation")]
+fn submit_screen_copy(
+    owner: screen_result_window::ScreenCopyOwner,
+    text: String,
+    windows: &RefCell<ScreenResultWindowRegistry>,
+    state: &RefCell<AppState>,
+    input: &JsonWriter,
+) -> Result<(), SendError> {
+    let Some(slot) = owner.current_slot(&windows.borrow()) else {
+        return Ok(());
     };
     if slot.window.get_screen_copy_pending() {
-        return;
+        return Ok(());
     }
     let copy_request = RequestId::new();
     slot.window.set_screen_copied(false);
     slot.window.set_screen_copy_failed(false);
-    if let Err(error) = runtime.workers.input.send(&InputHostCommand::CopyText {
+    if let Err(error) = input.send(&InputHostCommand::CopyText {
         request_id: copy_request,
         text,
     }) {
         slot.window.set_screen_copy_failed(true);
-        set_status_problem(&runtime.settings, &error.to_string());
-        return;
+        return Err(error);
     }
     slot.window.set_screen_copy_pending(true);
-    runtime.state.borrow_mut().screen_copy_requests.insert(copy_request, owner);
+    state
+        .borrow_mut()
+        .screen_copy_requests
+        .insert(copy_request, owner);
+    Ok(())
 }
 
 #[cfg(feature = "screen-translation")]
-fn finish_screen_copy(copy_request: RequestId, copied: bool, runtime: &RuntimeUi) {
-    let owner = runtime.state.borrow_mut().screen_copy_requests.remove(&copy_request);
+fn finish_screen_copy(
+    copy_request: RequestId,
+    copied: bool,
+    windows: &RefCell<ScreenResultWindowRegistry>,
+    state: &RefCell<AppState>,
+) {
+    let owner = state
+        .borrow_mut()
+        .screen_copy_requests
+        .remove(&copy_request);
     if let Some(owner) = owner
-        && let Some(slot) = owner.current_slot(&runtime.screen_result_windows.borrow())
+        && let Some(slot) = owner.current_slot(&windows.borrow())
     {
         slot.window.set_screen_copy_pending(false);
         slot.window.set_screen_copy_failed(!copied);
@@ -4868,7 +4905,7 @@ fn handle_worker_exit(
     if kind == WorkerKind::Input {
         let copies = runtime.state.borrow().screen_copy_requests.keys().copied().collect::<Vec<_>>();
         for request_id in copies {
-            finish_screen_copy(request_id, false, runtime);
+            finish_screen_copy(request_id, false, &runtime.screen_result_windows, &runtime.state);
         }
     }
     #[cfg(feature = "screen-translation")]
@@ -5730,6 +5767,11 @@ fn observe_screen_replay_dispatch(
     let handle = {
         let mut probe = probe.borrow_mut();
         #[cfg(windows)]
+        if probe.archive_source_edit.is_some() {
+            screen_replay::archive_source_edit::observe_dispatch(&mut probe, request_id, command);
+            return;
+        }
+        #[cfg(windows)]
         if probe.observe_manual_retry_dispatch(request_id, command) {
             return;
         }
@@ -6522,7 +6564,7 @@ speculative_reuse={} method={} delivery={}",
         InputHostEvent::TextCopied { request_id } => {
             set_indicator_status(settings, state_text(state, UiText::CopiedToClipboard));
             #[cfg(feature = "screen-translation")]
-            finish_screen_copy(request_id, true, runtime);
+            finish_screen_copy(request_id, true, &runtime.screen_result_windows, &runtime.state);
             #[cfg(not(feature = "screen-translation"))]
             let _ = request_id;
         }
@@ -6534,7 +6576,12 @@ speculative_reuse={} method={} delivery={}",
         } => {
             #[cfg(feature = "screen-translation")]
             if let Some(request_id) = request_id {
-                finish_screen_copy(request_id, false, runtime);
+                finish_screen_copy(
+                    request_id,
+                    false,
+                    &runtime.screen_result_windows,
+                    &runtime.state,
+                );
             }
             #[cfg(not(feature = "screen-translation"))]
             let _ = request_id;
@@ -11436,6 +11483,158 @@ mod translation_failure_transition_tests {
         windows.retire(id, "test");
         windows.insert(ScreenResultWindowSlot::test_slot(id, 0));
         assert!(owner.current_slot(&windows).is_none());
+    }
+
+    #[test]
+    fn screen_copy_worker_receipts_preserve_retry_and_window_ownership() {
+        use std::{io, io::Write, sync::mpsc, time::Duration};
+
+        use i_slint_backend_testing::ElementHandle;
+        use rust_protocol::{InputHostCommand, SpeechOutputMode};
+        use slint::{ComponentHandle, LogicalSize};
+
+        use crate::{
+            AppState, JsonWriter, RuntimeEvent, SavedSettings, SpeechBackend, finish_screen_copy,
+            screen_result_window::{ScreenResultWindowRegistry, ScreenResultWindowSlot},
+            submit_screen_copy,
+        };
+
+        struct CommandSink {
+            bytes: Vec<u8>,
+            received: mpsc::Sender<InputHostCommand>,
+        }
+
+        impl Write for CommandSink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                if self.bytes.is_empty() {
+                    return Ok(());
+                }
+                let line = std::mem::take(&mut self.bytes);
+                let command = serde_json::from_slice(
+                    line.strip_suffix(b"\n").ok_or(io::ErrorKind::InvalidData)?,
+                )?;
+                self.received
+                    .send(command)
+                    .map_err(|_| io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        i_slint_backend_testing::init_no_event_loop();
+        let id = RequestId::new();
+        let coordinator = Rc::new(RefCell::new(ScreenTranslationCoordinator::default()));
+        recognized_request_with_sources(&coordinator, id, &["Alpha", "Beta"]);
+        coordinator
+            .borrow_mut()
+            .apply_partial(id, 0, ScreenBlockId::from("block-1"), "Альфа".into(), None)
+            .unwrap();
+        let snapshot = coordinator.borrow().display_snapshot(id).unwrap();
+        let windows = RefCell::new(ScreenResultWindowRegistry::default());
+        let state = RefCell::new(AppState::new(
+            "whisper-large-v3-turbo".into(),
+            SpeechOutputMode::OriginalLanguage,
+            SpeechBackend::Cpu,
+            &SavedSettings::default(),
+        ));
+        let (received, commands) = mpsc::channel();
+        let input = JsonWriter::start(
+            CommandSink {
+                bytes: Vec::new(),
+                received,
+            },
+            "screen-copy-test",
+        )
+        .unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let open_window = || {
+            let slot = ScreenResultWindowSlot::test_slot(id, 0);
+            slint::select_bundled_translation("en").unwrap();
+            let events = Rc::clone(&events);
+            slot.wire_copy_action(move |event| events.borrow_mut().push(event));
+            apply_screen_image_snapshot(&slot, &snapshot, true, false).unwrap();
+            slot.window.show().unwrap();
+            slot.window.window().set_size(LogicalSize::new(600., 400.));
+            windows.borrow_mut().insert(slot.clone());
+            slot
+        };
+        let copy = |slot: &ScreenResultWindowSlot, choice: &str| {
+            slot.window.invoke_screen_copy_text_requested(choice.into());
+            let RuntimeEvent::ScreenCopyTextRequested { owner, text } = events
+                .borrow_mut()
+                .pop()
+                .expect("copy callback must submit an action")
+            else {
+                panic!("expected a screen copy action");
+            };
+            submit_screen_copy(owner, text, &windows, &state, &input).unwrap();
+        };
+        let command = || {
+            let InputHostCommand::CopyText { request_id, text } =
+                commands.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("expected CopyText on the worker stream");
+            };
+            assert_eq!(text, "Альфа");
+            request_id
+        };
+        let finish = |request, copied| finish_screen_copy(request, copied, &windows, &state);
+        let assert_status = |slot: &ScreenResultWindowSlot, pending: bool, failed: bool, copied: bool| {
+            let window = &*slot.window;
+            i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+            assert_eq!(window.get_screen_copy_pending(), pending);
+            assert_eq!(window.get_screen_copy_failed(), failed);
+            assert_eq!(window.get_screen_copied(), copied);
+            let label = if failed {
+                "Copy failed"
+            } else if copied {
+                "COPIED"
+            } else {
+                "COPY TEXT"
+            };
+            let menu = ElementHandle::find_by_accessible_label(window, label)
+                .next()
+                .unwrap_or_else(|| panic!("missing copy menu label: {label}"));
+            assert_eq!(menu.accessible_enabled(), Some(!pending));
+        };
+
+        let original = open_window();
+        assert_status(&original, false, false, false);
+        copy(&original, "translation");
+        let first = command();
+        assert_status(&original, true, false, false);
+        copy(&original, "original");
+        assert_eq!(state.borrow().screen_copy_requests.len(), 1);
+
+        finish(first, false);
+        assert_status(&original, false, true, false);
+        assert!(state.borrow().screen_copy_requests.is_empty());
+        copy(&original, "translation");
+        let retry = command();
+        assert_ne!(retry, first);
+        finish(first, true);
+        assert_status(&original, true, false, false);
+        assert!(state.borrow().screen_copy_requests.contains_key(&retry));
+
+        windows.borrow_mut().retire(id, "closed for copy test");
+        let reopened = open_window();
+        assert_status(&reopened, false, false, false);
+        copy(&reopened, "translation");
+        let current = command();
+        assert_ne!(current, retry);
+        finish(retry, true);
+        assert_status(&reopened, true, false, false);
+        assert_eq!(state.borrow().screen_copy_requests.len(), 1);
+        assert!(state.borrow().screen_copy_requests.contains_key(&current));
+
+        finish(current, true);
+        assert_status(&reopened, false, false, true);
+        assert!(state.borrow().screen_copy_requests.is_empty());
+        finish(current, false);
+        assert_status(&reopened, false, false, true);
     }
 
     #[test]

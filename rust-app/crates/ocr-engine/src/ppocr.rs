@@ -8,9 +8,13 @@ use std::{
 use image::{DynamicImage, RgbaImage};
 use oar_ocr::oarocr::{EdgeProcessor, TextCroppingProcessor};
 use oar_ocr_core::{
-    core::traits::{
-        adapter::{AdapterBuilder, ModelAdapter},
-        task::ImageTaskInput,
+    core::{
+        config::{OrtExecutionProvider, OrtSessionConfig},
+        traits::{
+            OrtConfigurable,
+            adapter::{AdapterBuilder, ModelAdapter},
+            task::ImageTaskInput,
+        },
     },
     domain::{
         adapters::{
@@ -388,6 +392,13 @@ impl PpOcrAdapter {
                 .map_err(|_| OcrError::ModelUnavailable)?;
             let recognizer = TextRecognitionAdapterBuilder::new()
                 .character_dict(dictionary.lines().map(str::to_owned).collect())
+                // The explicit CPU provider releases temporary buffers between
+                // requests instead of retaining an arena for each language.
+                .with_ort_config(
+                    OrtSessionConfig::new()
+                        .with_execution_providers(vec![OrtExecutionProvider::CPU])
+                        .with_log_severity_level(3),
+                )
                 .build(self.paths.recognizer(family))
                 .map_err(|_| OcrError::Engine)?;
             entry.insert(recognizer);

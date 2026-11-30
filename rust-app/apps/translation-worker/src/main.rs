@@ -42,7 +42,7 @@ use rust_protocol::{
 use rust_translation_engine::{
     TRANSLATION_OPERATION_TIMEOUT, TranslationCancelled, TranslationCatalog, TranslationEngine,
     TranslationPackDescriptor, detect_language_with_policy, same_script,
-    screen_text_already_in_target,
+    screen_has_english_interface_labels, screen_text_already_in_target,
 };
 
 use crate::providers::{Providers, Routed};
@@ -1464,6 +1464,25 @@ fn resolve_direction(
     Ok((source, target))
 }
 
+fn resolve_screen_direction(
+    blocks: &[ScreenTextBlock],
+    source_language: Option<TranslationLanguage>,
+    target_language: Option<TranslationLanguage>,
+    language_policy: TranslationLanguagePolicy,
+) -> Result<(TranslationLanguage, TranslationLanguage), DirectionError> {
+    use TranslationLanguage::{English, Russian};
+    if source_language.is_none() && target_language.is_none()
+        && matches!((language_policy.primary, language_policy.secondary),
+            (English, Russian) | (Russian, English))
+        && screen_has_english_interface_labels(blocks)
+    {
+        return Ok((English, Russian));
+    }
+    let combined = blocks.iter().map(|block| block.source_text.as_str())
+        .collect::<Vec<_>>().join("\n");
+    resolve_direction(&combined, source_language, target_language, language_policy)
+}
+
 fn translate_request(
     state: &Arc<Mutex<WorkerState>>,
     providers: Option<&mut providers::ProvidersSnapshot>,
@@ -1729,13 +1748,8 @@ fn translate_blocks_request(
     is_current: impl Fn() -> bool,
 ) -> Result<()> {
     let started = Instant::now();
-    let combined = blocks
-        .iter()
-        .map(|block| block.source_text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
     let (source, target) =
-        resolve_direction(&combined, source_language, target_language, language_policy).map_err(
+        resolve_screen_direction(&blocks, source_language, target_language, language_policy).map_err(
             |error| {
                 eprintln!(
                     "{}",
@@ -3013,6 +3027,71 @@ mod screen_progress_tests {
             TranslationBackendCapabilities::limited(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn automatic_game_labels_choose_english_before_provider_routing_with_or_without_russian_chrome() {
+        use TranslationLanguage::{English, Russian, Spanish};
+
+        let template = provider_plan().blocks[0].clone();
+        let blocks = |texts: &[&str]| -> Vec<_> {
+            texts.iter().enumerate().map(|(index, text)| ScreenTextBlock {
+                block_id: format!("row-{index}").into(),
+                source_text: (*text).to_owned(),
+                ..template.clone()
+            }).collect()
+        };
+        let mixed = blocks(&["New Game", "Save Changes", "Damage", "Анонимный пользователь", "25 февраля 2025", "Читать ещё"]);
+        for policy in [
+            TranslationLanguagePolicy { primary: English, secondary: Russian },
+            TranslationLanguagePolicy { primary: Russian, secondary: English },
+        ] {
+            for rows in [
+                blocks(&["New Game"]),
+                blocks(&["Save Changes"]),
+                blocks(&["Damage", "Cooldown", "Mana Cost"]),
+                blocks(&["+ 15% Debuff Duration"]),
+                blocks(&["+ 15% Debuff Duration", "+ 10% Spell Amplification Timeless"]),
+                mixed.clone(),
+            ] {
+                assert_eq!(resolve_screen_direction(&rows, None, None, policy).unwrap(),
+                    (English, Russian), "{rows:?}");
+            }
+            let russian = blocks(&["New Game", "Анонимный пользователь", "Сегодня я сохранил игру и начал проходить следующий уровень.", "Читать ещё"]);
+            assert_eq!(resolve_screen_direction(&russian, None, None, policy).unwrap(), (Russian, English));
+            assert_eq!(resolve_screen_direction(&mixed, Some(Russian), Some(English), policy).unwrap(),
+                (Russian, English));
+            assert_eq!(resolve_screen_direction(&mixed, Some(Russian), None, policy).unwrap(),
+                (Russian, English));
+            assert_eq!(resolve_screen_direction(&mixed, Some(Spanish), Some(Russian), policy).unwrap(),
+                (Spanish, Russian));
+            let explicit_target = resolve_screen_direction(&mixed, None, Some(English), policy).unwrap();
+            assert_eq!(explicit_target, (Russian, English));
+        }
+        let policy = TranslationLanguagePolicy::default();
+        let other_pair = TranslationLanguagePolicy { primary: Spanish, secondary: English };
+        assert_eq!(
+            resolve_screen_direction(&mixed, None, None, other_pair).unwrap(),
+            resolve_direction(&mixed.iter().map(|row| row.source_text.as_str()).collect::<Vec<_>>().join("\n"),
+                None, None, other_pair).unwrap()
+        );
+        for texts in [
+            &["Новая игра", "Сохранить изменения", "Урон"][..],
+            &["Анонимный пользователь", "25 февраля 2025", "Читать ещё"][..],
+            &["Nueva partida", "Guardar cambios", "Daño"][..],
+            &["New Game", "El juego tiene un modo nuevo para jugar con tus amigos."][..],
+            &["Damage"][..],
+            &["Damage", "Damage", "Cooldown"][..],
+            &["The game will save changes automatically."][..],
+            &["New Game.exe", "25 февраля 2025"][..],
+            &["5x% Debuff Duration"][..],
+            &["https://example.com/10% Debuff Duration"][..],
+        ] {
+            let rows = blocks(texts);
+            assert!(!screen_has_english_interface_labels(&rows), "{texts:?}");
+            assert_eq!(resolve_screen_direction(&rows, None, None, policy).unwrap(),
+                resolve_direction(&texts.join("\n"), None, None, policy).unwrap(), "{texts:?}");
+        }
     }
 
     #[test]

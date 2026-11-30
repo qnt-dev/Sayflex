@@ -5,6 +5,7 @@ use super::{CancellationToken, DETECTION_SIDE_LIMIT, OcrDocument, OcrError, PpOc
 
 mod clipped_end;
 mod native_clipped;
+mod tiny_one;
 
 const CELL_W: u32 = 12;
 const CELL_H: u32 = 6;
@@ -55,6 +56,19 @@ struct Proposal {
     strength: u32,
     peak: u8,
     paper: [u8; 3],
+}
+
+#[derive(Default)]
+struct Proposals {
+    words: Vec<Proposal>,
+    tiny_ones: Vec<Proposal>,
+}
+
+#[cfg(test)]
+impl Proposals {
+    fn is_empty(&self) -> bool {
+        self.words.is_empty() && self.tiny_ones.is_empty()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -124,7 +138,8 @@ impl PpOcrAdapter {
             .collect();
         let mut windows = 0;
         let mut recovered_language: Option<Option<String>> = None;
-        let mut candidates = proposals(rgb, &claimed, cancellation, mode)?;
+        let Proposals { words: mut candidates, tiny_ones } =
+            proposals(rgb, &claimed, cancellation, mode)?;
         if mode == Recovery::Faint {
             candidates.retain(|p| (8..=FAINT_PEAK_MAX).contains(&p.peak));
         }
@@ -226,6 +241,26 @@ impl PpOcrAdapter {
                     previous_len,
                     cancellation,
                 )?,
+            }
+        }
+        for proposal in tiny_ones {
+            if window_limit - windows < tiny_one::SCALES.len() {
+                break;
+            }
+            if document
+                .lines
+                .iter()
+                .any(|line| Area::rect(line.bounds).overlaps(proposal.ink))
+            {
+                continue;
+            }
+            // Reserve the pair together so this fallback cannot increase
+            // the original local inference budget or displace word recovery.
+            windows += tiny_one::SCALES.len();
+            match self.confirm_tiny_one(image, proposal, policy, cancellation) {
+                Ok(Some(line)) => document.lines.push(line),
+                Err(OcrError::Cancelled) => return Err(OcrError::Cancelled),
+                _ => {}
             }
         }
         Ok(())
@@ -360,10 +395,10 @@ fn proposals(
     claimed: &[Area],
     cancellation: &CancellationToken,
     mode: Recovery,
-) -> Result<Vec<Proposal>, OcrError> {
+) -> Result<Proposals, OcrError> {
     let (w, h) = image.dimensions();
     let Some(paper) = page_paper(image) else {
-        return Ok(Vec::new());
+        return Ok(Proposals::default());
     };
     let cols = w.div_ceil(CELL_W) as usize;
     let rows = h.div_ceil(CELL_H) as usize;
@@ -411,11 +446,11 @@ fn proposals(
             *cell = 1;
             active += 1;
             if active > MAX_ACTIVE_CELLS {
-                return Ok(Vec::new());
+                return Ok(Proposals::default());
             }
         }
     }
-    let mut result = Vec::new();
+    let mut result = Proposals::default();
     for start in 0..grid.len() {
         if grid[start] != 1 {
             continue;
@@ -458,10 +493,18 @@ fn proposals(
         if let Some(candidate) = measure_ink(image, area.padded(6, 4, w, h), paper, mode)
             && !claimed.iter().any(|b| b.overlaps(candidate.ink))
         {
-            result.push(candidate);
+            result.words.push(candidate);
+        } else if result.tiny_ones.len() < tiny_one::MAX_PROPOSALS
+            && area.width() <= 2 * CELL_W
+            && area.height() <= 4 * CELL_H
+            && let Some(candidate) = tiny_one::measure_candidate(image, area, paper)
+            && !claimed.iter().any(|b| b.overlaps(candidate.ink))
+            && !result.tiny_ones.iter().any(|p| p.ink.overlaps(candidate.ink))
+        {
+            result.tiny_ones.push(candidate);
         }
     }
-    result.sort_by_key(|p| std::cmp::Reverse(p.strength));
+    result.words.sort_by_key(|p| std::cmp::Reverse(p.strength));
     Ok(result)
 }
 
@@ -550,12 +593,12 @@ mod tests {
         let first = glyphs(&mut image, 51, 48);
         let second = glyphs(&mut image, 51, 74);
         let token = CancellationToken::new();
-        let all = proposals(&image, &[], &token, Recovery::Native).unwrap();
+        let all = proposals(&image, &[], &token, Recovery::Native).unwrap().words;
         assert_eq!(all.len(), 2);
         assert!(all.iter().any(|item| item.ink == first));
         assert!(all.iter().any(|item| item.ink == second));
         let claimed = first.padded(3, 3, image.width(), image.height());
-        let missing = proposals(&image, &[claimed], &token, Recovery::Native).unwrap();
+        let missing = proposals(&image, &[claimed], &token, Recovery::Native).unwrap().words;
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].ink, second);
         assert!(
@@ -675,7 +718,7 @@ mod tests {
                 }
             }
             let regions =
-                proposals(&image, &[], &CancellationToken::new(), Recovery::Faint).unwrap();
+                proposals(&image, &[], &CancellationToken::new(), Recovery::Faint).unwrap().words;
             assert_eq!(regions.len(), 2);
             for y in [48, 74] {
                 assert!(
@@ -699,7 +742,7 @@ mod tests {
             &CancellationToken::new(),
             Recovery::Faint,
         )
-        .unwrap();
+        .unwrap().words;
         assert_eq!(regions.len(), 1);
         assert_eq!(regions[0].ink, second);
         assert!(!regions[0].ink.overlaps(claimed));

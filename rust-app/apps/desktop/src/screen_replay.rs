@@ -15,6 +15,8 @@ use slint::Model;
 #[cfg(windows)]
 use crate::screen_result_window::ScreenResultWindowSlot;
 
+#[cfg(windows)]
+pub(crate) mod archive_source_edit;
 mod crash;
 mod export;
 mod failure;
@@ -402,6 +404,8 @@ struct PresentedResult {
 const TERMINAL_EDITOR_BLOCK: &str = "screen-block-0002";
 
 pub(crate) struct ScreenReplayProbe {
+    #[cfg(windows)]
+    pub(crate) archive_source_edit: Option<archive_source_edit::ArchiveSourceEdit>,
     terminal_editor: bool,
     #[cfg(windows)]
     spaced_paint: Option<spaced_paint::SpacedPaintReplay>,
@@ -503,6 +507,26 @@ impl ScreenReplayProbe {
         let validate_partial = std::env::var_os("SAYFLEX_SCREEN_REPLAY_VALIDATE_PARTIAL")
             .as_deref()
             == Some(std::ffi::OsStr::new("1"));
+        let archive_source_edit = std::env::var_os("SAYFLEX_SCREEN_REPLAY_ARCHIVE_SOURCE_EDIT")
+            .as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        if archive_source_edit
+            && (!cfg!(windows)
+                || terminal_editor
+                || spaced_paint
+                || normal_repeat_only
+                || validate_partial
+                || partial_resume.is_some()
+                || failure_replay.is_some()
+                || export.is_some()
+                || (rect.x, rect.y, rect.width, rect.height) != (100, 120, 439, 222)
+                || std::env::var_os("SAYFLEX_SCREEN_REPLAY_RETAIN_CAPTURES").as_deref()
+                    != Some(std::ffi::OsStr::new("1")))
+        {
+            return Err(
+                "archive source edit replay needs the retained English review on Windows".into(),
+            );
+        }
         if terminal_editor
             && (!cfg!(windows)
                 || !normal_repeat_only
@@ -532,6 +556,9 @@ impl ScreenReplayProbe {
             );
         }
         Ok(Self {
+            #[cfg(windows)]
+            archive_source_edit: archive_source_edit
+                .then(|| archive_source_edit::ArchiveSourceEdit::new(metadata.request_id)),
             terminal_editor,
             #[cfg(windows)]
             spaced_paint: spaced_paint.then(spaced_paint::SpacedPaintReplay::default),
@@ -921,6 +948,8 @@ mod tests {
         let output = std::env::temp_dir().join(format!("sayflex-cancel-race-{request_id}"));
         std::fs::create_dir(&output).unwrap();
         let mut probe = ScreenReplayProbe {
+            #[cfg(windows)]
+            archive_source_edit: None,
             terminal_editor: false,
             #[cfg(windows)]
             spaced_paint: None,

@@ -1017,6 +1017,44 @@ fn supported_language(language: whatlang::Lang) -> Option<TranslationLanguage> {
     })
 }
 
+/// Short English interface labels can lose a whole-screen language vote to
+/// Russian review chrome. Require a complete menu action, a named percentage,
+/// or two distinct gaming fields; any unaccounted-for row keeps normal detection.
+#[must_use]
+pub fn screen_has_english_interface_labels(blocks: &[ScreenTextBlock]) -> bool {
+    let mut has_compound_label = false;
+    let mut has_mana_cost = false;
+    let mut has_other_stat = false;
+    for block in blocks {
+        let row = block.source_text.trim().to_lowercase();
+        match row.as_str() {
+            "анонимный пользователь" | "читать ещё" | "читать еще" => continue,
+            "mana cost" => has_mana_cost = true,
+            "damage" | "cooldown" => has_other_stat = true,
+            _ if localized_cyrillic_date(&row, TranslationLanguage::Russian) => continue,
+            _ if matches!(row.split_once(' '),
+                Some(("new", "game" | "file" | "project" | "tab"))
+                | Some(("save", "changes" | "file" | "project" | "settings"))) => {
+                has_compound_label = true;
+            }
+            _ => {
+                let Some(amount) = row.strip_suffix(" debuff duration")
+                    .or_else(|| row.strip_suffix(" spell amplification"))
+                else {
+                    return false;
+                };
+                if !matches!(protected_values(amount).as_slice(),
+                    [ProtectedValue::Formatted { raw, .. }] if raw == amount && raw.ends_with('%'))
+                {
+                    return false;
+                }
+                has_compound_label = true;
+            }
+        }
+    }
+    has_compound_label || (has_mana_cost && has_other_stat)
+}
+
 /// A block in a script distinct from the request's source can be kept when
 /// its language is independently confirmed. A dominant script alone is
 /// insufficient when a block mixes the review with page chrome.
@@ -3090,11 +3128,12 @@ fn compact_screen_russian_forms(
     if (source, target) != (TranslationLanguage::English, TranslationLanguage::Russian) {
         return decoded;
     }
-    let specification = compact_keyboard_specification_edit(original, &decoded);
+    let label_edit = compact_game_label_edit(original, &decoded)
+        .or_else(|| compact_keyboard_specification_edit(original, &decoded));
     let needs_sentence_edit = decoded.contains("погружьтесь")
         || decoded.contains("Погружьтесь")
         || decoded.contains("и многому друзья");
-    if specification.is_none() && !needs_sentence_edit {
+    if label_edit.is_none() && !needs_sentence_edit {
         return decoded;
     }
     // A quotation or technical literal can span sentence boundaries. A literal
@@ -3107,7 +3146,7 @@ fn compact_screen_russian_forms(
     }) {
         return decoded;
     }
-    if let Some((range, replacement)) = specification {
+    if let Some((range, replacement)) = label_edit {
         decoded.replace_range(range, &replacement);
     }
     if !needs_sentence_edit {
@@ -3128,6 +3167,30 @@ fn compact_screen_russian_forms(
         }
     }
     decoded
+}
+
+fn compact_game_label_edit(
+    source: &str,
+    decoded: &str,
+) -> Option<(Range<usize>, Cow<'static, str>)> {
+    if (source, decoded) == ("Damage", "Дата повреждены") {
+        return Some((0..decoded.len(), Cow::Borrowed("Урон")));
+    }
+
+    let amount = source.strip_suffix(" Debuff Duration")?;
+    let decoded_amount = decoded.strip_suffix(" Протяжение Debuff Продолжительность")?;
+    // Replace the known mistranslated label only after matching the entire
+    // number, including its sign. Other quantities and ordinary prose pass through.
+    if decoded_amount != amount
+        || !amount.ends_with('%')
+        || crate::protected_values::protected_value_spans(amount) != [(0, amount.len())]
+    {
+        return None;
+    }
+    Some((
+        amount.len()..decoded.len(),
+        Cow::Borrowed(" к длительности ослаблений"),
+    ))
 }
 
 fn compact_keyboard_specification_edit(
@@ -4377,6 +4440,53 @@ mod tests {
         }
         for (from, to) in [(English, Spanish), (Spanish, Russian)] {
             assert_eq!(super::compact_screen_russian_forms(source, decoded.into(), from, to), decoded);
+        }
+    }
+
+    #[test]
+    fn compact_screen_repairs_confirmed_game_labels_and_keeps_signed_percentages() {
+        use TranslationLanguage::{English, Russian};
+
+        for (source, decoded, expected) in [
+            ("Damage", "Дата повреждены", "Урон"),
+            (
+                "+ 15% Debuff Duration",
+                "+ 15% Протяжение Debuff Продолжительность",
+                "+ 15% к длительности ослаблений",
+            ),
+            (
+                "−5.25 % Debuff Duration",
+                "−5.25 % Протяжение Debuff Продолжительность",
+                "−5.25 % к длительности ослаблений",
+            ),
+        ] {
+            let corrected =
+                super::compact_screen_russian_forms(source, decoded.into(), English, Russian);
+            assert_eq!(corrected, expected);
+            assert!(super::protected_values_match(source, &corrected));
+        }
+
+        for (source, decoded) in [
+            ("Property damage is covered.", "Ущерб имуществу покрывается."),
+            ("Damage", "Повреждение"),
+            ("Damage report", "Дата повреждены"),
+            (
+                "+ 15% Debuff Duration",
+                "− 15% Протяжение Debuff Продолжительность",
+            ),
+            (
+                "+ 15% Debuff Duration cap",
+                "+ 15% Протяжение Debuff Продолжительность",
+            ),
+            (
+                "example 15% Debuff Duration",
+                "example 15% Протяжение Debuff Продолжительность",
+            ),
+        ] {
+            assert_eq!(
+                super::compact_screen_russian_forms(source, decoded.into(), English, Russian),
+                decoded,
+            );
         }
     }
 
