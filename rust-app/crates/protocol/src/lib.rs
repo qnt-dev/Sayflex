@@ -1084,6 +1084,19 @@ impl ScreenBlockId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Keep application-generated IDs in logs without echoing values from IPC or disk.
+    #[must_use]
+    pub fn diagnostic_id(&self) -> &str {
+        let value = self.as_str();
+        let generated = value
+            .strip_prefix("screen-block-")
+            .is_some_and(|index| index.len() == 4 && index.bytes().all(|b| b.is_ascii_digit()));
+        let split = value.strip_prefix("ocr-split-").is_some_and(|uuid| {
+            uuid.len() == 36 && RequestId::parse(uuid).is_some_and(|id| id.to_string() == uuid)
+        });
+        if generated || split { value } else { "external" }
+    }
 }
 
 impl From<&str> for ScreenBlockId {

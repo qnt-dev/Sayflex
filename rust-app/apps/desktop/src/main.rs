@@ -7293,28 +7293,7 @@ fn apply_screen_image_snapshot(
     window.set_screen_translating(translating);
     window.set_screen_translation_notice("".into());
     window.set_screen_translation_retry_enabled(can_retry && !translating);
-    let blocks = slot.apply_snapshot(snapshot)?;
-    if !translating {
-        let overflow = blocks
-            .iter()
-            .filter(|block| block.overflow)
-            .map(|block| {
-                let reason = if block.not_placeable {
-                    "source_kept"
-                } else {
-                    "clipped_preview"
-                };
-                (block.block_id.as_str(), reason)
-            })
-            .collect::<Vec<_>>();
-        rust_app_core::diagnostics::log_line(&format!(
-            "screen_translation request={} stage=layout mode={} blocks={} overflow={overflow:?}",
-            snapshot.request_id,
-            window.get_screen_view_mode(),
-            blocks.len(),
-        ));
-    }
-    Ok(())
+    slot.apply_snapshot(snapshot)
 }
 
 #[cfg(feature = "screen-translation")]

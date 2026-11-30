@@ -25,7 +25,7 @@ use crate::{
         CaptureExcludedOverlay, OverlayContract, OverlayPresenter, PresentationTicket,
     },
     screen_result::{ScreenCopyMode, ScreenCopySnapshot, ScreenResultSnapshot},
-    screen_result_view::{self, BlockLayout},
+    screen_result_view,
     slint_window_handle,
 };
 
@@ -77,12 +77,33 @@ impl ScreenResultWindowSlot {
     pub(crate) fn apply_snapshot(
         &self,
         snapshot: &ScreenResultSnapshot,
-    ) -> Result<Vec<BlockLayout>, String> {
+    ) -> Result<(), String> {
         let layout = screen_result_view::apply_snapshot(&self.window, snapshot)?;
         self.capture_id.set(snapshot.capture_id);
         // Accepted partials can advance before the queued refresh updates the copy menu.
         self.displayed_copy.replace(snapshot.copy_snapshot());
-        Ok(layout)
+        if !self.window.get_screen_translating() {
+            let overflow = layout
+                .iter()
+                .enumerate()
+                .filter(|(_, block)| block.overflow)
+                .map(|(index, block)| {
+                    let reason = if block.not_placeable {
+                        "source_kept"
+                    } else {
+                        "clipped_preview"
+                    };
+                    (index + 1, block.block_id.diagnostic_id(), reason)
+                })
+                .collect::<Vec<_>>();
+            rust_app_core::diagnostics::log_line(&format!(
+                "screen_translation request={} stage=layout mode={} blocks={} overflow={overflow:?}",
+                snapshot.request_id,
+                self.window.get_screen_view_mode(),
+                layout.len(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn replacement_view(&self) -> ScreenResultReplacementView {

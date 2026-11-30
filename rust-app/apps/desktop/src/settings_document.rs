@@ -66,6 +66,10 @@ impl SettingsStorage {
         self.primary.with_extension("previous")
     }
 
+    fn installer_language_temporary(&self) -> PathBuf {
+        self.primary.with_extension("installer-language.tmp")
+    }
+
     /// Reads the newest valid candidate left by either a completed or an
     /// interrupted replacement. Invalid candidates are retained under a
     /// diagnostic name instead of being silently overwritten.
@@ -94,7 +98,8 @@ impl SettingsStorage {
     ) -> LoadedSettings {
         let previous = self.previous();
         let temporary = self.temporary();
-        let mut candidates = [&self.primary, &previous, &temporary]
+        let installer_temporary = self.installer_language_temporary();
+        let mut candidates = [&self.primary, &previous, &temporary, &installer_temporary]
             .into_iter()
             .filter_map(|path| {
                 let bytes = fs::read(path).ok()?;
@@ -108,6 +113,8 @@ impl SettingsStorage {
         let mut invalid = Vec::new();
         let mut valid = Vec::new();
         for (path, bytes, modified) in candidates {
+            // Recovery uses the ordinary settings files. Keep installer failures for diagnosis.
+            let participates_in_recovery = path != installer_temporary;
             match parse_settings_checked(&bytes) {
                 Ok((settings, migrated)) => {
                     let bytes = if let Some(migrated) = migrated {
@@ -123,9 +130,12 @@ impl SettingsStorage {
                     } else {
                         bytes
                     };
-                    valid.push((path, bytes, modified, settings));
+                    if participates_in_recovery {
+                        valid.push((path, bytes, modified, settings));
+                    }
                 }
-                Err(error) => invalid.push((path, error)),
+                Err(error) if participates_in_recovery => invalid.push((path, error)),
+                Err(_) => {}
             }
         }
         for (path, error) in invalid {
@@ -241,10 +251,7 @@ impl SettingsStorage {
         // A failed request must not look consumed when ordinary startup
         // recovery inspects .tmp. Retain its separate temporary for diagnosis;
         // only the atomic primary replacement consumes locale and ID together.
-        self.replace_bytes_using_temporary(
-            &bytes,
-            &self.primary.with_extension("installer-language.tmp"),
-        )
+        self.replace_bytes_using_temporary(&bytes, &self.installer_language_temporary())
     }
 
     fn replace_bytes_using_temporary(&self, bytes: &[u8], temporary: &Path) -> io::Result<()> {
@@ -1144,6 +1151,72 @@ mod settings_document_tests {
                 assert_eq!(persisted, expected, "{}", path.display());
             }
         }
+    }
+
+    #[test]
+    fn startup_scrubs_companion_in_installer_language_temporary_without_recovery() {
+        let directory = tempdir().unwrap();
+        let primary = directory.path().join("settings.json");
+        let diagnostic = primary.with_extension("installer-language.tmp");
+        let active = serde_json::to_vec(&serde_json::json!({
+            "ui_locale": "english",
+            "applied_installer_language_id": INSTALLATION_ONE,
+            "history_enabled": false
+        }))
+        .unwrap();
+        fs::write(&primary, &active).unwrap();
+        let mut expected_diagnostic = serde_json::json!({
+            "ui_locale": "russian",
+            "applied_installer_language_id": INSTALLATION_TWO,
+            "history_enabled": true,
+            "visualizer_style": "companion_orb",
+            "companion_home_position": [25, 75],
+            "future_preference": {"keep": true}
+        });
+        fs::write(
+            &diagnostic,
+            serde_json::to_vec(&expected_diagnostic).unwrap(),
+        )
+        .unwrap();
+        for (index, path) in [&primary, &diagnostic].into_iter().enumerate() {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(
+                    std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + index as u64),
+                )
+                .unwrap();
+        }
+
+        let storage = SettingsStorage::new(primary.clone());
+        let loaded = storage.load_recovering_with_origin();
+        assert!(!loaded.needs_first_run_choice);
+        assert_eq!(
+            loaded.settings.ui_locale,
+            crate::localization::UiLocale::English
+        );
+        assert_eq!(
+            applied_installation(&loaded.settings).as_deref(),
+            Some(INSTALLATION_ONE)
+        );
+        assert!(!loaded.settings.history_enabled);
+        assert_eq!(fs::read(&primary).unwrap(), active);
+        expected_diagnostic
+            .as_object_mut()
+            .unwrap()
+            .remove("companion_home_position");
+        expected_diagnostic["visualizer_style"] = serde_json::json!("flow_sphere");
+        let retained: serde_json::Value =
+            serde_json::from_slice(&fs::read(&diagnostic).unwrap()).unwrap();
+        assert_eq!(retained, expected_diagnostic);
+
+        let malformed = br#"{"visualizer_style":"companion_orb""#;
+        fs::write(&diagnostic, malformed).unwrap();
+        assert_eq!(storage.load_recovering_with_origin(), loaded);
+        assert_eq!(fs::read(&primary).unwrap(), active);
+        assert_eq!(fs::read(&diagnostic).unwrap(), malformed);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
     }
 
     #[test]

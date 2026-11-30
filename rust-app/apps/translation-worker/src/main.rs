@@ -2381,7 +2381,7 @@ fn translate_provider_blocks(
                         "screen_translation_block request_id={} ordinal={} block_id={:?} code={code}",
                         context.request_id,
                         index + 1,
-                        screen_diagnostics::safe_block_id(&translated_block.block_id)
+                        translated_block.block_id.diagnostic_id()
                     );
                     translated_block.translated_text.clear();
                     translated_block.completion = BlockCompletion::Failed;
@@ -2409,19 +2409,22 @@ fn translate_provider_blocks(
                     "screen_translation request={} stage=provider ordinal={} block_id={:?} result=failed kind={:?} provider={provider:?}",
                     context.request_id,
                     index + 1,
-                    screen_diagnostics::safe_block_id(&block.block_id),
+                    block.block_id.diagnostic_id(),
                     failure.kind,
                 );
-                // Each row has its own provider deadline. A slow row can be
-                // retried without discarding validated rows or skipping the tail.
-                if failure.kind != TranslationFailureKind::Timeout {
-                    return Err(TranslationRequestFailure(failure).into());
-                }
+                // Row-specific failures leave the rest of the capture eligible for translation.
+                let code = match failure.kind {
+                    TranslationFailureKind::Timeout => "operation_deadline",
+                    TranslationFailureKind::EmptyResponse => {
+                        block_translation::BlockContentError::Empty.code()
+                    }
+                    _ => return Err(TranslationRequestFailure(failure).into()),
+                };
                 translated.push(TranslatedScreenBlock {
                     block_id: block.block_id.clone(),
                     translated_text: String::new(),
                     completion: BlockCompletion::Failed,
-                    failure_message: Some("operation_deadline".into()),
+                    failure_message: Some(code.into()),
                 });
             }
         }
@@ -3016,7 +3019,7 @@ mod screen_progress_tests {
     #[test]
     fn mixed_screen_provider_rows_retain_each_failure_and_translate_the_tail() {
         let mut plan = provider_plan();
-        for id in ["c", "d"] {
+        for id in ["c", "d", "e"] {
             let mut block = plan.blocks[0].clone();
             block.block_id = id.into();
             plan.blocks.push(block);
@@ -3034,10 +3037,15 @@ mod screen_progress_tests {
             &|| true,
             |block, _| {
                 routed.push(block.block_id.clone());
-                if block.block_id.as_str() == "c" {
+                let failure_kind = match block.block_id.as_str() {
+                    "c" => Some(TranslationFailureKind::Timeout),
+                    "d" => Some(TranslationFailureKind::EmptyResponse),
+                    _ => None,
+                };
+                if let Some(kind) = failure_kind {
                     return Routed::Exhausted {
                         failure: TranslationFailureReport {
-                            kind: TranslationFailureKind::Timeout,
+                            kind,
                             provider_id: Some("deepl".into()),
                             retry_after_ms: None,
                             required_catalog_id: None,
@@ -3072,9 +3080,9 @@ mod screen_progress_tests {
         .unwrap();
         assert_eq!(
             routed.iter().map(ScreenBlockId::as_str).collect::<Vec<_>>(),
-            ["a", "b", "c", "d"]
+            ["a", "b", "c", "d", "e"]
         );
-        for id in ["a", "d"] {
+        for id in ["a", "e"] {
             assert!(matches!(
                 received.try_recv(),
                 Ok(TranslationWorkerEvent::ScreenBlockPartial { request_id, block_id, .. })
@@ -3110,7 +3118,8 @@ mod screen_progress_tests {
                     ""
                 ),
                 ("c", BlockCompletion::Failed, Some("operation_deadline"), ""),
-                ("d", BlockCompletion::Completed, None, "Урон 25"),
+                ("d", BlockCompletion::Failed, Some("empty_response"), ""),
+                ("e", BlockCompletion::Completed, None, "Урон 25"),
             ]
         );
         assert!(received.try_recv().is_err());
