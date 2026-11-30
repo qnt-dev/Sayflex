@@ -920,6 +920,7 @@ mod tests {
             "Screen text recognition stopped unexpectedly. Try again.",
             "Screen translation was cancelled.",
             "The translation changed a protected value.",
+            "The translator returned no text for this block.",
             "This block could not be translated in time.",
         ];
         for (language, source) in [

@@ -1043,6 +1043,7 @@ export component ScreenImageResult inherits Rectangle {
                 : root.translation-notice != "" ? root.translation-notice
                 : self.failure-code == "protected_values_changed" ? @tr("The translation changed a protected value.")
                 : self.failure-code == "operation_deadline" ? @tr("This block could not be translated in time.")
+                : self.failure-code == "empty_response" ? @tr("The translator returned no text for this block.")
                 : @tr("Some parts could not be translated. The original text is marked.");
             accessible-role: AccessibleRole.text;
             accessible-label: self.text;

@@ -66,6 +66,7 @@ pub fn protected_values_match(source: &str, translated: &str) -> bool {
 enum PercentageRole {
     Damage,
     DamageTaken,
+    Armor,
     Speed,
     DebuffDuration,
     SpellAmplification,
@@ -170,6 +171,9 @@ fn percentage_role(before: &str, after: &str) -> Option<PercentageRole> {
         | "получаемый урон"
         | "получаемого урона"
         | "к получаемому урону" => Some(PercentageRole::DamageTaken),
+        "armor" | "armour" | "броня" | "брони" | "к броне" => {
+            Some(PercentageRole::Armor)
+        }
         "speed"
         | "скорость"
         | "скорости"
@@ -490,6 +494,32 @@ mod tests {
         assert!(!protected_values_match(source, "10% урона, 15% скорости"));
         assert!(protected_values_match(source, "10% скорости, урон 15%"));
         assert!(protected_values_match(source, "Урон 15%, скорость 10%"));
+    }
+
+    #[test]
+    fn armor_percentages_stay_with_armor_when_items_move() {
+        for (source, reordered, swapped) in [
+            (
+                "15% Armor, 10% Speed",
+                "10% скорости, 15% брони",
+                "10% брони, 15% скорости",
+            ),
+            (
+                "Armour: +15% AND Damage: +10%",
+                "Урон: +10% и броня: +15%",
+                "+10% к броне и +15% к урону",
+            ),
+        ] {
+            assert!(!protected_values_match(source, swapped), "{swapped}");
+            assert!(protected_values_match(source, reordered), "{reordered}");
+            assert!(protected_values_match(reordered, source), "{reordered}");
+        }
+
+        // Preserve numeric checks when a valid contextual label is outside the dictionary.
+        assert!(protected_values_match(
+            "15% Armor, 10% Speed",
+            "10% скорости, 15% защиты"
+        ));
     }
 
     #[test]

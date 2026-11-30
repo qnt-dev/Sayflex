@@ -1733,6 +1733,9 @@ msgstr "Не вдалося відновити збережений перекл
 msgid "The translation changed a protected value."
 msgstr "Під час перекладу змінилося захищене значення."
 
+msgid "The translator returned no text for this block."
+msgstr "Перекладач повернув порожню відповідь для цього блоку."
+
 msgid "This block could not be translated in time."
 msgstr "Не вдалося перекласти цей фрагмент вчасно."
 

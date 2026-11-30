@@ -1733,6 +1733,9 @@ msgstr "저장된 화면 번역을 복원하지 못했습니다."
 msgid "The translation changed a protected value."
 msgstr "번역 과정에서 보호된 값이 변경되었습니다."
 
+msgid "The translator returned no text for this block."
+msgstr "이 블록에 대한 번역 결과가 비어 있습니다."
+
 msgid "This block could not be translated in time."
 msgstr "이 블록을 제한 시간 내에 번역하지 못했습니다."
 

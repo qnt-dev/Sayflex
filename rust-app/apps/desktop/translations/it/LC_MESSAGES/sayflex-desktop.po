@@ -1733,6 +1733,9 @@ msgstr "Impossibile ripristinare la traduzione dello schermo salvata."
 msgid "The translation changed a protected value."
 msgstr "La traduzione ha modificato un valore protetto."
 
+msgid "The translator returned no text for this block."
+msgstr "Il traduttore ha restituito una risposta vuota per questo blocco."
+
 msgid "This block could not be translated in time."
 msgstr "Non è stato possibile tradurre questo blocco in tempo."
 

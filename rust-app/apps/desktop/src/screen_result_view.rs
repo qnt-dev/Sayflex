@@ -2300,6 +2300,7 @@ fn screen_block_failure_code(message: Option<&str>) -> &'static str {
             "protected_values_changed" | "translation validation failed (protected_values_changed)",
         ) => "protected_values_changed",
         Some("operation_deadline") => "operation_deadline",
+        Some("empty_response") => "empty_response",
         _ => "",
     }
 }
@@ -4617,9 +4618,9 @@ mod tests {
             x: 0,
             y: 0,
             width: 480,
-            height: 240,
+            height: 310,
         };
-        let crop = RgbaFrame::try_new(crop_rect, 480 * 4, vec![40; 480 * 240 * 4]).unwrap();
+        let crop = RgbaFrame::try_new(crop_rect, 480 * 4, vec![40; 480 * 310 * 4]).unwrap();
         let request_id = RequestId::new();
         let snapshot = crate::screen_result::ScreenResultSnapshot {
             route_capabilities: None,
@@ -4657,6 +4658,13 @@ mod tests {
                     BlockCompletion::Failed,
                     Some("private provider reply: protected_values_changed"),
                 ),
+                (
+                    "empty",
+                    "Armor",
+                    "",
+                    BlockCompletion::Failed,
+                    Some("empty_response"),
+                ),
             ]
             .into_iter()
             .enumerate()
@@ -4688,7 +4696,7 @@ mod tests {
         let window = crate::ScreenTranslationWindow::new().unwrap();
         slint::select_bundled_translation("en").unwrap();
         super::apply_snapshot(&window, &snapshot).unwrap();
-        assert_eq!(window.get_screen_failed_blocks(), 3);
+        assert_eq!(window.get_screen_failed_blocks(), 4);
         let rows = window.get_screen_blocks();
         assert!(rows.row_data(0).unwrap().placed);
         assert!(rows.row_data(1).unwrap().failed && rows.row_data(1).unwrap().not_placeable);
@@ -4713,17 +4721,23 @@ mod tests {
         let generic = "Some parts could not be translated. The original text is marked.";
         let changed = "The translation changed a protected value.";
         let timed_out = "This block could not be translated in time.";
+        let empty_response = "The translator returned no text for this block.";
         for (index, expected) in [
             (-1, generic),
             (1, changed),
             (2, timed_out),
             (3, generic),
+            (4, empty_response),
             (0, generic),
         ] {
             window.set_screen_selected_block(index);
             assert!(visible(expected), "{index}: {expected}");
             assert_eq!(window.get_screen_notice_height(), 52.0);
         }
+        slint::select_bundled_translation("ru").unwrap();
+        window.set_screen_selected_block(4);
+        assert!(visible("Переводчик вернул пустой ответ для этого блока."));
+        slint::select_bundled_translation("en").unwrap();
         window.set_screen_selected_block(2);
         window.set_screen_translation_notice("Request failed".into());
         assert!(visible("Request failed"));

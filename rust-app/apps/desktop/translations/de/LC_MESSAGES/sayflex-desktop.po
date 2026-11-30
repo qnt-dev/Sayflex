@@ -1733,6 +1733,9 @@ msgstr "Die gespeicherte Bildschirmübersetzung konnte nicht wiederhergestellt w
 msgid "The translation changed a protected value."
 msgstr "Die Übersetzung hat einen geschützten Wert verändert."
 
+msgid "The translator returned no text for this block."
+msgstr "Für diesen Block hat der Übersetzer keinen Text zurückgegeben."
+
 msgid "This block could not be translated in time."
 msgstr "Dieser Abschnitt konnte nicht rechtzeitig übersetzt werden."
 

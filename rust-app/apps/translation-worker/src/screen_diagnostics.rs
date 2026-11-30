@@ -1,5 +1,15 @@
 use rust_protocol::{BlockCompletion, RequestId, TranslatedScreenBlock};
 
+use crate::DirectionError;
+
+pub(super) fn direction_failure_diagnostic(request: RequestId, error: &DirectionError) -> String {
+    let code = match error {
+        DirectionError::PolicyLanguagesSame => "policy_languages_same",
+        DirectionError::SourceAndTargetSame => "source_and_target_same",
+    };
+    format!("screen_translation request={request} stage=direction result=failed code={code}")
+}
+
 fn known_code(value: &str) -> Option<&'static str> {
     const CODES: &[&str] = &[
         "protected_values_changed",
@@ -70,6 +80,25 @@ pub(super) fn log_terminal_failures(request: RequestId, blocks: &[TranslatedScre
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direction_failures_have_only_typed_codes_and_the_request_id() {
+        let request = RequestId::new();
+        for (failure, code) in [
+            (DirectionError::PolicyLanguagesSame, "policy_languages_same"),
+            (
+                DirectionError::SourceAndTargetSame,
+                "source_and_target_same",
+            ),
+        ] {
+            assert_eq!(
+                direction_failure_diagnostic(request, &failure),
+                format!(
+                    "screen_translation request={request} stage=direction result=failed code={code}"
+                )
+            );
+        }
+    }
 
     #[test]
     fn terminal_row_diagnostics_use_only_known_causes_and_generated_ids() {

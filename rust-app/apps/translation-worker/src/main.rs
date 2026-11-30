@@ -1432,6 +1432,14 @@ impl Asked {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+enum DirectionError {
+    #[error("primary and secondary translation languages are the same")]
+    PolicyLanguagesSame,
+    #[error("source and target languages are the same")]
+    SourceAndTargetSame,
+}
+
 /// The direction one request will actually be translated in.
 ///
 /// The caller may name neither language, one, or both. Whatever it names, both
@@ -1443,15 +1451,15 @@ fn resolve_direction(
     source_language: Option<TranslationLanguage>,
     target_language: Option<TranslationLanguage>,
     language_policy: TranslationLanguagePolicy,
-) -> Result<(TranslationLanguage, TranslationLanguage)> {
+) -> Result<(TranslationLanguage, TranslationLanguage), DirectionError> {
     if !language_policy.is_valid() {
-        anyhow::bail!("primary and secondary translation languages are the same");
+        return Err(DirectionError::PolicyLanguagesSame);
     }
     let source =
         source_language.unwrap_or_else(|| detect_language_with_policy(text, language_policy));
     let target = target_language.unwrap_or_else(|| language_policy.target_for(source));
     if source == target {
-        anyhow::bail!("source and target languages are the same");
+        return Err(DirectionError::SourceAndTargetSame);
     }
     Ok((source, target))
 }
@@ -1729,9 +1737,13 @@ fn translate_blocks_request(
     let (source, target) =
         resolve_direction(&combined, source_language, target_language, language_policy).map_err(
             |error| {
+                eprintln!(
+                    "{}",
+                    screen_diagnostics::direction_failure_diagnostic(request_id, &error)
+                );
                 request_failure(
                     TranslationFailureKind::UnsupportedRequest,
-                    format!("{error:#}"),
+                    error.to_string(),
                     Vec::new(),
                 )
             },

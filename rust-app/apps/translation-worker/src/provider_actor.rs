@@ -624,6 +624,67 @@ mod tests {
     }
 
     #[test]
+    fn screen_direction_failure_keeps_the_unsupported_request_outcome() {
+        use rust_protocol::{
+            RequestId, TranslationFailureKind, TranslationFailureReport, TranslationLanguage,
+            TranslationWorkerEvent,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let directory = tempfile::tempdir().unwrap();
+        let (history, history_thread) =
+            crate::TranslationHistoryActor::start(directory.path().join("history.json")).unwrap();
+        let (glossary, glossary_thread) =
+            crate::GlossaryActor::start(directory.path().join("glossary.json")).unwrap();
+        let state = Arc::new(Mutex::new(
+            crate::WorkerState::new(history.clone()).unwrap(),
+        ));
+        let actor =
+            ProviderActorHandle::start(Providers::new(directory.path().join("credentials.dat")))
+                .unwrap();
+        let (events, received) = mpsc::channel();
+        let request_id = RequestId::new();
+        let mut asked = screen_request(request_id, "private screenshot wording", glossary.clone());
+        let crate::Asked::Blocks {
+            target_language, ..
+        } = &mut asked
+        else {
+            unreachable!("the fixture always builds a screen request");
+        };
+        *target_language = Some(TranslationLanguage::English);
+        actor
+            .submit(state, crate::EventWriter { events }, asked)
+            .unwrap();
+
+        let event = received.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(actor.shutdown());
+        history.shutdown();
+        history_thread.join().unwrap();
+        glossary.shutdown();
+        glossary_thread.join().unwrap();
+        let TranslationWorkerEvent::RequestFailed {
+            request_id: failed_id,
+            failure,
+        } = event
+        else {
+            panic!("unexpected event {event:?}");
+        };
+        assert_eq!(failed_id, request_id);
+        assert_eq!(
+            failure,
+            TranslationFailureReport {
+                kind: TranslationFailureKind::UnsupportedRequest,
+                provider_id: None,
+                retry_after_ms: None,
+                required_catalog_id: None,
+                detail: "source and target languages are the same".to_owned(),
+                attempts: Vec::new(),
+            }
+        );
+        assert!(received.try_iter().next().is_none());
+    }
+
+    #[test]
     fn screen_model_failure_is_typed_and_releases_the_request_lock_and_cold_engine() {
         use rust_protocol::{
             TranslationFailureKind, TranslationLanguage, TranslationTier, TranslationWorkerEvent,
