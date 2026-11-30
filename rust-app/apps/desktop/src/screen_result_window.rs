@@ -45,6 +45,33 @@ impl ScreenCopyOwner {
     }
 }
 
+#[derive(Default)]
+struct ScreenCopyPresentation {
+    displayed: ScreenCopySnapshot,
+    confirmed: Option<(ScreenCopyMode, String)>,
+}
+
+impl ScreenCopyPresentation {
+    fn contents(&self, window: &ScreenTranslationWindow, mode: ScreenCopyMode) -> Option<String> {
+        let selected = usize::try_from(window.get_screen_selected_block()).ok();
+        let not_translated = window.get_screen_untranslated_label();
+        self.displayed.contents(mode, selected, not_translated.as_str())
+    }
+
+    fn matches(&self, window: &ScreenTranslationWindow, mode: ScreenCopyMode, text: &str) -> bool {
+        self.contents(window, mode).as_deref() == Some(text)
+    }
+
+    fn clear_stale_confirmation(&mut self, window: &ScreenTranslationWindow) {
+        if self.confirmed.as_ref()
+            .is_some_and(|(mode, text)| !self.matches(window, *mode, text))
+        {
+            self.confirmed = None;
+            window.set_screen_copied(false);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ScreenResultReplacementView {
     mode: i32,
@@ -57,7 +84,7 @@ pub(crate) struct ScreenResultReplacementView {
 #[derive(Clone)]
 pub(crate) struct ScreenResultWindowSlot {
     pub(crate) window: Rc<ScreenTranslationWindow>,
-    displayed_copy: Rc<RefCell<ScreenCopySnapshot>>,
+    displayed_copy: Rc<RefCell<ScreenCopyPresentation>>,
     presenter: Option<OverlayPresenter>,
     request_id: RequestId,
     native_handle: Rc<Cell<u64>>,
@@ -81,7 +108,11 @@ impl ScreenResultWindowSlot {
         let layout = screen_result_view::apply_snapshot(&self.window, snapshot)?;
         self.capture_id.set(snapshot.capture_id);
         // Accepted partials can advance before the queued refresh updates the copy menu.
-        self.displayed_copy.replace(snapshot.copy_snapshot());
+        {
+            let mut copy = self.displayed_copy.borrow_mut();
+            copy.displayed = snapshot.copy_snapshot();
+            copy.clear_stale_confirmation(&self.window);
+        }
         if !self.window.get_screen_translating() {
             let overflow = layout
                 .iter()
@@ -148,8 +179,15 @@ impl ScreenResultWindowSlot {
         let rows = self.window.get_screen_blocks();
         let selected = preferred.or(state.selected.as_deref())
             .and_then(|id| rows.iter().position(|row| row.block_id.as_str() == id));
-        self.window.set_screen_selected_block(selected.map_or(-1, |i| i as i32));
+        self.set_selected_block(selected.map_or(-1, |i| i as i32));
         self.window.invoke_screen_restore_scroll(state.scroll.0, state.scroll.1);
+    }
+
+    pub(crate) fn set_selected_block(&self, index: i32) {
+        self.window.set_screen_selected_block(index);
+        self.displayed_copy
+            .borrow_mut()
+            .clear_stale_confirmation(&self.window);
     }
 
     pub(crate) fn is_presented(&self) -> bool {
@@ -170,6 +208,17 @@ impl ScreenResultWindowSlot {
     pub(crate) fn wire_copy_action(&self, dispatch: impl Fn(RuntimeEvent) + 'static) {
         let window = self.window.as_weak();
         let displayed = Rc::clone(&self.displayed_copy);
+        let update_confirmation = move || {
+            if let Some(window) = window.upgrade() {
+                displayed.borrow_mut().clear_stale_confirmation(&window);
+            }
+        };
+        let update_selection = update_confirmation.clone();
+        self.window.on_screen_block_selected(move |_| update_selection());
+        self.window.on_screen_untranslated_label_changed(update_confirmation);
+
+        let window = self.window.as_weak();
+        let displayed = Rc::clone(&self.displayed_copy);
         let owner = ScreenCopyOwner {
             request_id: self.request_id,
             retired: Arc::clone(&self.retired),
@@ -178,15 +227,27 @@ impl ScreenResultWindowSlot {
             let (Some(window), Some(mode)) = (window.upgrade(), ScreenCopyMode::from_ui(choice.as_str())) else {
                 return;
             };
-            let selected = usize::try_from(window.get_screen_selected_block()).ok();
-            let not_translated = window.get_screen_untranslated_label();
             // Freeze the payload at the click. A refresh may precede delivery of the UI event.
-            if let Some(text) = displayed.borrow().contents(mode, selected, not_translated.as_str()) {
-                dispatch(RuntimeEvent::ScreenCopyTextRequested { owner: owner.clone(), text });
+            let text = displayed.borrow().contents(&window, mode);
+            if let Some(text) = text {
+                dispatch(RuntimeEvent::ScreenCopyTextRequested { owner: owner.clone(), mode, text });
             } else {
                 window.set_screen_copy_failed(true);
             }
         });
+    }
+
+    pub(crate) fn clear_copy_confirmation(&self) {
+        self.displayed_copy.borrow_mut().confirmed = None;
+        self.window.set_screen_copied(false);
+    }
+
+    pub(crate) fn confirm_copy(&self, mode: ScreenCopyMode, text: String) {
+        let mut copy = self.displayed_copy.borrow_mut();
+        // The clipboard contains the text sent at the click, which may differ from this revision.
+        let matches = copy.matches(&self.window, mode, &text);
+        copy.confirmed = matches.then_some((mode, text));
+        self.window.set_screen_copied(matches);
     }
 
     pub(crate) fn request_id(&self) -> RequestId {
@@ -679,7 +740,7 @@ pub(crate) fn retire_screen_result(slot: &ScreenResultWindowSlot, reason: &str) 
     if slot.retired.swap(true, Ordering::AcqRel) {
         return;
     }
-    slot.displayed_copy.replace(ScreenCopySnapshot::default());
+    slot.displayed_copy.replace(ScreenCopyPresentation::default());
     slot.retire_count
         .set(slot.retire_count.get().saturating_add(1));
     slot.window.set_screen_editor_visible(false);

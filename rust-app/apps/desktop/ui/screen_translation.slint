@@ -1455,6 +1455,8 @@ export component ScreenTranslationWindow inherits Window {
     in-out property <bool> screen-copy-failed: false;
     in-out property <int> screen-copy-ready-blocks: 0;
     out property <string> screen-untranslated-label: @tr("Not translated");
+    callback screen-untranslated-label-changed();
+    changed screen-untranslated-label => { root.screen-untranslated-label-changed(); }
     in-out property <int> screen-failed-blocks: 0;
     in-out property <bool> screen-translating: false;
     in-out property <ScreenRouteCapabilities> screen-route-capabilities;

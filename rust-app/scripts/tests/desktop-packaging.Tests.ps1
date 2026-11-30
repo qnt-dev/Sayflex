@@ -49,6 +49,7 @@ Describe 'Screen translation release tests' {
         'screenshot_store::tests::interrupted_checkpoint_reopens_ready_rows_and_respects_save_order'
         'screenshot_store::tests::locked_capture_stays_in_history_until_delete_can_remove_every_copy'
         'translation_failure_transition_tests::copy_uses_displayed_rows_until_queued_partial_refresh'
+        'translation_failure_transition_tests::screen_copy_worker_receipts_preserve_retry_and_window_ownership'
         'screen_result::tests::four_line_review_splits_only_the_selected_geometry_and_preserves_the_link'
         'screen_inpaint::tests::a_pale_seam_reclaims_upper_ink_without_erasing_a_kept_line_or_icon'
         'settings_document::settings_document_tests::startup_scrubs_companion_in_installer_language_temporary_without_recovery'
@@ -63,6 +64,7 @@ Describe 'Screen translation release tests' {
         'compact_spanish::tests::spanish_price_emphasis_repairs_the_attested_sentence_without_changing_its_neighbors'
         'direction_tests::english_specification_table_routes_to_installed_compact_without_french_pivot'
         'compact_pivot::tests::each_leg_rejects_changed_numbers_and_paths_before_their_output_can_escape'
+        'screen_progress_tests::automatic_game_labels_choose_english_before_provider_routing_with_or_without_russian_chrome'
     )
     $literal = $publish.Find({ param($node)
         $node -is [System.Management.Automation.Language.StringConstantExpressionAst] -and

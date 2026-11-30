@@ -1471,9 +1471,12 @@ fn resolve_screen_direction(
     language_policy: TranslationLanguagePolicy,
 ) -> Result<(TranslationLanguage, TranslationLanguage), DirectionError> {
     use TranslationLanguage::{English, Russian};
-    if source_language.is_none() && target_language.is_none()
-        && matches!((language_policy.primary, language_policy.secondary),
-            (English, Russian) | (Russian, English))
+    if source_language.is_none()
+        && matches!(target_language, None | Some(Russian))
+        && matches!(
+            (language_policy.primary, language_policy.secondary),
+            (English, Russian) | (Russian, English)
+        )
         && screen_has_english_interface_labels(blocks)
     {
         return Ok((English, Russian));
@@ -3056,9 +3059,18 @@ mod screen_progress_tests {
             ] {
                 assert_eq!(resolve_screen_direction(&rows, None, None, policy).unwrap(),
                     (English, Russian), "{rows:?}");
+                let fixed = resolve_screen_direction(&rows, None, Some(Russian), policy);
+                assert!(
+                    matches!(fixed, Ok((English, Russian))),
+                    "expected EN→RU with a fixed Russian target, got {fixed:?} for {rows:?}",
+                );
             }
             let russian = blocks(&["New Game", "Анонимный пользователь", "Сегодня я сохранил игру и начал проходить следующий уровень.", "Читать ещё"]);
             assert_eq!(resolve_screen_direction(&russian, None, None, policy).unwrap(), (Russian, English));
+            assert!(matches!(
+                resolve_screen_direction(&russian, None, Some(Russian), policy),
+                Err(DirectionError::SourceAndTargetSame)
+            ));
             assert_eq!(resolve_screen_direction(&mixed, Some(Russian), Some(English), policy).unwrap(),
                 (Russian, English));
             assert_eq!(resolve_screen_direction(&mixed, Some(Russian), None, policy).unwrap(),

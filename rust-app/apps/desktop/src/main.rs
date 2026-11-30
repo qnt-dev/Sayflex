@@ -306,6 +306,7 @@ enum RuntimeEvent {
     #[cfg(feature = "screen-translation")]
     ScreenCopyTextRequested {
         owner: screen_result_window::ScreenCopyOwner,
+        mode: screen_result::ScreenCopyMode,
         text: String,
     },
     #[cfg(feature = "screen-translation")]
@@ -996,9 +997,8 @@ struct AppState {
     /// A "Clear history" request waiting for both workers to answer.
     history_clear: Option<HistoryClear>,
     #[cfg(feature = "screen-translation")]
-    /// Copy requests sent from a screen result window, by the window that
-    /// asked, so the input host's confirmation can mark that window copied.
-    screen_copy_requests: HashMap<RequestId, screen_result_window::ScreenCopyOwner>,
+    /// Copy requests sent to the input host, bound to their window and payload.
+    screen_copy_requests: HashMap<RequestId, PendingScreenCopy>,
     /// A user request that discovered its exact compact language pack was not
     /// installed. The installer owns the model operation; this keeps the one
     /// original request so it can resume without making the user click twice.
@@ -3216,8 +3216,8 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
             change_screen_translation_language(window_handle, &code, runtime);
         }
         #[cfg(feature = "screen-translation")]
-        RuntimeEvent::ScreenCopyTextRequested { owner, text } => {
-            copy_screen_translation(owner, text, runtime);
+        RuntimeEvent::ScreenCopyTextRequested { owner, mode, text } => {
+            copy_screen_translation(PendingScreenCopy { owner, mode, text }, runtime);
         }
         #[cfg(feature = "screen-translation")]
         RuntimeEvent::ScreenTranslationRetryRequested { window_handle } => {
@@ -3572,7 +3572,7 @@ fn open_screen_translation_editor(window_handle: u64, block_index: i32, runtime:
             if (active.host_window_handle, active.block_index) == (window_handle, block_index)
                 && active.state.key().block_id == block.block_id
             {
-                slot.window.set_screen_selected_block(active.block_index);
+                slot.set_selected_block(active.block_index);
                 slot.window.set_screen_editor_visible(true);
                 return;
             }
@@ -3585,7 +3585,7 @@ fn open_screen_translation_editor(window_handle: u64, block_index: i32, runtime:
                     host.window.get_screen_editor_translation().as_str(),
                 )
             {
-                host.window.set_screen_selected_block(active.block_index);
+                host.set_selected_block(active.block_index);
                 host.window.set_screen_editor_switch_blocked(true);
                 if active.host_window_handle != window_handle {
                     let _ = host
@@ -3650,7 +3650,7 @@ fn open_screen_translation_editor(window_handle: u64, block_index: i32, runtime:
     )));
     slot.window.set_screen_editor_can_merge(can_merge);
 
-    slot.window.set_screen_selected_block(block_index);
+    slot.set_selected_block(block_index);
     slot.window.set_screen_editor_visible(true);
     if let Some((x, y)) = screen_result_view::editor_position(&slot.window, index) {
         slot.window.set_screen_editor_panel_x(x);
@@ -3936,10 +3936,16 @@ fn close_screen_translation_editor(runtime: &RuntimeUi) {
 }
 
 #[cfg(feature = "screen-translation")]
-fn copy_screen_translation(owner: screen_result_window::ScreenCopyOwner, text: String, runtime: &RuntimeUi) {
+struct PendingScreenCopy {
+    owner: screen_result_window::ScreenCopyOwner,
+    mode: screen_result::ScreenCopyMode,
+    text: String,
+}
+
+#[cfg(feature = "screen-translation")]
+fn copy_screen_translation(copy: PendingScreenCopy, runtime: &RuntimeUi) {
     if let Err(error) = submit_screen_copy(
-        owner,
-        text,
+        copy,
         &runtime.screen_result_windows,
         &runtime.state,
         &runtime.workers.input,
@@ -3950,24 +3956,23 @@ fn copy_screen_translation(owner: screen_result_window::ScreenCopyOwner, text: S
 
 #[cfg(feature = "screen-translation")]
 fn submit_screen_copy(
-    owner: screen_result_window::ScreenCopyOwner,
-    text: String,
+    copy: PendingScreenCopy,
     windows: &RefCell<ScreenResultWindowRegistry>,
     state: &RefCell<AppState>,
     input: &JsonWriter,
 ) -> Result<(), SendError> {
-    let Some(slot) = owner.current_slot(&windows.borrow()) else {
+    let Some(slot) = copy.owner.current_slot(&windows.borrow()) else {
         return Ok(());
     };
     if slot.window.get_screen_copy_pending() {
         return Ok(());
     }
     let copy_request = RequestId::new();
-    slot.window.set_screen_copied(false);
+    slot.clear_copy_confirmation();
     slot.window.set_screen_copy_failed(false);
     if let Err(error) = input.send(&InputHostCommand::CopyText {
         request_id: copy_request,
-        text,
+        text: copy.text.clone(),
     }) {
         slot.window.set_screen_copy_failed(true);
         return Err(error);
@@ -3976,7 +3981,7 @@ fn submit_screen_copy(
     state
         .borrow_mut()
         .screen_copy_requests
-        .insert(copy_request, owner);
+        .insert(copy_request, copy);
     Ok(())
 }
 
@@ -3987,16 +3992,18 @@ fn finish_screen_copy(
     windows: &RefCell<ScreenResultWindowRegistry>,
     state: &RefCell<AppState>,
 ) {
-    let owner = state
+    let pending = state
         .borrow_mut()
         .screen_copy_requests
         .remove(&copy_request);
-    if let Some(owner) = owner
+    if let Some(PendingScreenCopy { owner, mode, text }) = pending
         && let Some(slot) = owner.current_slot(&windows.borrow())
     {
         slot.window.set_screen_copy_pending(false);
         slot.window.set_screen_copy_failed(!copied);
-        slot.window.set_screen_copied(copied);
+        if copied {
+            slot.confirm_copy(mode, text);
+        }
     }
 }
 
@@ -4473,7 +4480,7 @@ fn refresh_screen_result_preview(request_id: RequestId, selected_block: i32, run
             mode,
             snapshot.crop.is_some(),
         ));
-    slot.window.set_screen_selected_block(selected_block);
+    slot.set_selected_block(selected_block);
     slot.window
         .set_screen_editor_visible(screen_result_view::preserve_editor_on_snapshot_refresh(
             editor_visible,
@@ -4512,7 +4519,7 @@ fn reflow_screen_result_view(window_handle: u64, requested_mode: i32, runtime: &
         ));
         return;
     }
-    slot.window.set_screen_selected_block(selected_block);
+    slot.set_selected_block(selected_block);
     slot.window
         .set_screen_editor_visible(screen_result_view::preserve_editor_on_snapshot_refresh(
             editor_visible,
@@ -11449,7 +11456,7 @@ mod translation_failure_transition_tests {
 
         let click = |mode: &str| slot.window.invoke_screen_copy_text_requested(mode.into());
         let delivered_texts = || events.borrow_mut().drain(..).map(|event| match event {
-            RuntimeEvent::ScreenCopyTextRequested { owner, text } => {
+            RuntimeEvent::ScreenCopyTextRequested { owner, text, .. } => {
                 assert_eq!(owner.current_slot(&windows).unwrap().request_id(), id);
                 text
             }
@@ -11489,12 +11496,13 @@ mod translation_failure_transition_tests {
     fn screen_copy_worker_receipts_preserve_retry_and_window_ownership() {
         use std::{io, io::Write, sync::mpsc, time::Duration};
 
+        #[cfg(debug_assertions)]
         use i_slint_backend_testing::ElementHandle;
         use rust_protocol::{InputHostCommand, SpeechOutputMode};
         use slint::{ComponentHandle, LogicalSize};
 
         use crate::{
-            AppState, JsonWriter, RuntimeEvent, SavedSettings, SpeechBackend, finish_screen_copy,
+            AppState, JsonWriter, PendingScreenCopy, RuntimeEvent, SavedSettings, SpeechBackend, finish_screen_copy,
             screen_result_window::{ScreenResultWindowRegistry, ScreenResultWindowSlot},
             submit_screen_copy,
         };
@@ -11527,7 +11535,7 @@ mod translation_failure_transition_tests {
         i_slint_backend_testing::init_no_event_loop();
         let id = RequestId::new();
         let coordinator = Rc::new(RefCell::new(ScreenTranslationCoordinator::default()));
-        recognized_request_with_sources(&coordinator, id, &["Alpha", "Beta"]);
+        recognized_request_with_sources(&coordinator, id, &["Alpha", "Beta", "Gamma", "Delta"]);
         coordinator
             .borrow_mut()
             .apply_partial(id, 0, ScreenBlockId::from("block-1"), "Альфа".into(), None)
@@ -11563,22 +11571,23 @@ mod translation_failure_transition_tests {
         };
         let copy = |slot: &ScreenResultWindowSlot, choice: &str| {
             slot.window.invoke_screen_copy_text_requested(choice.into());
-            let RuntimeEvent::ScreenCopyTextRequested { owner, text } = events
+            let RuntimeEvent::ScreenCopyTextRequested { owner, mode, text } = events
                 .borrow_mut()
                 .pop()
                 .expect("copy callback must submit an action")
             else {
                 panic!("expected a screen copy action");
             };
-            submit_screen_copy(owner, text, &windows, &state, &input).unwrap();
+            submit_screen_copy(PendingScreenCopy { owner, mode, text }, &windows, &state, &input)
+                .unwrap();
         };
-        let command = || {
+        let command = |expected: &str| {
             let InputHostCommand::CopyText { request_id, text } =
                 commands.recv_timeout(Duration::from_secs(2)).unwrap()
             else {
                 panic!("expected CopyText on the worker stream");
             };
-            assert_eq!(text, "Альфа");
+            assert_eq!(text, expected);
             request_id
         };
         let finish = |request, copied| finish_screen_copy(request, copied, &windows, &state);
@@ -11588,23 +11597,26 @@ mod translation_failure_transition_tests {
             assert_eq!(window.get_screen_copy_pending(), pending);
             assert_eq!(window.get_screen_copy_failed(), failed);
             assert_eq!(window.get_screen_copied(), copied);
-            let label = if failed {
-                "Copy failed"
-            } else if copied {
-                "COPIED"
-            } else {
-                "COPY TEXT"
-            };
-            let menu = ElementHandle::find_by_accessible_label(window, label)
-                .next()
-                .unwrap_or_else(|| panic!("missing copy menu label: {label}"));
-            assert_eq!(menu.accessible_enabled(), Some(!pending));
+            #[cfg(debug_assertions)]
+            {
+                let label = if failed {
+                    "Copy failed"
+                } else if copied {
+                    "COPIED"
+                } else {
+                    "COPY TEXT"
+                };
+                let menu = ElementHandle::find_by_accessible_label(window, label)
+                    .next()
+                    .unwrap_or_else(|| panic!("missing copy menu label: {label}"));
+                assert_eq!(menu.accessible_enabled(), Some(!pending));
+            }
         };
 
         let original = open_window();
         assert_status(&original, false, false, false);
         copy(&original, "translation");
-        let first = command();
+        let first = command("Альфа");
         assert_status(&original, true, false, false);
         copy(&original, "original");
         assert_eq!(state.borrow().screen_copy_requests.len(), 1);
@@ -11613,7 +11625,7 @@ mod translation_failure_transition_tests {
         assert_status(&original, false, true, false);
         assert!(state.borrow().screen_copy_requests.is_empty());
         copy(&original, "translation");
-        let retry = command();
+        let retry = command("Альфа");
         assert_ne!(retry, first);
         finish(first, true);
         assert_status(&original, true, false, false);
@@ -11623,7 +11635,7 @@ mod translation_failure_transition_tests {
         let reopened = open_window();
         assert_status(&reopened, false, false, false);
         copy(&reopened, "translation");
-        let current = command();
+        let current = command("Альфа");
         assert_ne!(current, retry);
         finish(retry, true);
         assert_status(&reopened, true, false, false);
@@ -11635,6 +11647,73 @@ mod translation_failure_transition_tests {
         assert!(state.borrow().screen_copy_requests.is_empty());
         finish(current, false);
         assert_status(&reopened, false, false, true);
+
+        // An unchanged display refresh does not alter the acknowledged payload.
+        apply_screen_image_snapshot(&reopened, &snapshot, true, false).unwrap();
+        assert_status(&reopened, false, false, true);
+        let advance = |number, text: &str| {
+            coordinator.borrow_mut().apply_partial(
+                id, 0, ScreenBlockId::from(format!("block-{number}")), text.into(), None,
+            ).unwrap();
+            let next = coordinator.borrow().display_snapshot(id).unwrap();
+            apply_screen_image_snapshot(&reopened, &next, true, false).unwrap();
+            assert_eq!(reopened.window.get_screen_copy_ready_blocks(), number);
+        };
+        advance(2, "Бета");
+        assert_status(&reopened, false, false, false);
+
+        let change_locale = |locale| {
+            slint::select_bundled_translation(locale).unwrap();
+            i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+        };
+        copy(&reopened, "original");
+        finish(command("Alpha\n\nBeta\n\nGamma\n\nDelta"), true);
+        change_locale("ru");
+        assert_eq!(reopened.window.get_screen_untranslated_label(), "Не переведено");
+        assert!(reopened.window.get_screen_copied(), "the original text did not change");
+        change_locale("en");
+
+        copy(&reopened, "both");
+        finish(command("Alpha\nАльфа\n\nBeta\nБета\n\nGamma\nNot translated\n\nDelta\nNot translated"), true);
+        assert_status(&reopened, false, false, true);
+        change_locale("ru");
+        assert_eq!(reopened.window.get_screen_untranslated_label(), "Не переведено");
+        assert!(!reopened.window.get_screen_copied(), "the localized clipboard text changed");
+        copy(&reopened, "both");
+        finish(command("Alpha\nАльфа\n\nBeta\nБета\n\nGamma\nНе переведено\n\nDelta\nНе переведено"), true);
+        assert!(reopened.window.get_screen_copied());
+        change_locale("en");
+        assert_status(&reopened, false, false, false);
+
+        copy(&reopened, "translation");
+        let outdated = command("Альфа\n\nБета");
+        advance(3, "Гамма");
+        assert_status(&reopened, true, false, false);
+        finish(outdated, true);
+        assert_status(&reopened, false, false, false);
+
+        copy(&reopened, "original");
+        let original_text = command("Alpha\n\nBeta\n\nGamma\n\nDelta");
+        advance(4, "Дельта");
+        finish(original_text, true);
+        assert_status(&reopened, false, false, true);
+
+        let select = |index| {
+            reopened.window.set_screen_selected_block(index);
+            reopened.window.invoke_screen_block_selected(index);
+        };
+        select(0);
+        assert_status(&reopened, false, false, true);
+        copy(&reopened, "selected");
+        finish(command("Альфа"), true);
+        assert_status(&reopened, false, false, true);
+        select(1);
+        assert_status(&reopened, false, false, false);
+        copy(&reopened, "selected");
+        let earlier_selection = command("Бета");
+        select(2);
+        finish(earlier_selection, true);
+        assert_status(&reopened, false, false, false);
     }
 
     #[test]

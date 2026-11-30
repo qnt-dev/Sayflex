@@ -3177,8 +3177,22 @@ fn compact_game_label_edit(
         return Some((0..decoded.len(), Cow::Borrowed("Урон")));
     }
 
-    let amount = source.strip_suffix(" Debuff Duration")?;
-    let decoded_amount = decoded.strip_suffix(" Протяжение Debuff Продолжительность")?;
+    let (amount, decoded_amount, replacement) = [
+        (
+            " Debuff Duration",
+            " Протяжение Debuff Продолжительность",
+            " к длительности ослаблений",
+        ),
+        (
+            " Spell Amplification",
+            " Усиление очка",
+            " к усилению заклинаний",
+        ),
+    ]
+    .into_iter()
+    .find_map(|(label, wrong, repair)| {
+        Some((source.strip_suffix(label)?, decoded.strip_suffix(wrong)?, repair))
+    })?;
     // Replace the known mistranslated label only after matching the entire
     // number, including its sign. Other quantities and ordinary prose pass through.
     if decoded_amount != amount
@@ -3187,10 +3201,7 @@ fn compact_game_label_edit(
     {
         return None;
     }
-    Some((
-        amount.len()..decoded.len(),
-        Cow::Borrowed(" к длительности ослаблений"),
-    ))
+    Some((amount.len()..decoded.len(), Cow::Borrowed(replacement)))
 }
 
 fn compact_keyboard_specification_edit(
@@ -4459,6 +4470,11 @@ mod tests {
                 "−5.25 % Протяжение Debuff Продолжительность",
                 "−5.25 % к длительности ослаблений",
             ),
+            (
+                "+ 10% Spell Amplification",
+                "+ 10% Усиление очка",
+                "+ 10% к усилению заклинаний",
+            ),
         ] {
             let corrected =
                 super::compact_screen_russian_forms(source, decoded.into(), English, Russian);
@@ -4481,6 +4497,14 @@ mod tests {
             (
                 "example 15% Debuff Duration",
                 "example 15% Протяжение Debuff Продолжительность",
+            ),
+            (
+                "+ 10% Spell Amplification",
+                "+ 11% Усиление очка",
+            ),
+            (
+                "+ 10% Spell Amplification Timeless",
+                "+ 10% Усиление очка",
             ),
         ] {
             assert_eq!(
