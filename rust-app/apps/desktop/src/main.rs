@@ -2198,7 +2198,29 @@ fn drive_screen_replay(runtime: &RuntimeUi) {
                         let hold_for_export = probe.export.as_ref().is_some_and(
                             screen_replay::ExportReplay::holds_partial_result,
                         );
-                        if !hold_for_export {
+                        #[cfg(windows)]
+                        let (spaced_paint, ready_to_finish) = if probe.checks_spaced_paint() {
+                            let mut finished = false;
+                            if let Some(slot) = slot.as_ref() {
+                                match probe.poll_spaced_paint(slot) {
+                                    Ok(screen_replay::SpacedPaintAction::Wait) => {}
+                                    Ok(screen_replay::SpacedPaintAction::Deliver(event)) => {
+                                        action = Some(Action::DeliverHeld(vec![event]));
+                                    }
+                                    Ok(screen_replay::SpacedPaintAction::Complete) => finished = true,
+                                    Err(error) => {
+                                        probe.finish(Err(error));
+                                        return;
+                                    }
+                                }
+                            }
+                            (true, finished)
+                        } else {
+                            (false, true)
+                        };
+                        #[cfg(not(windows))]
+                        let (spaced_paint, ready_to_finish) = (false, true);
+                        if !hold_for_export && !spaced_paint {
                             match probe.release_after_partial_frame() {
                                 Ok(Some(events)) => action = Some(Action::DeliverHeld(events)),
                                 Ok(None) => {}
@@ -2208,7 +2230,8 @@ fn drive_screen_replay(runtime: &RuntimeUi) {
                                 }
                             }
                         }
-                        if probe.translation_dispatched
+                        if ready_to_finish
+                            && probe.translation_dispatched
                             && let Some(slot) = slot
                             && slot.window.get_prepared()
                             && slot.handle() != 0

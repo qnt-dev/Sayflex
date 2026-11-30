@@ -21,8 +21,12 @@ mod failure;
 mod presentation;
 #[cfg(windows)]
 mod retry_view;
+#[cfg(windows)]
+mod spaced_paint;
 pub(crate) use export::{ExportReplay, ExportReplayAction};
 pub(crate) use failure::FailureReplay;
+#[cfg(windows)]
+pub(crate) use spaced_paint::SpacedPaintAction;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReplayStep {
@@ -400,6 +404,8 @@ const TERMINAL_EDITOR_BLOCK: &str = "screen-block-0002";
 pub(crate) struct ScreenReplayProbe {
     terminal_editor: bool,
     #[cfg(windows)]
+    spaced_paint: Option<spaced_paint::SpacedPaintReplay>,
+    #[cfg(windows)]
     presented_result: Option<PresentedResult>,
     #[cfg(windows)]
     last_result_state: Option<(bool, i32)>,
@@ -490,6 +496,8 @@ impl ScreenReplayProbe {
             .is_some_and(|replay| replay.holds_partial_result() || replay.checks_terminal_result());
         let terminal_editor = std::env::var_os("SAYFLEX_SCREEN_REPLAY_EDITOR_TERMINAL").as_deref()
             == Some(std::ffi::OsStr::new("1"));
+        let spaced_paint = std::env::var_os("SAYFLEX_SCREEN_REPLAY_SPACED_FRAMES").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
         let normal_repeat_only = std::env::var_os("SAYFLEX_SCREEN_REPLAY_NORMAL_ONLY").as_deref()
             == Some(std::ffi::OsStr::new("1"));
         let validate_partial = std::env::var_os("SAYFLEX_SCREEN_REPLAY_VALIDATE_PARTIAL")
@@ -508,8 +516,25 @@ impl ScreenReplayProbe {
                     .into(),
             );
         }
+        if spaced_paint
+            && (!cfg!(windows)
+                || !normal_repeat_only
+                || !validate_partial
+                || terminal_editor
+                || partial_resume.is_some()
+                || failure_replay.is_some()
+                || export.is_some()
+                || (rect.width, rect.height) != (520, 222))
+        {
+            return Err(
+                "spaced paint replay needs the five-line Windows crop and partial validation"
+                    .into(),
+            );
+        }
         Ok(Self {
             terminal_editor,
+            #[cfg(windows)]
+            spaced_paint: spaced_paint.then(spaced_paint::SpacedPaintReplay::default),
             #[cfg(windows)]
             presented_result: None,
             #[cfg(windows)]
@@ -568,6 +593,50 @@ impl ScreenReplayProbe {
         if let Some(presentation) = self.presentation.as_mut() {
             *presentation = presentation::PresentationReplay::default();
         }
+        if let Some(spaced) = self.spaced_paint.as_mut() {
+            *spaced = spaced_paint::SpacedPaintReplay::default();
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn checks_spaced_paint(&self) -> bool {
+        self.spaced_paint.is_some()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn poll_spaced_paint(
+        &mut self,
+        slot: &ScreenResultWindowSlot,
+    ) -> Result<SpacedPaintAction, String> {
+        if !self.visible_result_seen() {
+            return Ok(SpacedPaintAction::Wait);
+        }
+        let step = self.index + 1;
+        if self
+            .spaced_paint
+            .as_ref()
+            .is_some_and(spaced_paint::SpacedPaintReplay::needs_events)
+        {
+            let Some(events) = self.release_after_partial_frame()? else {
+                return Ok(SpacedPaintAction::Wait);
+            };
+            self.spaced_paint
+                .as_mut()
+                .expect("spaced paint mode")
+                .set_events(events, step)?;
+        }
+        let (action, receipt) = self
+            .spaced_paint
+            .as_mut()
+            .expect("spaced paint mode")
+            .poll(slot, &self.output, step, self.completed)?;
+        if let Some(receipt) = receipt {
+            self.record(receipt);
+        }
+        if matches!(action, SpacedPaintAction::Complete) {
+            self.record(format!("spaced_frames_verified=true step={step}"));
+        }
+        Ok(action)
     }
 
     pub(crate) fn checks_terminal_editor(&self) -> bool {
@@ -610,8 +679,13 @@ impl ScreenReplayProbe {
             let controlled_failure = self.index == 1 || selected_failure.is_some();
             let events = replay.release(controlled_failure, selected_failure)?;
             if let Some(events) = events.as_ref() {
+                let terminal = if self.checks_spaced_paint() {
+                    "terminal_queued"
+                } else {
+                    "terminal_delivery"
+                };
                 self.record(format!(
-                    "partial_frame_observed=true terminal_delivery=true controlled_row_failure={controlled_failure} deferred_events={}",
+                    "partial_frame_observed=true {terminal}=true controlled_row_failure={controlled_failure} deferred_events={}",
                     events.len(),
                 ));
             }
@@ -848,6 +922,8 @@ mod tests {
         std::fs::create_dir(&output).unwrap();
         let mut probe = ScreenReplayProbe {
             terminal_editor: false,
+            #[cfg(windows)]
+            spaced_paint: None,
             #[cfg(windows)]
             presented_result: None,
             #[cfg(windows)]

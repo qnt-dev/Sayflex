@@ -929,9 +929,71 @@ pub fn detect_language_with_policy(
                 TranslationLanguage::English
             });
     }
-    detected
+    let language = detected
         .and_then(|info| supported_language(info.lang()))
-        .unwrap_or(TranslationLanguage::English)
+        .unwrap_or(TranslationLanguage::English);
+    if language == TranslationLanguage::French && english_specification_table(text) {
+        return TranslationLanguage::English;
+    }
+    language
+}
+
+// Shared headings such as "Interface" and "Dimensions" can dominate the
+// trigrams on a specification sheet with no grammatical words. Only correct
+// that ambiguity when two distinct English fields agree with their values.
+fn english_specification_table(text: &str) -> bool {
+    let mut has_colour = false;
+    let mut has_length = false;
+    for row in text.lines().map(str::trim).filter(|row| !row.is_empty()) {
+        let Some((label, value)) = row.split_once(':') else {
+            return false;
+        };
+        let value = value.trim();
+        if value.is_empty() || !value.is_ascii() || value.split_whitespace().count() > 4 {
+            return false;
+        }
+        match label.trim().to_ascii_lowercase().as_str() {
+            "color" | "colour" => {
+                if !matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "white" | "black" | "red" | "green" | "blue" | "yellow" | "grey" | "gray"
+                ) {
+                    return false;
+                }
+                has_colour = true;
+            }
+            "length" | "width" | "height" | "wire length" | "cable length" | "cord length" => {
+                let mut words = value.split_whitespace();
+                let (Some(number), Some(unit), None) = (words.next(), words.next(), words.next())
+                else {
+                    return false;
+                };
+                if !number
+                    .parse::<f64>()
+                    .is_ok_and(|n| n.is_finite() && n >= 0.0)
+                    || !matches!(
+                        unit.to_ascii_lowercase().as_str(),
+                        "meter"
+                            | "meters"
+                            | "metre"
+                            | "metres"
+                            | "inch"
+                            | "inches"
+                            | "foot"
+                            | "feet"
+                    )
+                {
+                    return false;
+                }
+                has_length = true;
+            }
+            // These field names are identical in English and French. Their
+            // model names, dimensions and compact lists supply no vote.
+            "application" | "interface" | "dimensions" | "type" | "format" | "version" => {}
+            _ => return false,
+        }
+    }
+    has_colour && has_length
 }
 
 fn supported_language(language: whatlang::Lang) -> Option<TranslationLanguage> {
@@ -5731,6 +5793,25 @@ mod tests {
     fn shared_auxiliaries_are_not_independent_english_evidence() {
         for text in ["He terminado, has ganado.", "He terminado.\nHas ganado."] {
             assert_eq!(super::latin_function_word_language(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn english_specification_evidence_needs_distinct_fields_with_matching_values() {
+        assert!(super::english_specification_table(
+            "Colour: black\r\nCable length: 3 feet\r\nVersion: 2.0"
+        ));
+        for text in [
+            "Interface: Type-C\nApplication: Desktop, laptop\nDimensions: 148*117*72*35mm",
+            "Color: white\nColor: black",
+            "Color: white\nWire length: 1 mm",
+            "Color: blanc\nWire length: 1 meter",
+            "Color: white\nWire length: 1 mètre",
+            "Color: white\nWire length: 1 meter\nCouleur du boîtier : noir",
+            "Color: white\nWire length: 1 meter\nUtiliser avec un ordinateur portable.",
+            "« Color: white »\n« Wire length: 1 meter »",
+        ] {
+            assert!(!super::english_specification_table(text), "{text}");
         }
     }
 

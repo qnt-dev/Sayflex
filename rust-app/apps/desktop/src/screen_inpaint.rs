@@ -84,6 +84,9 @@ const PLAIN_BACKGROUND: u8 = 10;
 /// Below this the box holds no text that stands out from its surroundings.
 const MIN_TEXT_CONTRAST: u8 = 40;
 
+/// Allows a few antialiased pixels where no full stroke crosses a line boundary.
+const PALE_BOUNDARY_CONTRAST: u8 = 24;
+
 fn rgb(frame: &RgbaFrame, x: i64, y: i64) -> Option<[u8; 3]> {
     if x < 0 || y < 0 {
         return None;
@@ -257,7 +260,7 @@ pub(crate) fn upper_ink_inside_lower_padding(
     let background = ring_median(frame, section)?;
     let contrast = |x, y| rgb(frame, x, y).map_or(u8::MAX, |pixel| distance(pixel, background));
     let split = (below.top + 1..=above.bottom).find(|&y| {
-        (left..right).all(|x| contrast(x, y) <= 24)
+        (left..right).all(|x| contrast(x, y) <= PALE_BOUNDARY_CONTRAST)
             && (left..right)
                 .filter(|&x| contrast(x, y) > PLAIN_BACKGROUND)
                 .count()
@@ -316,6 +319,104 @@ pub(crate) fn upper_ink_inside_lower_padding(
             break;
         }
         linked = next;
+    }
+    if let Some(ink) = upper_ink_at_pale_seam(frame, above, below, section, split, background) {
+        owned.extend(ink);
+    }
+    Some(owned)
+}
+
+/// Reclaim the weak edges of connected upper glyphs where the shared padding
+/// ends in a sparse, pale seam across both lines. Never extend the rectangular
+/// mask or lift protection at the seam itself, below it or outside the overlap.
+fn upper_ink_at_pale_seam(
+    frame: &RgbaFrame,
+    above: PixelRect,
+    below: PixelRect,
+    section: PixelRect,
+    split: i64,
+    background: [u8; 3],
+) -> Option<Vec<PixelRect>> {
+    let contrast = |x, y| rgb(frame, x, y).map(|pixel| distance(pixel, background));
+    let left = above.left.min(below.left);
+    let right = above.right.max(below.right);
+    let mut fringe = 0;
+    for x in left..right {
+        let pixel = contrast(x, split)?;
+        if pixel > PALE_BOUNDARY_CONTRAST {
+            return None;
+        }
+        fringe += i64::from(pixel > PLAIN_BACKGROUND);
+    }
+    if fringe == 0
+        || fringe > ((right - left) / 16).max(1)
+        || (section.left..section.right)
+            .filter(|&x| contrast(x, split + 1).is_some_and(|value| value >= MIN_TEXT_CONTRAST))
+            .take(3)
+            .count()
+            < 3
+    {
+        return None;
+    }
+
+    // One strong anchor row above the protected box. Excluding the pale
+    // seam from the walk prevents connecting onward to a lower-line glyph.
+    let top = below.top - 1;
+    let width = section.width() as usize;
+    let height = (split - top) as usize;
+    let mut pixels = Vec::with_capacity(width * height);
+    for y in top..split {
+        let mut plain = 0;
+        for x in section.left..section.right {
+            let pixel = contrast(x, y)?;
+            plain += usize::from(pixel == 0);
+            pixels.push(pixel);
+        }
+        if plain * 3 < width {
+            return None;
+        }
+    }
+
+    let mut pending = Vec::new();
+    let mut component = Vec::new();
+    let mut owned = Vec::new();
+    for seed in 1..width - 1 {
+        if pixels[seed] < MIN_TEXT_CONTRAST {
+            continue;
+        }
+        pending.push(seed);
+        pixels[seed] = 0;
+        component.clear();
+        let (mut left, mut right) = (seed, seed);
+        while let Some(pixel) = pending.pop() {
+            let (x, y) = (pixel % width, pixel / width);
+            left = left.min(x);
+            right = right.max(x);
+            if y > 0 {
+                component.push(pixel);
+            }
+            for ny in y.saturating_sub(1)..=(y + 1).min(height - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                    let next = ny * width + nx;
+                    if pixels[next] != 0 {
+                        pixels[next] = 0;
+                        pending.push(next);
+                    }
+                }
+            }
+        }
+        if left > 0 && right + 1 < width && right - left < above.height() as usize {
+            owned.extend(component.iter().map(|&pixel| {
+                let x = section.left + (pixel % width) as i64;
+                let y = top + (pixel / width) as i64;
+                PixelRect {
+                    left: x,
+                    top: y,
+                    right: x + 1,
+                    bottom: y + 1,
+                }
+            }));
+        }
     }
     Some(owned)
 }
@@ -2075,6 +2176,57 @@ mod tests {
         assert!(pixel(30, 28) > 230);
         for (x, y) in [(20, 25), (42, 28), (55, 27), (11, 29), (70, 29), (30, 29)] {
             assert_eq!(pixel(x, y), 35, "protected foreground at {x},{y}");
+        }
+    }
+
+    #[test]
+    fn a_pale_seam_reclaims_upper_ink_without_erasing_a_kept_line_or_icon() {
+        let above = rect(10, 8, 42, 28);
+        let below = rect(8, 21, 60, 42);
+        let fixture = |crossing| {
+            frame(72, 48, |x, y| {
+                if ((15..=16).contains(&x) && (14..25).contains(&y))
+                    || ((15..=19).contains(&x) && (26..36).contains(&y))
+                    || ((20..=21).contains(&x) && (22..=23).contains(&y))
+                    || ((27..=28).contains(&x) && (22..=23).contains(&y))
+                    || (crossing == Some(x) && (24..27).contains(&y))
+                {
+                    [32; 3]
+                } else if x == 16 && y == 25 {
+                    [236; 3]
+                } else if x == 19 && y == 21 {
+                    [254; 3]
+                } else if (x, y) == (18, 20) || (x, y) == (17, 21) {
+                    [236; 3]
+                } else {
+                    [255; 3]
+                }
+            })
+        };
+        for crossing in [None, Some(16), Some(45)] {
+            let frame = fixture(crossing);
+            let owned = super::upper_ink_inside_lower_padding(&frame, above, below, false)
+                .unwrap_or_default();
+            let (pixels, _) = super::repaired_pixels_with_owned_overlap(
+                &frame,
+                &[above.inflate(2, 2)],
+                &[below],
+                &[below],
+                &owned,
+            );
+            let pixel = |x: usize, y: usize| pixels[(72 * y + x) * 4];
+            assert_eq!(
+                pixel(20, 22),
+                if crossing.is_some() { 32 } else { 255 },
+                "a pale in-glyph connection only counts across a clear seam"
+            );
+            assert_eq!(pixel(27, 22), 32, "keep the unconnected icon in the overlap");
+            assert_eq!(
+                pixel(16, 25),
+                if crossing == Some(16) { 32 } else { 236 },
+                "keep the seam itself"
+            );
+            assert_eq!(pixel(16, 26), 32, "keep the lower glyph");
         }
     }
 

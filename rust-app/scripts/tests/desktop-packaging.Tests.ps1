@@ -50,6 +50,7 @@ Describe 'Screen translation release tests' {
         'screenshot_store::tests::locked_capture_stays_in_history_until_delete_can_remove_every_copy'
         'translation_failure_transition_tests::copy_uses_displayed_rows_until_queued_partial_refresh'
         'screen_result::tests::four_line_review_splits_only_the_selected_geometry_and_preserves_the_link'
+        'screen_inpaint::tests::a_pale_seam_reclaims_upper_ink_without_erasing_a_kept_line_or_icon'
         'settings_document::settings_document_tests::startup_scrubs_companion_in_installer_language_temporary_without_recovery'
     )
     $translationFixtureNames = @(
@@ -59,6 +60,8 @@ Describe 'Screen translation release tests' {
         'compact_glossary::tests::compact_term_survives_an_unrelated_ineligible_glossary_entry'
         'screen_progress_tests::compact_glossary_sentence_keeps_program_context_for_its_neighbor'
         'compact_spanish::tests::spanish_executable_instruction_does_not_translate_run_as_a_noun'
+        'compact_spanish::tests::spanish_price_emphasis_repairs_the_attested_sentence_without_changing_its_neighbors'
+        'direction_tests::english_specification_table_routes_to_installed_compact_without_french_pivot'
         'compact_pivot::tests::each_leg_rejects_changed_numbers_and_paths_before_their_output_can_escape'
     )
     $literal = $publish.Find({ param($node)

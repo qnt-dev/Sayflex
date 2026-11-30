@@ -156,6 +156,17 @@ impl ScreenResultWindowSlot {
         self.presenter.as_ref().is_some_and(|presenter| presenter.is_presented_at(self.handle()))
     }
 
+    #[cfg(all(windows, feature = "inspect"))]
+    pub(crate) fn after_next_frame(
+        &self,
+        callback: impl FnOnce() + Send + 'static,
+    ) -> Result<(), String> {
+        self.presenter
+            .as_ref()
+            .ok_or("result window has no frame presenter")?
+            .after_next_frame(self.window.window(), callback)
+    }
+
     pub(crate) fn wire_copy_action(&self, dispatch: impl Fn(RuntimeEvent) + 'static) {
         let window = self.window.as_weak();
         let displayed = Rc::clone(&self.displayed_copy);

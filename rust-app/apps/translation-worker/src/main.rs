@@ -3943,6 +3943,41 @@ mod direction_tests {
     }
 
     #[test]
+    fn english_specification_table_routes_to_installed_compact_without_french_pivot() {
+        use TranslationLanguage::{English, French, Russian, Spanish};
+
+        let text = "Interface: Type-C\nApplication: Desktop, laptop\nWire length: 1 meter\nDimensions: 148*117*72*35mm\nColor: white";
+        let french = "Interface : Type-C\nApplication : ordinateur de bureau, portable\nLongueur du câble : 1 mètre\nDimensions : 148*117*72*35mm\nCouleur : blanc";
+        let policy = TranslationLanguagePolicy {
+            primary: Russian,
+            secondary: English,
+        };
+        let catalog = TranslationCatalog::load().unwrap();
+        let installed = |id: &str| id == "firefox-ru-en-v3.1";
+        let tier = Some(TranslationTier::Compact);
+        let selected = Some("firefox-ru-en-v3.1");
+        let direction = |text| {
+            let detected = resolve_direction(text, None, None, policy).unwrap();
+            local_direction_fallback(&catalog, tier, selected, detected, None, policy, installed)
+        };
+        let (source, target) = direction(text);
+        assert_eq!((source, target), (English, Russian));
+        assert_eq!(
+            select_local_catalog_id(&catalog, tier, selected, source, target, installed).unwrap(),
+            "firefox-ru-en-v3.1",
+        );
+        assert_eq!(direction(french), (French, Russian));
+        assert_eq!(
+            direction("Para configurar el teclado hay que asignar tecla por tecla y guardar el perfil."),
+            (Spanish, Russian),
+        );
+        assert_eq!(
+            resolve_direction(text, Some(French), None, policy).unwrap(),
+            (French, Russian),
+        );
+    }
+
+    #[test]
     fn compact_mode_routes_each_request_to_its_installed_language_package() {
         let catalog = TranslationCatalog::load().unwrap();
         let installed = ["firefox-ru-en-v3.1", "firefox-de-en-v3"];
