@@ -16,7 +16,6 @@ SayFlex.exe  (desktop: Slint UI, tray, settings, overlays, supervisor)
   +-- SayFlex.Translation.exe     compact packs (fxtranslate), llama.cpp server
   |                               for contextual models, online providers
   +-- SayFlex.Ocr.exe             PP-OCRv5 through ONNX Runtime (CPU)
-  +-- SayFlex.Companion.exe       optional desktop companion visualizer
 ```
 
 All workers run inside one Windows Job Object, so they end with the desktop.

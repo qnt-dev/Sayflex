@@ -225,8 +225,8 @@ mod tests {
             "Завершить ход",
             "saving one image block must not overwrite another block"
         );
-        assert_eq!(window.get_preview_state(), 2);
-        assert!(window.get_save_confirmation_visible());
+        assert_eq!(window.get_preview_state(), 0);
+        assert!(!window.get_save_confirmation_visible());
         assert!(!window.get_editor_visible());
         assert!(!window.get_dim_other_blocks());
 
@@ -245,7 +245,7 @@ mod tests {
         assert!(!window.get_save_confirmation_visible());
 
         window.invoke_edit_block(4);
-        window.invoke_save_edit();
+        window.invoke_confirm_edit();
         assert_eq!(window.get_preview_state(), 2);
         assert!(!window.get_editor_visible());
 
@@ -291,6 +291,448 @@ mod tests {
         assert_eq!(window.get_drag_request_count(), 1);
         assert_eq!(window.get_close_request_count(), 1);
         assert_eq!(window.get_delete_request_count(), 1);
+    }
+
+    #[test]
+    fn uncertain_image_blocks_show_a_marker_and_open_the_original_pixel_fragment() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::{
+            ComponentHandle, Image, LogicalSize, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel,
+            platform::{Key, WindowEvent},
+        };
+
+        slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+            i_slint_backend_testing::TestingBackendOptions {
+                mock_time: true,
+                threading: false,
+                renderer_name: Some("software".into()),
+            },
+        )))
+        .unwrap();
+        let window = crate::ScreenTranslationWindow::new().unwrap();
+        slint::select_bundled_translation("en").unwrap();
+        let mut raw = SharedPixelBuffer::<Rgba8Pixel>::new(120, 54);
+        for (i, p) in raw.make_mut_slice().iter_mut().enumerate() {
+            let x = i % 120;
+            *p = if (80..90).contains(&x) {
+                [250, 10, 190, 255].into()
+            } else {
+                [5, 240, 250, 255].into()
+            };
+        }
+        let mut repaired = SharedPixelBuffer::<Rgba8Pixel>::new(120, 54);
+        repaired.make_mut_slice().fill([45, 45, 45, 255].into());
+        window.set_screen_crop_image(Image::from_rgba8(raw));
+        window.set_screen_repaired_image(Image::from_rgba8(repaired));
+        window.set_screen_use_repaired_image(true);
+        window.set_screen_image_content_width(120.);
+        window.set_screen_image_content_height(54.);
+        window.set_screen_total_content_height(54.);
+        let block = |id: &str, y, placed| crate::ScreenBlockOverlay {
+            block_id: id.into(),
+            source: id.into(),
+            translation: id.into(),
+            x: 10.,
+            y,
+            width: 54.,
+            height: 13.,
+            source_x: 10.,
+            source_y: y,
+            source_width: 54.,
+            source_height: 13.,
+            source_pixel_x: 80,
+            source_pixel_y: 0,
+            source_pixel_width: 10,
+            source_pixel_height: 10,
+            placed,
+            ..Default::default()
+        };
+        let mut low = block("Low score", 5., true);
+        let mut cut = block("Cut source", 22., false);
+        let normal = block("Normal", 39., false);
+        let rows = |a, b| ModelRc::new(VecModel::from(vec![a, b, normal.clone()]));
+        window.set_screen_blocks(rows(low.clone(), cut.clone()));
+        window.show().unwrap();
+        window.window().set_size(LogicalSize::new(480., 320.));
+        let find = |label: &str| ElementHandle::find_by_accessible_label(&window, label).next();
+        let press = |key: Key| {
+            let text = slint::SharedString::from(key);
+            window
+                .window()
+                .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            window
+                .window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
+        };
+        let disagreement = "Text recognition produced conflicting readings.";
+        let recapture = "Zoom in on the text in the original app and select the area again.";
+        let mut conflict = cut.clone();
+        conflict.placed = true;
+        conflict.x = 42.;
+        let mut original_x = 0.;
+        for mode in [1, 2, 3] {
+            window.set_screen_view_mode(mode);
+            conflict.ocr_readings_disagree = false;
+            window.set_screen_blocks(rows(low.clone(), conflict.clone()));
+            let unmarked = window.window().take_snapshot().unwrap();
+            assert!(find("Review original text: Cut source").is_none());
+            conflict.ocr_readings_disagree = true;
+            window.set_screen_blocks(rows(low.clone(), conflict.clone()));
+            let marked = window.window().take_snapshot().unwrap();
+            assert!(
+                unmarked.as_bytes() != marked.as_bytes(),
+                "no visible marker in mode {mode}"
+            );
+            let marker = find("Review original text: Cut source").unwrap();
+            if mode == 1 {
+                original_x = marker.absolute_position().x;
+            } else {
+                assert!((marker.absolute_position().x - original_x - 32.).abs() <= 1.);
+            }
+            marker.invoke_accessible_default_action();
+            assert!(find(disagreement).is_some());
+            assert!(find(recapture).is_some());
+            assert!(find("Low OCR confidence.").is_none());
+            assert!(find("The source text may be cut off.").is_none());
+            press(Key::Escape);
+            assert!(find(disagreement).is_none());
+            assert!(find(recapture).is_none());
+            press(Key::Return);
+            assert!(find(disagreement).is_some());
+            assert!(find(recapture).is_some());
+            press(Key::Escape);
+        }
+        window.set_screen_blocks(rows(low.clone(), cut.clone()));
+        let before = window.window().take_snapshot().unwrap();
+        low.low_confidence = true;
+        cut.source_may_be_cut = true;
+        cut.ocr_readings_disagree = true;
+        window.set_screen_blocks(rows(low.clone(), cut.clone()));
+        let marked = window.window().take_snapshot().unwrap();
+        assert!(
+            before.as_bytes() != marked.as_bytes(),
+            "warning must be visible before hover"
+        );
+        find("Review original text: Low score")
+            .unwrap()
+            .invoke_accessible_default_action();
+        assert!(find("Low OCR confidence.").is_some());
+        assert!(find(recapture).is_some());
+        press(Key::Escape);
+        assert!(find("Review original text: Normal").is_none());
+        let marker = find("Review original text: Cut source").unwrap();
+        marker.invoke_accessible_default_action();
+        assert!(find(disagreement).is_some());
+        assert!(find("The source text may be cut off.").is_some());
+        let opened = window.window().take_snapshot().unwrap();
+        assert!(
+            opened
+                .as_slice()
+                .iter()
+                .any(|p| p.r == 250 && p.g == 10 && p.b == 190)
+        );
+        assert!(
+            !opened
+                .as_slice()
+                .iter()
+                .any(|p| p.r == 5 && p.g == 240 && p.b == 250)
+        );
+        assert_eq!(window.get_screen_view_mode(), 3);
+        assert_eq!(window.get_screen_selected_block(), -1);
+        press(Key::Escape);
+        assert!(find("The source text may be cut off.").is_none());
+        press(Key::Return);
+        assert!(find("The source text may be cut off.").is_some());
+        press(Key::Escape);
+        window.set_screen_editor_translation("Unsaved".into());
+        window.set_screen_editor_visible(true);
+        assert_eq!(marker.accessible_enabled(), Some(false));
+        marker.invoke_accessible_default_action();
+        assert!(find("The source text may be cut off.").is_none());
+        assert_eq!(window.get_screen_editor_translation(), "Unsaved");
+        window.set_screen_editor_visible(false);
+        window.set_screen_translating(true);
+        assert_eq!(marker.accessible_enabled(), Some(false));
+        marker.invoke_accessible_default_action();
+        assert!(find("The source text may be cut off.").is_none());
+        window.set_screen_translating(false);
+        assert_eq!(marker.accessible_enabled(), Some(true));
+        cut.ocr_readings_disagree = false;
+        window.set_screen_blocks(rows(low.clone(), cut.clone()));
+        find("Review original text: Cut source")
+            .unwrap()
+            .invoke_accessible_default_action();
+        assert!(find("The source text may be cut off.").is_some());
+        assert!(find(recapture).is_none());
+        press(Key::Escape);
+        cut.source_pixel_width = 0;
+        window.set_screen_blocks(rows(low, cut));
+        assert_eq!(
+            find("Review original text: Cut source")
+                .unwrap()
+                .accessible_enabled(),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn correction_split_and_merge_are_explicit_and_preserve_the_translation_draft() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::ComponentHandle;
+        use std::{cell::RefCell, rc::Rc};
+
+        i_slint_backend_testing::init_no_event_loop();
+        let window = crate::ScreenTranslationWindow::new().unwrap();
+        slint::select_bundled_translation("en").unwrap();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let log = |action| {
+            let calls = Rc::clone(&calls);
+            move || calls.borrow_mut().push(action)
+        };
+        window.on_screen_editor_save_requested(log("save"));
+        window.on_screen_editor_confirm_requested(log("glossary"));
+        let selected = Rc::new(RefCell::new(Vec::new()));
+        let split_log = log("split");
+        let cuts = Rc::clone(&selected);
+        window.on_screen_editor_split_requested(move |cut| {
+            cuts.borrow_mut().push(cut);
+            split_log();
+        });
+        window.on_screen_editor_merge_requested(log("merge"));
+        window.on_screen_editor_valid_split(|text| {
+            text.split_once('\n').is_some_and(|(left, right)| {
+                !left.trim().is_empty() && !right.trim().is_empty() && !right.contains('\n')
+            })
+        });
+        let options = |values: &[i32]| slint::ModelRc::new(slint::VecModel::from(
+            values.iter().map(|&cut_fragment| crate::ScreenSplitBoundary {
+                cut_fragment,
+                before: crate::ScreenOcrRowClip { x: 1, y: 1, width: 15, height: 3 },
+                after: crate::ScreenOcrRowClip { x: 1, y: 5, width: 15, height: 3 },
+            }).collect::<Vec<_>>()
+        ));
+        window.set_screen_editor_split_options(options(&[1]));
+        window.set_screen_crop_image(slint::Image::from_rgba8(
+            slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(20, 10),
+        ));
+        window.set_screen_editor_can_merge(true);
+        window.set_screen_editor_original("First second".into());
+        window.set_screen_editor_block_source("First second".into());
+        window.set_screen_editor_translation("Baseline".into());
+        window.set_screen_editor_baseline("Baseline".into());
+        window.set_screen_editor_visible(true);
+        window.show().unwrap();
+        let find = |label: &str| ElementHandle::find_by_accessible_label(&window, label)
+            .next().unwrap_or_else(|| panic!("missing {label}"));
+        let save = find("Save");
+        let glossary = find("Save to glossary");
+        let split = find("Split at line break");
+        let merge = find("Merge with next block");
+        assert_eq!(save.accessible_enabled(), Some(false));
+        assert_eq!(split.accessible_enabled(), Some(false));
+        assert_eq!(merge.accessible_enabled(), Some(true));
+        merge.invoke_accessible_default_action();
+        window.set_screen_editor_can_merge(false);
+        assert_eq!(merge.accessible_enabled(), Some(false));
+        window.set_screen_editor_can_merge(true);
+
+        window.set_screen_editor_original("Fixed second".into());
+        assert_eq!(merge.accessible_enabled(), Some(false));
+        save.invoke_accessible_default_action();
+        for invalid in ["\nSecond", "First\n", "First\n  ", "First\n\nSecond"] {
+            window.set_screen_editor_original(invalid.into());
+            assert_eq!(split.accessible_enabled(), Some(false), "{invalid:?}");
+        }
+        window.set_screen_editor_original("First\r\nSecond".into());
+        window.set_screen_editor_split_options(options(&[]));
+        assert_eq!(split.accessible_enabled(), Some(false));
+        window.set_screen_editor_split_options(options(&[1]));
+        assert_eq!(split.accessible_enabled(), Some(true));
+        split.invoke_accessible_default_action();
+        assert_eq!(*selected.borrow(), [1]);
+        window.set_screen_editor_split_options(options(&[2, 4, 7]));
+        let press = |key: slint::platform::Key| {
+            use slint::platform::WindowEvent;
+            let text = slint::SharedString::from(key);
+            window.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            window.window().dispatch_event(WindowEvent::KeyReleased { text });
+        };
+        split.invoke_accessible_default_action();
+        press(slint::platform::Key::Return);
+        assert_eq!(*selected.borrow(), [1]);
+        press(slint::platform::Key::Escape);
+        assert_eq!(window.get_screen_editor_original(), "First\r\nSecond");
+        assert_eq!(window.get_screen_editor_translation(), "Baseline");
+        split.invoke_accessible_default_action();
+        assert!(find("Split after original line 2").accessible_enabled() != Some(false));
+        press(slint::platform::Key::DownArrow);
+        press(slint::platform::Key::DownArrow);
+        press(slint::platform::Key::Return);
+        assert_eq!(*selected.borrow(), [1, 4]);
+        window.set_screen_editor_translation("Manual translation".into());
+        for action in [&save, &split, &merge] {
+            assert_eq!(action.accessible_enabled(), Some(false));
+            action.invoke_accessible_default_action();
+        }
+        assert_eq!(glossary.accessible_enabled(), Some(true));
+        glossary.invoke_accessible_default_action();
+        assert_eq!(window.get_screen_editor_translation(), "Manual translation");
+        window.set_screen_editor_original("First second".into());
+        assert_eq!(merge.accessible_enabled(), Some(false));
+        save.invoke_accessible_default_action();
+        window.set_screen_editor_saving(true);
+        assert_eq!(glossary.accessible_enabled(), Some(false));
+        assert_eq!(save.accessible_enabled(), Some(false));
+        assert_eq!(&*calls.borrow(), &["merge", "save", "split", "split", "glossary", "save"]);
+    }
+
+    #[test]
+    fn image_target_menu_fits_the_toolbar_and_protects_the_active_edit() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::{
+            ComponentHandle, LogicalSize, ModelRc, VecModel,
+            platform::{Key, PointerEventButton, WindowEvent},
+        };
+        use std::{cell::RefCell, rc::Rc};
+
+        i_slint_backend_testing::init_no_event_loop();
+        let window = crate::ScreenTranslationWindow::new().unwrap();
+        slint::select_bundled_translation("en").unwrap();
+        let options = [("", "Automatic"), ("ru", "Russian"), ("de", "German")]
+            .map(|(value, label)| crate::MenuOption {
+                value: value.into(),
+                label: label.into(),
+                ..Default::default()
+            });
+        window.set_screen_target_language_options(ModelRc::new(VecModel::from(Vec::from(options))));
+        window.set_screen_source_language_label("EN".into());
+        window.set_screen_target_language_code("ru".into());
+        window.set_screen_target_language_index(1);
+        let received = Rc::new(RefCell::new(Vec::<String>::new()));
+        let events = received.clone();
+        window.on_screen_target_language_requested(move |code| {
+            events.borrow_mut().push(code.to_string());
+        });
+        window.show().unwrap();
+        let find = |label: &str| {
+            ElementHandle::find_by_accessible_label(&window, label)
+                .next()
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        for width in [380., 460., 552., 560., 960.] {
+            window.window().set_size(LogicalSize::new(width, 420.));
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
+            let menu = find("Target language for this image");
+            let left = menu.absolute_position().x;
+            let right = left + menu.size().width;
+            assert!(left >= 0. && right <= width && menu.size().width >= 80.);
+            for label in [
+                "Original text",
+                "Original and translation",
+                "Translation on the image",
+                "Save file",
+                "Delete image",
+                "COPY TEXT",
+                "Translation engine capabilities",
+                "Keep window on top",
+                "Close",
+            ] {
+                let other = find(label);
+                let x = other.absolute_position().x;
+                assert!(
+                    right <= x || x + other.size().width <= left,
+                    "overlap with {label} at {width}"
+                );
+            }
+        }
+        let menu = find("Target language for this image");
+        assert_eq!(menu.accessible_enabled(), Some(true));
+        menu.mock_single_click(PointerEventButton::Left);
+        for key in [Key::DownArrow, Key::Return] {
+            let text = slint::SharedString::from(key);
+            window.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            window.window().dispatch_event(WindowEvent::KeyReleased { text });
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
+        }
+        assert_eq!(&*received.borrow(), &["de"]);
+        menu.invoke_accessible_default_action();
+        find("Automatic").invoke_accessible_default_action();
+        assert_eq!(&*received.borrow(), &["de", ""]);
+        menu.invoke_accessible_default_action();
+        window.set_screen_editor_translation("Unsaved draft".into());
+        window.set_screen_editor_visible(true);
+        assert_eq!(menu.accessible_enabled(), Some(false));
+        if let Some(stale_choice) = ElementHandle::find_by_accessible_label(&window, "German").next() {
+            stale_choice.invoke_accessible_default_action();
+        }
+        menu.invoke_accessible_default_action();
+        assert!(ElementHandle::find_by_accessible_label(&window, "German").next().is_none());
+        assert_eq!(window.get_screen_editor_translation(), "Unsaved draft");
+        assert_eq!(&*received.borrow(), &["de", ""]);
+        window.set_screen_editor_visible(false);
+        window.set_screen_translating(true);
+        assert_eq!(menu.accessible_enabled(), Some(false));
+        window.set_screen_translating(false);
+        assert_eq!(menu.accessible_enabled(), Some(true));
+        window.set_screen_image_expired(true);
+        assert_eq!(menu.accessible_enabled(), Some(false));
+    }
+
+    #[cfg(feature = "screen-translation")]
+    #[test]
+    fn engine_details_follow_the_reported_attempt_and_leave_the_image_in_place() {
+        use crate::screen_result_view::apply_route_capabilities;
+        use i_slint_backend_testing::ElementHandle;
+        use rust_protocol::TranslationBackendCapabilities;
+        use slint::{ComponentHandle, LogicalSize, SharedString, platform::{Key, WindowEvent}};
+
+        i_slint_backend_testing::init_no_event_loop();
+        let window = crate::ScreenTranslationWindow::new().unwrap();
+        slint::select_bundled_translation("en").unwrap();
+        window.show().unwrap();
+        window.window().set_size(LogicalSize::new(380., 340.));
+        let find = |label: &str| ElementHandle::find_by_accessible_label(&window, label).next();
+        let button = find("Translation engine capabilities").unwrap();
+        let read = || button.accessible_description().unwrap().to_string();
+        let unavailable = "No engine capabilities were reported for this attempt.";
+        assert_eq!(read(), unavailable);
+        let image_height = window.get_screen_image_content_height();
+
+        window.set_screen_translating(true);
+        assert_eq!(read(), "Waiting for this attempt to finish.");
+        window.set_screen_translating(false);
+        let footer = window.get_screen_notice_height();
+        apply_route_capabilities(&window, Some(TranslationBackendCapabilities {
+            structured_blocks: true, context_instructions: false, glossary_guidance: false,
+        }));
+        let mixed = read();
+        assert!(mixed.contains("Structured text blocks — Supported"));
+        assert!(mixed.contains("Context instructions — Not confirmed"));
+        assert!(mixed.contains("Glossary guidance — Not confirmed"));
+        assert!(mixed.contains("An exact glossary match can still apply to a whole block."));
+        let key = |key: Key| {
+            let text = SharedString::from(key);
+            window.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            window.window().dispatch_event(WindowEvent::KeyReleased { text });
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
+        };
+        button.invoke_accessible_default_action();
+        assert!(find(&mixed).is_some());
+        key(Key::Escape);
+        assert!(find(&mixed).is_none());
+        key(Key::Return);
+        assert!(find(&mixed).is_some());
+        key(Key::Escape);
+
+        apply_route_capabilities(&window, Some(TranslationBackendCapabilities::structured()));
+        assert!(read().contains("Glossary guidance — Supported"));
+        window.set_screen_translating(true);
+        assert_eq!(read(), "Waiting for this attempt to finish.");
+        apply_route_capabilities(&window, None);
+        window.set_screen_translating(false);
+        assert_eq!(read(), unavailable);
+        assert_eq!(window.get_screen_notice_height(), footer);
+        assert_eq!(window.get_screen_image_content_height(), image_height);
     }
 
     #[test]
@@ -342,7 +784,9 @@ mod tests {
             "confirm-requested => { root.confirm-edit(); }",
             "cancel-requested => { root.cancel-edit(); }",
             "retry-requested => { root.retry-save(); }",
-            "copy-text-requested => { root.copy-text(); }",
+            "chosen(value) => { root.copy-text-requested(value); }",
+            "copy-text-requested(mode) => { root.screen-copy-text-requested(mode); }",
+            "copy-text-requested(mode) => { root.copy-text(); }",
             "save-file-requested => { root.save-file(); }",
             "begin-drag-requested => { root.request-drag(); }",
             "close-requested => { root.request-close(); }",
@@ -365,7 +809,9 @@ mod tests {
             "Save file",
             "Delete image",
             "Save",
-            "Confirm",
+            "Save to glossary",
+            "Split at line break",
+            "Merge with next block",
             "Retry",
             "Saved to glossary",
             "Image expired",

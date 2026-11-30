@@ -39,10 +39,9 @@ if (-not $SkipPublish) {
 
 $appRelative = if ($TestNvidia) { 'dist\test-nvidia\app' } else { 'dist\app' }
 $appDirectory = Join-Path $rustRoot $appRelative
-if ($TestNvidia) {
-    # -SkipPublish may reuse only the exact final source snapshot and verified
-    # payload, never arbitrary old executables copied into the test directory.
-    & (Join-Path $PSScriptRoot 'validate-release.ps1') -AppDirectory $appDirectory -TestNvidia
+if ($SkipPublish -or $TestNvidia) {
+    # Check a reused payload before Inno writes or signs a new installer.
+    & (Join-Path $PSScriptRoot 'validate-release.ps1') -AppDirectory $appDirectory -TestNvidia:$TestNvidia
 }
 
 $compilerCandidates = @(

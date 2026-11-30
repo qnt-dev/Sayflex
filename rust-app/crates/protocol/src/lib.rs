@@ -10,6 +10,7 @@ use uuid::Uuid;
 // Version 26 adds explicit in-memory model release commands for Resources.
 // Version 30 adds contextual screen blocks, explicit block completion, and
 // personal-glossary commands/events without changing the legacy text path.
+// Version 36 carries OCR reading disagreements from recognized lines to screen blocks.
 // All packaged processes must agree on this schema before exchanging commands.
 /// The shape of every message in this file, as one number.
 ///
@@ -20,7 +21,7 @@ use uuid::Uuid;
 /// happily. A desktop and a worker from those two builds would have agreed they
 /// understood each other and then quietly disagreed about where a translation
 /// came from.
-pub const PROTOCOL_VERSION: u32 = 35;
+pub const PROTOCOL_VERSION: u32 = 36;
 /// Source identity injected by the release builder. Development builds say so
 /// explicitly instead of pretending to belong to an arbitrary checkout.
 pub const BUILD_COMMIT: &str = match option_env!("SAYFLEX_BUILD_COMMIT") {
@@ -768,6 +769,8 @@ pub enum InputHostEvent {
     Failed {
         #[serde(default)]
         session_id: Option<SessionId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<RequestId>,
         code: String,
         message: String,
     },
@@ -1131,6 +1134,9 @@ pub struct ScreenTextBlock {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fragment_quads: Vec<PhysicalQuad>,
     pub confidence_milli: u16,
+    /// At least one line in the block had conflicting OCR readings.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ocr_readings_disagree: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1190,6 +1196,12 @@ impl TranslationBackendCapabilities {
             glossary_guidance: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenTranslationDirection {
+    pub source_language: TranslationLanguage,
+    pub target_language: TranslationLanguage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1298,6 +1310,9 @@ pub struct OcrLine {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quad: Option<PhysicalQuad>,
     pub confidence_milli: u16,
+    /// Multiple OCR readings of this line produced conflicting text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ocr_readings_disagree: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1676,6 +1691,8 @@ pub enum TranslationWorkerEvent {
         base_revision: u64,
         block_id: ScreenBlockId,
         translated_text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction: Option<ScreenTranslationDirection>,
     },
     ScreenBlocksCompleted {
         request_id: RequestId,
@@ -1925,73 +1942,16 @@ pub enum SpeechWorkerEvent {
     },
 }
 
-/// Commands sent to the optional, long-lived Companion Orb renderer.
-///
-/// The renderer owns presentation only. Audio capture and session ownership
-/// remain in the speech worker and desktop process respectively, so selecting
-/// this visualizer never opens a second microphone stream.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
-pub enum CompanionRendererCommand {
-    /// Selects or deselects the companion style. Selection makes the orb a
-    /// persistent desktop presence even when no dictation is active.
-    SetEnabled {
-        enabled: bool,
-    },
-    /// Restores the user's preferred top-left position for the persistent
-    /// companion surface. The renderer validates visibility before applying it.
-    SetHomePosition {
-        x: i32,
-        y: i32,
-    },
-    Activate {
-        session_id: SessionId,
-        target_window_handle: u64,
-    },
-    AudioLevel {
-        session_id: SessionId,
-        peak: f32,
-        spectrum: Vec<f32>,
-    },
-    Processing {
-        session_id: SessionId,
-    },
-    Complete {
-        session_id: SessionId,
-    },
-    Dismiss {
-        session_id: Option<SessionId>,
-    },
-    Shutdown,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
-pub enum CompanionRendererEvent {
-    Ready {
-        protocol_version: u32,
-    },
-    /// Emitted only after an intentional Ctrl+Alt drag completes.
-    HomePositionChanged {
-        x: i32,
-        y: i32,
-    },
-    Failed {
-        session_id: Option<SessionId>,
-        code: String,
-        message: String,
-    },
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        BlockCompletion, CompanionRendererCommand, DictationCommand, DictationLanguage,
-        GlossaryOrigin, HotkeyAction, HotkeyBindings, HotkeyConfiguration, HotkeySpec,
-        InputHostCommand, InputHostEvent, InsertionDelivery, InsertionMethod, OcrLanguagePolicy,
-        OcrPixelFormat, OcrWorkerCommand, OcrWorkerEvent, PhysicalRect, RequestId, ScreenBlockId,
-        ScreenTextBlock, SelectionCaptureTiming, SessionId, SourceContext, SpeechWorkerCommand,
-        SpeechWorkerEvent, TargetSnapshot, TextActionIntent, Transcript, TranscriptionLatency,
+        BlockCompletion, DictationCommand, DictationLanguage, GlossaryOrigin, HotkeyAction,
+        HotkeyBindings, HotkeyConfiguration, HotkeySpec, InputHostCommand, InputHostEvent,
+        InsertionDelivery, InsertionMethod, OcrLanguagePolicy, OcrPixelFormat, OcrWorkerCommand,
+        OcrWorkerEvent, PhysicalRect, RequestId, ScreenBlockId, ScreenTextBlock,
+        ScreenTranslationDirection,
+        SelectionCaptureTiming, SessionId, SourceContext, SpeechWorkerCommand, SpeechWorkerEvent,
+        TargetSnapshot, TextActionIntent, Transcript, TranscriptionLatency,
         TranslationAttemptReport, TranslationCommandValidationError, TranslationFailureKind,
         TranslationFailureReport, TranslationLanguage, TranslationLanguagePolicy,
         TranslationResult, TranslationTier, TranslationWorkerCommand, TranslationWorkerEvent,
@@ -2036,6 +1996,38 @@ mod tests {
     fn resident_local_models_can_be_released_without_removing_their_files() {
         round_trip(SpeechWorkerCommand::UnloadLocalModel);
         round_trip(TranslationWorkerCommand::UnloadLocalModel);
+    }
+
+    #[test]
+    fn clipboard_failure_round_trips_with_the_copy_request_id() {
+        round_trip(InputHostEvent::Failed {
+            session_id: None,
+            request_id: Some(RequestId::new()),
+            code: "copy_text".to_owned(),
+            message: "clipboard is busy".to_owned(),
+        });
+    }
+
+    #[test]
+    fn screen_partial_language_pair_is_optional_in_worker_events() {
+        for direction in [
+            None,
+            Some(ScreenTranslationDirection {
+                source_language: TranslationLanguage::Spanish,
+                target_language: TranslationLanguage::Russian,
+            }),
+        ] {
+            let event = TranslationWorkerEvent::ScreenBlockPartial {
+                request_id: RequestId::new(),
+                base_revision: 2,
+                block_id: ScreenBlockId::from("review"),
+                translated_text: "Отзыв".to_owned(),
+                direction,
+            };
+            let wire = serde_json::to_value(&event).unwrap();
+            assert_eq!(wire["payload"].get("direction").is_some(), direction.is_some());
+            round_trip(event);
+        }
     }
 
     #[test]
@@ -2108,35 +2100,6 @@ mod tests {
             Some(DictationLanguage::ChineseTraditional)
         );
         assert_eq!(DictationLanguage::Auto.locale(), None);
-    }
-
-    #[test]
-    fn companion_renderer_messages_preserve_session_scope() {
-        let session_id = SessionId::new();
-        let command = CompanionRendererCommand::AudioLevel {
-            session_id,
-            peak: 0.42,
-            spectrum: vec![0.1, 0.4, 0.2],
-        };
-
-        let json = serde_json::to_string(&command).unwrap();
-        let decoded = serde_json::from_str::<CompanionRendererCommand>(&json).unwrap();
-
-        assert_eq!(decoded, command);
-
-        let position = CompanionRendererCommand::SetHomePosition { x: -640, y: 320 };
-        let json = serde_json::to_string(&position).unwrap();
-        assert_eq!(
-            serde_json::from_str::<CompanionRendererCommand>(&json).unwrap(),
-            position
-        );
-
-        let changed = super::CompanionRendererEvent::HomePositionChanged { x: 120, y: 240 };
-        let json = serde_json::to_string(&changed).unwrap();
-        assert_eq!(
-            serde_json::from_str::<super::CompanionRendererEvent>(&json).unwrap(),
-            changed
-        );
     }
 
     #[test]
@@ -2353,6 +2316,7 @@ mod tests {
                     height: 42,
                 }],
                 confidence_milli: 987,
+                ocr_readings_disagree: false,
             }],
             context: SourceContext {
                 executable_name: Some("game.exe".to_owned()),
@@ -2407,6 +2371,41 @@ mod tests {
         assert!(legacy.fragments.is_empty());
         assert!(legacy.quad.is_none());
         assert!(legacy.fragment_quads.is_empty());
+        assert!(!legacy.ocr_readings_disagree);
+    }
+
+    #[test]
+    fn ocr_disagreements_are_optional_on_the_wire_for_lines_and_blocks() {
+        let bounds = serde_json::json!({ "x": 0, "y": 0, "width": 10, "height": 10 });
+        let line = serde_json::json!({
+            "text": "code", "bounds": bounds, "confidence_milli": 985
+        });
+        let block = serde_json::json!({
+            "block_id": "a", "source_text": "code", "bounds": bounds,
+            "fragments": [], "confidence_milli": 985
+        });
+        for flag in [None, Some(false), Some(true)] {
+            let expected = flag.unwrap_or(false);
+            let mut line_json = line.clone();
+            let mut block_json = block.clone();
+            if let Some(disagree) = flag {
+                line_json["ocr_readings_disagree"] = disagree.into();
+                block_json["ocr_readings_disagree"] = disagree.into();
+            }
+            let line: super::OcrLine = serde_json::from_value(line_json).unwrap();
+            let block: ScreenTextBlock = serde_json::from_value(block_json).unwrap();
+            assert_eq!(line.ocr_readings_disagree, expected);
+            assert_eq!(block.ocr_readings_disagree, expected);
+            for wire in [
+                serde_json::to_value(line).unwrap(),
+                serde_json::to_value(block).unwrap(),
+            ] {
+                assert_eq!(
+                    wire.get("ocr_readings_disagree"),
+                    expected.then_some(&serde_json::Value::Bool(true))
+                );
+            }
+        }
     }
 
     #[test]
@@ -2502,6 +2501,7 @@ mod tests {
                     height: 10,
                 }],
                 confidence_milli: 900,
+                ocr_readings_disagree: false,
             }],
             context: SourceContext::default(),
             source_language: None,
@@ -2530,6 +2530,7 @@ mod tests {
             fragment_quads: Vec::new(),
             fragments: Vec::new(),
             confidence_milli: 900,
+            ocr_readings_disagree: false,
         };
         let command = |blocks| TranslationWorkerCommand::TranslateBlocks {
             request_id: RequestId::new(),
@@ -2783,8 +2784,8 @@ mod wire_schema_tests {
     #[test]
     fn the_wire_shape_belongs_to_this_version() {
         assert_eq!(
-            PROTOCOL_VERSION, 35,
-            "every fingerprint below was written for protocol 35: if a shape \
+            PROTOCOL_VERSION, 36,
+            "every fingerprint below was written for protocol 36: if a shape \
              changes, this number changes with it"
         );
     }
@@ -2865,6 +2866,7 @@ mod wire_schema_tests {
                 base_revision: 0,
                 block_id: ScreenBlockId::from("block"),
                 translated_text: String::new(),
+                direction: None,
             },
             TranslationWorkerEvent::ScreenBlocksCompleted {
                 request_id,
@@ -3103,9 +3105,7 @@ translated_text:string)",
 
 #[cfg(test)]
 mod complete_wire_schema_tests {
-    //! A schema fingerprint is useful only if every process direction and every
-    //! variant participates. The older test covered all translation events but
-    //! only six speech events and no commands, input-host or companion traffic.
+    //! The fingerprint includes every command and event exchanged with each worker.
 
     use serde::Serialize;
     use serde_json::Value;
@@ -3288,6 +3288,7 @@ mod complete_wire_schema_tests {
                 height: 4,
             }],
             confidence_milli: 900,
+            ocr_readings_disagree: true,
         }
     }
 
@@ -3395,6 +3396,7 @@ mod complete_wire_schema_tests {
             InputHostEvent::PauseChanged { paused: true },
             InputHostEvent::Failed {
                 session_id: Some(session_id),
+                request_id: None,
                 code: "code".to_owned(),
                 message: "message".to_owned(),
             },
@@ -3476,6 +3478,7 @@ mod complete_wire_schema_tests {
                         height: 4,
                     },
                     confidence_milli: 900,
+                    ocr_readings_disagree: true,
                 }],
                 language: Some("en".to_owned()),
                 processing_duration_ms: 5,
@@ -3617,6 +3620,7 @@ mod complete_wire_schema_tests {
                 base_revision: 1,
                 block_id: ScreenBlockId::from("block"),
                 translated_text: "translated".to_owned(),
+                direction: None,
             },
             TranslationWorkerEvent::ScreenBlocksCompleted {
                 request_id,
@@ -3829,43 +3833,6 @@ mod complete_wire_schema_tests {
         ]
     }
 
-    fn companion_commands() -> Vec<CompanionRendererCommand> {
-        let session_id = SessionId::new();
-        vec![
-            CompanionRendererCommand::SetEnabled { enabled: true },
-            CompanionRendererCommand::SetHomePosition { x: 1, y: 2 },
-            CompanionRendererCommand::Activate {
-                session_id,
-                target_window_handle: 1,
-            },
-            CompanionRendererCommand::AudioLevel {
-                session_id,
-                peak: 0.5,
-                spectrum: vec![0.25],
-            },
-            CompanionRendererCommand::Processing { session_id },
-            CompanionRendererCommand::Complete { session_id },
-            CompanionRendererCommand::Dismiss {
-                session_id: Some(session_id),
-            },
-            CompanionRendererCommand::Shutdown,
-        ]
-    }
-
-    fn companion_events() -> Vec<CompanionRendererEvent> {
-        vec![
-            CompanionRendererEvent::Ready {
-                protocol_version: 1,
-            },
-            CompanionRendererEvent::HomePositionChanged { x: 1, y: 2 },
-            CompanionRendererEvent::Failed {
-                session_id: Some(SessionId::new()),
-                code: "code".to_owned(),
-                message: "message".to_owned(),
-            },
-        ]
-    }
-
     macro_rules! index_fn {
         ($name:ident, $ty:ty, $($pattern:pat => $index:expr),+ $(,)?) => {
             fn $name(value: &$ty) -> usize {
@@ -3950,16 +3917,6 @@ mod complete_wire_schema_tests {
         SpeechWorkerEvent::CredentialSaved { .. } => 14, SpeechWorkerEvent::TranscribedRemotely { .. } => 15,
         SpeechWorkerEvent::Failed { .. } => 16, SpeechWorkerEvent::HistoryCleared { .. } => 17
     );
-    index_fn!(companion_command_index, CompanionRendererCommand,
-        CompanionRendererCommand::SetEnabled { .. } => 0, CompanionRendererCommand::SetHomePosition { .. } => 1,
-        CompanionRendererCommand::Activate { .. } => 2, CompanionRendererCommand::AudioLevel { .. } => 3,
-        CompanionRendererCommand::Processing { .. } => 4, CompanionRendererCommand::Complete { .. } => 5,
-        CompanionRendererCommand::Dismiss { .. } => 6, CompanionRendererCommand::Shutdown => 7
-    );
-    index_fn!(companion_event_index, CompanionRendererEvent,
-        CompanionRendererEvent::Ready { .. } => 0, CompanionRendererEvent::HomePositionChanged { .. } => 1,
-        CompanionRendererEvent::Failed { .. } => 2
-    );
 
     fn assert_complete<T>(values: &[T], index: fn(&T) -> usize, count: usize) {
         let mut indices = values.iter().map(index).collect::<Vec<_>>();
@@ -4034,8 +3991,6 @@ mod complete_wire_schema_tests {
         let translation_events = translation_events();
         let speech_commands = speech_commands();
         let speech_events = speech_events();
-        let companion_commands = companion_commands();
-        let companion_events = companion_events();
 
         assert_complete(&input_events, input_event_index, 20);
         assert_complete(&input_commands, input_command_index, 10);
@@ -4045,8 +4000,6 @@ mod complete_wire_schema_tests {
         assert_complete(&translation_events, translation_event_index, 22);
         assert_complete(&speech_commands, speech_command_index, 19);
         assert_complete(&speech_events, speech_event_index, 18);
-        assert_complete(&companion_commands, companion_command_index, 8);
-        assert_complete(&companion_events, companion_event_index, 3);
 
         let mut schema = Vec::new();
         append("input.event", &input_events, &mut schema);
@@ -4057,13 +4010,11 @@ mod complete_wire_schema_tests {
         append("translation.event", &translation_events, &mut schema);
         append("speech.command", &speech_commands, &mut schema);
         append("speech.event", &speech_events, &mut schema);
-        append("companion.command", &companion_commands, &mut schema);
-        append("companion.event", &companion_events, &mut schema);
         schema.sort();
 
         assert_eq!(
             stable_hash(&schema),
-            0x4199_3afd_4ec1_56df,
+            0xe59f_874b_e4c2_d0e9,
             "protocol {PROTOCOL_VERSION} wire schema changed:\n{}",
             schema.join("\n")
         );

@@ -14,7 +14,7 @@ use std::{collections::HashMap, path::PathBuf, time::Instant};
 use rust_app_core::credentials::CredentialStore;
 use rust_cloud_translation::{
     Attempt, AttemptOutcome, Chain, DEFAULT_TIMEOUT, HttpExecutor, ProviderEntry, ProviderId,
-    RouteOutcome, Router, Translation, Unavailable, redact_secret,
+    RouteOutcome, Router, Translation, Unavailable,
 };
 use rust_platform_windows::credentials::DpapiCipher;
 use rust_protocol::{
@@ -173,9 +173,8 @@ impl ProvidersSnapshot {
         self.translate_started(text, source, target, Instant::now(), is_current)
     }
 
-    /// Uses one deadline origin for every block in a screen-document request,
-    /// so a large screenshot cannot multiply the provider timeout by its block
-    /// count.
+    /// Tracks one text's elapsed time across the configured providers. Screen
+    /// translation supplies a fresh timestamp when it starts each block.
     pub fn translate_started(
         &mut self,
         text: &str,
@@ -221,14 +220,7 @@ impl ProvidersSnapshot {
             &|| !is_current(),
         );
         for attempt in attempts_of(&outcome) {
-            let mut reason = describe_outcome(&attempt.outcome);
-            if let Some(secret) = self.secrets.get(attempt.provider.as_str()) {
-                reason = redact_secret(&reason, secret);
-            }
-            eprintln!(
-                "translation provider={} result=not_used reason={reason}",
-                attempt.provider.as_str()
-            );
+            eprintln!("{}", provider_attempt_diagnostic(attempt));
         }
         match outcome {
             RouteOutcome::Translated {
@@ -333,11 +325,13 @@ fn attempts_of(outcome: &RouteOutcome) -> &[Attempt] {
     }
 }
 
-fn describe_outcome(outcome: &AttemptOutcome) -> String {
-    match outcome {
-        AttemptOutcome::Skipped(reason) => reason.clone(),
-        AttemptOutcome::Failed(failure) => failure.describe(),
-    }
+fn provider_attempt_diagnostic(attempt: &Attempt) -> String {
+    let report = report_attempt(attempt);
+    // The raw detail can contain a provider's echoed request or response.
+    format!(
+        "translation provider={} result=not_used kind={:?}",
+        report.provider_id, report.kind
+    )
 }
 
 fn to_entry(entry: &TranslationProviderEntry) -> ProviderEntry {
@@ -365,12 +359,26 @@ fn describe(unavailable: Option<&Unavailable>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe, report_attempt};
+    use super::{describe, provider_attempt_diagnostic, report_attempt};
     use rust_cloud_translation::{
         Attempt, AttemptOutcome, ProviderFailure, ProviderId, Unavailable,
     };
     use rust_protocol::TranslationFailureKind;
     use std::time::Duration;
+
+    #[test]
+    fn provider_diagnostics_do_not_include_echoed_content() {
+        let attempt = Attempt {
+            provider: ProviderId::new(ProviderId::DEEPL),
+            outcome: AttemptOutcome::Failed(ProviderFailure::Rejected(
+                "provider echoed selected text or response content".to_owned(),
+            )),
+        };
+        assert_eq!(
+            provider_attempt_diagnostic(&attempt),
+            "translation provider=deepl result=not_used kind=Rejected"
+        );
+    }
 
     #[test]
     fn an_available_row_says_nothing() {

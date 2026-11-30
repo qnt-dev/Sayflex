@@ -6,7 +6,8 @@ param(
     [string]$WorkerExe,
     [string]$WorkerBundle,
     [string]$TesseractExe,
-    [string]$Tessdata
+    [string]$Tessdata,
+    [switch]$CheckShippedFixtures
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,7 +24,6 @@ $DefaultWorkerBundle = Join-Path $RustAppRoot 'dist\app\ocr-models\screen-ocr-pp
 $WorkerExe = if ($WorkerExe) { $WorkerExe } else { $DefaultWorkerExe }
 $WorkerBundle = if ($WorkerBundle) { $WorkerBundle } else { $DefaultWorkerBundle }
 $OutputPath = if ([System.IO.Path]::IsPathRooted($Output)) { $Output } else { Join-Path $RepoRoot $Output }
-$Artifacts = @((Get-Content -LiteralPath $ModelArtifactManifest -Raw -Encoding UTF8 | ConvertFrom-Json).artifacts)
 
 if (-not (Test-Path -LiteralPath $WorkerExe -PathType Leaf)) {
     throw "Shipped OCR worker not found: $WorkerExe. Run scripts/publish.ps1 first or pass -WorkerExe."
@@ -31,6 +31,30 @@ if (-not (Test-Path -LiteralPath $WorkerExe -PathType Leaf)) {
 if (-not (Test-Path -LiteralPath (Join-Path $WorkerBundle 'bundle.verified.json') -PathType Leaf)) {
     throw "Verified shipped OCR bundle not found: $WorkerBundle"
 }
+
+if ($CheckShippedFixtures) {
+    $workerPath = (Resolve-Path -LiteralPath $WorkerExe).Path
+    $bundlePath = (Resolve-Path -LiteralPath $WorkerBundle).Path
+    $receipt = if ($PSBoundParameters.ContainsKey('Output')) { $OutputPath } else {
+        Join-Path $RustAppRoot 'target\ocr-fixture-quality.jsonl'
+    }
+    $qualityArgs = @('run', '--offline', '--locked', '--no-default-features', '--release', '-p', 'sayflex-ocr-benchmark', '--',
+        '--check-shipped-fixtures', '--manifest', $Manifest, '--output-jsonl', $receipt,
+        '--ocr-worker', $workerPath, '--ocr-bundle', $bundlePath)
+    $priorOffline = $env:CARGO_NET_OFFLINE
+    Push-Location $RustAppRoot
+    try {
+        $env:CARGO_NET_OFFLINE = 'true'
+        & cargo @qualityArgs
+        if ($LASTEXITCODE -ne 0) { throw "Shipped OCR fixture checks failed (exit $LASTEXITCODE)." }
+    } finally {
+        $env:CARGO_NET_OFFLINE = $priorOffline
+        Pop-Location
+    }
+    return
+}
+
+$Artifacts = @((Get-Content -LiteralPath $ModelArtifactManifest -Raw -Encoding UTF8 | ConvertFrom-Json).artifacts)
 
 function Get-Sha256([string]$Path) {
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()

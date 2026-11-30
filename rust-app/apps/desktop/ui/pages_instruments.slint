@@ -450,7 +450,6 @@ export component VisualsPage inherits HorizontalLayout {
     in property <[SlateLine]> preview-slate-lines;
     in property <image> preview-flow-sphere-frame;
     in property <image> preview-pulse-matrix-frame;
-    in property <image> preview-companion-frame;
     in property <bool> preview-processing: false;
     in property <float> preview-signal-opacity: 0.8;
     in property <float> preview-disc-opacity: 1;
@@ -504,7 +503,7 @@ export component VisualsPage inherits HorizontalLayout {
                         vertical-alignment: center;
                     }
 
-                    if root.selected < 7 || root.selected == 9 : RecordingVisual {
+                    if (root.selected >= 3 && root.selected <= 6) || root.selected == 9 : RecordingVisual {
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
                         visualizer-style: root.selected;
@@ -534,14 +533,6 @@ export component VisualsPage inherits HorizontalLayout {
                         visual-opacity: 1;
                         prepared: true;
                     }
-
-                    if root.selected == 7 : Image {
-                        width: parent.width;
-                        height: parent.height;
-                        source: root.preview-companion-frame;
-                        image-fit: contain;
-                        accessible-label: @tr("Companion orb");
-                    }
                 }
             }
         }
@@ -566,7 +557,7 @@ export component VisualsPage inherits HorizontalLayout {
         // Only the approved release styles, plus off. The three retired panel
         // styles remain readable from old settings solely for migration.
         GridLayout {
-            height: 190px;
+            height: 124px;
             spacing: 6px;
             Row {
                 ChoiceTile { label: @tr("Broadcast mic"); selected: root.selected == 3; clicked => { root.select-visualizer(3); } }
@@ -575,13 +566,8 @@ export component VisualsPage inherits HorizontalLayout {
             }
             Row {
                 ChoiceTile { label: @tr("Writing slate"); selected: root.selected == 6; clicked => { root.select-visualizer(6); } }
-                ChoiceTile { label: @tr("Companion orb"); selected: root.selected == 7; clicked => { root.select-visualizer(7); } }
                 ChoiceTile { label: @tr("Pulse matrix"); selected: root.selected == 9; clicked => { root.select-visualizer(9); } }
-            }
-            Row {
-                Rectangle { background: transparent; }
                 ChoiceTile { label: @tr("Off"); selected: root.selected == 8; clicked => { root.select-visualizer(8); } }
-                Rectangle { background: transparent; }
             }
         }
 

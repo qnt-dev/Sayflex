@@ -1,24 +1,39 @@
+use std::collections::BTreeMap;
+use unicode_segmentation::UnicodeSegmentation;
+
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ProtectedValue {
     Exact(String),
-    Decimal { raw: String, canonical: String },
+    Formatted { raw: String, canonical: String },
 }
 
 impl ProtectedValue {
     fn raw(&self) -> &str {
         match self {
-            Self::Exact(raw) | Self::Decimal { raw, .. } => raw,
+            Self::Exact(raw) | Self::Formatted { raw, .. } => raw,
         }
     }
 }
 
 /// Compares protected values without rewriting either text. Exact spellings are
-/// matched first; only unambiguous decimal punctuation can compare equivalently.
+/// matched first. Formatting equivalence applies to plain numbers, percentages,
+/// and two-part ranges and ratios, with their signs and digits intact.
 pub fn protected_values_match(source: &str, translated: &str) -> bool {
-    let mut expected = protected_values(source);
-    let mut actual = protected_values(translated);
+    let source_values = scan(source);
+    let translated_values = scan(translated);
+    let source_roles = roles_by_percentage(source, &source_values);
+    let translated_roles = roles_by_percentage(translated, &translated_values);
+    if source_roles.iter().any(|(value, roles)| {
+        translated_roles
+            .get(value)
+            .is_some_and(|candidate| !roles.can_match(candidate))
+    }) {
+        return false;
+    }
+    let mut expected = sorted_values(source_values);
+    let mut actual = sorted_values(translated_values);
     // Consume exact spellings first, including unchanged values next to units
-    // whose spacing changed. Sorting puts protected IDs before flexible decimals.
+    // whose spacing changed. Sorting puts protected IDs before flexible values.
     expected.retain(|value| {
         if let Some(index) = actual
             .iter()
@@ -30,20 +45,151 @@ pub fn protected_values_match(source: &str, translated: &str) -> bool {
             true
         }
     });
-    let decimals = |values: Vec<ProtectedValue>| {
+    let canonical_values = |values: Vec<ProtectedValue>| {
         let mut values = values
             .into_iter()
             .map(|value| match value {
-                ProtectedValue::Decimal { canonical, .. } => Some(canonical),
+                ProtectedValue::Formatted { canonical, .. } => Some(canonical),
                 ProtectedValue::Exact(_) => None,
             })
             .collect::<Option<Vec<_>>>()?;
         values.sort();
         Some(values)
     };
-    match (decimals(expected), decimals(actual)) {
+    match (canonical_values(expected), canonical_values(actual)) {
         (Some(expected), Some(actual)) => expected == actual,
         _ => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PercentageRole {
+    Damage,
+    DamageTaken,
+    Speed,
+    DebuffDuration,
+    SpellAmplification,
+}
+
+#[derive(Default)]
+struct PercentageRoles {
+    named: BTreeMap<PercentageRole, usize>,
+    unknown: usize,
+}
+
+impl PercentageRoles {
+    fn can_match(&self, other: &Self) -> bool {
+        // Each known label needs its counterpart or one still-unidentified item
+        // with the same percentage. The numeric check also verifies multiplicity.
+        self.named
+            .iter()
+            .map(|(role, count)| count.saturating_sub(other.named.get(role).copied().unwrap_or(0)))
+            .sum::<usize>()
+            <= other.unknown
+    }
+}
+
+fn roles_by_percentage<'a>(
+    text: &str,
+    spans: &'a [(usize, usize, ProtectedValue)],
+) -> BTreeMap<&'a str, PercentageRoles> {
+    let mut result: BTreeMap<&str, PercentageRoles> = BTreeMap::new();
+    // A recognized standalone label must belong to one compact list item.
+    // The numeric span already includes any decimal comma within the value.
+    let separators = [',', ';', '\n', '\r', '|', '•'];
+    let before = |start| text[..start].rsplit(separators).next().unwrap_or("");
+    let after = |end| text[end..].split(separators).next().unwrap_or("");
+    let percentages = spans
+        .iter()
+        .filter(|(_, _, value)| value.raw().ends_with('%'))
+        .collect::<Vec<_>>();
+    let mut roles = percentages
+        .iter()
+        .map(|(start, end, _)| percentage_role(before(*start), after(*end)))
+        .collect::<Vec<_>>();
+
+    for (index, pair) in percentages.windows(2).enumerate() {
+        let (left_start, left_end, _) = pair[0];
+        let (right_start, right_end, _) = pair[1];
+        let Some(between) = text.get(*left_end..*right_start) else {
+            continue;
+        };
+        let Some((offset, word)) = between.unicode_word_indices().find(|(_, word)| {
+            ["and", "et", "y"]
+                .iter()
+                .any(|conjunction| word.eq_ignore_ascii_case(conjunction))
+                || matches!(*word, "и" | "И")
+        }) else {
+            continue;
+        };
+        let left_tail = between[..offset].trim_end();
+        let left_tail = left_tail.strip_suffix(',').unwrap_or(left_tail);
+        let right_head = &between[offset + word.len()..];
+        // A conjunction can also coordinate two labels sharing one value.
+        // Bind it only if each side has its own complete role and percentage.
+        if let (Some(left), Some(right)) = (
+            percentage_role(before(*left_start), left_tail),
+            percentage_role(right_head, after(*right_end)),
+        ) {
+            roles[index] = Some(left);
+            roles[index + 1] = Some(right);
+        }
+    }
+    for ((_, _, value), role) in percentages.into_iter().zip(roles) {
+        let key = match value {
+            ProtectedValue::Exact(raw) => raw,
+            ProtectedValue::Formatted { canonical, .. } => canonical,
+        };
+        let entry = result.entry(key).or_default();
+        if let Some(role) = role {
+            *entry.named.entry(role).or_default() += 1;
+        } else {
+            entry.unknown += 1;
+        }
+    }
+    result
+}
+
+fn percentage_role(before: &str, after: &str) -> Option<PercentageRole> {
+    let trim_label = |character: char| {
+        character.is_whitespace() || matches!(character, ':' | '=' | '.' | '!' | '?')
+    };
+    let label = match (
+        before.trim_matches(trim_label),
+        after.trim_matches(trim_label),
+    ) {
+        ("", label) | (label, "") => label,
+        _ => return None,
+    };
+    match label.to_lowercase().as_str() {
+        "damage" | "урон" | "урона" | "к урону" | "dégâts" | "de dégâts" | "daño" | "de daño" => {
+            Some(PercentageRole::Damage)
+        }
+        "damage taken"
+        | "incoming damage"
+        | "получаемый урон"
+        | "получаемого урона"
+        | "к получаемому урону" => Some(PercentageRole::DamageTaken),
+        "speed"
+        | "скорость"
+        | "скорости"
+        | "к скорости"
+        | "vitesse"
+        | "de vitesse"
+        | "velocidad"
+        | "de velocidad" => Some(PercentageRole::Speed),
+        "debuff duration"
+        | "длительность ослаблений"
+        | "длительности ослаблений"
+        | "к длительности ослаблений"
+        | "длительность дебаффов"
+        | "длительности дебаффов"
+        | "к длительности дебаффов" => Some(PercentageRole::DebuffDuration),
+        "spell amplification"
+        | "усиление заклинаний"
+        | "усиления заклинаний"
+        | "к усилению заклинаний" => Some(PercentageRole::SpellAmplification),
+        _ => None,
     }
 }
 
@@ -66,25 +212,80 @@ fn protected_number(text: &str, start: usize, end: usize) -> ProtectedValue {
     if attached_prefix || (attached_suffix && !attached_seconds) {
         return exact();
     }
-    let number = value.strip_suffix('%').unwrap_or(value);
-    let unsigned = number.strip_prefix(is_numeric_sign).unwrap_or(number);
-    let Some((integer, fraction)) = unsigned.split_once(['.', ',']) else {
-        return exact();
-    };
-    // A single separator with one or two fractional digits is a decimal, not
-    // a thousands group. Keep grouped values, multi-part dates and IDs exact.
-    // No arithmetic conversion: signs, every digit, percent and count survive.
-    if integer.is_empty()
-        || !integer.bytes().all(|byte| byte.is_ascii_digit())
-        || !(1..=2).contains(&fraction.len())
-        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+    if let Some(canonical) = canonical_number(value) {
+        ProtectedValue::Formatted {
+            raw: value.to_owned(),
+            canonical,
+        }
+    } else {
+        exact()
+    }
+}
+
+fn canonical_number(raw: &str) -> Option<String> {
+    let (number, percent) = raw.strip_suffix('%').map_or((raw, ""), |base| {
+        (base.trim_end_matches(is_numeric_space), "%")
+    });
+    let (sign, unsigned) = number
+        .chars()
+        .next()
+        .filter(|&character| is_numeric_sign(character))
+        .map_or(("", number), |sign| {
+            let (prefix, rest) = number.split_at(sign.len_utf8());
+            (prefix, rest.trim_start_matches(is_numeric_space))
+        });
+    if let Some((left, right)) = unsigned.split_once('/') {
+        let left = left.trim_matches(is_numeric_space);
+        let right = right.trim_matches(is_numeric_space);
+        // Ratios retain the two integers in order. A date with three parts or
+        // an identifier with a slash keeps the original spelling.
+        return (percent.is_empty() && is_digits(left) && is_digits(right))
+            .then(|| format!("{sign}{left}/{right}"));
+    }
+    if let Some((lower, upper)) = unsigned.split_once(is_range_separator) {
+        let lower = canonical_decimal(lower.trim_matches(is_numeric_space))?;
+        let upper = canonical_decimal(upper.trim_matches(is_numeric_space))?;
+        return Some(format!("{sign}{lower}-{upper}{percent}"));
+    }
+    let number = canonical_decimal(unsigned)?;
+    Some(format!("{sign}{number}{percent}"))
+}
+
+fn canonical_decimal(number: &str) -> Option<String> {
+    if is_digits(number) {
+        return Some(number.to_owned());
+    }
+    let (integer, fraction) = number.split_once(['.', ','])?;
+    // Longer fractional groups may be thousands groups. Preserve ambiguous
+    // values byte for byte, along with all digits in recognized decimals.
+    (is_digits(integer) && (1..=2).contains(&fraction.len()) && is_digits(fraction))
+        .then(|| format!("{integer}.{fraction}"))
+}
+
+fn is_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn is_numeric_space(character: char) -> bool {
+    character.is_whitespace()
+        && !matches!(
+            character,
+            '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+        )
+}
+
+fn is_range_separator(character: char) -> bool {
+    matches!(character, '-' | '‐' | '‑' | '‒' | '–' | '—')
+}
+
+fn next_nonspace(characters: &[(usize, char)], mut index: usize) -> usize {
+    while characters
+        .get(index)
+        .is_some_and(|&(_, character)| is_numeric_space(character))
     {
-        return exact();
+        index += 1;
     }
-    ProtectedValue::Decimal {
-        raw: value.to_owned(),
-        canonical: value.replace(',', "."),
-    }
+    index
 }
 
 fn is_numeric_sign(character: char) -> bool {
@@ -115,7 +316,11 @@ fn is_complete_seconds_suffix(suffix: &str) -> bool {
 }
 
 pub(crate) fn protected_values(text: &str) -> Vec<ProtectedValue> {
-    let mut values = scan(text)
+    sorted_values(scan(text))
+}
+
+fn sorted_values(spans: Vec<(usize, usize, ProtectedValue)>) -> Vec<ProtectedValue> {
+    let mut values = spans
         .into_iter()
         .map(|(_, _, value)| value)
         .collect::<Vec<_>>();
@@ -149,29 +354,48 @@ fn scan(text: &str) -> Vec<(usize, usize, ProtectedValue)> {
     let mut index = 0;
     while index < characters.len() {
         let (byte, character) = characters[index];
+        let first_digit = if is_numeric_sign(character) {
+            next_nonspace(&characters, index + 1)
+        } else {
+            index
+        };
         let signed_number = is_numeric_sign(character)
             && characters
-                .get(index + 1)
+                .get(first_digit)
                 .is_some_and(|(_, next)| next.is_ascii_digit());
         if character.is_ascii_digit() || signed_number {
-            let mut end = byte + character.len_utf8();
-            index += 1;
+            let mut end = characters[first_digit].0 + 1;
+            index = first_digit + 1;
             while index < characters.len() {
-                let (next_byte, next) = characters[index];
-                let numeric_separator = matches!(next, '.' | ',' | ':' | '-' | '/')
+                let glue = next_nonspace(&characters, index);
+                let Some(&(next_byte, next)) = characters.get(glue) else {
+                    break;
+                };
+                let digits_after_glue = if next == '/' || is_range_separator(next) {
+                    next_nonspace(&characters, glue + 1)
+                } else {
+                    glue + 1
+                };
+                let numeric_separator = (next == '/'
+                    || is_range_separator(next)
+                    || (glue == index && matches!(next, '.' | ',' | ':')))
                     && characters
-                        .get(index + 1)
+                        .get(digits_after_glue)
                         .is_some_and(|(_, following)| following.is_ascii_digit())
                     && !(next == ','
                         && rust_app_core::text_values::named_month_date_comma(
                             text, byte, next_byte,
                         ));
-                if next.is_ascii_digit() || numeric_separator || next == '%' {
-                    end = next_byte + next.len_utf8();
+                if numeric_separator {
+                    end = characters[digits_after_glue].0 + 1;
+                    index = digits_after_glue + 1;
+                } else if glue == index && next.is_ascii_digit() {
+                    end = next_byte + 1;
                     index += 1;
-                    if next == '%' {
-                        break;
-                    }
+                } else if next == '%' {
+                    end = next_byte + 1;
+                    index = glue + 1;
+                    break;
                 } else {
                     break;
                 }
@@ -198,28 +422,308 @@ fn scan(text: &str) -> Vec<(usize, usize, ProtectedValue)> {
         }
         index += 1;
     }
-    for token in text.split_whitespace() {
-        let token = token.trim_matches(|character: char| {
-            matches!(
-                character,
-                '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '!' | '?'
-            )
-        });
-        if token.starts_with("https://") || token.starts_with("http://") {
-            let start = token.as_ptr() as usize - text.as_ptr() as usize;
-            values.push((
-                start,
-                start + token.len(),
-                ProtectedValue::Exact(token.to_owned()),
-            ));
-        }
-    }
+    values.extend(
+        rust_app_core::text_values::technical_literal_spans(text)
+            .into_iter()
+            .map(|(start, end)| {
+                (
+                    start,
+                    end,
+                    ProtectedValue::Exact(text[start..end].to_owned()),
+                )
+            }),
+    );
     values
 }
 
 #[cfg(test)]
 mod tests {
     use super::{protected_value_spans, protected_values_match};
+
+    #[test]
+    fn keyboard_note_allows_localized_ranges_without_changing_either_bound() {
+        let source = "Allow 1-3 cm (0.4-1.18 inches).";
+        for candidate in [
+            "Допуск 1–3 см (0,4–1,18 дюйма).",
+            "Допуск 1—3 см (0,4‑1,18 дюйма).",
+        ] {
+            assert!(protected_values_match(source, candidate), "{candidate}");
+        }
+        for candidate in [
+            "Допуск 3–1 см (0,4–1,18 дюйма).",
+            "Допуск 1–3 см (0,4–1,19 дюйма).",
+            "Допуск 1–3 см (1,18–0,4 дюйма).",
+        ] {
+            assert!(!protected_values_match(source, candidate), "{candidate}");
+        }
+    }
+
+    #[test]
+    fn spaced_sign_percent_and_ratio_keep_their_meaning() {
+        for (source, candidate) in [
+            ("+ 15% Debuff Duration", "+15 % к длительности ослаблений"),
+            (
+                "+ 15% Debuff Duration",
+                "+ 15\u{a0}% к длительности ослаблений",
+            ),
+            ("HP 12 / 30", "Здоровье 12/30"),
+        ] {
+            assert!(protected_values_match(source, candidate), "{candidate}");
+        }
+    }
+
+    #[test]
+    fn spaced_sign_and_ratio_cannot_change_or_disappear() {
+        for (source, candidate) in [
+            ("+ 15% Debuff Duration", "− 15% к длительности ослаблений"),
+            ("+ 15% Debuff Duration", "15% к длительности ослаблений"),
+            ("HP 12 / 30", "Здоровье 30 / 12"),
+            ("HP 12 / 30", "Здоровье 12 и 30"),
+        ] {
+            assert!(!protected_values_match(source, candidate), "{candidate}");
+        }
+    }
+
+    #[test]
+    fn percentages_stay_with_damage_and_speed_even_when_translated_clauses_move() {
+        let source = "15% Damage, 10% Speed";
+        assert!(!protected_values_match(source, "10% урона, 15% скорости"));
+        assert!(protected_values_match(source, "10% скорости, урон 15%"));
+        assert!(protected_values_match(source, "Урон 15%, скорость 10%"));
+    }
+
+    #[test]
+    fn roles_preserve_decimal_percentages_and_repeated_values() {
+        let source = "Damage: 2.5%; Speed: 4.5%; Damage: 4.5%";
+        assert!(protected_values_match(
+            source,
+            "4,5 % скорости\n4,5 % к урону\nУрон: 2,5 %"
+        ));
+        assert!(!protected_values_match(
+            source,
+            "2,5 % скорости\n4,5 % к урону\nУрон: 4,5 %"
+        ));
+    }
+
+    #[test]
+    fn a_conjunction_preserves_independently_labelled_percentages() {
+        for source in ["15% Damage, 10% Speed", "Damage 15% AND Speed 10%"] {
+            assert!(!protected_values_match(source, "10% урона и 15% скорости"));
+            assert!(protected_values_match(source, "10% скорости и урон 15%"));
+        }
+        let oxford = "Damage: +2.5%, Speed: −4%, and Damage: +1%";
+        assert!(protected_values_match(
+            oxford,
+            "+1% урона, +2,5% урона и −4% скорости"
+        ));
+        assert!(!protected_values_match(
+            oxford,
+            "+1% урона, −4% урона и +2,5% скорости"
+        ));
+        assert!(!protected_values_match(
+            oxford,
+            "+1% урона, +2,5% урона и +4% скорости"
+        ));
+        for ambiguous in [
+            "Damage and speed: 15%",
+            "Damage and speed: 15% and damage: 10%",
+            "15% damage and attack speed 10%",
+        ] {
+            assert!(
+                super::roles_by_percentage(ambiguous, &super::scan(ambiguous))
+                    .values()
+                    .all(|roles| roles.named.is_empty()),
+                "{ambiguous}"
+            );
+        }
+        let link = "GET https://example.test/15%, 10% speed";
+        assert!(protected_values_match(link, link));
+    }
+
+    #[test]
+    fn compound_percentage_roles_preserve_each_named_modifier_when_items_move() {
+        let source = "+ 15% Debuff Duration\n+ 10% Spell Amplification";
+        let reordered = "+10 % к усилению заклинаний, +15 % к длительности ослаблений";
+        assert!(protected_values_match(source, reordered));
+        assert!(protected_values_match(reordered, source));
+        assert!(!protected_values_match(
+            source,
+            "+15 % к усилению заклинаний, +10 % к длительности ослаблений"
+        ));
+        // The neighboring title obscures the last source label. The two explicit
+        // labels attached to +15% still disagree across source and translation.
+        assert!(!protected_values_match(
+            "+ 15% Debuff Duration\n+ 10% Spell Amplification Timeless",
+            "+10 % к длительности ослаблений\n+15 % к усилению заклинаний"
+        ));
+        assert!(!protected_values_match(
+            "Spell Amplification 3%, Damage 8%",
+            "Другое: 3%, усиление заклинаний: 8%"
+        ));
+    }
+
+    #[test]
+    fn ordinary_percentage_roles_bind_french_and_spanish_labels_across_languages() {
+        let english = "15% Damage, 10% Speed";
+        for (reordered, swapped) in [
+            (
+                "10 % de vitesse, 15 % de dégâts",
+                "10 % de dégâts, 15 % de vitesse",
+            ),
+            (
+                "Vitesse : 10 % et dégâts : 15 %",
+                "Vitesse : 15 % et dégâts : 10 %",
+            ),
+            (
+                "10 % de velocidad y 15 % de daño",
+                "10 % de daño y 15 % de velocidad",
+            ),
+        ] {
+            assert!(protected_values_match(english, reordered), "{reordered}");
+            assert!(protected_values_match(reordered, english), "{reordered}");
+            assert!(!protected_values_match(english, swapped), "{swapped}");
+        }
+        assert!(!protected_values_match(
+            "10 % de vitesse, 15 % de dégâts",
+            "15 % de velocidad y 10 % de daño"
+        ));
+    }
+
+    #[test]
+    fn damage_taken_percentages_stay_with_their_own_modifier() {
+        for (source, reordered, swapped) in [
+            (
+                "Damage taken: 15%, Speed: 10%",
+                "10% скорости, 15% получаемого урона",
+                "15% скорости, 10% получаемого урона",
+            ),
+            (
+                "+15% Incoming damage and +10% Damage",
+                "+10% к урону и +15% к получаемому урону",
+                "+15% к урону и +10% к получаемому урону",
+            ),
+        ] {
+            assert!(protected_values_match(source, reordered), "{reordered}");
+            assert!(protected_values_match(reordered, source), "{reordered}");
+            assert!(!protected_values_match(source, swapped), "{swapped}");
+            assert!(!protected_values_match(swapped, source), "{swapped}");
+        }
+        assert!(protected_values_match(
+            "Damage taken: 15%",
+            "Получаемый урон: 15%"
+        ));
+    }
+
+    #[test]
+    fn unknown_percentage_labels_and_shared_values_do_not_imply_a_role() {
+        for ambiguous in [
+            "Debuff Duration Resistance: 15%, Spell Amplification Cap: 10%",
+            "Усиление заклинаний противника: 10%, длительность: 15%",
+            "Dégâts et vitesse : 15 %",
+            "Daño y velocidad: 15 %",
+            "15 % de dégâts reçus, 10 % de vitesse de lecture",
+            "15 % de daño recibido, 10 % de velocidad de ataque",
+            "Schadensdauer: 15%, Zauberstärke: 10%",
+        ] {
+            assert!(
+                super::roles_by_percentage(ambiguous, &super::scan(ambiguous))
+                    .values()
+                    .all(|roles| roles.named.is_empty()),
+                "{ambiguous}"
+            );
+        }
+    }
+
+    #[test]
+    fn percentage_role_evidence_accounts_for_unrecognized_synonyms_and_repeated_values() {
+        for (source, translated) in [
+            ("Damage: 15%, Damage: 10%", "15% de dégâts, 10% de dommages"),
+            ("Damage 15%, Dmg 10%", "15% de dommages, 10% de dégâts"),
+            ("Damage 15%, Speed 15%", "15% de vitesse, 15% de dégâts"),
+        ] {
+            assert!(protected_values_match(source, translated));
+            assert!(protected_values_match(translated, source));
+        }
+        assert!(!protected_values_match(
+            "Damage 15%, Speed 15%",
+            "15% de dégâts, 15% de dégâts"
+        ));
+        assert!(!protected_values_match(
+            "Dégâts : 15 %",
+            "15 % de velocidad"
+        ));
+    }
+
+    #[test]
+    fn translation_preserves_file_names_and_path_case_from_the_ocr_input() {
+        let source = r#"Ejecute "MINI KeyBoard.exe" en \Release"#;
+        for candidate in [
+            r#"Run “MiNl KeyBoard.exe” in \Release"#,
+            r#"Run “MINI KeyBoard.exe” in Release mode"#,
+            r#"Run “MINI KeyBoard.EXE” in \Release"#,
+        ] {
+            assert!(!protected_values_match(source, candidate), "{candidate}");
+        }
+        assert!(protected_values_match(
+            source,
+            r#"Run “MINI KeyBoard.exe” in \Release."#
+        ));
+        assert!(protected_values_match(
+            source,
+            r#"Запустите «MINI KeyBoard.exe» в \Release."#
+        ));
+        assert!(!protected_values_match(
+            "GET /v1/openFile",
+            "GET /V1/OPENFILE"
+        ));
+        assert!(!protected_values_match(
+            r#"Open "C:\Program Files\App\Report.txt""#,
+            r#"Откройте "C:\Program Files\App\report.txt""#
+        ));
+    }
+
+    #[test]
+    fn http_methods_are_exact_and_remain_bound_to_their_own_targets() {
+        let source = "GET /v1/openFile";
+        assert_eq!(protected_value_spans(source), [(0, source.len())]);
+        for changed in [
+            "ПЕРЕВЕСТИ /v1/openFile",
+            "POST /v1/openFile",
+            "get /v1/openFile",
+        ] {
+            assert!(!protected_values_match(source, changed), "{changed}");
+        }
+        let two = "Use GET /v1/openFile and DELETE /v2/record.";
+        assert!(protected_values_match(
+            two,
+            "Сначала DELETE /v2/record, затем GET /v1/openFile."
+        ));
+        assert!(!protected_values_match(
+            two,
+            "Используйте DELETE /v1/openFile и GET /v2/record."
+        ));
+        assert!(protected_values_match(
+            "GET ready and HEAD home",
+            "Приготовьтесь и идите домой"
+        ));
+    }
+
+    #[test]
+    fn unquoted_drive_path_directory_words_are_exact_values() {
+        let source = r"Read C:\manuals\macro custom keyboard\keys.json.";
+        assert_eq!(protected_value_spans(source), [(5, 47)]);
+        assert!(protected_values_match(
+            source,
+            r"Прочтите C:\manuals\macro custom keyboard\keys.json, затем продолжайте."
+        ));
+        for changed in [
+            r"Прочтите C:\manuals\macro обычай keyboard\keys.json.",
+            r"Прочтите C:\manuals\macro Custom keyboard\keys.json.",
+            r"Прочтите C:\manuals\macro custom new keyboard\keys.json.",
+        ] {
+            assert!(!protected_values_match(source, changed), "{changed}");
+        }
+    }
 
     #[test]
     fn spans_cover_times_dates_urls_and_placeholders_once() {

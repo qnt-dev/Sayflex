@@ -12,28 +12,12 @@ pub(crate) enum EditorPhase {
     Editing,
     Saving,
     SaveFailed,
-    Saved,
     Cancelled,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EditorCommitScope {
-    WholeBlock,
-    GlossaryTerm,
-}
-
-impl EditorCommitScope {
-    pub(crate) fn for_source(block_source: &str, edited_source: &str) -> Self {
-        if block_source == edited_source {
-            Self::WholeBlock
-        } else {
-            Self::GlossaryTerm
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct TranslationEditorState {
+    session_id: RequestId,
     key: EditorDraftKey,
     source: String,
     baseline: String,
@@ -47,6 +31,7 @@ pub(crate) struct TranslationEditorState {
 impl TranslationEditorState {
     pub(crate) fn begin(key: EditorDraftKey, source: String, baseline: String) -> Self {
         Self {
+            session_id: RequestId::new(),
             key,
             source,
             translation: baseline.clone(),
@@ -60,6 +45,21 @@ impl TranslationEditorState {
 
     pub(crate) fn key(&self) -> &EditorDraftKey {
         &self.key
+    }
+
+    pub(crate) fn session_id(&self) -> RequestId {
+        self.session_id
+    }
+
+    pub(crate) fn accepts_action(&self, session_id: RequestId) -> bool {
+        self.session_id == session_id
+            && matches!(self.phase, EditorPhase::Editing | EditorPhase::SaveFailed)
+    }
+
+    pub(crate) fn can_switch_block(&self, draft_source: &str, draft_translation: &str) -> bool {
+        self.phase == EditorPhase::Editing
+            && draft_source == self.source
+            && draft_translation == self.baseline
     }
 
     pub(crate) fn source(&self) -> &str {
@@ -115,15 +115,20 @@ impl TranslationEditorState {
         true
     }
 
-    pub(crate) fn succeed(&mut self, operation_id: RequestId) -> bool {
+    pub(crate) fn fail_pending_save(&mut self, error: String) -> bool {
+        self.pending_operation
+            .is_some_and(|operation_id| self.fail(operation_id, error, true))
+    }
+
+    pub(crate) fn finish_glossary_save(&mut self, operation_id: RequestId) -> bool {
         if self.pending_operation != Some(operation_id) || self.phase != EditorPhase::Saving {
             return false;
         }
         self.pending_operation = None;
         self.error = None;
         self.retryable = false;
-        self.baseline = self.translation.clone();
-        self.phase = EditorPhase::Saved;
+        // Updating a glossary term does not commit either field to this image.
+        self.phase = EditorPhase::Editing;
         true
     }
 
@@ -145,6 +150,69 @@ mod tests {
     use rust_protocol::{RequestId, ScreenBlockId};
 
     use super::{EditorDraftKey, EditorPhase, TranslationEditorState, host_editor_should_close};
+
+    #[test]
+    fn switching_keeps_edits_to_either_field_and_waits_for_save() {
+        let key = EditorDraftKey {
+            request_id: RequestId::new(),
+            block_id: ScreenBlockId::from("alpha"),
+            revision: 1,
+        };
+        let mut editor = TranslationEditorState::begin(key, "Alpha".into(), "Альфа".into());
+        let session = editor.session_id();
+        assert!(editor.can_switch_block("Alpha", "Альфа"));
+        assert!(!editor.can_switch_block("Alpha", "Ручная правка"));
+        assert!(!editor.can_switch_block("Alpha term", "Альфа"));
+        editor.set_translation("Ручная правка".into());
+        let sending = editor.begin_commit().unwrap();
+        assert!(!editor.can_switch_block("Alpha", "Альфа"));
+        assert!(!editor.accepts_action(session));
+        assert!(editor.fail_pending_save("worker exited".into()));
+        assert!(!editor.finish_glossary_save(sending));
+        assert!(editor.accepts_action(session));
+        assert!(!editor.can_switch_block("Alpha", "Ручная правка"));
+        assert_eq!(editor.translation(), "Ручная правка");
+        let retry = editor.begin_retry().expect("retry after the worker restarts");
+        assert_ne!(retry, sending);
+        assert_eq!(editor.key().block_id.as_str(), "alpha");
+    }
+
+    #[test]
+    fn saving_a_glossary_term_keeps_the_image_draft_open_and_dirty() {
+        let key = EditorDraftKey {
+            request_id: RequestId::new(),
+            block_id: ScreenBlockId::from("software"),
+            revision: 4,
+        };
+        let mut editor = TranslationEditorState::begin(key.clone(), "Ul".into(), "Ул".into());
+        let session = editor.session_id();
+        editor.set_translation("Интерфейс".into());
+        let operation = editor.begin_commit().unwrap();
+
+        assert!(editor.finish_glossary_save(operation));
+        assert_eq!(editor.key(), &key);
+        assert!(editor.accepts_action(session));
+        assert_eq!(editor.translation(), "Интерфейс");
+        assert!(!editor.can_switch_block("UI", "Интерфейс"));
+        assert!(!editor.can_switch_block("UI", "Ул"));
+        assert!(!editor.can_switch_block("Ul", "Интерфейс"));
+        assert!(editor.can_switch_block("Ul", "Ул"));
+        assert!(!editor.finish_glossary_save(operation));
+        assert!(editor.begin_retry().is_none());
+    }
+
+    #[test]
+    fn reopening_the_same_block_does_not_accept_old_queued_actions() {
+        let key = EditorDraftKey {
+            request_id: RequestId::new(),
+            block_id: ScreenBlockId::from("alpha"),
+            revision: 1,
+        };
+        let before = TranslationEditorState::begin(key.clone(), "Alpha".into(), "Альфа".into());
+        let after = TranslationEditorState::begin(key, "Alpha".into(), "Альфа".into());
+        assert!(!after.accepts_action(before.session_id()));
+        assert!(after.accepts_action(after.session_id()));
+    }
 
     #[test]
     fn failed_save_preserves_the_draft_and_is_retryable() {
@@ -190,7 +258,7 @@ mod tests {
             "two".to_owned(),
             "два".to_owned(),
         );
-        assert!(!editor.succeed(stale));
+        assert!(!editor.finish_glossary_save(stale));
         assert_eq!(editor.phase(), EditorPhase::Editing);
     }
 

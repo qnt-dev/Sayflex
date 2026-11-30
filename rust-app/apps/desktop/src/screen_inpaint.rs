@@ -54,6 +54,9 @@ pub(crate) struct GlyphMetrics {
     /// Rows and columns holding ink, widened over marks just outside the OCR
     /// box that belong to the same text (an opening quote, a trailing dot).
     pub(crate) extent: PixelRect,
+    /// Capture-pixel boundary inside a verified gap beside a larger graphic.
+    /// It applies to the padded repair and its background samples.
+    pub(crate) repair_left_limit: Option<i64>,
     /// The densest band of rows, half-open: the capital height of text in
     /// capitals, the x-height of lowercase text. Its bottom is the baseline.
     /// Ascenders, descenders, comma tails and a busy background around the
@@ -98,6 +101,30 @@ fn distance(left: [u8; 3], right: [u8; 3]) -> u8 {
         .unwrap_or(0)
 }
 
+/// A proposed extension can be used only when every pixel agrees with the
+/// measured background. Treat a crop edge or unavailable pixels as occupied.
+pub(crate) fn is_plain_background(frame: &RgbaFrame, rect: PixelRect, background: [u8; 3]) -> bool {
+    is_plain_outside_text(frame, rect, background, &[])
+}
+
+pub(crate) fn is_plain_outside_text(
+    frame: &RgbaFrame,
+    rect: PixelRect,
+    background: [u8; 3],
+    text: &[PixelRect],
+) -> bool {
+    !rect.is_empty()
+        && rect.clip(i64::from(frame.rect.width), i64::from(frame.rect.height)) == rect
+        && (rect.top..rect.bottom).all(|y| {
+            (rect.left..rect.right).all(|x| {
+                text.iter()
+                    .any(|r| r.left <= x && x < r.right && r.top <= y && y < r.bottom)
+                    || rgb(frame, x, y)
+                        .is_some_and(|pixel| distance(pixel, background) <= PLAIN_BACKGROUND)
+            })
+        })
+}
+
 /// Median colour of a two-pixel ring just outside `rect`.
 pub(crate) fn ring_median(frame: &RgbaFrame, rect: PixelRect) -> Option<[u8; 3]> {
     let mut channels: [Vec<u8>; 3] = Default::default();
@@ -127,12 +154,395 @@ pub(crate) fn ring_median(frame: &RgbaFrame, rect: PixelRect) -> Option<[u8; 3]>
     }))
 }
 
+/// A strip of observed background can separate adjacent lines even when
+/// their OCR rectangles overlap. Keep the detector's boundaries when the
+/// picture does not show a gap across both lines.
+pub(crate) fn background_gap_between_lines(
+    frame: &RgbaFrame,
+    above: PixelRect,
+    below: PixelRect,
+) -> Option<i64> {
+    let window = PixelRect {
+        left: above.left.min(below.left),
+        top: above.top,
+        right: above.right.max(below.right),
+        bottom: below.bottom,
+    };
+    if window.clip(i64::from(frame.rect.width), i64::from(frame.rect.height)) != window {
+        return None;
+    }
+    let background = ring_median(frame, window)?;
+    let first = below.top.max(above.top + above.height() / 2);
+    let last = above.bottom.min(below.top + below.height() / 2);
+    let plain_gap = (first..=last)
+        .filter(|&y| {
+            (window.left..window.right).all(|x| {
+                rgb(frame, x, y)
+                    .is_some_and(|pixel| distance(pixel, background) <= PLAIN_BACKGROUND)
+            })
+        })
+        .min_by_key(|&y| (2 * y - above.bottom - below.top).abs());
+    let gap = plain_gap.or_else(|| {
+        // A descender can end on the row immediately above an unrelated
+        // ascender. Accept their shared boundary only if no ink crosses it
+        // and one side is sparse enough to be the fringe of a line.
+        let ink = |x, y| {
+            rgb(frame, x, y).is_some_and(|pixel| distance(pixel, background) > PLAIN_BACKGROUND)
+        };
+        (first..=last)
+            .filter(|&y| {
+                let span = window.left..window.right;
+                let above_ink = span.clone().filter(|&x| ink(x, y - 1)).count();
+                let below_ink = span.clone().filter(|&x| ink(x, y)).count();
+                above_ink.min(below_ink) <= (window.width() / 20).max(1) as usize
+                    && !span.clone().any(|x| {
+                        ink(x, y - 1)
+                            && ((x - 1).max(window.left)..=(x + 1).min(window.right - 1))
+                                .any(|next| ink(next, y))
+                    })
+            })
+            .min_by_key(|&y| (2 * y - above.bottom - below.top).abs())
+    })?;
+    let has_text = |rect: PixelRect, top, bottom| {
+        (top..bottom).any(|y| {
+            (rect.left..rect.right).any(|x| {
+                rgb(frame, x, y)
+                    .is_some_and(|pixel| distance(pixel, background) >= MIN_TEXT_CONTRAST)
+            })
+        })
+    };
+    (has_text(above, above.top, gap) && has_text(below, gap, below.bottom)).then_some(gap)
+}
+
+fn overlapping_line_section(
+    frame: &RgbaFrame,
+    above: PixelRect,
+    below: PixelRect,
+) -> Option<PixelRect> {
+    let (left, right) = (above.left.max(below.left), above.right.min(below.right));
+    let width = right - left;
+    let overlap = above.bottom - below.top;
+    if above.top >= below.top
+        || above.bottom >= below.bottom
+        || !(8..=80).contains(&above.height())
+        || !(8..=80).contains(&below.height())
+        || width < 8
+        || width * 2 < above.width().min(below.width())
+        || overlap < 2
+        || overlap * 2 > above.height().min(below.height())
+    {
+        return None;
+    }
+    let section = PixelRect {
+        left,
+        top: above.top,
+        right,
+        bottom: below.bottom,
+    };
+    (section.clip(i64::from(frame.rect.width), i64::from(frame.rect.height)) == section)
+        .then_some(section)
+}
+
+/// Ink from an upper line can run into the padding of a lower OCR box. Only
+/// reclaim strokes connected to the upper line, before a visibly pale row.
+/// The pale row itself and marks without evidence of ownership stay protected.
+pub(crate) fn upper_ink_inside_lower_padding(
+    frame: &RgbaFrame,
+    above: PixelRect,
+    below: PixelRect,
+    ends_with_period: bool,
+) -> Option<Vec<PixelRect>> {
+    let section = overlapping_line_section(frame, above, below)?;
+    let (left, right, width) = (section.left, section.right, section.width());
+    let background = ring_median(frame, section)?;
+    let contrast = |x, y| rgb(frame, x, y).map_or(u8::MAX, |pixel| distance(pixel, background));
+    let split = (below.top + 1..=above.bottom).find(|&y| {
+        (left..right).all(|x| contrast(x, y) <= 24)
+            && (left..right)
+                .filter(|&x| contrast(x, y) > PLAIN_BACKGROUND)
+                .count()
+                <= (width / 16).max(1) as usize
+    })?;
+    if !(split + 1..below.bottom).any(|y| {
+        (left..right)
+            .filter(|&x| contrast(x, y) >= MIN_TEXT_CONTRAST)
+            .count()
+            >= 3
+    }) {
+        return None;
+    }
+
+    let first = below.top - 1;
+    let mut linked = (left..right)
+        .filter(|&x| contrast(x, first) > PLAIN_BACKGROUND)
+        .collect::<Vec<_>>();
+    let mut owned = Vec::new();
+    for y in below.top..split {
+        // Only strokes connected to the previous row can be moved out of
+        // protection. Expand along a contiguous run on this row as needed.
+        let mut next = Vec::new();
+        let mut x = left;
+        while x < right {
+            if contrast(x, y) <= PLAIN_BACKGROUND {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < right && contrast(x, y) > PLAIN_BACKGROUND {
+                x += 1;
+            }
+            let final_period = ends_with_period
+                && y == below.top
+                && x - start <= 3
+                && (0..=2).contains(&(above.right - x))
+                && linked
+                    .last()
+                    .is_some_and(|last| (1..=3).contains(&(start - last)));
+            if final_period
+                || linked
+                    .iter()
+                    .any(|&previous| (start - 1..=x).contains(&previous))
+            {
+                next.extend(start..x);
+                owned.push(PixelRect {
+                    left: start,
+                    top: y,
+                    right: x,
+                    bottom: y + 1,
+                });
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        linked = next;
+    }
+    Some(owned)
+}
+
+/// Trace lower glyphs into the kept line's padding. Components connected
+/// to the upper line or continuing outside the shared width stay protected.
+pub(crate) fn lower_ink_inside_upper_padding(
+    frame: &RgbaFrame,
+    above: PixelRect,
+    below: PixelRect,
+) -> Option<Vec<PixelRect>> {
+    anchored_overlap_ink(frame, above, below, InkAnchor::Below)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum InkAnchor {
+    Above,
+    Below,
+}
+
+pub(crate) fn anchored_overlap_ink(
+    frame: &RgbaFrame,
+    above: PixelRect,
+    below: PixelRect,
+    anchor: InkAnchor,
+) -> Option<Vec<PixelRect>> {
+    let section = overlapping_line_section(frame, above, below)?;
+    if above.width() < above.height() || below.width() < below.height() {
+        return None;
+    }
+    let strip = PixelRect {
+        left: section.left - 1,
+        right: section.right + 1,
+        top: below.top
+            - if matches!(anchor, InkAnchor::Above) {
+                2
+            } else {
+                1
+            },
+        bottom: above.bottom
+            + if matches!(anchor, InkAnchor::Below) {
+                2
+            } else {
+                1
+            },
+    };
+    if strip.clip(i64::from(frame.rect.width), i64::from(frame.rect.height)) != strip {
+        return None;
+    }
+    let background = ring_median(frame, section)?;
+    let width = strip.width() as usize;
+    let height = strip.height() as usize;
+    let capture_y = |row: usize| match anchor {
+        InkAnchor::Below => strip.top + row as i64,
+        InkAnchor::Above => strip.bottom - 1 - row as i64,
+    };
+    let glyph_height = match anchor {
+        InkAnchor::Below => below.height(),
+        InkAnchor::Above => above.height(),
+    };
+    let mut contrast = Vec::with_capacity(width * height);
+    for row in 0..height {
+        let y = capture_y(row);
+        for x in strip.left..strip.right {
+            contrast.push(distance(rgb(frame, x, y)?, background));
+        }
+    }
+    let overlap = (above.bottom - below.top) as usize;
+    let sparse_limit = match anchor {
+        InkAnchor::Above => width / 16, // same sparse fringe as the upper-stroke check
+        InkAnchor::Below => width / 20,
+    };
+    if !contrast
+        .chunks_exact(width)
+        .skip(1)
+        .take(overlap)
+        .any(|row| {
+            row.iter()
+                .filter(|&&pixel| pixel > PLAIN_BACKGROUND)
+                .count()
+                <= sparse_limit.max(1)
+        })
+    {
+        return None;
+    }
+    let mut pending = Vec::new();
+    let mut component = Vec::new();
+    let mut owned = Vec::new();
+    for x in 1..width - 1 {
+        // Anchor at a strong pixel two rows inside the line being replaced.
+        let start = (height - 1) * width + x;
+        if contrast[start] < MIN_TEXT_CONTRAST {
+            continue;
+        }
+        pending.push(start);
+        contrast[start] = 0;
+        component.clear();
+        let (mut left, mut right) = (x, x);
+        let mut touches_border = false;
+        while let Some(pixel) = pending.pop() {
+            let (x, y) = (pixel % width, pixel / width);
+            touches_border |= y == 0 || x == 0 || x == width - 1;
+            left = left.min(x);
+            right = right.max(x);
+            if (1..=overlap).contains(&y) {
+                component.push(pixel);
+            }
+            for ny in y.saturating_sub(1)..=(y + 1).min(height - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                    let next = ny * width + nx;
+                    if contrast[next] > PLAIN_BACKGROUND {
+                        contrast[next] = 0;
+                        pending.push(next);
+                    }
+                }
+            }
+        }
+        if !touches_border && right - left + 1 <= glyph_height as usize {
+            owned.extend(component.iter().map(|&pixel| {
+                let x = strip.left + (pixel % width) as i64;
+                let y = capture_y(pixel / width);
+                PixelRect {
+                    left: x,
+                    top: y,
+                    right: x + 1,
+                    bottom: y + 1,
+                }
+            }));
+        }
+    }
+    Some(owned)
+}
+
 /// How the text inside `rect` is drawn. `reach` bounds how far left and right
 /// marks outside the box may be claimed, so a neighbouring row never is.
 pub(crate) fn glyph_metrics(
     frame: &RgbaFrame,
     rect: PixelRect,
     reach: (i64, i64),
+) -> Option<GlyphMetrics> {
+    measure_glyphs(frame, rect, reach, false)
+}
+
+pub(crate) fn single_line_glyph_metrics(
+    frame: &RgbaFrame,
+    rect: PixelRect,
+    reach: (i64, i64),
+) -> Option<GlyphMetrics> {
+    measure_glyphs(frame, rect, reach, true)
+}
+
+/// Verify a horizontal word inside a slightly skewed OCR box. Separate it
+/// from neighbouring rows before measuring its baseline and room to the right.
+pub(crate) fn horizontal_word_band(frame: &RgbaFrame, rect: PixelRect) -> Option<PixelRect> {
+    if !(8..=64).contains(&rect.height())
+        || rect.width() < rect.height()
+        || rect.clip(i64::from(frame.rect.width), i64::from(frame.rect.height)) != rect
+    {
+        return None;
+    }
+    let background = ring_median(frame, rect)?;
+    let contrast = |x, y| rgb(frame, x, y).map_or(u8::MAX, |p| distance(p, background));
+    let is_separator = |&y: &i64| {
+        let mut fringe = 0;
+        (rect.left..rect.right).all(|x| {
+            let delta = contrast(x, y);
+            fringe += i64::from(delta > PLAIN_BACKGROUND);
+            delta <= 24 && fringe <= rect.width() / 8
+        })
+    };
+    let centre = rect.top + rect.height() / 2;
+    let top = (rect.top..=centre).rev().find(is_separator)? + 1;
+    let bottom = (centre..rect.bottom).find(is_separator)?;
+    if bottom - top < 6 {
+        return None;
+    }
+    // The outer thirds independently reach the same last strong ink row.
+    let third = rect.width() / 3;
+    let last_ink = |left| {
+        (top..bottom).rev().find(|&y| {
+            (left..left + third)
+                .filter(|&x| contrast(x, y) >= MIN_TEXT_CONTRAST)
+                .take(2)
+                .count()
+                == 2
+        })
+    };
+    let baseline = last_ink(rect.left)?;
+    (baseline == last_ink(rect.right - third)? && baseline + 1 == bottom).then_some(PixelRect {
+        top,
+        bottom: bottom + 1,
+        ..rect
+    })
+}
+
+/// The standard word-space scan includes a row above and below the glyphs.
+/// A confirmed horizontal word can also use observed space inside its band.
+pub(crate) fn verified_word_right(
+    frame: &RgbaFrame,
+    band: PixelRect,
+    measured_right: i64,
+    requested_right: i64,
+    background: [u8; 3],
+) -> i64 {
+    if requested_right > measured_right
+        && requested_right <= band.right + 2 * band.width()
+        && is_plain_background(
+            frame,
+            PixelRect {
+                left: measured_right,
+                right: requested_right,
+                ..band
+            },
+            background,
+        )
+    {
+        requested_right
+    } else {
+        measured_right
+    }
+}
+
+fn measure_glyphs(
+    frame: &RgbaFrame,
+    rect: PixelRect,
+    reach: (i64, i64),
+    single_line: bool,
 ) -> Option<GlyphMetrics> {
     let (width, height) = (i64::from(frame.rect.width), i64::from(frame.rect.height));
     let rect = rect.clip(width, height);
@@ -216,8 +626,15 @@ pub(crate) fn glyph_metrics(
     let glyph_height = bottom - top;
 
     // Marks beside the box: walk outwards while the gaps stay letter-sized.
-    let band_top = (top - glyph_height / 10).max(0);
-    let band_bottom = (bottom + glyph_height / 10).min(height);
+    let mut band_top = (top - glyph_height / 10).max(0);
+    let mut band_bottom = (bottom + glyph_height / 10).min(height);
+    if single_line && glyph_height >= 2 * letter_height {
+        // A detector's padding can include the tails of the lines above
+        // and below. Judge horizontal continuation around this line's core.
+        let fringe = (letter_height / 3).clamp(2, 4);
+        band_top = band_top.max(core.0 - fringe);
+        band_bottom = band_bottom.min(core.1 + fringe);
+    }
     // A mark belongs to the text while the gap to it is no wider than the
     // text's own spacing between letters (the wider gaps inside the box are
     // the few word spaces), and never wider than a letter is tall.
@@ -284,6 +701,7 @@ pub(crate) fn glyph_metrics(
     });
     let next_right = next_right.filter(|_| rule_right.is_none());
     let continues = (next_left.is_some(), next_right.is_some());
+    let reaches_left_probe = left == outer_left && next_left == Some(outer_left - 1);
     // Stay clear of text that continues the line, so the margin around the
     // rebuilt area never clips its first glyph; speckle in the gap must not
     // carry the extent up to it.
@@ -293,6 +711,33 @@ pub(crate) fn glyph_metrics(
     }
     if let Some(next) = next_left {
         left = left.max(next + 1 + CONTINUATION_CLEARANCE).min(inner_left);
+    }
+    // Large graphics can enter the margin where we normally pick up a
+    // detached quote. An unbroken object extending beyond both the lateral
+    // probe and the glyph height is not part of a name across a blank gap.
+    let repair_left_limit = if single_line
+        && inner_left - rect.left > largest_gap
+        && reaches_left_probe
+        && outer_left < rect.left
+        && [top - 1, bottom].into_iter().zip([-1, 1]).any(|(y, step)| {
+            (0..(letter_height / 2).max(2)).all(|dy| is_ink(outer_left, y + dy * step))
+        }) {
+        // Leave a full five-pixel side_sample of observed paper before
+        // the fill. A pale antialiased edge is not evidence of empty space.
+        const SAMPLE_WIDTH: i64 = 5;
+        (rect.left..=inner_left - SAMPLE_WIDTH)
+            .find(|&start| {
+                (start..start + SAMPLE_WIDTH).all(|x| {
+                    (rect.top.min(top) - 2..rect.bottom.max(bottom) + 2)
+                        .all(|y| rgb(frame, x, y) == Some(background))
+                })
+            })
+            .map(|start| start + SAMPLE_WIDTH)
+    } else {
+        None
+    };
+    if repair_left_limit.is_some() {
+        left = inner_left;
     }
 
     // Plain background beyond the text, skipping the last glyph's soft edge;
@@ -304,13 +749,26 @@ pub(crate) fn glyph_metrics(
             .min(width)
             .min(right + 2 * (right - left))
             .min(rule_right.map_or(i64::MAX, |rule| rule - 2));
+        // The caption beside a confirmed graphic can end in punctuation too
+        // small for ink_column. Its own OCR box will already be repaired.
+        // Beyond that box, check the whole caption height for other artwork.
+        let scan_past_box =
+            repair_left_limit.is_some() && right + 2 < rect.right && rect.right < limit;
+        let (mut x, scan_top, scan_bottom) = if scan_past_box {
+            (
+                rect.right,
+                band_top.min(rect.top),
+                band_bottom.max(rect.bottom),
+            )
+        } else {
+            (right + 2, band_top, band_bottom)
+        };
         let plain = |x: i64| {
-            (band_top..band_bottom).all(|y| {
+            (scan_top..scan_bottom).all(|y| {
                 rgb(frame, x, y)
                     .is_some_and(|pixel| distance(pixel, background) <= PLAIN_BACKGROUND)
             })
         };
-        let mut x = right + 2;
         while x < limit && plain(x) {
             x += 1;
         }
@@ -348,6 +806,7 @@ pub(crate) fn glyph_metrics(
     Some(GlyphMetrics {
         ink,
         background,
+        repair_left_limit,
         extent: PixelRect {
             left,
             top,
@@ -390,6 +849,7 @@ fn densest_band(counts: &[i64], minimum: i64) -> Option<(usize, usize)> {
 /// The capture as packed RGBA, with every `region` filled from the
 /// background around it. Pixels inside `protected` (text that stays) are
 /// never painted over.
+#[cfg(test)]
 pub(crate) fn repaired_pixels(
     frame: &RgbaFrame,
     regions: &[PixelRect],
@@ -406,6 +866,16 @@ pub(crate) fn repaired_pixels_with_sampling_exclusions(
     regions: &[PixelRect],
     protected: &[PixelRect],
     sampling_exclusions: &[PixelRect],
+) -> (Vec<u8>, bool) {
+    repaired_pixels_with_owned_overlap(frame, regions, protected, sampling_exclusions, &[])
+}
+
+pub(crate) fn repaired_pixels_with_owned_overlap(
+    frame: &RgbaFrame,
+    regions: &[PixelRect],
+    protected: &[PixelRect],
+    sampling_exclusions: &[PixelRect],
+    owned_overlap: &[PixelRect],
 ) -> (Vec<u8>, bool) {
     let (width, height) = (i64::from(frame.rect.width), i64::from(frame.rect.height));
     let row_bytes = width as usize * 4;
@@ -440,6 +910,27 @@ pub(crate) fn repaired_pixels_with_sampling_exclusions(
             blocked[row].fill(true);
         }
     }
+    // A verified piece of a neighbouring glyph may be inside the padding of one
+    // kept box. Do not uncover any pixel independently protected twice.
+    let inside = |rect: &PixelRect, x, y| {
+        (rect.left..rect.right).contains(&x) && (rect.top..rect.bottom).contains(&y)
+    };
+    for owned in owned_overlap.iter().map(|rect| rect.clip(width, height)) {
+        for y in owned.top..owned.bottom {
+            for x in owned.left..owned.right {
+                if protected
+                    .iter()
+                    .filter(|kept| inside(kept, x, y))
+                    .take(2)
+                    .count()
+                    == 1
+                    && regions.iter().any(|region| inside(region, x, y))
+                {
+                    masked[(y * width + x) as usize] = true;
+                }
+            }
+        }
+    }
     for excluded in sampling_exclusions {
         let excluded = excluded.clip(width, height);
         if excluded.is_empty() {
@@ -454,7 +945,113 @@ pub(crate) fn repaired_pixels_with_sampling_exclusions(
     for region in &regions {
         complete &= fill_region(frame, &masked, &blocked, *region, &mut pixels);
     }
+    // Restore evidenced rules after all fills so an overlapping repair
+    // cannot smooth the line back into the surrounding background.
+    for region in regions {
+        restore_straight_dividers(frame, &masked, &blocked, region, true, &mut pixels);
+        restore_straight_dividers(frame, &masked, &blocked, region, false, &mut pixels);
+    }
     (pixels, complete)
+}
+
+/// A narrow rule must continue on both sides of a mask. Paint the missing
+/// segment from those two samples; pixels inside the mask can include glyphs.
+fn restore_straight_dividers(
+    frame: &RgbaFrame,
+    masked: &[bool],
+    blocked: &[bool],
+    region: PixelRect,
+    vertical: bool,
+    pixels: &mut [u8],
+) {
+    const SUPPORT_DEPTH: i64 = 5;
+    const MAX_RULE_WIDTH: i64 = 3;
+    const COLOR_TOLERANCE: u8 = 8;
+    const EDGE_CONTRAST: u8 = 12;
+
+    let width = i64::from(frame.rect.width);
+    let height = i64::from(frame.rect.height);
+    let (start, end, before, after) = if vertical {
+        (region.left, region.right, region.top - 1, region.bottom)
+    } else {
+        (region.top, region.bottom, region.left - 1, region.right)
+    };
+    let extent = if vertical { height } else { width };
+    if before + 1 < SUPPORT_DEPTH || after + SUPPORT_DEPTH > extent {
+        return;
+    }
+    let coordinates = |across, along| {
+        if vertical {
+            (across, along)
+        } else {
+            (along, across)
+        }
+    };
+    let sample = |across, along| {
+        let (x, y) = coordinates(across, along);
+        if !(0..width).contains(&x)
+            || !(0..height).contains(&y)
+            || blocked[(y * width + x) as usize]
+        {
+            return None;
+        }
+        rgb(frame, x, y)
+    };
+    for across in start..end {
+        let (Some(first), Some(last)) = (sample(across, before), sample(across, after)) else {
+            continue;
+        };
+        if distance(first, last) > COLOR_TOLERANCE
+            || !sample(across - 1, before)
+                .is_some_and(|left| distance(left, first) >= EDGE_CONTRAST)
+            || !sample(across - 1, after).is_some_and(|left| distance(left, last) >= EDGE_CONTRAST)
+        {
+            continue;
+        }
+        let Some(thickness) = (1..=MAX_RULE_WIDTH).find(|&offset| {
+            sample(across + offset, before)
+                .is_some_and(|right| distance(right, first) >= EDGE_CONTRAST)
+                && sample(across + offset, after)
+                    .is_some_and(|right| distance(right, last) >= EDGE_CONTRAST)
+        }) else {
+            continue;
+        };
+        let supports = |edge, step, color| {
+            (0..SUPPORT_DEPTH).all(|depth| {
+                let along = edge + step * depth;
+                (across..across + thickness).all(|column| {
+                    sample(column, along)
+                        .is_some_and(|value| distance(value, color) <= COLOR_TOLERANCE)
+                }) && [across - 1, across + thickness].into_iter().all(|column| {
+                    sample(column, along)
+                        .is_some_and(|value| distance(value, color) >= EDGE_CONTRAST)
+                })
+            })
+        };
+        if !supports(before, -1, first) || !supports(after, 1, last) {
+            continue;
+        }
+        for column in across..(across + thickness).min(end) {
+            let (Some(top), Some(bottom)) = (sample(column, before), sample(column, after)) else {
+                continue;
+            };
+            for along in before + 1..after {
+                let (x, y) = coordinates(column, along);
+                let index = (y * width + x) as usize;
+                if !masked[index] {
+                    continue;
+                }
+                let ratio = (along - before) as f32 / (after - before) as f32;
+                let offset = index * 4;
+                for channel in 0..3 {
+                    pixels[offset + channel] = (f32::from(top[channel]) * (1.0 - ratio)
+                        + f32::from(bottom[channel]) * ratio)
+                        .round() as u8;
+                }
+                pixels[offset + 3] = 255;
+            }
+        }
+    }
 }
 
 type Side = Option<Vec<[f32; 3]>>;
@@ -618,6 +1215,80 @@ impl Sides {
     }
 }
 
+/// A wide badge may end inside the OCR mask. Its background continues from
+/// left to right on each scanline, while top and bottom can be the page.
+fn horizontal_band_rows(
+    frame: &RgbaFrame,
+    region: PixelRect,
+    masked: &[bool],
+    blocked: &[bool],
+    sides: &Sides,
+) -> Vec<bool> {
+    let width = i64::from(frame.rect.width);
+    if region.left == 0 || region.right == width || region.width() < (2 * region.height()).max(16) {
+        return Vec::new();
+    }
+    let [top, bottom, left, right] = &sides.raw;
+    let midpoint = region.width() as usize / 2;
+    let axial = [top[midpoint], bottom[midpoint]];
+    let color = |sample: [f32; 3]| sample.map(|channel| channel as u8);
+    if !left.iter().flatten().any(|side| {
+        axial
+            .iter()
+            .flatten()
+            .any(|other| distance(color(*side), color(*other)) >= 24)
+    }) {
+        return Vec::new();
+    }
+    let middle = region.left + region.width() / 2;
+    let stride = (region.width() / 384).max(1) as usize;
+    let evidence = (region.top..region.bottom)
+        .map(|y| {
+            let row = (y - region.top) as usize;
+            let (left_color, right_color) = (color(left[row]?), color(right[row]?));
+            if blocked[(y * width + region.left - 1) as usize]
+                || blocked[(y * width + region.right) as usize]
+                || distance(left_color, right_color) > 16
+            {
+                return None;
+            }
+            let reference = std::array::from_fn(|i| left_color[i].midpoint(right_color[i]));
+            let mut majority = true;
+            for half in [region.left..middle, middle..region.right] {
+                let mut matches = 0;
+                let mut total = 0;
+                for x in half.step_by(stride) {
+                    total += 1;
+                    if masked[(y * width + x) as usize]
+                        && rgb(frame, x, y).is_some_and(|p| distance(p, reference) <= 24)
+                    {
+                        matches += 1;
+                    }
+                }
+                if matches * 4 < total {
+                    return None;
+                }
+                majority &= matches * 2 >= total;
+            }
+            Some((reference, majority))
+        })
+        .collect::<Vec<_>>();
+    // A thick glyph can cover most of one row. Require a majority of the
+    // same background in both halves of this row or one within four pixels.
+    evidence
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            row.is_some_and(|(reference, _)| {
+                evidence[i.saturating_sub(4)..(i + 5).min(evidence.len())]
+                    .iter()
+                    .flatten()
+                    .any(|(other, majority)| *majority && distance(reference, *other) <= 16)
+            })
+        })
+        .collect()
+}
+
 /// Fills a region from its four sides, each weighted by the inverse of its
 /// distance: between two opposite sides that is a straight blend, so
 /// gradients and edges crossing the text continue through it. A side is
@@ -673,21 +1344,31 @@ fn fill_region(
         .count()
         .max(1) as f32;
     let amplitude = (grains.iter().sum::<f32>() / present).min(10.0);
+    let band_rows = horizontal_band_rows(frame, region, masked, blocked, &sides);
 
     for y in region.top..region.bottom {
         let row = (y - region.top) as usize;
+        let horizontal = band_rows.get(row).copied().unwrap_or(false);
+        let (row_left, row_right) = if horizontal {
+            (raw_left[row], raw_right[row])
+        } else {
+            (
+                left.as_ref().map(|side| side[row]),
+                right.as_ref().map(|side| side[row]),
+            )
+        };
+        let row_top = top.as_ref().filter(|_| !horizontal);
+        let row_bottom = bottom.as_ref().filter(|_| !horizontal);
         for x in region.left..region.right {
             if !masked[(y * width + x) as usize] {
                 continue;
             }
             let column = (x - region.left) as usize;
             let candidates = [
-                top.as_ref().map(|side| (side[column], y - region.top + 1)),
-                bottom
-                    .as_ref()
-                    .map(|side| (side[column], region.bottom - y)),
-                left.as_ref().map(|side| (side[row], x - region.left + 1)),
-                right.as_ref().map(|side| (side[row], region.right - x)),
+                row_top.map(|side| (side[column], y - region.top + 1)),
+                row_bottom.map(|side| (side[column], region.bottom - y)),
+                row_left.map(|color| (color, x - region.left + 1)),
+                row_right.map(|color| (color, region.right - x)),
             ];
             let mut sum = [0.0_f32; 3];
             let mut weights = 0.0_f32;
@@ -777,6 +1458,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn word_extension_can_pass_a_faint_pixel_only_outside_the_verified_band() {
+        let band = rect(32, 18, 82, 31);
+        for (faint_y, expected) in [(17, 156), (18, 79), (30, 79)] {
+            let image = frame(180, 52, |x, y| {
+                if (x, y) == (81, faint_y) {
+                    [236; 3]
+                } else {
+                    [255; 3]
+                }
+            });
+            assert_eq!(
+                super::verified_word_right(&image, band, 79, 156, [255; 3]),
+                expected
+            );
+            assert_eq!(
+                super::verified_word_right(&image, band, 79, 189, [255; 3]),
+                79
+            );
+        }
+    }
+
+    #[test]
+    fn horizontal_word_requires_matching_ink_baselines_and_visible_separators() {
+        let bounds = rect(10, 13, 74, 38);
+        for (right_shift, crossed, expected) in
+            [(0, false, true), (2, false, false), (0, true, false)]
+        {
+            let image = frame(88, 54, |x, y| {
+                let shift = if x > 48 { right_shift } else { 0 };
+                if ((18..22).contains(&x) || (39..43).contains(&x) || (60..64).contains(&x))
+                    && (20 + shift..30 + shift).contains(&y)
+                    || (crossed && x == 48 && (13..38).contains(&y))
+                {
+                    [25; 3]
+                } else {
+                    [255; 3]
+                }
+            });
+            assert_eq!(
+                super::horizontal_word_band(&image, bounds),
+                expected.then_some(rect(10, 20, 74, 31))
+            );
+        }
+    }
+
     /// White strokes on a dark gradient: three 4 px stems 20 px tall at
     /// x 40.., 60.., 80.., plus a quote-like mark at x 26..30 left of the box.
     fn caption(x: u32, y: u32) -> [u8; 3] {
@@ -788,6 +1515,173 @@ mod tests {
         } else {
             background
         }
+    }
+
+    #[test]
+    fn restores_dividers_from_both_sides_without_preserving_crossing_glyphs() {
+        let background = [246, 247, 250];
+        let divider = [148, 152, 160];
+        let source = frame(84, 72, |x, y| {
+            if (31..40).contains(&y) && (36..45).contains(&x) {
+                [25, 27, 32]
+            } else if x == 40 || y == 25 {
+                divider
+            } else {
+                background
+            }
+        });
+        let pixels = repaired_pixels(&source, &[rect(10, 21, 68, 48)], &[]);
+        let pixel = |x: usize, y: usize| {
+            let at = (y * 84 + x) * 4;
+            &pixels[at..at + 3]
+        };
+        for y in 21..48 {
+            assert_eq!(pixel(40, y), &divider, "vertical divider at {y}");
+        }
+        for x in 10..68 {
+            assert_eq!(pixel(x, 25), &divider, "horizontal divider at {x}");
+        }
+        for x in [38, 39, 41, 42] {
+            assert!(pixel(x, 35).iter().all(|channel| *channel >= 230));
+        }
+    }
+
+    #[test]
+    fn an_ink_stem_inside_the_mask_does_not_turn_into_a_divider() {
+        let source = frame(84, 72, |x, y| {
+            if x == 40 && (13..40).contains(&y) {
+                [32, 34, 38]
+            } else {
+                [248, 248, 248]
+            }
+        });
+        let pixels = repaired_pixels(&source, &[rect(10, 22, 68, 48)], &[]);
+        let at = (31 * 84 + 40) * 4;
+        assert!(pixels[at..at + 3].iter().all(|channel| *channel >= 225));
+    }
+
+    #[test]
+    fn adjacent_rows_can_split_between_disconnected_ascenders_and_descenders() {
+        let source = frame(112, 56, |x, y| {
+            let upper = (16..26).contains(&y)
+                && [20, 33, 45, 58]
+                    .iter()
+                    .any(|&start| (start..start + 3).contains(&x));
+            let descender = (20..23).contains(&x) && (26..29).contains(&y);
+            let ascender = (64..67).contains(&x) && (29..34).contains(&y);
+            let lower = (34..44).contains(&y)
+                && [30, 47, 64, 78]
+                    .iter()
+                    .any(|&start| (start..start + 3).contains(&x));
+            if upper || descender || ascender || lower {
+                [32; 3]
+            } else {
+                [255; 3]
+            }
+        });
+        assert_eq!(
+            super::background_gap_between_lines(
+                &source,
+                rect(18, 12, 90, 31),
+                rect(18, 27, 90, 48),
+            ),
+            Some(29)
+        );
+    }
+
+    #[test]
+    fn a_large_neighbour_beyond_left_padding_keeps_its_soft_edge_and_the_name_keeps_its_descender()
+    {
+        let paper = [252, 252, 253];
+        let paint = |x: u32, y: u32| {
+            let distance = (x as f32 - 183.0).hypot(y as f32 - 54.0);
+            if distance < 20.8 {
+                let alpha = ((20.8 - distance) / 2.0).min(1.0);
+                return paper.map(|c| (c as f32 * (1.0 - alpha) + 96.0 * alpha).round() as u8);
+            }
+            if [213, 217, 222, 228, 233, 238]
+                .iter()
+                .any(|&left| (left..left + 2).contains(&x))
+                && (40..49).contains(&y)
+                || (238..240).contains(&x) && (49..55).contains(&y)
+                || (247..250).contains(&x) && y == 48
+            {
+                [66; 3]
+            } else {
+                paper
+            }
+        };
+        let image = frame(270, 90, paint);
+        let source = rect(205, 32, 257, 54);
+        let metrics = super::single_line_glyph_metrics(&image, source, (0, 270)).unwrap();
+        assert_eq!(metrics.extent.left, 213);
+        assert!(metrics.extent.bottom >= 55);
+        assert!(
+            metrics.free_right >= 265,
+            "the name's period is inside its own mask"
+        );
+        let with_icon = frame(270, 90, |x, y| {
+            if (x, y) == (260, 34) {
+                [25; 3]
+            } else {
+                paint(x, y)
+            }
+        });
+        let blocked = super::single_line_glyph_metrics(&with_icon, source, (0, 270)).unwrap();
+        assert_eq!(
+            blocked.free_right, 258,
+            "leave space before the adjacent icon"
+        );
+        let limit = metrics
+            .repair_left_limit
+            .expect("separate the adjacent shape before sampling");
+        assert!((204..=212).contains(&limit));
+        let regions = [source, metrics.extent].map(|r| {
+            let r = r.inflate(2, 2);
+            PixelRect {
+                left: r.left.max(limit),
+                ..r
+            }
+        });
+        let repaired = repaired_pixels(&image, &regions, &[]);
+        for y in 30..78 {
+            for x in 160..205 {
+                let at = ((y * 270 + x) * 4) as usize;
+                assert_eq!(
+                    &repaired[at..at + 3],
+                    &paint(x, y),
+                    "avatar pixel ({x},{y})"
+                );
+            }
+        }
+        for y in 40..55 {
+            let at = ((y * 270 + 238) * 4) as usize;
+            assert_eq!(
+                &repaired[at..at + 3],
+                &paper,
+                "erase the complete descending stroke"
+            );
+        }
+    }
+
+    #[test]
+    fn an_isolated_opening_quote_can_still_belong_to_a_padded_name() {
+        let image = frame(270, 90, |x, y| {
+            if (198..201).contains(&x) && (40..45).contains(&y)
+                || [213, 217, 222, 228, 233, 238]
+                    .iter()
+                    .any(|&left| (left..left + 2).contains(&x))
+                    && (40..49).contains(&y)
+            {
+                [66; 3]
+            } else {
+                [252, 252, 253]
+            }
+        });
+        let metrics =
+            super::single_line_glyph_metrics(&image, rect(205, 32, 257, 54), (0, 270)).unwrap();
+        assert_eq!(metrics.extent.left, 198);
+        assert_eq!(metrics.repair_left_limit, None);
     }
 
     #[test]
@@ -959,6 +1853,48 @@ mod tests {
     }
 
     #[test]
+    fn broad_badge_keeps_its_color_across_the_text_and_its_edges_sharp() {
+        let blue = [118, 178, 232];
+        let paper = [252; 3];
+        let divider = [50; 3];
+        let frame = frame(160, 56, |x, y| {
+            let stroke = if y == 25 { 7 } else { 4 };
+            if (25..135).contains(&x) && (16..38).contains(&y) && x % 10 < stroke {
+                [12; 3]
+            } else if x == 80 {
+                divider
+            } else if (13..41).contains(&y) {
+                blue
+            } else {
+                paper
+            }
+        });
+        let pixels = repaired_pixels(&frame, &[rect(20, 8, 140, 46)], &[]);
+        let pixel = |x: usize, y: usize| &pixels[(y * 160 + x) * 4..][..3];
+
+        for (x, y) in [(70, 16), (90, 25), (110, 37), (73, 13), (92, 40)] {
+            assert_eq!(pixel(x, y), &blue, "badge at ({x}, {y})");
+        }
+        assert_eq!(pixel(73, 12), &paper);
+        assert_eq!(pixel(92, 41), &paper);
+        assert_eq!(pixel(80, 25), &divider);
+    }
+
+    #[test]
+    fn matching_side_samples_alone_do_not_recolor_a_different_interior() {
+        let blue = [118, 178, 232];
+        let frame = frame(160, 56, |x, y| {
+            if (13..41).contains(&y) && !(80..140).contains(&x) {
+                blue
+            } else {
+                [252; 3]
+            }
+        });
+        let pixels = repaired_pixels(&frame, &[rect(20, 8, 140, 46)], &[]);
+        assert!(pixels[(25 * 160 + 90) * 4] > 195);
+    }
+
+    #[test]
     fn a_repaired_region_continues_the_background_gradient_and_hides_the_text() {
         let frame = frame(140, 60, caption);
 
@@ -1075,5 +2011,109 @@ mod tests {
             repaired_pixels_with_sampling_exclusions(&frame, &[target], &[], &[rect(0, 0, 60, 60)]);
         assert!(!complete);
         assert_eq!(pixels, frame.pixels);
+    }
+
+    #[test]
+    fn upper_components_keep_ambiguous_and_lower_foreground() {
+        let above = rect(10, 10, 110, 30);
+        let below = rect(10, 24, 110, 45);
+        let source = frame(125, 60, |x, y| {
+            if (x == 20 && (16..28).contains(&y))
+                || (x == 35 && (21..36).contains(&y))
+                || (x == 40 && (25..35).contains(&y))
+                || (x, y) == (55, 27)
+            {
+                [30; 3]
+            } else {
+                [255; 3]
+            }
+        });
+        let owned =
+            super::anchored_overlap_ink(&source, above, below, super::InkAnchor::Above).unwrap();
+        let mut points: Vec<_> = owned.iter().map(|r| (r.left, r.top)).collect();
+        points.sort_unstable();
+        assert_eq!(points, [(20, 24), (20, 25), (20, 26), (20, 27)]);
+    }
+
+    #[test]
+    fn lower_padding_repair_requires_a_component_anchored_only_to_the_lower_text() {
+        let above = rect(10, 10, 110, 30);
+        let below = rect(10, 24, 110, 45);
+        let source = frame(125, 60, |x, y| {
+            if (x == 20 && (18..28).contains(&y)) // upper glyph
+                || (x == 42 && (19..35).contains(&y)) // joins both lines
+                || (x, y) == (55, 27) // isolated
+                || ((8..13).contains(&x) && (28..35).contains(&y)) // crosses the side
+                || ((62..93).contains(&x) && (29..33).contains(&y)) // wide graphic
+                || (x == 30 && (27..35).contains(&y)) || (x, y) == (29, 26)
+            {
+                [35; 3]
+            } else if (x, y) == (28, 25) {
+                [235; 3] // light edge connected to the lower glyph
+            } else {
+                [255; 3]
+            }
+        });
+        let owned = super::lower_ink_inside_upper_padding(&source, above, below).unwrap();
+        let mut points: Vec<_> = owned
+            .iter()
+            .flat_map(|r| {
+                (r.top..r.bottom).flat_map(move |y| (r.left..r.right).map(move |x| (y, x)))
+            })
+            .collect();
+        points.sort_unstable();
+        assert_eq!(points, [(25, 28), (26, 29), (27, 30), (28, 30), (29, 30)]);
+
+        let (pixels, _) = super::repaired_pixels_with_owned_overlap(
+            &source,
+            &[below.inflate(2, 2)],
+            &[above, rect(30, 29, 31, 30)],
+            &[above],
+            &owned,
+        );
+        let pixel = |x: usize, y: usize| pixels[(125 * y + x) * 4];
+        assert!(pixel(30, 28) > 230);
+        for (x, y) in [(20, 25), (42, 28), (55, 27), (11, 29), (70, 29), (30, 29)] {
+            assert_eq!(pixel(x, y), 35, "protected foreground at {x},{y}");
+        }
+    }
+
+    #[test]
+    fn only_the_proven_upper_stroke_is_erased_from_lower_box_padding() {
+        let above = rect(10, 10, 35, 27);
+        let below = rect(9, 22, 58, 40);
+        let paint = |x, y| {
+            if (20..23).contains(&x) && (16..26).contains(&y)
+                || (20..24).contains(&x) && (28..35).contains(&y)
+                || (x, y) == (30, 22)
+            {
+                [30; 3]
+            } else if (x, y) == (22, 26) {
+                [233; 3]
+            } else {
+                [252; 3]
+            }
+        };
+        let source = frame(68, 49, paint);
+        let owned = super::upper_ink_inside_lower_padding(&source, above, below, false).unwrap();
+        let (pixels, complete) = super::repaired_pixels_with_owned_overlap(
+            &source,
+            &[above.inflate(0, 2)],
+            &[below],
+            &[below],
+            &owned,
+        );
+        assert!(complete);
+        for (x, y, expected) in [(21, 25, 252), (22, 26, 233), (21, 28, 30), (30, 22, 30)] {
+            assert_eq!(pixels[(y * 68 + x) * 4], expected, "pixel at {x},{y}");
+        }
+        let joined = frame(68, 49, |x, y| {
+            if x == 21 && (23..=27).contains(&y) {
+                [30; 3]
+            } else {
+                paint(x, y)
+            }
+        });
+        assert!(super::upper_ink_inside_lower_padding(&joined, above, below, false).is_none());
     }
 }

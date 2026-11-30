@@ -492,9 +492,11 @@ unsafe extern "C" fn abort_callback(user_data: *mut c_void) -> bool {
 }
 
 fn inference_threads() -> i32 {
-    std::thread::available_parallelism()
-        .map_or(8, usize::from)
-        .clamp(4, 12) as i32
+    let available = std::thread::available_parallelism().map_or(8, usize::from);
+    #[cfg(windows)]
+    let available = rust_platform_windows::current_process_affinity_count()
+        .map_or(available, |allowed| allowed.min(available));
+    available.min(12) as i32
 }
 
 const fn backend_name() -> &'static str {
@@ -562,7 +564,15 @@ mod tests {
 
     #[test]
     fn inference_thread_count_is_bounded_for_desktop_responsiveness() {
-        assert!((4..=12).contains(&inference_threads()));
+        let threads = inference_threads();
+        assert!((1..=12).contains(&threads));
+        #[cfg(windows)]
+        if let Some(allowed) = rust_platform_windows::current_process_affinity_count() {
+            assert!(
+                threads as usize <= allowed,
+                "{threads} inference threads exceed the {allowed} available processors"
+            );
+        }
     }
 
     #[test]

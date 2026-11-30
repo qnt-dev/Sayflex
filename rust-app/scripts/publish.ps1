@@ -19,6 +19,7 @@ if ($RequireSignature -and [string]::IsNullOrWhiteSpace($SigningThumbprint)) {
     throw 'A public artifact requires -SigningThumbprint.'
 }
 $rustRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+Import-Module (Join-Path $PSScriptRoot 'speech-native-build.psm1') -Force
 $gitCommit = (& git -C $rustRoot rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0 -or $gitCommit -notmatch '^[0-9a-f]{40}$') {
     throw 'The release source commit could not be identified.'
@@ -34,7 +35,7 @@ if ($TestNvidia) {
 
 # One publish at a time.
 #
-# Every run wipes target\publish-cpu, target\publish-cuda, C:\sf-build\v and
+# A regular publish clears target\publish-cpu, target\publish-cuda, sf-build\v and
 # dist\app before it starts. A second run therefore destroys the first one's
 # work in progress, and both fail — which is exactly what happened, twice, and
 # is not something an operator should have to remember. The mutex is held for
@@ -48,7 +49,8 @@ if (-not $publishMutex.WaitOne(0)) {
 }
 $outputRelative = if ($TestNvidia) { 'dist\test-nvidia\app' } else { 'dist\app' }
 $output = [System.IO.Path]::GetFullPath((Join-Path $rustRoot $outputRelative))
-$profile = $Configuration.ToLowerInvariant()
+$artifactProfileDirectory = $Configuration.ToLowerInvariant()
+$cargoProfile = if ($Configuration -eq 'Debug') { 'dev' } else { 'release' }
 $cpuTargetRelative = if ($TestNvidia) { 'target' } else { 'target\publish-cpu' }
 $cudaTargetRelative = if ($TestNvidia) { 'target' } else { 'target\publish-cuda' }
 $cpuTarget = [System.IO.Path]::GetFullPath((Join-Path $rustRoot $cpuTargetRelative))
@@ -57,7 +59,9 @@ $cudaTarget = [System.IO.Path]::GetFullPath((Join-Path $rustRoot $cudaTargetRela
 # Keep this target deliberately short so MSBuild stays below MAX_PATH on Windows.
 $vulkanTarget = [System.IO.Path]::GetFullPath(
     $(if ([string]::IsNullOrWhiteSpace($VulkanTarget)) {
-        if ($TestNvidia) { 'C:\sf-build\nt' } else { 'C:\sf-build\v' }
+        $workspaceDrive = [System.IO.Path]::GetPathRoot($rustRoot)
+        $shortTarget = if ($TestNvidia) { 'sf-build\nt' } else { 'sf-build\v' }
+        Join-Path $workspaceDrive $shortTarget
     } else { $VulkanTarget })
 )
 $compatTarget = [System.IO.Path]::GetFullPath((Join-Path $rustRoot 'target\publish-cpu-compat'))
@@ -175,6 +179,8 @@ $previousNativeCxxReleaseFlags = $env:CMAKE_CXX_FLAGS_RELEASE
 $previousGgml = @{}
 $previousCudaRuntimeLibrary = $env:CMAKE_CUDA_RUNTIME_LIBRARY
 $publishSucceeded = $false
+$cargoMessagesPath = Join-Path (Split-Path -Parent $output) ('.speech-build-' + [guid]::NewGuid().ToString('N') + '.jsonl')
+$cargoJson = '--message-format=json,json-render-diagnostics'
 
 try {
     $libclang = 'C:\Program Files\LLVM\bin\libclang.dll'
@@ -241,15 +247,40 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
 
     Push-Location $rustRoot
     try {
-        & $cargoPath build --locked --target-dir $cpuTarget --profile $profile --workspace --exclude sayflex-desktop
+        & $cargoPath build --locked --target-dir $cpuTarget --profile $cargoProfile --workspace --exclude sayflex-desktop $cargoJson > $cargoMessagesPath
         if ($LASTEXITCODE -ne 0) { throw 'The Rust workspace build failed.' }
+        Assert-SpeechNativeBuild -CargoMessagesPath $cargoMessagesPath -Backend cpu
 
         # The workspace enables PP-OCR for the OCR worker. Cargo unifies that
         # dependency feature into desktop too, unnecessarily linking ONNX and
         # DirectML into the UI. Build desktop separately before staging, retaining
         # the full-featured worker executables produced by the workspace build.
-        & $cargoPath build --locked --target-dir $cpuTarget --profile $profile -p sayflex-desktop
+        & $cargoPath build --locked --target-dir $cpuTarget --profile $cargoProfile -p sayflex-desktop
         if ($LASTEXITCODE -ne 0) { throw 'The isolated desktop build failed.' }
+
+        if (-not $TestNvidia) {
+            $desktopReleaseTests = @(
+                'screen_image_export::saved_fixture::saved_png_replaces_the_middle_label_and_preserves_both_overlapping_neighbours'
+                'screen_image_export::tests::translated_export_checks_actual_placement_before_requesting_a_path'
+                'screen_translation::tests::provider_failure_keeps_unpaired_numeric_rows_through_archive_and_retry'
+                'screen_result_view::capitalized_overlay_preserves_case_sensitive_literals'
+                'screenshot_store::tests::interrupted_checkpoint_reopens_ready_rows_and_respects_save_order'
+                'screenshot_store::tests::locked_capture_stays_in_history_until_delete_can_remove_every_copy'
+                'translation_failure_transition_tests::copy_uses_displayed_rows_until_queued_partial_refresh'
+                'screen_result::tests::four_line_review_splits_only_the_selected_geometry_and_preserves_the_link'
+            )
+            $testReport = @(& $cargoPath test --locked --target-dir $cpuTarget --profile $cargoProfile `
+                -p sayflex-desktop --bin sayflex-desktop -- @desktopReleaseTests --exact --test-threads=1 --format pretty --color never)
+            $testExitCode = $LASTEXITCODE
+            $testReport | ForEach-Object { Write-Host $_ }
+            if ($testExitCode -ne 0) { throw "The desktop screen translation tests exited with code $testExitCode." }
+            # Libtest can succeed when one of several exact filters matches nothing.
+            foreach ($testName in $desktopReleaseTests) {
+                if ($testReport -cnotcontains "test $testName ... ok") {
+                    throw "The desktop screen translation test did not pass: $testName"
+                }
+            }
+        }
 
         $binaryMap = [ordered]@{
             'sayflex-speech-worker.exe' = 'SayFlex.Speech.Cpu.exe'
@@ -257,10 +288,9 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
             'sayflex-input-host.exe' = 'SayFlex.InputHost.exe'
             'sayflex-translation-worker.exe' = 'SayFlex.Translation.exe'
             'sayflex-ocr-worker.exe' = 'SayFlex.Ocr.exe'
-            'sayflex-companion-renderer.exe' = 'SayFlex.Companion.exe'
         }
         foreach ($sourceName in $binaryMap.Keys) {
-            Copy-Item -LiteralPath (Join-Path $cpuTarget "$profile\$sourceName") `
+            Copy-Item -LiteralPath (Join-Path $cpuTarget "$artifactProfileDirectory\$sourceName") `
                 -Destination (Join-Path $output $binaryMap[$sourceName])
         }
         # Symbols stay beside the payload, never inside it: panic logs record
@@ -271,7 +301,7 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
         Get-ChildItem -LiteralPath $symbolsOutput -Force -ErrorAction SilentlyContinue |
             Remove-Item -Recurse -Force
         foreach ($sourceName in $binaryMap.Keys) {
-            $pdb = Join-Path $cpuTarget ("$profile\" + ($sourceName -replace '-', '_' -replace '\.exe$', '.pdb'))
+            $pdb = Join-Path $cpuTarget ("$artifactProfileDirectory\" + ($sourceName -replace '-', '_' -replace '\.exe$', '.pdb'))
             if (Test-Path -LiteralPath $pdb) {
                 Copy-Item -LiteralPath $pdb -Destination $symbolsOutput
             }
@@ -315,6 +345,19 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
             throw "The OCR model bundle could not be verified again: $(Get-Content -LiteralPath $ocrLog -Tail 3)"
         }
         Remove-Item -LiteralPath $ocrLog -Force -ErrorAction SilentlyContinue
+
+        if (-not $TestNvidia) {
+            $ocrFixtureRunner = Join-Path $cpuTarget "$artifactProfileDirectory\sayflex-ocr-benchmark.exe"
+            $ocrFixtureReceipt = Join-Path $symbolsOutput 'ocr-fixture-quality.jsonl'
+            & $ocrFixtureRunner --check-shipped-fixtures `
+                --manifest (Join-Path $rustRoot 'tests\fixtures\ocr-screen\manifest.json') `
+                --output-jsonl $ocrFixtureReceipt `
+                --ocr-worker (Join-Path $output 'SayFlex.Ocr.exe') `
+                --ocr-bundle $env:SAYFLEX_OCR_BUNDLE
+            if ($LASTEXITCODE -ne 0) {
+                throw "The shipped OCR did not pass the text and geometry fixtures. Receipt: $ocrFixtureReceipt"
+            }
+        }
 
         # Visual C++ runtime beside the executables (app-local deployment, as
         # the Visual Studio redistribution terms allow). A clean Windows has no
@@ -369,7 +412,7 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
             'SayFlex.exe, the user interface, is licensed under the GNU General Public'
             'License version 3 (GPL-3.0-only), because it is built with Slint under that'
             'license. The other programs (SayFlex.InputHost.exe, SayFlex.Speech.*.exe,'
-            'SayFlex.Translation.exe, SayFlex.Ocr.exe, SayFlex.Companion.exe) are licensed'
+            'SayFlex.Translation.exe, SayFlex.Ocr.exe) are licensed'
             'under the MIT License. Third-party components are listed in'
             'THIRD_PARTY_NOTICES.md.'
             ''
@@ -403,11 +446,12 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
         # The worker's build script makes the import libraries that this
         # needs since CUDA 13 (apps/speech-worker/cuda_import.rs).
         $env:CMAKE_CUDA_RUNTIME_LIBRARY = 'Shared'
-        & $cargoPath build --locked --target-dir $cudaTarget --profile $profile `
-            --jobs $cudaJobs -p sayflex-speech-worker --features cuda
+        & $cargoPath build --locked --target-dir $cudaTarget --profile $cargoProfile `
+            --jobs $cudaJobs -p sayflex-speech-worker --features cuda $cargoJson > $cargoMessagesPath
         if ($LASTEXITCODE -ne 0) { throw 'The CUDA speech worker build failed.' }
+        Assert-SpeechNativeBuild -CargoMessagesPath $cargoMessagesPath -Backend cuda -CudaArchitectures $cudaArchitectures
         $env:CMAKE_CUDA_RUNTIME_LIBRARY = $previousCudaRuntimeLibrary
-        Copy-Item -LiteralPath (Join-Path $cudaTarget "$profile\sayflex-speech-worker.exe") `
+        Copy-Item -LiteralPath (Join-Path $cudaTarget "$artifactProfileDirectory\sayflex-speech-worker.exe") `
             -Destination (Join-Path $output 'SayFlex.Speech.Cuda.exe')
 
         # whisper.cpp's nested Vulkan shader generator exceeds MSBuild's legacy
@@ -420,11 +464,12 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
             'set "CMAKE_GENERATOR=Ninja"'
             "set `"CMAKE_MAKE_PROGRAM=$ninja`""
             'set "CMAKE_GENERATOR_INSTANCE="'
-            "`"$cargoPath`" build --locked --target-dir `"$vulkanTarget`" --profile $profile -p sayflex-speech-worker --features vulkan"
+            "`"$cargoPath`" build --locked --target-dir `"$vulkanTarget`" --profile $cargoProfile -p sayflex-speech-worker --features vulkan $cargoJson"
         ) -join ' && '
-        & $env:ComSpec /d /s /c $vulkanBuildCommand
+        & $env:ComSpec /d /s /c $vulkanBuildCommand > $cargoMessagesPath
         if ($LASTEXITCODE -ne 0) { throw 'The Vulkan speech worker build failed.' }
-        Copy-Item -LiteralPath (Join-Path $vulkanTarget "$profile\sayflex-speech-worker.exe") `
+        Assert-SpeechNativeBuild -CargoMessagesPath $cargoMessagesPath -Backend vulkan
+        Copy-Item -LiteralPath (Join-Path $vulkanTarget "$artifactProfileDirectory\sayflex-speech-worker.exe") `
             -Destination (Join-Path $output 'SayFlex.Speech.Vulkan.exe')
 
         # Processors without AVX2 (before 2013, and many later Pentium, Celeron
@@ -433,13 +478,14 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
         foreach ($name in @('GGML_AVX2', 'GGML_AVX', 'GGML_FMA', 'GGML_F16C', 'GGML_BMI2')) {
             [Environment]::SetEnvironmentVariable($name, 'OFF')
         }
-        & $cargoPath build --locked --target-dir $compatTarget --profile $profile `
-            -p sayflex-speech-worker --features cpu-compat
+        & $cargoPath build --locked --target-dir $compatTarget --profile $cargoProfile `
+            -p sayflex-speech-worker --features cpu-compat $cargoJson > $cargoMessagesPath
         if ($LASTEXITCODE -ne 0) { throw 'The compatibility CPU speech worker build failed.' }
+        Assert-SpeechNativeBuild -CargoMessagesPath $cargoMessagesPath -Backend cpu-compat
         foreach ($name in $ggmlLevel.Keys) {
             [Environment]::SetEnvironmentVariable($name, $ggmlLevel[$name])
         }
-        Copy-Item -LiteralPath (Join-Path $compatTarget "$profile\sayflex-speech-worker.exe") `
+        Copy-Item -LiteralPath (Join-Path $compatTarget "$artifactProfileDirectory\sayflex-speech-worker.exe") `
             -Destination (Join-Path $output 'SayFlex.Speech.CpuCompat.exe')
 
         # No NVIDIA file ships in any installer. The CUDA worker links the CUDA
@@ -550,6 +596,7 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
     }
 }
 finally {
+    Remove-Item -LiteralPath $cargoMessagesPath -Force -ErrorAction SilentlyContinue
     $publishMutex.ReleaseMutex()
     $publishMutex.Dispose()
     $env:CUDA_PATH = $previousCudaPath

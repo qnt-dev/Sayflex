@@ -10,7 +10,8 @@ Describe 'Desktop build feature isolation' {
         $builds = @($ast.FindAll({ param($node)
             $node -is [System.Management.Automation.Language.CommandAst] -and
             $node.CommandElements[0] -is [System.Management.Automation.Language.VariableExpressionAst] -and
-            $node.CommandElements[0].VariablePath.UserPath -eq 'cargoPath'
+            $node.CommandElements[0].VariablePath.UserPath -eq 'cargoPath' -and
+            $node.CommandElements[1].Value -eq 'build'
         }, $true))
         $workspace = $builds | Where-Object { @($_.CommandElements.Value) -contains '--workspace' }
         $workspace.Extent.Text | Should Match '--workspace\s+--exclude\s+sayflex-desktop'
@@ -26,13 +27,126 @@ Describe 'Desktop build feature isolation' {
                 '-' + $_.ParameterName
             } else { $_.Value }
         })
-        ($args -join ' ') | Should Be '$cargoPath build --locked --target-dir $cpuTarget --profile $profile -p sayflex-desktop'
+        ($args -join ' ') | Should Be '$cargoPath build --locked --target-dir $cpuTarget --profile $cargoProfile -p sayflex-desktop'
         $copy = $ast.FindAll({ param($node)
             $node -is [System.Management.Automation.Language.CommandAst] -and
             $node.GetCommandName() -eq 'Copy-Item'
         }, $true) | Select-Object -First 1
         ($desktop[0].Extent.StartOffset -gt $workspace.Extent.EndOffset) | Should Be $true
         ($desktop[0].Extent.EndOffset -lt $copy.Extent.StartOffset) | Should Be $true
+    }
+}
+
+Describe 'Screen translation release tests' {
+    $publish = [System.Management.Automation.Language.Parser]::ParseFile(
+        (Join-Path $PSScriptRoot '..\publish.ps1'), [ref]$null, [ref]$null)
+    $fixtureNames = @(
+        'screen_image_export::saved_fixture::saved_png_replaces_the_middle_label_and_preserves_both_overlapping_neighbours'
+        'screen_image_export::tests::translated_export_checks_actual_placement_before_requesting_a_path'
+        'screen_translation::tests::provider_failure_keeps_unpaired_numeric_rows_through_archive_and_retry'
+        'screen_result_view::capitalized_overlay_preserves_case_sensitive_literals'
+        'screenshot_store::tests::interrupted_checkpoint_reopens_ready_rows_and_respects_save_order'
+        'screenshot_store::tests::locked_capture_stays_in_history_until_delete_can_remove_every_copy'
+        'translation_failure_transition_tests::copy_uses_displayed_rows_until_queued_partial_refresh'
+        'screen_result::tests::four_line_review_splits_only_the_selected_geometry_and_preserves_the_link'
+    )
+    $literal = $publish.Find({ param($node)
+        $node -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+        $node.Value -ceq $fixtureNames[0]
+    }, $true)
+    $guard = $literal
+    while ($guard -and $guard -isnot [System.Management.Automation.Language.IfStatementAst]) {
+        $guard = $guard.Parent
+    }
+
+    It 'reuses the Cargo build profile and its corresponding artifact directory in both configurations' {
+        $assignments = $publish.FindAll({ param($node)
+            $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+            $node.Left.Extent.Text -in @('$cargoProfile', '$artifactProfileDirectory')
+        }, $true)
+        $resolve = [scriptblock]::Create(($assignments.Extent.Text -join "`n"))
+        foreach ($Configuration in @('Release', 'Debug')) {
+            . $resolve
+            $expected = if ($Configuration -eq 'Debug') { 'dev' } else { 'release' }
+            $cargoProfile | Should Be $expected
+            $artifactProfileDirectory | Should Be $Configuration.ToLowerInvariant()
+        }
+    }
+
+    It 'runs the exact desktop tests for a normal package after its isolated build and before copying binaries' {
+        $guard | Should Not BeNullOrEmpty
+        $guard.Clauses[0].Item1.Extent.Text | Should Be '-not $TestNvidia'
+        $assignment = $guard.Find({ param($node)
+            $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+            $node.Left.Extent.Text -eq '$desktopReleaseTests'
+        }, $true)
+        $actualNames = @($assignment.Right.FindAll({ param($node)
+            $node -is [System.Management.Automation.Language.StringConstantExpressionAst]
+        }, $true) | ForEach-Object { $_.Value })
+        ($actualNames -join ' ') | Should Be ($fixtureNames -join ' ')
+        $cmd = $guard.Find({ param($node)
+            $node -is [System.Management.Automation.Language.CommandAst] -and
+            $node.CommandElements[0].Extent.Text -eq '$cargoPath'
+        }, $true)
+        (($cmd.CommandElements | ForEach-Object { $_.Extent.Text }) -join ' ') | Should Be (
+            '$cargoPath test --locked --target-dir $cpuTarget --profile $cargoProfile -p sayflex-desktop --bin sayflex-desktop ' +
+            '-- @desktopReleaseTests --exact --test-threads=1 --format pretty --color never')
+        $build = $publish.Find({ param($node)
+            $node -is [System.Management.Automation.Language.CommandAst] -and
+            $node.Extent.Text -match '^& \$cargoPath build\b' -and
+            $node.Extent.Text -match '-p sayflex-desktop$'
+        }, $true)
+        $copy = $publish.Find({ param($node)
+            $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Copy-Item'
+        }, $true)
+        ($guard.Extent.StartOffset -gt $build.Extent.EndOffset) | Should Be $true
+        ($guard.Extent.EndOffset -lt $copy.Extent.StartOffset) | Should Be $true
+    }
+
+    It 'requires a zero exit and the named success of every requested test' {
+        $guard | Should Not BeNullOrEmpty
+        $run = [scriptblock]::Create($guard.Extent.Text)
+        $TestNvidia = $false
+        $cpuTarget = $TestDrive
+        $cargoProfile = 'release'
+        $cargoPath = Join-Path $TestDrive 'cargo-fixture.cmd'
+        $passed = @($fixtureNames | ForEach-Object { "test $_ ... ok" })
+
+        # Print a libtest success for each filter the native command actually received.
+        @(
+            '@echo off'
+            ':args'
+            'if "%~1"=="" exit /b 1'
+            'if "%~1"=="--" goto filters'
+            'shift'
+            'goto args'
+            ':filters'
+            'shift'
+            'if "%~1"=="--exact" exit /b 0'
+            'if "%~1"=="" exit /b 1'
+            'echo test %~1 ... ok'
+            'goto filters'
+        ) | Set-Content -LiteralPath $cargoPath -Encoding ascii
+        & $run
+
+        $failures = @(
+            @{ Output = @('running 0 tests'); Exit = 0; Expected = "test did not pass: $($fixtureNames[0])" }
+            @{ Output = $passed; Exit = 101; Expected = 'exited with code 101' }
+        )
+        foreach ($name in $fixtureNames) {
+            $remaining = @($passed -cne "test $name ... ok")
+            $failures += @{
+                Output = $remaining + @("test $name ... ignored", 'test unrelated ... ok')
+                Exit = 0
+                Expected = "test did not pass: $name"
+            }
+        }
+        foreach ($result in $failures) {
+            $outputLines = @($result.Output | ForEach-Object { "echo $_" })
+            @('@echo off') + $outputLines + @('exit /b ' + $result.Exit) |
+                Set-Content -LiteralPath $cargoPath -Encoding ascii
+            { & $run } | Should Throw $result.Expected
+        }
     }
 }
 

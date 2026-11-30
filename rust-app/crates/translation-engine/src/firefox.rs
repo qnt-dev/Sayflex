@@ -121,13 +121,17 @@ impl FirefoxRuntime {
         let engine = self.engine(source, target)?;
         let started = Instant::now();
         let mut first_result_duration_ms = None;
+        let title_head = title_field_head(text, source, target);
         let translated = translate_paragraphs_with(
             text,
             source,
             target,
             should_continue,
             |_, _, paragraph| {
-                let translated = engine.translate_long_checked(paragraph);
+                let translated = match title_head {
+                    Some(head) => engine.translate_ru_title_field_checked(paragraph, head),
+                    None => engine.translate_long_checked(paragraph),
+                };
                 Ok(FragmentTranslation {
                     text: translated.text,
                     completion: completion_from_terminations(&translated.terminations),
@@ -161,6 +165,47 @@ impl FirefoxRuntime {
                 )
             })
     }
+}
+
+/// Only short, standalone field values or explicitly multiplied inventory items.
+/// Mixed-case identifiers, prose, paths, quoted names and model numbers stay whole.
+fn title_field_head(
+    text: &str,
+    source: TranslationLanguage,
+    target: TranslationLanguage,
+) -> Option<&str> {
+    if (source, target) != (TranslationLanguage::English, TranslationLanguage::Russian)
+        || text.len() > 96
+        || text.contains(['\r', '\n'])
+    {
+        return None;
+    }
+    let text = text.trim();
+    let value = if let Some((label, value)) = text.split_once(": ") {
+        if label.is_empty() || label.len() > 20 || !label.bytes().all(|c| c.is_ascii_alphabetic()) {
+            return None;
+        }
+        value
+    } else {
+        let (count, value) = text.split_once(" * ").or_else(|| text.split_once(" × "))?;
+        if count.is_empty() || count.len() > 3 || !count.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        value
+    };
+    let mut words = value.split(' ');
+    let count = words.clone().count();
+    if !(2..=4).contains(&count)
+        || !words.clone().all(|word| {
+            let bytes = word.as_bytes();
+            (3..=24).contains(&bytes.len())
+                && bytes[0].is_ascii_uppercase()
+                && bytes[1..].iter().all(u8::is_ascii_lowercase)
+        })
+    {
+        return None;
+    }
+    words.next_back()
 }
 
 #[cfg(test)]
@@ -289,6 +334,24 @@ fn normalize_named_date_input(text: &str, source: TranslationLanguage) -> Cow<'_
     }
 }
 
+/// Whole source sentences eligible for verbatim glossary replacement. Use the
+/// same segmenter as the Compact decoder and never split a protected value.
+pub fn compact_sentence_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    use fxtranslate::segment::{IcuSegmenter, Segmenter};
+    let protected = crate::protected_values::protected_value_spans(text);
+    let inside_value = |offset| {
+        protected
+            .iter()
+            .any(|&(start, end)| start < offset && offset < end)
+    };
+    IcuSegmenter::new()
+        .sentences(text)
+        .into_iter()
+        .filter(|span| !inside_value(span.start) && !inside_value(span.end))
+        .map(|span| span.start..span.end)
+        .collect()
+}
+
 fn paragraph_units(text: &str) -> Vec<(&str, &str)> {
     let bytes = text.as_bytes();
     let mut units = Vec::new();
@@ -323,6 +386,39 @@ mod tests {
         translate_paragraphs_with,
     };
     use crate::{FirefoxDirectionDescriptor, TranslationCancelled};
+
+    #[test]
+    fn title_shortlist_is_limited_to_short_structured_field_values() {
+        use TranslationLanguage::{English, Russian, Spanish};
+
+        for (text, head) in [
+            ("Name: Mechanical Keyboard", "Keyboard"),
+            ("2 * Mechanical Keyboard", "Keyboard"),
+            ("Device: Wireless Mechanical Keyboard", "Keyboard"),
+            ("12 × Optical Sensor", "Sensor"),
+        ] {
+            assert_eq!(super::title_field_head(text, English, Russian), Some(head));
+            assert_eq!(super::title_field_head(text, English, Spanish), None);
+            assert_eq!(super::title_field_head(text, Spanish, Russian), None);
+        }
+        for text in [
+            "Mechanical Keyboard",
+            "Name: mechanical keyboard",
+            "3 layer function",
+            "Use a Mechanical Keyboard",
+            "Name: Type-C Adapter",
+            "Name: MINI KeyBoard",
+            "Name: Optical Sensor.exe",
+            "21:30 Title Words",
+            "2 * Optical Sensor 24",
+            "Name: Optical\nSensor",
+            "Introductory text.\n\nName: Optical Sensor",
+            "Name: {0} Sensor",
+            "Name: https://example.com",
+        ] {
+            assert_eq!(super::title_field_head(text, English, Russian), None);
+        }
+    }
 
     fn direction(
         source: TranslationLanguage,

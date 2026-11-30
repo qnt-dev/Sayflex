@@ -1,11 +1,25 @@
 import { Theme } from "overlay_theme.slint";
-import { ScrollRail } from "controls.slint";
+import { MenuButton, MenuOption, ScrollRail } from "controls.slint";
+
+export struct ScreenRouteCapabilities {
+    reported: bool,
+    structured-blocks: bool,
+    context-instructions: bool,
+    glossary-guidance: bool,
+}
+
+export struct ScreenOcrRowClip { x: int, y: int, width: int, height: int }
+export struct ScreenSplitBoundary { cut-fragment: int, before: ScreenOcrRowClip, after: ScreenOcrRowClip }
 
 export struct ScreenBlockOverlay {
     block-id: string,
+    logical-index: int,
+    secondary-line: bool,
     source: string,
     translation: string,
     failed: bool,
+    failure-code: string,
+    copy-ready: bool,
     x: float,
     y: float,
     width: float,
@@ -15,8 +29,15 @@ export struct ScreenBlockOverlay {
     source-width: float,
     source-height: float,
     low-confidence: bool,
+    ocr-readings-disagree: bool,
+    source-may-be-cut: bool,
+    source-pixel-x: int,
+    source-pixel-y: int,
+    source-pixel-width: int,
+    source-pixel-height: int,
     replace-source: bool,
     placed: bool,
+    dual-pair: bool,
     not-placeable: bool,
     editable-source: bool,
     overflow: bool,
@@ -38,6 +59,7 @@ export struct ScreenConnectorOverlay {
     start-y: float,
     end-x: float,
     end-y: float,
+    ink: color,
 }
 
 component OverlayButton inherits Rectangle {
@@ -45,12 +67,13 @@ component OverlayButton inherits Rectangle {
     in property <string> accessible-name: root.label;
     in property <bool> active: false;
     in property <bool> enabled: true;
+    in property <bool> keyboard-focusable: false;
     callback clicked();
 
     height: 24px;
     border-radius: 6px;
-    border-width: 1px;
-    border-color: root.active ? Theme.red : #d7d3cc48;
+    border-width: button-focus.has-focus ? 2px : 1px;
+    border-color: button-focus.has-focus ? Theme.text : root.active ? Theme.red : #d7d3cc48;
     background: root.active
         ? Theme.red
         : touch.has-hover ? Theme.red-soft : #0c0f1450;
@@ -59,6 +82,7 @@ component OverlayButton inherits Rectangle {
     accessible-label: root.accessible-name;
     accessible-enabled: root.enabled;
     accessible-action-default => { if root.enabled { root.clicked(); } }
+    forward-focus: button-focus;
 
     Text {
         text: root.label;
@@ -66,6 +90,7 @@ component OverlayButton inherits Rectangle {
         opacity: root.active ? 1 : (touch.has-hover ? 0.92 : 0.62);
         font-size: root.label.character-count > 6 ? 9px : 10px;
         font-weight: 680;
+        wrap: root.keyboard-focusable ? word-wrap : no-wrap;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -73,13 +98,76 @@ component OverlayButton inherits Rectangle {
         enabled: root.enabled;
         clicked => { root.clicked(); }
     }
+    button-focus := FocusScope {
+        width: 0px; height: 0px;
+        enabled: root.keyboard-focusable && root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
+component RouteCapabilitiesButton inherits OverlayButton {
+    in property <ScreenRouteCapabilities> capabilities;
+    in property <bool> translating;
+    in property <length> toolbar-width;
+    keyboard-focusable: true;
+    accessible-name: @tr("Translation engine capabilities");
+    pure function support(available: bool) -> string {
+        return available ? @tr("Supported") : @tr("Not confirmed");
+    }
+    property <string> details: root.translating ? @tr("Waiting for this attempt to finish.")
+        : !root.capabilities.reported ? @tr("No engine capabilities were reported for this attempt.")
+        : @tr("Support reported for this attempt") + "\n"
+            + @tr("Structured text blocks") + " — " + root.support(root.capabilities.structured-blocks) + "\n"
+            + @tr("Context instructions") + " — " + root.support(root.capabilities.context-instructions) + "\n"
+            + @tr("Glossary guidance") + " — " + root.support(root.capabilities.glossary-guidance)
+            + (!root.capabilities.glossary-guidance ? "\n" + @tr("An exact glossary match can still apply to a whole block.") : "");
+    accessible-description: root.details;
+    clicked => { if root.enabled { root.focus(); info.show(); } }
+    info := PopupWindow {
+        x: clamp(0px, 4px - root.x, root.toolbar-width - root.x - self.width - 4px);
+        y: root.height + 3px;
+        width: min(370px, root.toolbar-width - 8px);
+        height: box.preferred-height;
+        close-policy: close-on-click-outside;
+        forward-focus: popup-focus;
+        popup-focus := FocusScope {
+            key-pressed(event) => {
+                if event.text == Key.Escape { info.close(); root.focus(); return accept; }
+                reject
+            }
+            Rectangle {
+                background: #1a2027; border-color: Theme.line; border-width: 1px;
+                box := VerticalLayout {
+                    padding: 10px; spacing: 5px;
+                    Text {
+                        text: root.accessible-name; font-size: 13px; font-weight: 650; color: Theme.text;
+                        wrap: word-wrap; accessible-role: text; accessible-label: self.text;
+                    }
+                    Text {
+                        text: root.details; font-size: 12px; color: Theme.text;
+                        wrap: word-wrap; accessible-role: text; accessible-label: self.text;
+                    }
+                }
+            }
+        }
+    }
 }
 
 component TranslatedLabel inherits Rectangle {
+    in property <bool> interactive: true;
+    in property <bool> keyboard-entry: true;
+    in property <string> accessible-text: root.translated-text;
     in property <string> source-text;
     in property <string> translated-text;
     in property <bool> dual: false;
     in property <bool> selected-label: false;
+    in property <bool> focus-on-click: true;
     in property <bool> dimmed: false;
     in property <bool> callout: false;
     in property <bool> overflow: false;
@@ -107,8 +195,9 @@ component TranslatedLabel inherits Rectangle {
     property <float> ink-opacity: root.dimmed ? 0.38 : 1;
     accessible-role: button;
     // Five blocks with one name were indistinguishable to a screen reader.
-    accessible-label: root.translated-text != "" ? root.translated-text : @tr("Editable translated image text");
-    accessible-action-default => { root.edit-requested(); }
+    accessible-label: root.accessible-text != "" ? root.accessible-text : @tr("Editable translated image text");
+    accessible-enabled: root.interactive && root.keyboard-entry;
+    accessible-action-default => { if root.interactive { root.edit-requested(); } }
 
     if root.shadow.alpha > 0: Text {
         x: 5px;
@@ -150,12 +239,17 @@ component TranslatedLabel inherits Rectangle {
         Text { text: "…"; color: white; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
     }
     touch := TouchArea {
+        enabled: root.interactive;
         mouse-cursor: pointer;
-        clicked => { key-focus.focus(); root.selected(); }
+        clicked => {
+            if root.focus-on-click && root.keyboard-entry { key-focus.focus(); }
+            root.selected();
+        }
         double-clicked => { root.edit-requested(); }
     }
     key-focus := FocusScope {
         x: 0px; y: 0px; width: 0px; height: 0px;
+        enabled: root.interactive && root.keyboard-entry;
         key-pressed(event) => {
             if event.text == Key.Return {
                 root.edit-requested();
@@ -166,20 +260,281 @@ component TranslatedLabel inherits Rectangle {
     }
 }
 
+component SelectableResultText inherits Rectangle {
+    in property <string> row-text;
+    in property <bool> selected;
+    in property <bool> interactive;
+    callback select-row();
+    callback reveal-row();
+    property <bool> keyboard-focused: key-focus.has-focus;
+    changed keyboard-focused => { if root.keyboard-focused { root.reveal-row(); } }
+
+    min-height: label.preferred-height + 8px;
+    forward-focus: key-focus;
+    border-width: root.selected || root.keyboard-focused ? 1px : 0px;
+    border-color: root.keyboard-focused ? Theme.text : Theme.red;
+    border-radius: 4px;
+    background: root.selected ? Theme.red-soft : touch.has-hover ? Theme.panel : transparent;
+    accessible-role: radio-button;
+    accessible-label: root.row-text;
+    accessible-enabled: root.interactive;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    accessible-action-default => { if root.interactive { key-focus.focus(); root.select-row(); } }
+
+    label := Text {
+        x: 6px; y: 4px; width: parent.width - 12px;
+        text: root.row-text;
+        color: Theme.text; font-size: 14px; font-weight: 470; wrap: word-wrap;
+    }
+    touch := TouchArea {
+        enabled: root.interactive;
+        mouse-cursor: pointer;
+        clicked => { key-focus.focus(); root.select-row(); }
+    }
+    key-focus := FocusScope {
+        x: 0px; y: 0px; width: 0px; height: 0px;
+        enabled: root.interactive;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.select-row();
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
+// All painted translation content uses the same measured boxes and label
+// component, including when the result is rendered away from the live window.
+component ScreenImageCanvas inherits Rectangle {
+    in property <image> source;
+    in property <[ScreenBlockOverlay]> blocks;
+    in property <[ScreenBlockOverlay]> paint-blocks;
+    in property <[ScreenConnectorOverlay]> connectors;
+    in property <int> view-mode: 3;
+    in property <int> selected-block: -1;
+    in property <bool> interactive: false;
+    in property <bool> editor-visible: false;
+    in property <bool> dim-other-blocks: false;
+    in property <length> minimum-overlay-font-size: 12px;
+    callback block-selected(int);
+    callback block-edit-requested(int);
+
+    background: #0b0d11;
+    Image {
+        width: parent.width; height: parent.height;
+        source: root.source;
+        image-fit: fill;
+    }
+    for line in root.connectors: Rectangle {
+        visible: root.view-mode == 3;
+        x: min(line.start-x, line.end-x) * 1px;
+        y: line.start-y * 1px;
+        width: max(line.start-x, line.end-x) * 1px - self.x;
+        height: 1px;
+        background: line.ink;
+    }
+    for block[index] in (root.paint-blocks.length > 0 ? root.paint-blocks : root.blocks): TranslatedLabel {
+        property <int> logical-index: root.paint-blocks.length > 0 ? block.logical-index : index;
+        visible: root.view-mode != 1 && block.placed;
+        x: block.x * 1px; y: block.y * 1px;
+        width: block.width * 1px; height: block.height * 1px;
+        transform-origin: { x: 0px, y: 0px };
+        transform-rotation: block.angle * 1deg;
+        source-text: block.source;
+        translated-text: block.translation;
+        accessible-text: root.blocks[self.logical-index].translation;
+        keyboard-entry: !block.secondary-line;
+        dual: root.view-mode == 2;
+        interactive: root.interactive;
+        selected-label: root.interactive && root.selected-block == self.logical-index;
+        focus-on-click: !root.editor-visible;
+        dimmed: root.interactive && root.dim-other-blocks && root.selected-block != self.logical-index;
+        callout: block.callout;
+        overflow: root.interactive && block.overflow;
+        text-size: max(root.minimum-overlay-font-size, block.font-size * 1px);
+        text-weight: block.font-weight;
+        plated: block.callout || root.view-mode == 2;
+        plate: block.plate;
+        ink: block.ink;
+        shadow: block.shadow;
+        border-color: block.low-confidence && !self.selected-label ? #d7a45b : Theme.red;
+        selected => {
+            root.block-selected(self.logical-index);
+            if block.overflow && !root.editor-visible { root.block-edit-requested(self.logical-index); }
+        }
+        edit-requested => { root.block-edit-requested(self.logical-index); }
+    }
+}
+
+component SourceReviewMarker inherits Rectangle {
+    in property <ScreenBlockOverlay> block;
+    in property <image> original;
+    in property <bool> can-inspect;
+    in property <length> visible-width;
+    in property <length> anchor-x;
+    in property <length> anchor-y;
+    in property <length> visible-height;
+    property <int> crop-left: clamp(root.block.source-pixel-x, 0, root.original.width);
+    property <int> crop-top: clamp(root.block.source-pixel-y, 0, root.original.height);
+    property <int> crop-width: clamp(root.block.source-pixel-width, 0, root.original.width - root.crop-left);
+    property <int> crop-height: clamp(root.block.source-pixel-height, 0, root.original.height - root.crop-top);
+    property <bool> available: root.can-inspect && root.crop-width > 0 && root.crop-height > 0;
+    property <string> low-message: root.block.low-confidence ? @tr("Low OCR confidence.") : "";
+    property <string> disagreement-message: root.block.ocr-readings-disagree
+        ? @tr("Text recognition produced conflicting readings.") : "";
+    property <string> cut-message: root.block.source-may-be-cut ? @tr("The source text may be cut off.") : "";
+    property <string> recapture-message: root.block.low-confidence || root.block.ocr-readings-disagree
+        ? @tr("Zoom in on the text in the original app and select the area again.") : "";
+    property <string> reason: root.low-message
+        + (root.block.low-confidence && root.block.ocr-readings-disagree ? "\n" : "")
+        + root.disagreement-message
+        + (root.block.source-may-be-cut && (root.block.low-confidence || root.block.ocr-readings-disagree) ? "\n" : "")
+        + root.cut-message;
+    forward-focus: marker-focus;
+    accessible-role: button;
+    accessible-label: @tr("Review original text") + ": " + root.block.source;
+    accessible-description: root.reason;
+    accessible-enabled: root.available;
+    accessible-action-default => { root.open-proof(); }
+    function open-proof() {
+        if root.available {
+            marker-focus.focus();
+            proof.show();
+        }
+    }
+    function close-proof() {
+        proof.close();
+        if root.available { marker-focus.focus(); }
+    }
+    changed available => { if !root.available { proof.close(); } }
+
+    // Put the stroke outside the glyph box. Only its edges accept a pointer;
+    // the row's existing selection and double-click targets remain reachable.
+    outline := Rectangle {
+        x: -2px; y: -2px; width: parent.width + 4px; height: parent.height + 4px;
+        border-width: marker-focus.has-focus ? 2px : 1px;
+        border-color: marker-focus.has-focus ? #fff1ba : #e4a83d;
+        background: transparent;
+        for side in [0, 1, 2, 3]: TouchArea {
+            x: side == 3 ? parent.width - 3px : 0px;
+            y: side == 1 ? parent.height - 3px : 0px;
+            width: side < 2 ? parent.width : 3px;
+            height: side < 2 ? 3px : parent.height;
+            enabled: root.available;
+            mouse-cursor: pointer;
+            clicked => { root.open-proof(); }
+        }
+    }
+    marker-focus := FocusScope {
+        width: 0px; height: 0px;
+        enabled: root.available;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.open-proof();
+                return accept;
+            }
+            reject
+        }
+    }
+    proof := PopupWindow {
+        width: min(356px, root.visible-width - 8px);
+        height: box.preferred-height;
+        x: clamp(0px, 4px - root.anchor-x, root.visible-width - root.anchor-x - self.width - 4px);
+        y: root.anchor-y + root.height + self.height < root.visible-height
+            ? root.height + 3px : max(-root.anchor-y, -self.height - 3px);
+        close-policy: close-on-click-outside;
+        forward-focus: proof-focus;
+        proof-focus := FocusScope {
+            key-pressed(event) => {
+                if event.text == Key.Escape { root.close-proof(); return accept; }
+                if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+                    pixels.viewport-x = clamp(pixels.viewport-x
+                        + (event.text == Key.LeftArrow ? 48px : -48px),
+                        pixels.width - pixels.viewport-width, 0px);
+                    return accept;
+                }
+                reject
+            }
+            Rectangle {
+                background: #1a2027;
+                border-color: #e4a83d;
+                border-width: 1px;
+                box := VerticalLayout {
+                    padding: 8px;
+                    spacing: 5px;
+                    for message in [root.low-message, root.disagreement-message, root.cut-message, root.recapture-message]: Text {
+                        visible: message != "";
+                        text: message;
+                        color: #f5d994; font-size: 12px; wrap: word-wrap;
+                        accessible-role: text;
+                        accessible-label: self.text;
+                    }
+                    pixels := Flickable {
+                        property <float> zoom: root.crop-height < 24 ? 2 : 1;
+                        height: min(108px, max(24px, root.crop-height * self.zoom * 1px));
+                        viewport-width: max(self.width, root.crop-width * self.zoom * 1px);
+                        viewport-height: max(self.height, root.crop-height * self.zoom * 1px);
+                        viewport-x: root.block.source-may-be-cut ? self.width - self.viewport-width : 0px;
+                        Image {
+                            width: root.crop-width * pixels.zoom * 1px;
+                            height: root.crop-height * pixels.zoom * 1px;
+                            source: root.original;
+                            source-clip-x: root.crop-left;
+                            source-clip-y: root.crop-top;
+                            source-clip-width: root.crop-width;
+                            source-clip-height: root.crop-height;
+                            image-fit: fill;
+                            image-rendering: pixelated;
+                        }
+                    }
+                    if pixels.viewport-width > pixels.width: ScrollRail {
+                        horizontal: true;
+                        height: 7px; track: pixels.width;
+                        content: pixels.viewport-width; shown: pixels.width;
+                        offset: -pixels.viewport-x;
+                        scrolled(next) => { pixels.viewport-x = -next; }
+                    }
+                }
+            }
+        }
+    }
+}
+
 export component TranslationCorrectionPanel inherits Rectangle {
     in-out property <string> original-text: "End Turn";
     in property <string> block-source: "End Turn";
-    property <bool> term-mode: root.original-text != root.block-source;
+    property <bool> source-changed: root.original-text != root.block-source;
+    property <bool> translation-changed: root.edited-translation != root.baseline-translation;
+    property <bool> both-changed: root.source-changed && root.translation-changed;
+    property <bool> can-save: root.editor-focusable && !root.both-changed
+        && (root.source-changed ? root.original-text != ""
+            : root.translation-changed && root.edited-translation != "");
+    in property <[ScreenSplitBoundary]> split-options;
+    in property <image> original-image;
+    property <int> active-split: -1;
+    function choose-split(index: int) {
+        if index >= 0 && index < root.split-options.length && split-button.enabled {
+            split-popup.close();
+            root.split-requested(root.split-options[index].cut-fragment);
+        }
+    }
+    in property <bool> can-merge: false;
+    pure callback valid-split(string) -> bool;
     in property <string> context-text: "Game interface";
     in property <string> baseline-translation: "Завершить ход";
     in property <bool> save-error: false;
     in property <bool> editor-focusable: true;
+    in property <bool> switch-blocked: false;
     in property <string> direction-text: "EN → RU";
     in-out property <string> edited-translation: "Завершить ход";
     callback save-requested();
     callback confirm-requested();
     callback cancel-requested();
     callback retry-requested();
+    callback split-requested(int);
+    callback merge-requested();
     forward-focus: translation-input;
     init => { translation-input.focus(); }
 
@@ -191,7 +546,7 @@ export component TranslationCorrectionPanel inherits Rectangle {
 
     Text {
         x: 14px; y: 12px;
-        text: root.term-mode ? @tr("Glossary") : @tr("Correct translation");
+        text: @tr("Edit block");
         color: Theme.text;
         font-size: 14px;
         font-weight: 620;
@@ -204,12 +559,12 @@ export component TranslationCorrectionPanel inherits Rectangle {
         font-weight: 650;
         horizontal-alignment: right;
     }
-    Rectangle { x: 14px; y: 39px; width: parent.width - 28px; height: 1px; background: Theme.line; }
+    Rectangle { x: 14px; y: 34px; width: parent.width - 28px; height: 1px; background: Theme.line; }
 
-    Text { x: 14px; y: 50px; text: @tr("SOURCE PHRASE"); color: Theme.text-faint; font-size: 8px; font-weight: 680; letter-spacing: 0.6px; }
+    Text { x: 14px; y: 39px; text: @tr("Recognized text"); color: Theme.text-faint; font-size: 10px; font-weight: 680; }
 
     source-frame := Rectangle {
-        x: 14px; y: 65px; width: parent.width - 28px; height: 42px;
+        x: 14px; y: 52px; width: parent.width - 28px; height: 42px;
         border-radius: 6px;
         border-width: 1px;
         border-color: source-input.has-focus ? Theme.red : #3a3d43;
@@ -217,32 +572,8 @@ export component TranslationCorrectionPanel inherits Rectangle {
         source-input := TextInput {
             x: 9px; y: 6px; width: parent.width - 18px; height: parent.height - 12px;
             text <=> root.original-text;
-            color: Theme.text;
-            selection-background-color: #d85c5c60;
-            font-size: 12px;
-            wrap: word-wrap;
-            enabled: root.editor-focusable;
-            key-pressed(event) => {
-                if event.text == Key.Escape {
-                    root.cancel-requested();
-                    return accept;
-                }
-                reject
-            }
-        }
-    }
-
-    Text { x: 14px; y: 114px; text: @tr("APPROVED TRANSLATION"); color: Theme.text-faint; font-size: 8px; font-weight: 680; letter-spacing: 0.6px; }
-
-    input-frame := Rectangle {
-        x: 14px; y: 129px; width: parent.width - 28px; height: 52px;
-        border-radius: 6px;
-        border-width: 1px;
-        border-color: translation-input.has-focus ? Theme.red : #3a3d43;
-        background: #0f1115;
-        translation-input := TextInput {
-            x: 9px; y: 7px; width: parent.width - 18px; height: parent.height - 14px;
-            text <=> root.edited-translation;
+            accessible-label: @tr("Recognized text");
+            single-line: false;
             color: Theme.text;
             selection-background-color: #d85c5c60;
             font-size: 12px;
@@ -254,9 +585,38 @@ export component TranslationCorrectionPanel inherits Rectangle {
                     return accept;
                 }
                 if event.modifiers.control && event.text == Key.Return {
-                    if root.save-error { root.retry-requested(); }
-                    else if !root.term-mode && root.edited-translation == root.baseline-translation { root.confirm-requested(); }
-                    else { root.save-requested(); }
+                    if root.can-save { root.save-requested(); }
+                    return accept;
+                }
+                reject
+            }
+        }
+    }
+
+    Text { x: 14px; y: 98px; text: @tr("Translation"); color: Theme.text-faint; font-size: 10px; font-weight: 680; }
+
+    input-frame := Rectangle {
+        x: 14px; y: 111px; width: parent.width - 28px; height: 46px;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: translation-input.has-focus ? Theme.red : #3a3d43;
+        background: #0f1115;
+        translation-input := TextInput {
+            x: 9px; y: 7px; width: parent.width - 18px; height: parent.height - 14px;
+            text <=> root.edited-translation;
+            accessible-label: @tr("Translation");
+            color: Theme.text;
+            selection-background-color: #d85c5c60;
+            font-size: 12px;
+            wrap: word-wrap;
+            enabled: root.editor-focusable;
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    root.cancel-requested();
+                    return accept;
+                }
+                if event.modifiers.control && event.text == Key.Return {
+                    if root.can-save { root.save-requested(); }
                     return accept;
                 }
                 reject
@@ -265,41 +625,162 @@ export component TranslationCorrectionPanel inherits Rectangle {
     }
 
     Text {
-        x: 14px; y: 190px; width: parent.width - 28px;
+        x: 14px; y: 161px; width: parent.width - 28px;
         text: root.context-text;
         color: Theme.text-muted;
         font-size: 9px;
         overflow: elide;
     }
-    if root.save-error: Text {
-        x: 14px; y: 210px; width: parent.width - 28px;
-        text: @tr("Save failed. Your correction is still here.");
-        color: #e3a0a0;
+    if root.save-error || root.switch-blocked || !root.editor-focusable || root.source-changed: Text {
+        x: 14px; y: 177px; width: parent.width - 28px; height: 28px;
+        text: !root.editor-focusable ? @tr("Saving correction…")
+            : root.both-changed ? @tr("Change one field to save a correction, or save both to the glossary.")
+            : root.switch-blocked ? @tr("Save or cancel this correction before selecting another block.")
+            : root.save-error ? @tr("Save failed. Your correction is still here.")
+            : @tr("Saving will translate this block again.");
+        color: root.save-error ? #e3a0a0 : #f2d6a1;
         font-size: 9px;
+        wrap: word-wrap;
+    }
+
+    HorizontalLayout {
+        x: 14px; y: parent.height - 74px; width: parent.width - 28px; height: 29px;
+        spacing: 6px;
+        split-button := OverlayButton {
+            width: (parent.width - 6px) / 2;
+            height: 29px;
+            label: @tr("Split at line break");
+            keyboard-focusable: true;
+            enabled: root.editor-focusable && root.split-options.length > 0 && !root.translation-changed
+                && root.valid-split(root.original-text);
+            clicked => {
+                if root.split-options.length == 1 {
+                    root.split-requested(root.split-options[0].cut-fragment);
+                } else {
+                    root.active-split = -1;
+                    split-popup.show();
+                }
+            }
+        }
+        OverlayButton {
+            width: (parent.width - 6px) / 2;
+            height: 29px;
+            label: @tr("Merge with next block");
+            keyboard-focusable: true;
+            enabled: root.editor-focusable && root.can-merge && !root.source-changed && !root.translation-changed;
+            clicked => { root.merge-requested(); }
+        }
+    }
+
+    split-popup := PopupWindow {
+        x: 6px; y: 38px;
+        width: root.width - 12px;
+        height: min(root.height - 48px, 32px + root.split-options.length * 67px);
+        close-policy: close-on-click-outside;
+        forward-focus: picker-focus;
+        picker-focus := FocusScope {
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    split-popup.close();
+                    split-button.focus();
+                    return accept;
+                }
+                if event.text == Key.UpArrow || event.text == Key.DownArrow {
+                    root.active-split = clamp(root.active-split + (event.text == Key.DownArrow ? 1 : -1),
+                        0, root.split-options.length - 1);
+                    list.viewport-y = clamp(list.viewport-y, -root.active-split * 67px,
+                        min(0px, list.height - (root.active-split + 1) * 67px));
+                    return accept;
+                }
+                if event.text == Key.Return || event.text == " " {
+                    root.choose-split(root.active-split);
+                    return accept;
+                }
+                reject
+            }
+            Rectangle {
+                background: #16181c; border-color: Theme.line; border-width: 1px;
+                Text {
+                    x: 8px; y: 4px; width: parent.width - 16px; height: 22px;
+                    text: @tr("Where should the original image be split?");
+                    color: Theme.text; font-size: 12px; vertical-alignment: center;
+                }
+                list := Flickable {
+                    x: 5px; y: 28px; width: parent.width - 10px; height: parent.height - 32px;
+                    viewport-width: self.width; viewport-height: root.split-options.length * 67px;
+                    for boundary[index] in root.split-options: Rectangle {
+                        y: index * 67px; width: list.width; height: 65px;
+                        background: root.active-split == index ? #393239 : #22252b;
+                        border-width: root.active-split == index ? 1px : 0px; border-color: Theme.red;
+                        accessible-role: button;
+                        accessible-label: @tr("Split after original line {}", index + 1);
+                        accessible-action-default => { root.choose-split(index); }
+                        Text {
+                            x: 6px; width: parent.width - 12px; height: 17px;
+                            text: @tr("Split after original line {}", index + 1);
+                            color: Theme.text; font-size: 10px; vertical-alignment: center;
+                        }
+                        for area[i] in [boundary.before, boundary.after]: Image {
+                            x: 6px; y: 18px + i * 23px; width: parent.width - 12px; height: 21px;
+                            source: root.original-image;
+                            source-clip-x: area.x; source-clip-y: area.y;
+                            source-clip-width: area.width; source-clip-height: area.height;
+                            image-fit: contain;
+                        }
+                        TouchArea { clicked => { root.choose-split(index); } }
+                    }
+                }
+            }
+        }
     }
 
     HorizontalLayout {
         x: 14px; y: parent.height - 38px; width: parent.width - 28px; height: 24px;
         spacing: 7px;
         alignment: end;
-        OverlayButton { width: 62px; label: @tr("Cancel"); clicked => { root.cancel-requested(); } }
         OverlayButton {
-            width: root.save-error ? 64px : 70px;
-            label: root.save-error
-                ? @tr("Retry")
-                : !root.term-mode && root.edited-translation == root.baseline-translation ? @tr("Confirm") : @tr("Save");
-            active: true;
+            width: 64px;
+            label: @tr("Cancel");
+            keyboard-focusable: true;
+            enabled: root.editor-focusable;
+            clicked => { root.cancel-requested(); }
+        }
+        OverlayButton {
+            width: 123px;
+            label: root.save-error ? @tr("Retry saving to glossary") : @tr("Save to glossary");
+            keyboard-focusable: true;
+            enabled: root.editor-focusable && root.original-text != "" && root.edited-translation != "";
             clicked => {
                 if root.save-error { root.retry-requested(); }
-                else if !root.term-mode && root.edited-translation == root.baseline-translation { root.confirm-requested(); }
-                else { root.save-requested(); }
+                else { root.confirm-requested(); }
             }
+        }
+        OverlayButton {
+            width: 78px;
+            label: @tr("Save");
+            active: true;
+            keyboard-focusable: true;
+            enabled: root.can-save;
+            clicked => { root.save-requested(); }
         }
     }
 }
 
 export component ScreenImageResult inherits Rectangle {
     in property <image> crop-image;
+    pure function cut-x(b: ScreenBlockOverlay) -> length {
+        return b.source-pixel-x * root.image-content-width / max(1, root.crop-image.width) * 1px;
+    }
+    pure function cut-y(b: ScreenBlockOverlay) -> length {
+        return b.source-pixel-y * root.image-content-height / max(1, root.crop-image.height) * 1px;
+    }
+    pure function cut-width(b: ScreenBlockOverlay) -> length {
+        // Leave room for the outer marker stroke before the adjacent link.
+        return max(1px, b.source-pixel-width * root.image-content-width / max(1, root.crop-image.width) * 1px - 3px);
+    }
+    pure function cut-height(b: ScreenBlockOverlay) -> length {
+        return b.source-pixel-height * root.image-content-height / max(1, root.crop-image.height) * 1px;
+    }
     // The capture with the replaced text rebuilt from its background, shown
     // under the translations; ORIG always shows the capture itself.
     in property <image> repaired-image;
@@ -312,20 +793,77 @@ export component ScreenImageResult inherits Rectangle {
     in property <bool> saved: false;
     in property <bool> save-error: false;
     in property <bool> copied: false;
+    in property <bool> copy-pending: false;
+    in property <bool> copy-failed: false;
+    in property <int> copy-ready-blocks: 0;
     in property <int> failed-blocks: 0;
     in property <bool> translating: false;
+    in property <ScreenRouteCapabilities> route-capabilities;
+    in property <string> source-language-label;
+    in property <string> target-language-code;
+    in property <int> target-language-index;
+    in property <[MenuOption]> target-language-options;
     in property <string> translation-notice;
+    in property <string> action-notice;
+    in property <bool> saving-file: false;
+    in property <bool> can-save-translated: false;
     in property <bool> translation-retry-enabled: true;
-    in property <length> notice-height: root.failed-blocks > 0 || root.translating || root.translation-notice != "" ? 52px : 0px;
+    property <length> full-notice-height: 52px;
+    property <bool> show-translation-status: root.failed-blocks > 0 || root.translating || root.translation-notice != "";
+    in property <length> notice-height: root.show-translation-status || root.action-notice != "" ? root.full-notice-height : 0px;
     in property <bool> dim-other-blocks: false;
     in property <bool> use-fixture-blocks: true;
     in property <[ScreenBlockOverlay]> blocks;
+    in property <[ScreenBlockOverlay]> paint-blocks;
     in property <[ScreenConnectorOverlay]> connectors;
     in property <float> image-content-width: root.width / 1px;
     in property <float> image-content-height: root.height / 1px;
     in property <float> total-content-height: root.height / 1px;
-    out property <float> scroll-offset: -result-scroll.viewport-y / 1px;
-    out property <float> scroll-x: -result-scroll.viewport-x / 1px;
+    out property <float> scroll-offset: root.view-mode == 0 ? -text-scroll.viewport-y / 1px : -result-scroll.viewport-y / 1px;
+    out property <float> scroll-x: root.view-mode == 0 ? 0 : -result-scroll.viewport-x / 1px;
+    property <length> inherited-offset: 0px;
+    property <int> inherited-mode: -1;
+    property <length> active-inherited-offset: root.inherited-mode == root.view-mode ? root.inherited-offset : 0px;
+    callback restore-scroll(float, float);
+    restore-scroll(x, y) => {
+        root.inherited-mode = root.view-mode;
+        root.inherited-offset = max(0px, y * 1px);
+        if root.view-mode == 0 {
+            text-scroll.viewport-y = -root.inherited-offset;
+        } else {
+            result-scroll.viewport-x = -clamp(x * 1px, 0px, max(0px, result-scroll.viewport-width - result-scroll.width));
+            result-scroll.viewport-y = -root.inherited-offset;
+        }
+    }
+    property <int> pair-request: 0;
+    property <int> requested-pair: -1;
+    property <bool> pairs-beside: result-scroll.width >= root.image-content-width * 1px + 320px;
+    property <length> full-content-height: root.view-mode == 2
+        ? max(root.total-content-height * 1px, dual-pairs.y + dual-pairs.height)
+        : root.total-content-height * 1px;
+    property <length> retained-scroll-height: 0px;
+    callback keep-scroll-at-notice-change();
+    keep-scroll-at-notice-change => {
+        if root.notice-height > 0px && result-scroll.visible {
+            root.retained-scroll-height = root.scroll-offset > 0
+                ? result-scroll.height + root.notice-height + clamp(
+                    root.scroll-offset * 1px,
+                    0px,
+                    max(0px, root.full-content-height - result-scroll.height)
+                )
+                : 0px;
+        }
+    }
+    changed scroll-offset => {
+        if root.active-inherited-offset > 0px && root.scroll-offset * 1px < root.active-inherited-offset {
+            root.inherited-offset = max(0px, root.scroll-offset * 1px);
+        }
+        if root.notice-height == 0px && root.retained-scroll-height > 0px
+            && root.scroll-offset * 1px
+                <= max(0px, root.full-content-height - result-scroll.height) {
+            root.retained-scroll-height = 0px;
+        }
+    }
     in property <float> editor-panel-x: 488;
     in property <float> editor-panel-y: 292;
     in property <length> minimum-overlay-font-size: 12px;
@@ -341,6 +879,10 @@ export component ScreenImageResult inherits Rectangle {
     in property <string> editor-baseline: "Завершить ход";
     in-out property <string> editor-translation: "Завершить ход";
     in property <bool> editor-saving: false;
+    in property <bool> editor-switch-blocked: false;
+    in property <[ScreenSplitBoundary]> editor-split-options;
+    in property <bool> editor-can-merge: false;
+    pure callback editor-valid-split(string) -> bool;
     callback begin-drag-requested();
     callback close-requested();
     callback view-requested(int);
@@ -351,10 +893,14 @@ export component ScreenImageResult inherits Rectangle {
     callback confirm-requested();
     callback cancel-requested();
     callback retry-requested();
-    callback copy-text-requested();
+    callback copy-text-requested(string);
     callback save-file-requested();
+    callback save-image-requested(string);
     callback delete-image-requested();
     callback translation-retry-requested();
+    callback target-language-requested(string);
+    callback editor-split-requested(int);
+    callback editor-merge-requested();
 
     border-radius: 9px;
     border-width: 0px;
@@ -389,30 +935,127 @@ export component ScreenImageResult inherits Rectangle {
             }
         }
     }
-    OverlayButton { x: 14px; y: 7px; width: 44px; label: @tr("ORIG"); accessible-name: @tr("Original text"); active: root.view-mode == 1; clicked => { root.view-requested(1); } }
-    OverlayButton { x: 64px; y: 7px; width: 44px; label: @tr("DUAL"); accessible-name: @tr("Original and translation"); active: root.view-mode == 2; clicked => { root.view-requested(2); } }
-    OverlayButton { x: 114px; y: 7px; width: 78px; label: @tr("ON IMAGE"); accessible-name: @tr("Translation on the image"); active: root.view-mode == 3; clicked => { root.view-requested(3); } }
-    OverlayButton { x: 198px; y: 7px; width: 32px; label: "↓"; accessible-name: @tr("Save file"); enabled: !root.image-expired && !root.translating; clicked => { root.save-file-requested(); } }
-    OverlayButton { x: 236px; y: 7px; width: 38px; label: @tr("DEL"); accessible-name: @tr("Delete image"); enabled: !root.image-expired && !root.translating; clicked => { root.delete-image-requested(); } }
-    OverlayButton { x: parent.width - 96px; y: 7px; width: 44px; label: @tr("PIN"); accessible-name: root.pinned ? @tr("Unpin window") : @tr("Keep window on top"); active: root.pinned; clicked => { root.pin-requested(); } }
-    OverlayButton { x: parent.width - 46px; y: 7px; width: 38px; label: "×"; accessible-name: @tr("Close"); clicked => { root.close-requested(); } }
+    property <bool> compact-toolbar: !root.use-fixture-blocks && root.width < 584px;
+    OverlayButton { x: root.compact-toolbar ? 3px : 14px; y: 7px; width: root.compact-toolbar ? 31px : 44px; label: @tr("ORIG"); accessible-name: @tr("Original text"); active: root.view-mode == 1; clicked => { root.view-requested(1); } }
+    OverlayButton { x: root.compact-toolbar ? 36px : 64px; y: 7px; width: root.compact-toolbar ? 31px : 44px; label: @tr("DUAL"); accessible-name: @tr("Original and translation"); active: root.view-mode == 2; clicked => { root.view-requested(2); } }
+    OverlayButton { x: root.compact-toolbar ? 69px : 114px; y: 7px; width: root.compact-toolbar ? 55px : 78px; label: @tr("ON IMAGE"); accessible-name: @tr("Translation on the image"); active: root.view-mode == 3; clicked => { root.view-requested(3); } }
+    if root.use-fixture-blocks: OverlayButton { x: 198px; y: 7px; width: 32px; label: "↓"; accessible-name: @tr("Save file"); enabled: !root.image-expired && !root.translating && !root.saving-file; clicked => { root.save-file-requested(); } }
+    if !root.use-fixture-blocks: MenuButton {
+        x: root.compact-toolbar ? 126px : 198px; y: 7px;
+        width: root.compact-toolbar ? 23px : 32px; height: 24px;
+        compact: true;
+        command-menu: true;
+        accessible-role: button;
+        label: @tr("Save file");
+        text: "↓";
+        icon-only: true;
+        panel-min-width: min(320px, root.width - 8px);
+        panel-offset-x: min(0px, root.width - self.x - self.panel-min-width - 4px);
+        menu-enabled: !root.saving-file && !root.image-expired && root.crop-image.width > 0;
+        options: [
+            { value: "original", label: @tr("Save original image"), note: "", reason: "", danger: false, separator: false },
+            { value: "translated", label: @tr("Save translated image"),
+              note: root.failed-blocks > 0 ? @tr("{} of {} blocks translated", root.copy-ready-blocks, root.blocks.length) : "",
+              reason: root.translating ? @tr("Translating…") : !root.can-save-translated ? @tr("No translated text is visible on the image.") : "",
+              danger: false, separator: false },
+        ];
+        chosen(kind) => {
+            if self.menu-enabled && (kind == "original" || (kind == "translated" && !root.translating && root.can-save-translated)) {
+                root.save-image-requested(kind);
+            }
+        }
+    }
+    OverlayButton { x: root.compact-toolbar ? 151px : 236px; y: 7px; width: root.compact-toolbar ? 23px : 38px; label: @tr("DEL"); accessible-name: @tr("Delete image"); enabled: !root.image-expired && !root.translating; clicked => { root.delete-image-requested(); } }
+    if !root.use-fixture-blocks: MenuButton {
+        x: root.compact-toolbar ? parent.width - 97px : 280px; y: 7px;
+        width: root.compact-toolbar ? 31px : 72px; height: 24px;
+        compact: true;
+        command-menu: true;
+        accessible-role: AccessibleRole.button;
+        menu-enabled: !root.copy-pending && root.blocks.length > 0;
+        label: root.copy-failed ? @tr("Copy failed") : root.copied ? @tr("COPIED") : @tr("COPY TEXT");
+        text: root.compact-toolbar
+            ? (root.copy-failed ? "!" : root.copied ? "✓" : "⧉")
+            : root.copy-failed ? @tr("Copy failed") : root.copied ? @tr("COPIED") : @tr("Copy");
+        property <bool> has-selection: root.selected-block >= 0 && root.selected-block < root.blocks.length;
+        property <string> selection-kind: !self.has-selection ? ""
+            : root.blocks[root.selected-block].copy-ready ? @tr("Translation") : @tr("Original text");
+        property <string> readiness: @tr("{} of {} blocks translated", root.copy-ready-blocks, root.blocks.length);
+        options: [
+            { value: "selected", label: @tr("Selected block"), note: self.selection-kind,
+              reason: self.has-selection ? "" : @tr("No block selected"), danger: false, separator: false },
+            { value: "translation", label: @tr("Translation"), note: self.readiness,
+              reason: root.copy-ready-blocks > 0 ? "" : @tr("No translated blocks"), danger: false, separator: false },
+            { value: "original", label: @tr("Original text"), note: "", reason: "", danger: false, separator: false },
+            { value: "both", label: @tr("Original and translation"), note: self.readiness, reason: "", danger: false, separator: false },
+        ];
+        chosen(value) => { root.copy-text-requested(value); }
+    }
+    if !root.use-fixture-blocks: MenuButton {
+        x: root.compact-toolbar ? 176px : 358px; y: 7px;
+        width: min(156px, parent.width - self.x - (root.compact-toolbar ? 124px : 134px));
+        height: 24px;
+        compact: true;
+        command-menu: true;
+        label: @tr("Target language for this image");
+        property <string> auto-code: root.compact-toolbar ? "AUTO" : @tr("AUTO");
+        property <string> source: root.source-language-label == "" ? self.auto-code : root.source-language-label;
+        property <string> target: root.target-language-code == "" ? self.auto-code : root.target-language-code;
+        text: self.source + (root.compact-toolbar ? "→" : " → ") + self.target;
+        accessible-value: (root.source-language-label == "" ? @tr("AUTO") : self.source) + " → "
+            + (root.target-language-index >= 0
+            && root.target-language-index < root.target-language-options.length
+            ? root.target-language-options[root.target-language-index].label
+            : root.target-language-code == "" ? @tr("AUTO") : self.target);
+        value: root.target-language-code;
+        options: root.target-language-options;
+        current-index: root.target-language-index;
+        menu-enabled: self.options.length > 0 && !root.translating && !root.editor-visible && !root.image-expired;
+        chosen(code) => {
+            if self.menu-enabled && code != root.target-language-code {
+                root.target-language-requested(code);
+            }
+        }
+    }
+    if !root.use-fixture-blocks: RouteCapabilitiesButton {
+        x: parent.width - (root.compact-toolbar ? 121px : parent.width >= 700px ? 168px : 130px);
+        y: 7px; width: root.compact-toolbar ? 22px : parent.width >= 700px ? 66px : 28px;
+        label: parent.width >= 700px ? @tr("Engine") : "ⓘ";
+        enabled: !root.editor-visible;
+        toolbar-width: root.width;
+        translating: root.translating;
+        capabilities: root.route-capabilities;
+    }
+    OverlayButton { x: parent.width - (root.compact-toolbar ? 64px : 96px); y: 7px; width: root.compact-toolbar ? 32px : 44px; label: @tr("PIN"); accessible-name: root.pinned ? @tr("Unpin window") : @tr("Keep window on top"); active: root.pinned; clicked => { root.pin-requested(); } }
+    OverlayButton { x: parent.width - (root.compact-toolbar ? 31px : 46px); y: 7px; width: root.compact-toolbar ? 27px : 38px; label: "×"; accessible-name: @tr("Close"); clicked => { root.close-requested(); } }
     if root.notice-height > 0px: Rectangle {
-        x: 0px; y: 38px; width: parent.width; height: root.notice-height;
+        x: 0px; y: parent.height - root.notice-height;
+        width: parent.width; height: root.notice-height;
         background: #30291eff;
-        Text {
-            x: 10px; y: 4px; width: parent.width - 126px; height: parent.height - 8px;
-            text: root.translating ? @tr("Translating…") : root.translation-notice != "" ? root.translation-notice : @tr("Some parts could not be translated. The original text is marked.");
+        notice-text := Text {
+            x: 10px; y: 4px; width: parent.width - (root.show-translation-status ? 126px : 20px); height: parent.height - 8px;
+            property <string> failure-code: root.selected-block >= 0 && root.selected-block < root.blocks.length
+                && root.blocks[root.selected-block].failed ? root.blocks[root.selected-block].failure-code : "";
+            text: root.translating ? @tr("Translating…")
+                : root.action-notice != "" ? root.action-notice
+                : root.translation-notice != "" ? root.translation-notice
+                : self.failure-code == "protected_values_changed" ? @tr("The translation changed a protected value.")
+                : self.failure-code == "operation_deadline" ? @tr("This block could not be translated in time.")
+                : @tr("Some parts could not be translated. The original text is marked.");
+            accessible-role: AccessibleRole.text;
+            accessible-label: self.text;
             color: #f2d6a1; font-size: 12px; wrap: word-wrap; vertical-alignment: center;
         }
-        OverlayButton {
+        retry-translation := OverlayButton {
             x: parent.width - 110px; y: (parent.height - self.height) / 2;
             width: 100px; label: @tr("Retry translation");
+            visible: root.show-translation-status;
             enabled: root.translation-retry-enabled && !root.translating && !root.image-expired && !root.editor-visible;
             clicked => { root.translation-retry-requested(); }
         }
     }
     content := Rectangle {
-        x: 0px; y: 38px + root.notice-height;
+        x: 0px; y: 38px;
         width: parent.width;
         height: parent.height - 38px - root.notice-height;
         background: #0b0d11;
@@ -424,25 +1067,38 @@ export component ScreenImageResult inherits Rectangle {
             y: 0px;
             width: parent.width;
             height: parent.height;
-            viewport-width: root.image-content-width * 1px;
-            viewport-height: root.total-content-height * 1px;
+            viewport-width: max(root.image-content-width * 1px, self.width);
+            // Keep the last visible row when the footer disappears. Limit
+            // the extra space to the footer's height even if callouts change.
+            viewport-height: max(
+                max(root.full-content-height, root.active-inherited-offset > 0px ? self.height + root.active-inherited-offset : 0px),
+                root.notice-height == 0px
+                    ? min(root.retained-scroll-height,
+                        root.full-content-height + root.full-notice-height)
+                    : 0px
+            );
             Rectangle {
                 width: root.image-content-width * 1px;
-                height: root.total-content-height * 1px;
+                height: root.full-content-height;
                 background: #0b0d11;
             }
-            image-content := Rectangle {
+            image-content := ScreenImageCanvas {
                 x: 0px;
                 y: 0px;
                 width: root.image-content-width * 1px;
                 height: root.image-content-height * 1px;
-                clip: true;
-                Image {
-                    width: parent.width;
-                    height: parent.height;
-                    source: root.use-repaired-image && root.view-mode != 1 ? root.repaired-image : root.crop-image;
-                    image-fit: fill;
-                }
+                source: root.use-repaired-image && root.view-mode != 1 ? root.repaired-image : root.crop-image;
+                blocks: root.use-fixture-blocks ? [] : root.blocks;
+                paint-blocks: root.use-fixture-blocks ? [] : root.paint-blocks;
+                connectors: root.use-fixture-blocks ? [] : root.connectors;
+                view-mode: root.view-mode;
+                selected-block: root.selected-block;
+                interactive: true;
+                editor-visible: root.editor-visible;
+                dim-other-blocks: root.dim-other-blocks;
+                minimum-overlay-font-size: root.minimum-overlay-font-size;
+                block-selected(index) => { root.block-selected(index); }
+                block-edit-requested(index) => { root.block-edit-requested(index); }
             }
 
             if root.use-fixture-blocks && root.view-mode != 1: TranslatedLabel {
@@ -492,36 +1148,10 @@ export component ScreenImageResult inherits Rectangle {
                 edit-requested => { root.block-edit-requested(4); }
             }
 
-            for block[index] in root.blocks: TranslatedLabel {
-                visible: !root.use-fixture-blocks && root.view-mode != 1 && block.placed;
-                x: block.x * 1px;
-                y: block.y * 1px;
-                width: block.width * 1px;
-                height: block.height * 1px;
-                transform-origin: { x: 0px, y: 0px };
-                transform-rotation: block.angle * 1deg;
-                source-text: block.source;
-                translated-text: block.translation;
-                dual: root.view-mode == 2;
-                selected-label: root.selected-block == index;
-                dimmed: root.dim-other-blocks && root.selected-block != index;
-                callout: block.callout;
-                overflow: block.overflow;
-                text-size: max(root.minimum-overlay-font-size, block.font-size * 1px);
-                text-weight: block.font-weight;
-                plated: block.callout || root.view-mode == 2;
-                plate: block.plate;
-                ink: block.ink;
-                shadow: block.shadow;
-                border-color: block.low-confidence && !self.selected-label ? #d7a45b : Theme.red;
-                selected => { root.block-selected(index); }
-                edit-requested => { root.block-edit-requested(index); }
-            }
-
-            // Unchanged alphabetic text keeps its pixels, but can still be
-            // selected and confirmed in the glossary.
+            // Original blocks can be selected for copying in ORIG.
+            // Unchanged words also remain editable in the translated views.
             for block[index] in root.blocks: Rectangle {
-                visible: !root.use-fixture-blocks && root.view-mode != 1 && block.editable-source;
+                visible: !root.use-fixture-blocks && (root.view-mode == 1 || block.editable-source);
                 x: block.source-x * 1px; y: block.source-y * 1px;
                 width: block.source-width * 1px; height: block.source-height * 1px;
                 background: transparent;
@@ -529,31 +1159,128 @@ export component ScreenImageResult inherits Rectangle {
                 border-color: #f3e9cf80;
                 source-touch := TouchArea {
                     mouse-cursor: pointer;
-                    clicked => { root.block-selected(index); }
-                    double-clicked => { root.block-edit-requested(index); }
+                    clicked => {
+                        root.block-selected(index);
+                        if root.view-mode == 2 && block.dual-pair {
+                            root.requested-pair = index;
+                            root.pair-request += 1;
+                        }
+                    }
+                    double-clicked => {
+                        if root.view-mode != 1 { root.block-edit-requested(index); }
+                    }
                 }
             }
 
-            // Unplaceable text keeps every original pixel intact. The small
-            // amber outline makes the exceptional row explicit and remains an
-            // editing target without introducing a translation side panel.
+            // Keep the source pixels and make the full text available from
+            // the same place when a translated label would cover its neighbours.
             for block[index] in root.blocks: Rectangle {
                 visible: !root.use-fixture-blocks && root.view-mode != 1 && block.not-placeable;
-                x: block.source-x * 1px;
-                y: block.source-y * 1px;
-                width: block.source-width * 1px;
-                height: block.source-height * 1px;
+                x: block.source-may-be-cut ? root.cut-x(block) : block.source-x * 1px;
+                y: block.source-may-be-cut ? root.cut-y(block) : block.source-y * 1px;
+                width: block.source-may-be-cut ? root.cut-width(block) : block.source-width * 1px;
+                height: block.source-may-be-cut ? root.cut-height(block) : block.source-height * 1px;
                 background: transparent;
                 border-width: 1px;
                 border-color: #d7a45b;
                 border-radius: 2px;
+                accessible-role: button;
+                accessible-label: block.failed ? @tr("Not translated") + ": " + block.source : block.translation;
+                accessible-action-default => { root.block-edit-requested(index); }
                 marker-touch := TouchArea {
                     mouse-cursor: pointer;
-                    clicked => { root.block-selected(index); }
+                    clicked => {
+                        root.block-selected(index);
+                        if block.overflow && !root.editor-visible {
+                            root.block-edit-requested(index);
+                        }
+                    }
                     double-clicked => { root.block-edit-requested(index); }
                 }
             }
 
+            for review-row in root.blocks: Rectangle {
+                property <bool> use-label-position: root.view-mode != 1 && review-row.placed;
+                property <bool> cut-margin: root.view-mode == 3 && review-row.placed && review-row.source-may-be-cut;
+                if !root.use-fixture-blocks && root.view-mode >= 1 && root.view-mode <= 3
+                    && (review-row.low-confidence || review-row.ocr-readings-disagree || review-row.source-may-be-cut): SourceReviewMarker {
+                    x: review-row.source-may-be-cut ? max(2px, root.cut-x(review-row) - (parent.cut-margin ? 5px : 0px)) : (parent.use-label-position ? review-row.x : review-row.source-x) * 1px;
+                    y: review-row.source-may-be-cut ? root.cut-y(review-row) : (parent.use-label-position ? review-row.y : review-row.source-y) * 1px;
+                    width: parent.cut-margin ? 1px : review-row.source-may-be-cut ? root.cut-width(review-row) : (parent.use-label-position ? review-row.width : review-row.source-width) * 1px;
+                    height: review-row.source-may-be-cut ? root.cut-height(review-row) : (parent.use-label-position ? review-row.height : review-row.source-height) * 1px;
+                    transform-origin: { x: 0px, y: 0px };
+                    transform-rotation: (parent.use-label-position ? review-row.angle : 0) * 1deg;
+                    block: review-row;
+                    original: root.crop-image;
+                    can-inspect: !root.image-expired && !root.editor-visible && !root.translating;
+                    visible-width: result-scroll.width;
+                    visible-height: result-scroll.height;
+                    anchor-x: self.x + result-scroll.viewport-x;
+                    anchor-y: self.y + result-scroll.viewport-y;
+                }
+            }
+
+            // A paired paragraph uses the existing block and editor. Keep
+            // the text column within the visible width, even when the image
+            // itself needs horizontal scrolling after a resize.
+            dual-pairs := VerticalLayout {
+                x: root.pairs-beside ? root.image-content-width * 1px : -result-scroll.viewport-x;
+                y: root.pairs-beside ? 0px : root.image-content-height * 1px;
+                width: root.pairs-beside ? result-scroll.width - self.x : result-scroll.width;
+                height: self.preferred-height;
+                for block[index] in (root.view-mode == 2 ? root.blocks : []): Rectangle {
+                    property <bool> show-pair: block.dual-pair;
+                    property <int> request: root.pair-request;
+                    changed request => {
+                        if self.show-pair && root.requested-pair == index {
+                            result-scroll.viewport-y = -clamp(dual-pairs.y + self.y, 0px,
+                                max(0px, result-scroll.viewport-height - result-scroll.height));
+                        }
+                    }
+                    height: self.show-pair ? pair.measured-content-height + 8px : 0px;
+                    visible: self.show-pair;
+                    pair := Rectangle {
+                        x: 8px; y: 4px;
+                        width: max(1px, parent.width - 24px);
+                        property <length> measured-content-height: pair-source.preferred-height + pair-translation.preferred-height + pair-warning.height + 16px;
+                        height: self.measured-content-height;
+                        TranslatedLabel {
+                            width: parent.width; height: parent.height;
+                            accessible-text: block.translation;
+                            accessible-description: block.source;
+                            ink: Theme.text; plate: Theme.panel-raised;
+                            selected-label: root.selected-block == index;
+                            focus-on-click: !root.editor-visible;
+                            selected => { root.block-selected(index); }
+                            edit-requested => { root.block-edit-requested(index); }
+                        }
+                        pair-source := Text {
+                            x: 4px; y: 4px; width: parent.width - 8px; height: self.preferred-height;
+                            text: block.source; color: Theme.text-muted;
+                            accessible-role: text; accessible-label: self.text;
+                            font-size: 14px; font-weight: 400; wrap: word-wrap;
+                            opacity: root.dim-other-blocks && root.selected-block != index ? 0.38 : 1;
+                        }
+                        pair-translation := Text {
+                            x: 4px; y: pair-source.y + pair-source.height + 8px;
+                            width: parent.width - 8px; height: self.preferred-height;
+                            text: block.translation; color: Theme.text;
+                            accessible-role: text; accessible-label: self.text;
+                            font-size: 14px; font-weight: 560; wrap: word-wrap;
+                            opacity: pair-source.opacity;
+                        }
+                        pair-warning := Text {
+                            x: pair-translation.x; y: pair-translation.y + pair-translation.height + 4px;
+                            width: pair-translation.width; height: self.visible ? self.preferred-height + 4px : 0px;
+                            visible: block.source-may-be-cut;
+                            text: @tr("The source text may be cut off.");
+                            color: #f5d994; font-size: 12px; wrap: word-wrap;
+                            accessible-role: text; accessible-label: self.text;
+                            opacity: pair-source.opacity;
+                        }
+                    }
+                }
+            }
         }
 
         ScrollRail {
@@ -587,7 +1314,14 @@ export component ScreenImageResult inherits Rectangle {
             edited-translation <=> root.editor-translation;
             save-error: root.save-error;
             editor-focusable: !root.editor-saving;
+            switch-blocked: root.editor-switch-blocked;
+            split-options: root.editor-split-options;
+            original-image: root.crop-image;
+            can-merge: root.editor-can-merge;
+            valid-split(text) => { root.editor-valid-split(text) }
             save-requested => { root.save-requested(); }
+            split-requested(cut) => { root.editor-split-requested(cut); }
+            merge-requested => { root.editor-merge-requested(); }
             confirm-requested => { root.confirm-requested(); }
             cancel-requested => { root.cancel-requested(); }
             retry-requested => { root.retry-requested(); }
@@ -603,7 +1337,7 @@ export component ScreenImageResult inherits Rectangle {
             width: parent.width;
             height: parent.height;
             viewport-width: self.width;
-            viewport-height: max(self.height, text-column.preferred-height + 36px);
+            viewport-height: max(self.height + root.active-inherited-offset, text-column.preferred-height + 36px);
             text-column := VerticalLayout {
                 x: 18px;
                 y: 18px;
@@ -612,13 +1346,18 @@ export component ScreenImageResult inherits Rectangle {
                 if root.use-fixture-blocks: Text { text: root.menu-translation + " · " + root.actions-translation + " · " + root.encampment-translation; color: Theme.text; font-size: 14px; font-weight: 470; }
                 if root.use-fixture-blocks: Text { text: root.unit-translation; color: Theme.text; font-size: 14px; font-weight: 470; }
                 if root.use-fixture-blocks: Text { text: root.end-turn-translation; color: Theme.text; font-size: 14px; font-weight: 470; }
-                for block in root.blocks: Text {
-                    visible: !root.use-fixture-blocks;
-                    text: block.failed ? @tr("Not translated") + ": " + block.source : block.translation;
-                    color: Theme.text;
-                    font-size: 14px;
-                    font-weight: 470;
-                    wrap: word-wrap;
+                for block[index] in (root.view-mode == 0 && !root.use-fixture-blocks && !root.image-expired ? root.blocks : []): SelectableResultText {
+                    row-text: (block.failed ? @tr("Not translated") + ": " + block.source
+                        : block.copy-ready ? block.translation : block.source)
+                        + (block.source-may-be-cut ? "\n" + @tr("The source text may be cut off.") : "");
+                    selected: root.selected-block == index;
+                    interactive: !root.editor-visible;
+                    select-row => { root.block-selected(index); }
+                    reveal-row => {
+                        text-scroll.viewport-y = clamp(text-scroll.viewport-y,
+                            -text-column.y - self.y,
+                            text-scroll.height - text-column.y - self.y - min(self.height, text-scroll.height));
+                    }
                 }
             }
         }
@@ -664,7 +1403,8 @@ export component ScreenImageResult inherits Rectangle {
                     width: 104px;
                     label: root.copied ? @tr("COPIED") : @tr("COPY TEXT");
                     active: root.copied;
-                    clicked => { root.copy-text-requested(); }
+                    enabled: root.use-fixture-blocks || (root.copy-ready-blocks > 0 && !root.copy-pending);
+                    clicked => { root.copy-text-requested("translation"); }
                 }
             }
         }
@@ -708,15 +1448,28 @@ export component ScreenTranslationWindow inherits Window {
     in-out property <bool> pin-enabled: true;
     // Set when the input host confirms the copy, cleared with new content.
     in-out property <bool> screen-copied: false;
+    in-out property <bool> screen-copy-pending: false;
+    in-out property <bool> screen-copy-failed: false;
+    in-out property <int> screen-copy-ready-blocks: 0;
+    out property <string> screen-untranslated-label: @tr("Not translated");
     in-out property <int> screen-failed-blocks: 0;
     in-out property <bool> screen-translating: false;
+    in-out property <ScreenRouteCapabilities> screen-route-capabilities;
+    in-out property <string> screen-source-language-label;
+    in-out property <string> screen-target-language-code;
+    in-out property <int> screen-target-language-index;
+    in-out property <[MenuOption]> screen-target-language-options;
     in-out property <string> screen-translation-notice;
+    in-out property <string> screen-action-notice;
+    in-out property <bool> screen-saving-file: false;
+    in-out property <bool> screen-can-save-translated: false;
     in-out property <bool> screen-translation-retry-enabled: true;
-    out property <float> screen-notice-height: screen-failed-blocks > 0 || screen-translating || screen-translation-notice != "" ? 52 : 0;
+    out property <float> screen-notice-height: screen-failed-blocks > 0 || screen-translating || screen-translation-notice != "" || screen-action-notice != "" ? 52 : 0;
     in-out property <image> screen-crop-image;
     in-out property <image> screen-repaired-image;
     in-out property <bool> screen-use-repaired-image: false;
     in-out property <[ScreenBlockOverlay]> screen-blocks;
+    in-out property <[ScreenBlockOverlay]> screen-paint-blocks;
     in-out property <[ScreenConnectorOverlay]> screen-connectors;
     in-out property <float> screen-content-width: 960;
     in-out property <float> screen-content-height: 576;
@@ -759,6 +1512,11 @@ export component ScreenTranslationWindow inherits Window {
     in-out property <string> screen-editor-baseline;
     in-out property <string> screen-editor-translation;
     in-out property <bool> screen-editor-saving: false;
+    in-out property <bool> screen-editor-switch-blocked: false;
+    in-out property <[ScreenSplitBoundary]> screen-editor-split-options;
+    in-out property <bool> screen-editor-can-merge: false;
+    pure callback screen-editor-valid-split(string) -> bool;
+    in-out property <string> screen-editor-session-id;
     in-out property <float> screen-editor-panel-x: 8;
     in-out property <float> screen-editor-panel-y: 8;
     in-out property <string> measure-text;
@@ -774,15 +1532,22 @@ export component ScreenTranslationWindow inherits Window {
     callback screen-block-selected(int);
     callback screen-block-edit-requested(int);
     callback screen-view-state-changed(int);
-    callback screen-copy-text-requested();
-    callback screen-save-file-requested();
+    callback screen-copy-text-requested(string);
+    callback screen-save-file-requested(string);
     callback screen-delete-image-requested();
     callback screen-close-requested();
     callback screen-editor-save-requested();
     callback screen-editor-confirm-requested();
     callback screen-editor-cancel-requested();
     callback screen-editor-retry-requested();
+    callback screen-editor-split-requested(int);
+    callback screen-editor-merge-requested();
     callback screen-translation-retry-requested();
+    callback screen-target-language-requested(string);
+    callback screen-keep-scroll-at-notice-change();
+    screen-keep-scroll-at-notice-change => { image-view.keep-scroll-at-notice-change(); }
+    callback screen-restore-scroll(float, float);
+    screen-restore-scroll(x, y) => { image-view.restore-scroll(x, y); }
 
     measure-item := Text {
         visible: false;
@@ -797,6 +1562,7 @@ export component ScreenTranslationWindow inherits Window {
     }
 
     image-view := ScreenImageResult {
+        route-capabilities: root.screen-route-capabilities;
         width: parent.width;
         height: parent.height;
         crop-image: root.screen-crop-image;
@@ -808,9 +1574,19 @@ export component ScreenTranslationWindow inherits Window {
         editor-visible: root.screen-editor-visible;
         image-expired: root.screen-image-expired;
         copied: root.screen-copied;
+        copy-pending: root.screen-copy-pending;
+        copy-failed: root.screen-copy-failed;
+        copy-ready-blocks: root.screen-copy-ready-blocks;
         failed-blocks: root.screen-failed-blocks;
         translating: root.screen-translating;
+        source-language-label: root.screen-source-language-label;
+        target-language-code: root.screen-target-language-code;
+        target-language-index: root.screen-target-language-index;
+        target-language-options: root.screen-target-language-options;
         translation-notice: root.screen-translation-notice;
+        action-notice: root.screen-action-notice;
+        saving-file: root.screen-saving-file;
+        can-save-translated: root.screen-can-save-translated;
         translation-retry-enabled: root.screen-translation-retry-enabled;
         saved: root.screen-saved;
         save-error: root.screen-save-error;
@@ -820,6 +1596,7 @@ export component ScreenTranslationWindow inherits Window {
         total-content-height: root.screen-total-content-height;
         use-fixture-blocks: false;
         blocks: root.screen-blocks;
+        paint-blocks: root.screen-paint-blocks;
         connectors: root.screen-connectors;
         editor-original <=> root.screen-editor-original;
         editor-block-source: root.screen-editor-block-source;
@@ -828,6 +1605,10 @@ export component ScreenTranslationWindow inherits Window {
         editor-baseline: root.screen-editor-baseline;
         editor-translation <=> root.screen-editor-translation;
         editor-saving: root.screen-editor-saving;
+        editor-switch-blocked: root.screen-editor-switch-blocked;
+        editor-split-options: root.screen-editor-split-options;
+        editor-can-merge: root.screen-editor-can-merge;
+        editor-valid-split(text) => { root.screen-editor-valid-split(text) }
         editor-panel-x: root.screen-editor-panel-x;
         editor-panel-y: root.screen-editor-panel-y;
         begin-drag-requested => { root.begin-drag(); }
@@ -843,23 +1624,31 @@ export component ScreenTranslationWindow inherits Window {
             }
         }
         block-selected(block) => {
-            root.screen-selected-block = block;
-            root.screen-block-selected(block);
+            if root.screen-editor-visible {
+                if block != root.screen-selected-block {
+                    root.screen-block-edit-requested(block);
+                }
+            } else {
+                root.screen-selected-block = block;
+                root.screen-block-selected(block);
+            }
         }
         block-edit-requested(block) => {
             if !root.screen-translating {
-                root.screen-selected-block = block;
                 root.screen-block-edit-requested(block);
             }
         }
-        copy-text-requested => { root.screen-copy-text-requested(); }
-        save-file-requested => { root.screen-save-file-requested(); }
+        copy-text-requested(mode) => { root.screen-copy-text-requested(mode); }
+        save-image-requested(kind) => { root.screen-save-file-requested(kind); }
         delete-image-requested => { root.screen-delete-image-requested(); }
         save-requested => { root.screen-editor-save-requested(); }
         confirm-requested => { root.screen-editor-confirm-requested(); }
         cancel-requested => { root.screen-editor-cancel-requested(); }
         retry-requested => { root.screen-editor-retry-requested(); }
+        editor-split-requested(cut) => { root.screen-editor-split-requested(cut); }
+        editor-merge-requested => { root.screen-editor-merge-requested(); }
         translation-retry-requested => { root.screen-translation-retry-requested(); }
+        target-language-requested(code) => { root.screen-target-language-requested(code); }
     }
     resize-corner := TouchArea {
         x: parent.width - 10px;
@@ -872,6 +1661,32 @@ export component ScreenTranslationWindow inherits Window {
                 root.begin-resize();
             }
         }
+    }
+}
+
+export component ScreenImageExportWindow inherits Window {
+    in property <image> image;
+    in property <[ScreenBlockOverlay]> blocks;
+    in property <[ScreenBlockOverlay]> paint-blocks;
+    in property <[ScreenConnectorOverlay]> connectors;
+    in property <float> logical-width;
+    in property <float> logical-height;
+    preferred-width: root.logical-width * 1px;
+    preferred-height: root.logical-height * 1px;
+    default-font-family: "Segoe UI Variable Text";
+    no-frame: true;
+    background: #0b0d11;
+
+    ScreenImageCanvas {
+        x: 0px; y: 0px;
+        width: root.logical-width * 1px; height: root.logical-height * 1px;
+        transform-origin: { x: 0px, y: 0px };
+        transform-scale-x: self.width > 0px ? root.width / self.width : 1;
+        transform-scale-y: self.height > 0px ? root.height / self.height : 1;
+        source: root.image;
+        blocks: root.blocks;
+        paint-blocks: root.paint-blocks;
+        connectors: root.connectors;
     }
 }
 
@@ -912,6 +1727,7 @@ export component ScreenTranslationPreviewWindow inherits Window {
     in-out property <string> unit-translation: "Кочевник · быстрый, стойкий";
     in-out property <string> end-turn-translation: "Завершить ход";
     in-out property <string> editor-original: "End Turn";
+    property <string> editor-source-baseline: "End Turn";
     in-out property <string> editor-baseline: "Завершить ход";
     in-out property <string> editor-translation: "Завершить ход";
     out property <int> drag-request-count: 0;
@@ -960,6 +1776,7 @@ export component ScreenTranslationPreviewWindow inherits Window {
             root.editor-translation = root.end-turn-translation;
         }
         root.editor-baseline = root.editor-translation;
+        root.editor-source-baseline = root.editor-original;
         root.editor-visible = true;
         root.preview-state = 1;
         keyboard.focus();
@@ -970,9 +1787,7 @@ export component ScreenTranslationPreviewWindow inherits Window {
         }
     }
     commit-edit => {
-        if root.preview-state == 3 { root.retry-save(); }
-        else if root.editor-translation == root.editor-baseline { root.confirm-edit(); }
-        else { root.save-edit(); }
+        if root.editor-translation != root.editor-baseline { root.save-edit(); }
     }
     save-edit => {
         if root.selected-block == 0 { root.menu-translation = root.editor-translation; }
@@ -981,12 +1796,12 @@ export component ScreenTranslationPreviewWindow inherits Window {
         else if root.selected-block == 3 { root.unit-translation = root.editor-translation; }
         else { root.end-turn-translation = root.editor-translation; }
         root.editor-baseline = root.editor-translation;
-        root.preview-state = 2;
+        root.preview-state = 0;
         root.editor-visible = false;
     }
     confirm-edit => { root.preview-state = 2; root.editor-visible = false; }
     cancel-edit => { root.preview-state = 0; root.editor-visible = false; }
-    retry-save => { root.save-edit(); }
+    retry-save => { root.confirm-edit(); }
     copy-text => { root.copied = true; }
     save-file => { }
     delete-image => { root.preview-state = 4; root.editor-visible = false; }
@@ -1036,7 +1851,8 @@ export component ScreenTranslationPreviewWindow inherits Window {
             encampment-translation: root.encampment-translation;
             unit-translation: root.unit-translation;
             end-turn-translation: root.end-turn-translation;
-            editor-original: root.editor-original;
+            editor-original <=> root.editor-original;
+            editor-block-source: root.editor-source-baseline;
             editor-baseline: root.editor-baseline;
             editor-translation <=> root.editor-translation;
             begin-drag-requested => { root.request-drag(); }
@@ -1049,7 +1865,7 @@ export component ScreenTranslationPreviewWindow inherits Window {
             confirm-requested => { root.confirm-edit(); }
             cancel-requested => { root.cancel-edit(); }
             retry-requested => { root.retry-save(); }
-            copy-text-requested => { root.copy-text(); }
+            copy-text-requested(mode) => { root.copy-text(); }
             save-file-requested => { root.save-file(); }
             delete-image-requested => { root.request-delete-image(); }
         }

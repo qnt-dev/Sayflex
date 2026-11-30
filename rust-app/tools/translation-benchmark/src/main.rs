@@ -440,6 +440,7 @@ fn structured_probe(engine: &mut TranslationEngine) -> Result<StructuredResult> 
         },
         fragments: Vec::new(),
         confidence_milli: 1_000,
+        ocr_readings_disagree: false,
     };
     let context = SourceContext {
         application_id: Some("dota-2".to_owned()),

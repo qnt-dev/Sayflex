@@ -67,7 +67,6 @@ inside package identity. Install a signed test package and exercise:
 - microphone capture and all CPU/CUDA/Vulkan worker launches;
 - local translation runtime launch and shutdown;
 - cloud speech and translation requests;
-- Companion window creation, movement and persistence;
 - model download, engine unload, deletion and reinstall;
 - settings/history/credential persistence across package update;
 - uninstall behavior and preservation/removal choices for user data.

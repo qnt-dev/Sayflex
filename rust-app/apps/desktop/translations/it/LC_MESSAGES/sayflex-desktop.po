@@ -133,6 +133,63 @@ msgstr "L'audio esce verso {audio}, il testo verso {text}"
 msgid "Audio leaves this device for {audio}"
 msgstr "L’audio viene inviato a {audio}"
 
+msgid "Target language for this image"
+msgstr "Lingua di destinazione per questa immagine"
+
+msgid "Edit block"
+msgstr "Modifica blocco"
+
+msgid "Recognized text"
+msgstr "Testo riconosciuto"
+
+msgid "Change one field to save a correction, or save both to the glossary."
+msgstr "Per applicare una correzione, modifica un solo campo. Puoi salvare entrambi nel glossario."
+
+msgid "Where should the original image be split?"
+msgstr "Dove dividere l’immagine originale?"
+
+msgid "Split after original line {}"
+msgstr "Dividi dopo la riga {} dell’originale"
+
+msgid "Split at line break"
+msgstr "Dividi a fine riga"
+
+msgid "Merge with next block"
+msgstr "Unisci al blocco successivo"
+
+msgid "Retry saving to glossary"
+msgstr "Riprova a salvare nel glossario"
+
+msgid "Save to glossary"
+msgstr "Salva nel glossario"
+
+msgid "This block cannot be changed with the selected action."
+msgstr "L’azione selezionata non è disponibile per questo blocco."
+
+msgid "This glossary contains terms you saved. Each rule applies to its own languages and context."
+msgstr "Il glossario contiene i termini che hai salvato. Ogni regola si applica alla propria coppia di lingue e al proprio contesto."
+
+msgid "Double-click a text block on the image and choose Save to glossary."
+msgstr "Fai doppio clic su un blocco di testo nell’immagine e scegli «Salva nel glossario»."
+
+msgid "Saving will translate this block again."
+msgstr "Al salvataggio il blocco verrà tradotto di nuovo."
+
+msgid "Review original text"
+msgstr "Vedi il frammento originale"
+
+msgid "Low OCR confidence."
+msgstr "Il riconoscimento del testo è incerto."
+
+msgid "Text recognition produced conflicting readings."
+msgstr "Il riconoscimento del testo ha dato risultati diversi per questo passaggio."
+
+msgid "The source text may be cut off."
+msgstr "Il testo originale potrebbe essere tagliato."
+
+msgid "Zoom in on the text in the original app and select the area again."
+msgstr "Ingrandisci il testo nell’app originale e seleziona di nuovo l’area."
+
 msgid "Auto"
 msgstr "Automatico"
 
@@ -250,24 +307,6 @@ msgstr "non caricato"
 msgid "COLOUR"
 msgstr "COLORE"
 
-msgid "Companion orb"
-msgstr "Assistente"
-
-msgid "Companion Orb is active on the desktop."
-msgstr "La Sfera Compagna è attiva sul desktop."
-
-msgid "Companion Orb is unavailable: {error}"
-msgstr "La sfera compagna non è disponibile: {error}"
-
-msgid "Companion Orb protocol mismatch. Reinstall the complete application."
-msgstr "Il protocollo della sfera compagna non corrisponde. Reinstalla completamente l’applicazione."
-
-msgid "Companion Orb restarted. Dictation continued normally."
-msgstr "La sfera del compagno è stata riavviata. La dettatura continuava normalmente."
-
-msgid "Companion Orb: {message}"
-msgstr "Sfera compagna: {message}"
-
 msgid "Cooling down"
 msgstr "In fase di raffreddamento"
 
@@ -306,9 +345,6 @@ msgstr "Impossibile terminare la registrazione: {error}"
 
 msgid "Could not remove the local model: {error}"
 msgstr "Impossibile rimuovere il modello locale: {error}"
-
-msgid "Could not start Companion Orb: {error}"
-msgstr "Impossibile avviare la sfera complementare: {error}"
 
 msgid "Could not start recording: {error}"
 msgstr "Impossibile avviare la registrazione: {error}"
@@ -587,9 +623,6 @@ msgstr "Meno GPU e batteria, leggermente più lento"
 
 msgid "Level bars beside a studio microphone"
 msgstr "Barre di livello accanto a un microfono da studio"
-
-msgid "Listening; Companion Orb unavailable: {error}"
-msgstr "Ascolto; Sfera compagno non disponibile: {error}"
 
 msgid "Listening…"
 msgstr "Ascolto…"
@@ -1076,9 +1109,6 @@ msgstr "Avvio in corso"
 msgid "Starting workers…"
 msgstr "Avvio dei worker…"
 
-msgid "Stays where you put it, between dictations"
-msgstr "Resta dove lo metti, tra una dettatura e l'altra"
-
 msgid "Stored encrypted with Windows DPAPI, in its own file and never in settings.json. Once saved it is never shown again — only the last four characters."
 msgstr "Memorizzato in forma crittografata con Windows DPAPI, in un file dedicato e mai nel file settings.json. Una volta salvato, non viene mai più visualizzato — vengono mostrati solo gli ultimi quattro caratteri."
 
@@ -1205,9 +1235,6 @@ msgstr "Questo modello non è stato addestrato per tradurre. Usa il traduttore d
 
 msgid "This shortcut was not accepted. Choose another."
 msgstr "Questa scorciatoia non è stata accettata. Scegline un'altra."
-
-msgid "Between dictations, point to the companion, hold Ctrl + Alt, and drag with the left mouse button. Its position is saved."
-msgstr "Tra una dettatura e l’altra, porta il puntatore sull’assistente, tieni premuti Ctrl + Alt e trascinalo con il tasto sinistro del mouse. La posizione verrà salvata."
 
 msgid "Tools"
 msgstr "Strumenti"
@@ -1504,14 +1531,14 @@ msgstr "Questo contenuto è protetto e non può essere acquisito."
 msgid "Select an area that contains text."
 msgstr "Seleziona un'area che contenga del testo."
 
-msgid "No readable text was found in the selected area."
-msgstr "Nell'area selezionata non è stato trovato testo leggibile."
+msgid "No readable text. Zoom in on the original text and select the area again."
+msgstr "Testo illeggibile. Ingrandisci il testo nell’app originale e seleziona di nuovo l’area."
 
 msgid "The local screen-reading model is not installed. Install it in Models."
 msgstr "Il modello locale per il riconoscimento del testo sullo schermo non è installato. Installalo in Modelli."
 
-msgid "This language is not available for local screen reading."
-msgstr "Questa lingua non è disponibile per il riconoscimento locale del testo sullo schermo."
+msgid "This language isn’t available for screen reading. Select the text’s language in Settings → Translation."
+msgstr "Questa lingua non è disponibile per il riconoscimento del testo. Scegli la lingua del testo in Impostazioni → Traduzione."
 
 msgid "Screen text recognition stopped unexpectedly. Try again."
 msgstr "Il riconoscimento del testo sullo schermo si è interrotto in modo imprevisto. Riprova."
@@ -1589,9 +1616,6 @@ msgstr "Apri l’ultima"
 msgid "Do not keep"
 msgstr "Non conservare"
 
-msgid "Double-click translated text on a screen result, then save a correction or confirm the existing translation."
-msgstr "Fai doppio clic sul testo tradotto in un’acquisizione, quindi salva la correzione o conferma la traduzione esistente."
-
 msgid "Edit"
 msgstr "Modifica"
 
@@ -1603,9 +1627,6 @@ msgstr "Conserva temporaneamente"
 
 msgid "No approved translations yet"
 msgstr "Nessuna traduzione approvata"
-
-msgid "Only translations you corrected and saved or explicitly confirmed appear here. Rules remain separate for different languages and contexts."
-msgstr "Qui compaiono solo le traduzioni corrette e salvate o confermate esplicitamente. Le regole restano separate per lingue e contesti diversi."
 
 msgid "Personal glossary"
 msgstr "Glossario personale"
@@ -1633,6 +1654,15 @@ msgstr "Acquisizioni dello schermo memorizzate"
 
 msgid "Temporary screen captures are kept for up to 24 hours and 500 MB. The size limit can remove older captures sooner."
 msgstr "Le acquisizioni temporanee vengono conservate fino a 24 ore e per un massimo di 500 MB. Il limite di spazio può eliminare prima le acquisizioni meno recenti."
+
+msgid "Save original image"
+msgstr "Salva immagine originale"
+
+msgid "Save translated image"
+msgstr "Salva immagine tradotta"
+
+msgid "No translated text is visible on the image."
+msgstr "Nell’immagine non è visibile alcun testo tradotto."
 
 msgid "Save file"
 msgstr "Salva file"
@@ -1667,14 +1697,29 @@ msgstr "COPIA TESTO"
 msgid "Saved to glossary"
 msgstr "Salvato nel glossario"
 
-msgid "Confirm"
-msgstr "Conferma"
-
-msgid "Correct translation"
-msgstr "Correggi traduzione"
-
 msgid "Save failed. Your correction is still here."
 msgstr "Salvataggio non riuscito. La correzione è ancora presente."
+
+msgid "Saving correction…"
+msgstr "Salvataggio della correzione…"
+
+msgid "Save or cancel this correction before selecting another block."
+msgstr "Salva o annulla questa correzione prima di selezionare un altro blocco."
+
+msgid "Selected block"
+msgstr "Blocco selezionato"
+
+msgid "No block selected"
+msgstr "Nessun blocco selezionato"
+
+msgid "No translated blocks"
+msgstr "Nessun blocco tradotto"
+
+msgid "{} of {} blocks translated"
+msgstr "{} blocchi tradotti su {}"
+
+msgid "Copy failed"
+msgstr "Copia non riuscita"
 
 msgid "SayFlex total"
 msgstr "Totale SayFlex"
@@ -1684,6 +1729,12 @@ msgstr "SayFlex può scaricare i motori inattivi per proteggere le risorse di si
 
 msgid "The saved screen translation could not be restored."
 msgstr "Impossibile ripristinare la traduzione dello schermo salvata."
+
+msgid "The translation changed a protected value."
+msgstr "La traduzione ha modificato un valore protetto."
+
+msgid "This block could not be translated in time."
+msgstr "Non è stato possibile tradurre questo blocco in tempo."
 
 msgid "Some parts could not be translated. The original text is marked."
 msgstr "Alcune parti non sono state tradotte. Il testo originale è contrassegnato."
@@ -1865,5 +1916,71 @@ msgstr "Digita il testo"
 msgid "Fast. Clipboard tools and remote sessions can read the text for a moment"
 msgstr "Veloce. Gli strumenti degli appunti e le sessioni remote possono leggere il testo per un attimo"
 
+msgid "Retry translation to determine the languages before editing."
+msgstr "Ripeti la traduzione per identificare le lingue prima di modificare il testo."
+
+msgid "This block is unavailable for editing."
+msgstr "Questo blocco non può essere modificato."
+
+msgid "The original capture is unavailable."
+msgstr "La cattura originale non è disponibile."
+
+msgid "Saving the original PNG…"
+msgstr "Salvataggio del PNG originale…"
+
+msgid "Saving the translated PNG…"
+msgstr "Salvataggio del PNG tradotto…"
+
+msgid "Translated PNG saved. Text applied to {applied} of {total} blocks."
+msgstr "PNG tradotto salvato. Testo applicato a {applied} blocchi su {total}."
+
+msgid "Original PNG saved."
+msgstr "PNG originale salvato."
+
+msgid "Preparing the translated PNG…"
+msgstr "Preparazione del PNG tradotto…"
+
+msgid "No translated text fits on the image."
+msgstr "Il testo tradotto non entra nell’immagine."
+
+msgid "Could not save the PNG. Check the destination and try again."
+msgstr "Impossibile salvare il PNG. Controlla la cartella e riprova."
+
+msgid "Could not delete the screenshot. It may be open in another app."
+msgstr "Impossibile eliminare lo screenshot. Potrebbe essere aperto in un'altra app."
+
 msgid "No clipboard. Slower; editors with auto-completion may change the text"
 msgstr "Senza appunti. Più lento; gli editor con completamento automatico possono modificare il testo"
+
+msgid "Translation engine capabilities"
+msgstr "Funzioni del motore di traduzione"
+
+msgid "Supported"
+msgstr "Supportato"
+
+msgid "Not confirmed"
+msgstr "Non confermato"
+
+msgid "Waiting for this attempt to finish."
+msgstr "In attesa che questo tentativo termini."
+
+msgid "No engine capabilities were reported for this attempt."
+msgstr "Il motore non ha comunicato le proprie funzioni per questo tentativo."
+
+msgid "Support reported for this attempt"
+msgstr "Funzioni confermate per questo tentativo"
+
+msgid "Structured text blocks"
+msgstr "Blocchi di testo strutturati"
+
+msgid "Context instructions"
+msgstr "Istruzioni sul contesto"
+
+msgid "Glossary guidance"
+msgstr "Suggerimenti del glossario"
+
+msgid "An exact glossary match can still apply to a whole block."
+msgstr "Se l’intero blocco corrisponde esattamente a una voce del glossario, si può usare la sua traduzione."
+
+msgid "Engine"
+msgstr "Motore"

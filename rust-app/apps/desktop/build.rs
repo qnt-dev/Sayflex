@@ -7,8 +7,7 @@ fn main() {
     generate_typed_ui_catalog();
     #[cfg(target_os = "windows")]
     {
-        let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../resources/icons/sayflex.ico");
+        let icon = cargo_manifest_directory().join("../../../resources/icons/sayflex.ico");
         println!("cargo:rerun-if-changed={}", icon.display());
         let icon = icon
             .to_str()
@@ -33,7 +32,7 @@ fn main() {
 }
 
 fn generate_typed_ui_catalog() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = cargo_manifest_directory();
     let source_path = root.join("ui_texts.txt");
     println!("cargo:rerun-if-changed={}", source_path.display());
     let source = fs::read_to_string(&source_path).expect("failed to read ui_texts.txt");

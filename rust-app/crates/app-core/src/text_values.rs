@@ -1,4 +1,4 @@
-//! Shared, allocation-free rules for recognizing protected text values.
+//! Shared rules for recognizing protected text values.
 
 /// A bounded screen block containing a number but no word needs no language
 /// translation. Keep the original bytes, including signs, spacing and IDs.
@@ -84,9 +84,462 @@ pub fn named_month_date_comma(text: &str, number_start: usize, comma: usize) -> 
     }
 }
 
+/// Byte ranges of URLs and likely file names and paths. Quoted names and
+/// drive-rooted paths with visibly delimited directory components can contain spaces.
+pub fn technical_literal_spans(text: &str) -> Vec<(usize, usize)> {
+    let is_boundary = |character: char| {
+        character.is_whitespace()
+            || matches!(
+                character,
+                '"' | '\''
+                    | '`'
+                    | '“'
+                    | '”'
+                    | '„'
+                    | '‘'
+                    | '’'
+                    | '«'
+                    | '»'
+                    | '「'
+                    | '」'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | ';'
+                    | ','
+            )
+    };
+    let mut protected = quoted_file_spans(text);
+    protected.extend(text.split_whitespace().filter_map(|token| {
+        let token = token.trim_matches(|character: char| {
+            matches!(
+                character,
+                '(' | ')'
+                    | '['
+                    | ']'
+                    | '<'
+                    | '>'
+                    | '"'
+                    | '“'
+                    | '”'
+                    | '«'
+                    | '»'
+                    | ','
+                    | ';'
+                    | '!'
+                    | '?'
+            )
+        });
+        if !is_url(token) {
+            return None;
+        }
+        let start = token.as_ptr() as usize - text.as_ptr() as usize;
+        Some((start, start + token.len()))
+    }));
+    // An HTTP method and its immediate request target are one exact unit.
+    // Keeping them together also detects methods swapped between endpoints.
+    let requests: Vec<_> = text
+        .split(is_boundary)
+        .filter(|word| {
+            matches!(
+                *word,
+                "GET"
+                    | "HEAD"
+                    | "POST"
+                    | "PUT"
+                    | "DELETE"
+                    | "PATCH"
+                    | "OPTIONS"
+                    | "TRACE"
+                    | "CONNECT"
+            )
+        })
+        .filter_map(|method| {
+            let start = method.as_ptr() as usize - text.as_ptr() as usize;
+            let after = &text[start + method.len()..];
+            let target = after.trim_start_matches([' ', '\t']);
+            if target.len() == after.len()
+                || protected.iter().any(|&(a, b)| a <= start && start < b)
+            {
+                return None;
+            }
+            let target_start = text.len() - target.len();
+            if is_url(target) {
+                // Keep the existing URL scanner's extent, including query strings.
+                let &(_, end) = protected.iter().find(|&&(a, _)| a == target_start)?;
+                let (_, address) = text[target_start..end].split_once("://")?;
+                return address
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_alphanumeric() || ch == '[')
+                    .then_some((start, end));
+            }
+            let end = http_route_len(target)?;
+            Some((start, target_start + end))
+        })
+        .collect();
+    let drive_files: Vec<_> = text
+        .match_indices(':')
+        .filter_map(|(colon, _)| {
+            let start = colon.checked_sub(1)?;
+            let bytes = text.as_bytes();
+            if !bytes[start].is_ascii_alphabetic()
+                || !matches!(bytes.get(colon + 1), Some(b'\\' | b'/'))
+                || !text[..start].chars().next_back().is_none_or(is_boundary)
+                || protected.iter().any(|&(a, b)| a <= start && start < b)
+            {
+                return None;
+            }
+            let end = colon + 2;
+            Some((start, end + spaced_drive_tail(&text[end..])?))
+        })
+        .collect();
+    protected.extend(drive_files);
+    let mut spans = text
+        .split(is_boundary)
+        .filter_map(|token| {
+            let token = token.trim_end_matches(['.', '!', '?', ':']);
+            let start = token.as_ptr() as usize - text.as_ptr() as usize;
+            let end = start + token.len();
+            (is_technical_literal(token)
+                && !protected
+                    .iter()
+                    .any(|&(left, right)| start < right && end > left))
+            .then_some((start, end))
+        })
+        .collect::<Vec<_>>();
+    spans.extend(protected);
+    spans.extend(requests);
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if let Some(last) = merged.last_mut()
+            && start < last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+fn is_url(text: &str) -> bool {
+    text.starts_with("https://") || text.starts_with("http://")
+}
+
+/// A single leading slash followed by a path component. Keep URL-template
+/// parameters with their route, and leave punctuation surrounding the request
+/// or a bare slash between alternatives in normal text.
+fn http_route_len(text: &str) -> Option<usize> {
+    let tail = text.strip_prefix('/')?;
+    if !tail
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '~' | '{'))
+    {
+        return None;
+    }
+    let mut parameter = false;
+    let mut end = 1;
+    for (i, ch) in tail.char_indices() {
+        match ch {
+            '{' if !parameter => parameter = true,
+            '}' if parameter => parameter = false,
+            c if c.is_alphanumeric()
+                || matches!(
+                    c,
+                    '/' | '-'
+                        | '_'
+                        | '.'
+                        | '~'
+                        | '%'
+                        | '?'
+                        | '#'
+                        | '='
+                        | '&'
+                        | '+'
+                        | ':'
+                        | '@'
+                        | '$'
+                        | '*'
+                        | '!'
+                ) => {}
+            _ => break,
+        }
+        end = 1 + i + ch.len_utf8();
+    }
+    (!parameter).then(|| text[..end].trim_end_matches(['.', '?', '!', ':']).len())
+}
+
+/// A space can belong to an unquoted directory when a subsequent separator
+/// leads to a file. A bare filename in later prose is not a terminator.
+fn spaced_drive_tail(tail: &str) -> Option<usize> {
+    let separator = ['\\', '/'];
+    let mut start = 0;
+    let mut crossed_space = false;
+    let mut previous_directory = false;
+    for (end, ch) in tail
+        .char_indices()
+        .chain(std::iter::once((tail.len(), '\0')))
+    {
+        if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '+' | '~' | '.' | '/' | '\\') {
+            continue;
+        }
+        if !ch.is_whitespace()
+            && !matches!(
+                ch,
+                '\0' | ','
+                    | ';'
+                    | ':'
+                    | '!'
+                    | '?'
+                    | ')'
+                    | ']'
+                    | '}'
+                    | '>'
+                    | '"'
+                    | '\''
+                    | '”'
+                    | '’'
+                    | '»'
+                    | '」'
+                    | '。'
+                    | '，'
+                    | '；'
+            )
+        {
+            return None;
+        }
+        if start < end {
+            let word = &tail[start..end];
+            let clean = word.trim_end_matches('.');
+            if clean
+                .split(separator)
+                .any(|part| matches!(part, "" | "." | ".."))
+            {
+                return None;
+            }
+            let leaf = clean.rsplit(separator).next()?;
+            if has_file_extension(leaf) {
+                return (crossed_space && clean.contains(separator)).then_some(start + clean.len());
+            }
+            // A completed file or punctuation ends this candidate. Near the
+            // root, "C:\tmp then read logs\file.json" is ambiguous; require the
+            // first word after that space to continue an actual directory.
+            if clean.len() != word.len()
+                || leaf.contains('.')
+                || (crossed_space && !previous_directory && !word.contains(separator))
+            {
+                return None;
+            }
+            previous_directory |= word.contains(separator);
+        }
+        if ch != ' ' || end == 0 {
+            return None;
+        }
+        crossed_space = true;
+        start = end + 1;
+    }
+    None
+}
+
+fn quoted_file_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut quoted = Vec::new();
+    let mut opening = None;
+    for (index, character) in text.char_indices() {
+        if let Some((start, closing)) = opening {
+            if character == closing {
+                opening = None;
+                let contents = &text[start..index];
+                if !contents.contains(['\n', '\r']) && is_technical_literal(contents) {
+                    quoted.push((start, index));
+                }
+            }
+            continue;
+        }
+        let closing = match character {
+            '"' | '`' => character,
+            '“' => '”',
+            '„' => '“',
+            '‘' => '’',
+            '«' => '»',
+            '「' => '」',
+            '\'' if text[..index]
+                .chars()
+                .next_back()
+                .is_none_or(|previous| !previous.is_alphanumeric()) =>
+            {
+                '\''
+            }
+            _ => continue,
+        };
+        opening = Some((index + character.len_utf8(), closing));
+    }
+    quoted
+}
+
+fn has_file_extension(text: &str) -> bool {
+    const FILE_EXTENSIONS: &[&str] = &[
+        "bat", "bin", "cfg", "cmd", "conf", "csv", "dll", "doc", "docx", "exe", "gif", "html",
+        "ini", "jpg", "json", "log", "md", "msi", "pdf", "png", "ps1", "py", "rs", "sh", "svg",
+        "toml", "txt", "xml", "yaml", "yml", "zip",
+    ];
+    text.rsplit_once('.').is_some_and(|(name, extension)| {
+        !name.is_empty()
+            && FILE_EXTENSIONS
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+    })
+}
+
+fn is_technical_literal(text: &str) -> bool {
+    let has_path_head = |tail: &str| {
+        tail.chars()
+            .find(|character| *character != '/' && *character != '\\')
+            .is_some_and(|character| character.is_alphabetic() || matches!(character, '_' | '.'))
+    };
+    if is_url(text) {
+        return true;
+    }
+    if text.starts_with(['/', '\\']) {
+        return has_path_head(text);
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return true;
+    }
+    has_file_extension(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::named_month_date_comma;
+
+    #[test]
+    fn technical_literals_include_complete_quoted_file_names_and_exclude_numeric_ratios() {
+        let text = r#"Ejecute “MINI KeyBoard.exe” en \Release; open "C:\Program Files\App\Report.txt". GET /v1/openFile; HP 12 /30"#;
+        let values: Vec<_> = super::technical_literal_spans(text)
+            .into_iter()
+            .map(|(start, end)| &text[start..end])
+            .collect();
+        assert_eq!(
+            values,
+            [
+                r"MINI KeyBoard.exe",
+                r"\Release",
+                r"C:\Program Files\App\Report.txt",
+                "GET /v1/openFile"
+            ]
+        );
+    }
+
+    #[test]
+    fn http_method_and_target_form_one_literal_but_prose_and_separate_paths_do_not() {
+        let input = "См. (GET /v1/openFile), PATCH https://api.example.test/items?q=abc; /alone.";
+        let spans = |text: &str| {
+            super::technical_literal_spans(text)
+                .into_iter()
+                .map(|(start, end)| text[start..end].to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            spans(input),
+            [
+                "GET /v1/openFile",
+                "PATCH https://api.example.test/items?q=abc",
+                "/alone"
+            ]
+        );
+        assert_eq!(
+            spans("POST\t/42/files/{name}, HEAD /v1/a$build."),
+            ["POST\t/42/files/{name}", "HEAD /v1/a$build"]
+        );
+        for source in [
+            "GET ready and HEAD home: /v1/openFile",
+            "FORGET /v1/openFile",
+            "get /v1/openFile",
+            "GET\n/v1/openFile",
+            "GET or POST: /v1/openFile",
+        ] {
+            assert_eq!(spans(source), ["/v1/openFile"], "{source}");
+        }
+        assert!(spans("GET / POST or HEAD HOME").is_empty());
+    }
+
+    #[test]
+    fn unquoted_drive_paths_preserve_spaces_in_directories_and_stop_at_the_file() {
+        let source = r"Read C:\manuals\macro custom keyboard\keys.json.";
+        assert_eq!(super::technical_literal_spans(source), [(5, 47)]);
+
+        let simple = r"Open C:\Program Files\app.exe now.";
+        let ranges = super::technical_literal_spans(simple);
+        assert_eq!(ranges, [(5, 29)]);
+
+        let source = r"Сравните C:\old\one.json и D:/docs/Схема нового прибора/KEYS.JSON, затем продолжайте.";
+        let values: Vec<_> = super::technical_literal_spans(source)
+            .into_iter()
+            .map(|(start, end)| &source[start..end])
+            .collect();
+        assert_eq!(
+            values,
+            [r"C:\old\one.json", "D:/docs/Схема нового прибора/KEYS.JSON"]
+        );
+    }
+
+    #[test]
+    fn path_detection_does_not_bridge_plain_prose_or_the_next_literal() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                r"Read C:\tmp then open notes.json.",
+                &[r"C:\tmp", "notes.json"],
+            ),
+            (
+                r"Read C:\tmp then open child\notes.json.",
+                &[r"C:\tmp", r"child\notes.json"],
+            ),
+            (
+                r"Read C:\tmp. Then open child\notes.json.",
+                &[r"C:\tmp", r"child\notes.json"],
+            ),
+            (
+                r"Read C:\base\cache and D:\other\map.json.",
+                &[r"C:\base\cache", r"D:\other\map.json"],
+            ),
+            (
+                "Read C:\\base\\cache\nthen open child\\notes.json.",
+                &[r"C:\base\cache", r"child\notes.json"],
+            ),
+            (
+                r"Read C:\base\cache; then open child\notes.json.",
+                &[r"C:\base\cache", r"child\notes.json"],
+            ),
+            (
+                r"Read C:\base\a.json then open child\notes.json.",
+                &[r"C:\base\a.json", r"child\notes.json"],
+            ),
+            (
+                r"Read C:\base\macro custom keyboard\keys.json5.",
+                &[r"C:\base\macro"],
+            ),
+        ];
+        for &(text, expected) in cases {
+            let actual: Vec<_> = super::technical_literal_spans(text)
+                .into_iter()
+                .map(|(start, end)| &text[start..end])
+                .collect();
+            assert_eq!(actual, expected, "{text}");
+        }
+    }
 
     #[test]
     fn numeric_passthrough_requires_bounded_digits_without_any_language_words() {

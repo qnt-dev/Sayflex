@@ -464,8 +464,7 @@ export component ChoiceTile inherits Rectangle {
 // ── a setting with a small fixed set of answers ──────────
 //
 // The panel opens under the row and closes on Escape, on a click outside, or
-// on a choice. A menu that both does things and remembers things is two menus,
-// so this one only remembers: destructive items live in the context menu.
+// on a choice. Settings use the combo box role. Command instances set their own role.
 export component MenuButton inherits Rectangle {
     in property <string> label;
     /// What the row reads.
@@ -476,11 +475,16 @@ export component MenuButton inherits Rectangle {
     in property <[MenuOption]> options;
     in property <bool> compact: false;
     in property <int> current-index: 0;
+    in property <bool> command-menu: false;
+    in property <bool> menu-enabled: true;
+    in property <length> panel-min-width: 240px;
+    in property <length> panel-offset-x: root.command-menu ? root.width - max(root.width, root.panel-min-width) : 0px;
+    in property <bool> icon-only: false;
     property <int> active-index: 0;
     callback chosen(string);
 
     function open-menu() {
-        if root.options.length == 0 {
+        if !root.menu-enabled || root.options.length == 0 {
             return;
         }
         root.active-index = root.current-index.clamp(0, root.options.length - 1);
@@ -504,10 +508,10 @@ export component MenuButton inherits Rectangle {
     }
 
     forward-focus: focus;
-    accessible-role: combobox;
+    accessible-role: AccessibleRole.combobox;
     accessible-label: root.label == "" ? root.text : root.label;
     accessible-value: root.text;
-    accessible-enabled: true;
+    accessible-enabled: root.menu-enabled;
     accessible-expandable: true;
     accessible-action-default => { root.open-menu(); }
     accessible-action-expand => { root.open-menu(); }
@@ -515,16 +519,19 @@ export component MenuButton inherits Rectangle {
     height: 30px;
     // Compact is the in-a-row form: it takes only the width its value needs.
     // The full form fills the settings column it is placed in.
-    min-width: face.preferred-width + 26px;
+    min-width: root.command-menu ? 0px : face.preferred-width + 26px;
     horizontal-stretch: root.compact ? 0 : 1;
     border-width: focus.has-focus ? 2px : 1px;
     border-color: root.compact ? Sheet.hairline-faint : Sheet.hairline;
-    background: touch.has-hover ? Sheet.raised-strong : Sheet.raised;
+    background: root.command-menu
+        ? (touch.has-hover ? #252d38 : #121820)
+        : touch.has-hover ? Sheet.raised-strong : Sheet.raised;
+    opacity: root.menu-enabled ? 1 : 0.45;
 
     face := HorizontalLayout {
-        padding-left: root.compact ? 9px : 12px;
-        padding-right: root.compact ? 9px : 12px;
-        spacing: 10px;
+        padding-left: root.icon-only ? 2px : root.command-menu ? 5px : root.compact ? 9px : 12px;
+        padding-right: root.icon-only ? 2px : root.command-menu ? 5px : root.compact ? 9px : 12px;
+        spacing: root.icon-only ? 0px : root.command-menu ? 4px : 10px;
 
         if !root.compact : Text {
             text: root.label;
@@ -535,8 +542,8 @@ export component MenuButton inherits Rectangle {
         if !root.compact : Rectangle { width: 4px; }
         Text {
             text: root.text;
-            color: Sheet.ink;
-            font-size: Sheet.detail-size;
+            color: root.command-menu ? #dedad3 : Sheet.ink;
+            font-size: root.command-menu ? 10px : Sheet.detail-size;
             font-weight: 650;
             vertical-alignment: center;
             overflow: elide;
@@ -562,6 +569,7 @@ export component MenuButton inherits Rectangle {
     }
 
     touch := TouchArea {
+        enabled: root.menu-enabled;
         mouse-cursor: pointer;
         clicked => { focus.focus(); root.open-menu(); }
     }
@@ -569,6 +577,7 @@ export component MenuButton inherits Rectangle {
     focus := FocusScope {
         x: 0px;
         width: 0px;
+        enabled: root.menu-enabled;
         key-pressed(event) => {
             if (event.text == " " || event.text == "\n" || event.text == Key.DownArrow) {
                 root.open-menu();
@@ -579,9 +588,9 @@ export component MenuButton inherits Rectangle {
     }
 
     panel := PopupWindow {
-        x: 0;
+        x: root.panel-offset-x;
         y: root.height + 2px;
-        width: max(root.width, 240px);
+        width: max(root.width, root.panel-min-width);
         height: items.preferred-height;
         close-policy: close-on-click-outside;
         forward-focus: panel-focus;

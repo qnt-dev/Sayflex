@@ -10,6 +10,10 @@ use std::{
 
 use slint::RenderingState;
 
+mod capture_gate;
+#[cfg(feature = "screen-translation")]
+pub(crate) use capture_gate::PhysicalCapture;
+
 /// How long a presentation waits for its frame before giving up on it.
 ///
 /// This is a safety net for a renderer that has genuinely stopped, not a
@@ -90,7 +94,7 @@ enum ContentPolicy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PresentationTicket {
     generation: u64,
-    window_handle: u64,
+    pub(super) window_handle: u64,
 }
 
 impl PresentationTicket {
@@ -340,7 +344,7 @@ impl PresentationState {
     }
 }
 
-type PresentedCallback = Arc<dyn Fn(u64) + Send + Sync>;
+type PresentedCallback = Arc<dyn Fn(PresentationTicket) + Send + Sync>;
 type FailedCallback = Arc<dyn Fn(PresentationTicket, &str) + Send + Sync>;
 type RenderedFrameCallback = Box<dyn FnOnce() + Send>;
 
@@ -371,6 +375,9 @@ impl CaptureExcludedOverlay {
             .presented_ticket()
             == Some(self.ticket);
         if !still_presented {
+            return Ok(false);
+        }
+        if capture_gate::defer_restore(self) {
             return Ok(false);
         }
         rust_platform_windows::reveal_overlay_window(self.ticket.window_handle)?;
@@ -413,13 +420,22 @@ impl OverlayPresenter {
             .pending_ticket()
     }
 
-    #[cfg(all(feature = "inspect", feature = "screen-translation"))]
+    #[cfg(feature = "screen-translation")]
     pub(crate) fn is_presented_at(&self, window_handle: u64) -> bool {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .presented_ticket()
             .is_some_and(|ticket| ticket.window_handle == window_handle)
+    }
+
+    #[cfg(feature = "screen-translation")]
+    pub(crate) fn is_current_presentation(&self, ticket: PresentationTicket) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .presented_ticket()
+            == Some(ticket)
     }
 
     pub(crate) fn has_active_presentation(&self) -> bool {
@@ -622,6 +638,10 @@ impl OverlayPresenter {
         let Some(ticket) = ticket else {
             return Ok(None);
         };
+        let surface = CaptureExcludedOverlay { presenter: self.clone(), ticket };
+        // DwmFlush can fail after the cloak has already been applied. Include
+        // that surface in rollback even if this call cannot confirm exclusion.
+        capture_gate::defer_restore(&surface);
         rust_platform_windows::cloak_overlay_window(ticket.window_handle)?;
         let still_presented = self
             .state
@@ -629,10 +649,7 @@ impl OverlayPresenter {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .presented_ticket()
             == Some(ticket);
-        Ok(still_presented.then(|| CaptureExcludedOverlay {
-            presenter: self.clone(),
-            ticket,
-        }))
+        Ok(still_presented.then_some(surface))
     }
 
     pub(crate) fn attach(&self, window_handle: u64) -> Result<(), String> {
@@ -820,17 +837,23 @@ impl OverlayPresenter {
     /// ordinary case, and it must produce a new frame rather than let the old
     /// wait be satisfied by a drawing of the old text.
     pub(crate) fn content_changed(&self, window: &slint::Window, ready: bool) {
-        let (revision, waiting) = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .content_changed(ready);
+        let (revision, waiting, invalidated_reveal) = {
+            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let invalidated = matches!(state.phase, PresentationPhase::RevealQueued(_));
+            let (revision, waiting) = state.content_changed(ready);
+            (revision, waiting, invalidated)
+        };
         rust_app_core::diagnostics::log_line(&format!(
             "{} content=changed revision={revision} ready={ready} rearmed={}",
             self.name,
             waiting.is_some()
         ));
-        if waiting.is_some() {
+        if let Some(ticket) = waiting {
+            if invalidated_reveal {
+                // A capture can hold an accepted frame past its first deadline.
+                // The replacement revision needs a watchdog of its own.
+                self.arm_watchdog(ticket);
+            }
             window.request_redraw();
         }
     }
@@ -929,14 +952,27 @@ fn reveal_revealable(
     failed_callback: &Arc<Mutex<Option<FailedCallback>>>,
     recovered: Option<&str>,
 ) {
-    let can_reveal = state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .can_reveal(ticket);
+    let (can_reveal, translation_surface) = {
+        let state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.can_reveal(ticket), matches!(state.policy, ContentPolicy::RequiresContent))
+    };
     if !can_reveal {
         // The content moved while this was queued, so the show is waiting for a
         // new frame. Its timers stay armed: they are the only thing that will
         // get it out if that frame never comes.
+        return;
+    }
+    if translation_surface && capture_gate::defer_reveal(state, || {
+        let state = Arc::downgrade(state);
+        let callback = callback.clone();
+        let failed_callback = Arc::clone(failed_callback);
+        let recovered = recovered.map(str::to_owned);
+        Box::new(move || {
+            if let Some(state) = state.upgrade() {
+                reveal_revealable(&state, name, contract, ticket, &callback, &failed_callback, recovered.as_deref());
+            }
+        })
+    }) {
         return;
     }
     disarm_watchdog(ticket);
@@ -952,7 +988,7 @@ fn reveal_revealable(
                 .complete_reveal(ticket);
             if completed {
                 if let Some(callback) = callback {
-                    callback(ticket.window_handle);
+                    callback(ticket);
                 }
                 let note = recovered.map_or_else(String::new, |why| format!(" recovered={why}"));
                 rust_app_core::diagnostics::log_line(&format!(

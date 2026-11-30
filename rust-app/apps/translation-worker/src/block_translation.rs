@@ -85,14 +85,31 @@ pub(crate) fn validate_partial_block(
         .find(|source| source.block_id == block.block_id)
         .ok_or_else(|| anyhow!("translation returned an unknown screen block id"))?;
     if block.completion != BlockCompletion::Completed || block.translated_text.trim().is_empty() {
-        bail!("translation completed with an empty or incomplete screen block");
+        return Err(BlockContentError::Empty.into());
     }
     validate_protected_values(&source.source_text, &block.translated_text)
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum BlockContentError {
+    #[error("translation completed with an empty or incomplete screen block")]
+    Empty,
+    #[error("translation changed protected values (protected_values_changed)")]
+    ProtectedValuesChanged,
+}
+
+impl BlockContentError {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::Empty => "empty_response",
+            Self::ProtectedValuesChanged => "protected_values_changed",
+        }
+    }
+}
+
 fn validate_protected_values(source: &str, translated: &str) -> Result<()> {
     if !protected_values_match(source, translated) {
-        bail!("translation changed protected values (protected_values_changed)");
+        return Err(BlockContentError::ProtectedValuesChanged.into());
     }
     Ok(())
 }
@@ -120,6 +137,7 @@ mod tests {
             fragment_quads: Vec::new(),
             fragments: Vec::new(),
             confidence_milli: 900,
+            ocr_readings_disagree: false,
         }
     }
 
@@ -164,6 +182,29 @@ mod tests {
         let block = translated("a", "длится 4,6 секунды. Через 0,2 с");
         assert!(super::validate_partial_block(&plan, &block).is_ok());
         assert!(validate_completed_blocks(&plan, vec![block]).is_ok());
+    }
+
+    #[test]
+    fn worker_checks_percentage_roles_before_showing_partial_or_final_translations() {
+        let plan = BlockTranslationPlan::new(
+            vec![source("a", "15% Damage, 10% Speed")],
+            SourceContext::default(),
+            Vec::new(),
+            TranslationBackendCapabilities::limited(),
+        )
+        .unwrap();
+        for target in ["Скорость 10%, урон 15%", "Скорость 10% и урон 15%"]
+        {
+            let correct = translated("a", target);
+            assert!(super::validate_partial_block(&plan, &correct).is_ok());
+            assert!(validate_completed_blocks(&plan, vec![correct]).is_ok());
+        }
+        for target in ["10% урона, 15% скорости", "10% урона и 15% скорости"]
+        {
+            let swapped = translated("a", target);
+            assert!(super::validate_partial_block(&plan, &swapped).is_err());
+            assert!(validate_completed_blocks(&plan, vec![swapped]).is_err());
+        }
     }
 
     #[test]

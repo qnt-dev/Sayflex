@@ -13,7 +13,7 @@ workflow on GitHub-hosted runners:
 - `SayFlex.exe` and the workers `SayFlex.InputHost.exe`,
   `SayFlex.Speech.Cpu.exe`, `SayFlex.Speech.CpuCompat.exe`,
   `SayFlex.Speech.Vulkan.exe`, `SayFlex.Speech.Cuda.exe`,
-  `SayFlex.Translation.exe`, `SayFlex.Ocr.exe`, `SayFlex.Companion.exe`;
+  `SayFlex.Translation.exe` and `SayFlex.Ocr.exe`;
 - the Inno Setup installer `SayFlex-<version>-win-x64-setup.exe`.
 
 ## What the installer contains

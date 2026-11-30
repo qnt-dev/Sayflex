@@ -1,0 +1,36 @@
+name: Desktop pet
+
+on:
+  push:
+    paths:
+      - "desktop-pet/**"
+      - "rust-toolchain.toml"
+      - ".github/workflows/desktop-pet.yml"
+  pull_request:
+    paths:
+      - "desktop-pet/**"
+      - "rust-toolchain.toml"
+      - ".github/workflows/desktop-pet.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pet-quality:
+    name: desktop-pet quality
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: desktop-pet
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-pet
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked

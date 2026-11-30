@@ -53,9 +53,10 @@ pub use overlay::{
     prepare_blue_glass_overlay_window, prepare_overlay_frame, prepare_overlay_window,
     prepare_translation_window, prepare_transparent_overlay_window, primary_pointer_button_is_down,
     reconcile_interactive_overlay_window_contract, reconcile_overlay_window_contract,
-    request_repaint, restore_target_if_our_action_window_activated, reveal_overlay_window,
+    request_repaint, restore_screen_result_window_bounds, restore_target_if_our_action_window_activated, reveal_overlay_window,
     screen_result_logical_work_area, set_screen_result_window_pinned,
     verify_interactive_overlay_window_contract, verify_overlay_window_contract,
+    owned_overlay_bounds, visible_overlay_bounds,
 };
 #[cfg(windows)]
 pub use popup_dismiss::{
@@ -69,7 +70,7 @@ pub use process_exit::watch_process_exit;
 #[cfg(windows)]
 pub use process_resources::{
     ProcessNode, ProcessResourceSampler, ProcessResourceUsage, aggregate_resource_usage,
-    cpu_percent_between, descendant_process_ids,
+    cpu_percent_between, current_process_affinity_count, descendant_process_ids,
 };
 #[cfg(windows)]
 pub use session_end::{SessionEndEvent, SessionEndMonitor, session_is_ending};
@@ -143,6 +144,49 @@ pub fn configure_process_error_mode() {
         let current = GetErrorMode();
         let _ = SetErrorMode(current | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     }
+}
+
+/// Checks for incompatible Windows handles before removing any file in the group.
+pub fn remove_files_if_unlocked(paths: &[impl AsRef<Path>]) -> io::Result<()> {
+    #[cfg(windows)]
+    let _delete_handles = {
+        use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        let mut handles = Vec::with_capacity(paths.len());
+        for path in paths {
+            match OpenOptions::new()
+                .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .open(path)
+            {
+                Ok(file) => {
+                    if file.metadata()?.permissions().readonly() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "the file to remove is read-only",
+                        ));
+                    }
+                    handles.push(file);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        // A new opener must share delete access while these handles are held.
+        handles
+    };
+
+    for path in paths {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 /// Replaces a durable file without exposing a moment where the primary path is

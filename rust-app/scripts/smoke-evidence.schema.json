@@ -55,7 +55,7 @@
         "screen_translation_glossary_rules": { "$ref": "#/$defs/result" },
         "screen_translation_context_fallback": { "$ref": "#/$defs/result" },
         "screen_translation_retention": { "$ref": "#/$defs/result" },
-        "screen_translation_monitor_dpi": { "$ref": "#/$defs/result" },
+        "screen_translation_monitor_dpi": { "$ref": "#/$defs/monitorDpiResult" },
         "screen_translation_ocr_restart": { "$ref": "#/$defs/result" },
         "resource_release_reload": { "$ref": "#/$defs/result" },
         "resource_game_budget": { "$ref": "#/$defs/result" },
@@ -66,6 +66,25 @@
     }
   },
   "$defs": {
+    "monitorDpiResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "detail"],
+      "properties": {
+        "status": { "$ref": "#/$defs/result/properties/status" },
+        "detail": { "$ref": "#/$defs/result/properties/detail" },
+        "scale_percentages": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "number", "exclusiveMinimum": 0 }
+        }
+      },
+      "if": { "properties": { "status": { "const": "PASS" } } },
+      "then": {
+        "required": ["scale_percentages"],
+        "properties": { "scale_percentages": { "minItems": 2 } }
+      }
+    },
     "result": {
       "type": "object",
       "additionalProperties": false,

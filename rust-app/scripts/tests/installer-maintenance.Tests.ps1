@@ -1,7 +1,120 @@
 ﻿$ErrorActionPreference = 'Stop'
 
+function Test-RetiredFileCleanup([string]$Compiler, [string]$Fixture, [string]$Policy, [string[]]$RetiredNames) {
+    # Run only {app} delete rules from this channel's preprocessed installer.
+    $section = [regex]::Match($Policy, '(?ms)^\[InstallDelete\]\r?\n(.*?)(?=^\[|\z)').Groups[1].Value
+    $localRules = ($section -split '\r?\n' | Where-Object { $_ -match '^Type: .*; Name: "\{app\}\\' }) -join "`r`n"
+    $localRules | Should Not Match '\.\.'
+    $dirs = [regex]::Match($Policy, '(?ms)^\[Dirs\]\r?\n(.*?)(?=^\[|\z)').Groups[1].Value
+    $files = [regex]::Match($Policy, '(?ms)^\[Files\]\r?\n(.*?)(?=^\[|\z)').Groups[1].Value
+    $check = [regex]::Match($Policy, '(?ms)^function VerifiedInstallDirectory\b.*?^end;').Value
+    $message = [regex]::Match($Policy, '(?m)^RetiredFileInUse=.*$').Value
+    $app = Join-Path $Fixture 'previous-install'
+    New-Item -ItemType Directory -Path "$app\Assets" | Out-Null
+    foreach ($name in @('SayFlex.InputHost.exe', 'DesktopPet.exe', 'Assets\StoreLogo.png')) {
+        [IO.File]::WriteAllText((Join-Path $app $name), $name)
+    }
+    [IO.File]::WriteAllText((Join-Path $app 'SayFlex.exe'), 'previous version')
+    $staged = Join-Path $Fixture 'staged-test-payload'
+    $legacy = Join-Path $staged 'Assets\legacy'
+    $stagedPets = Join-Path $legacy 'pet-assets'
+    New-Item -ItemType Directory -Path (Join-Path $stagedPets 'sprites') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $staged 'SayFlex.exe'), 'updated version')
+    [IO.File]::WriteAllText((Join-Path $legacy 'kept.txt'), 'control')
+    [IO.File]::WriteAllText((Join-Path $stagedPets 'sprites\orb.png'), 'retired asset')
+    foreach ($name in ($RetiredNames | Where-Object { $_ -ne 'pet-assets' })) {
+        [IO.File]::WriteAllText((Join-Path $legacy $name), 'retired executable')
+    }
+    $files = $files -replace '(?m)^Source: "[^"]+"', ('Source: "{0}\*"' -f $staged)
+    $harness = Join-Path $Fixture 'upgrade.iss'
+    @"
+[Setup]
+AppId=SayFlex-Cleanup-Fixture-$([Guid]::NewGuid().ToString('N'))
+AppName=Retired file cleanup fixture
+AppVersion=1
+DefaultDirName=$app
+Uninstallable=no
+PrivilegesRequired=lowest
+UsePreviousAppDir=no
+CloseApplications=no
+RestartApplications=no
+OutputDir=$Fixture
+OutputBaseFilename=cleanup-test
+[InstallDelete]
+$localRules
+[Dirs]
+$dirs
+[Files]
+$files
+[CustomMessages]
+$message
+[Code]
+$check
+"@ | Set-Content -LiteralPath $harness -Encoding UTF8
+    $output = & $Compiler /Q $harness 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "Cleanup fixture failed to compile: $output" }
+    $setup = Join-Path $Fixture 'cleanup-test.exe'
+    $args = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
+    $lockFiles = foreach ($name in $RetiredNames) {
+        if ($name -eq 'pet-assets') { 'pet-assets\sprites\orb.png' } else { $name }
+    }
+    foreach ($locked in $lockFiles) {
+        $path = Join-Path $app $locked
+        [IO.Directory]::CreateDirectory((Split-Path -Parent $path)) | Out-Null
+        [IO.File]::WriteAllText($path, 'locked')
+        $handle = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try {
+            $log = Join-Path $Fixture ("locked-{0}.log" -f ($locked -split '\\')[0])
+            $run = Start-Process -FilePath $setup -ArgumentList "$args /LOG=`"$log`"" -WindowStyle Hidden -PassThru -Wait
+            $run.ExitCode | Should Not Be 0
+            (Get-Content -LiteralPath $log -Raw) | Should Match ([regex]::Escape(($locked -split '\\')[0]))
+            [IO.File]::ReadAllText((Join-Path $app 'SayFlex.exe')) | Should Be 'previous version'
+        } finally { $handle.Dispose() }
+    }
+    # An earlier failed attempt can already have removed the other unlocked paths.
+    foreach ($name in $lockFiles) {
+        $path = Join-Path $app $name
+        [IO.Directory]::CreateDirectory((Split-Path -Parent $path)) | Out-Null
+        [IO.File]::WriteAllText($path, 'unlocked')
+    }
+    $run = Start-Process -FilePath $setup -ArgumentList $args -WindowStyle Hidden -PassThru -Wait
+    $run.ExitCode | Should Be 0
+    [IO.File]::ReadAllText((Join-Path $app 'SayFlex.exe')) | Should Be 'updated version'
+    foreach ($name in $RetiredNames) {
+        (Join-Path $app $name) | Should Not Exist
+        (Join-Path $app "Assets\legacy\$name") | Should Not Exist
+    }
+    [IO.File]::ReadAllText((Join-Path $app 'Assets\legacy\kept.txt')) | Should Be 'control'
+    foreach ($name in @('SayFlex.InputHost.exe', 'DesktopPet.exe', 'Assets\StoreLogo.png')) {
+        [IO.File]::ReadAllText((Join-Path $app $name)) | Should Be $name
+    }
+}
+
+function Get-RetiredFixtureNames {
+    'SayFlex.Companion.exe', 'SayFlex.Pet.exe', 'sayflex-companion-renderer.exe', 'pet-assets'
+}
+
+Describe 'Installer retired path coverage' {
+    It 'covers every forbidden staging path in upgrade cleanup and the pre-copy guard' {
+        $retiredNames = Get-RetiredFixtureNames
+        $source = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\..\installer\SayFlex.iss') -Raw
+        $stagedNames = [regex]::Matches($source, '(?:File|Dir)Exists\(StageDir \+ "([^"]+)"\)') |
+            ForEach-Object { $_.Groups[1].Value }
+        ($stagedNames | Sort-Object) -join '|' | Should Be (($retiredNames | Sort-Object) -join '|')
+
+        $deletes = [regex]::Match($source, '(?ms)^\[InstallDelete\]\r?\n(.*?)(?=^\[|\z)').Groups[1].Value
+        $guard = [regex]::Match($source, '(?ms)^function VerifiedInstallDirectory\b.*?^end;').Value
+        foreach ($name in $retiredNames) {
+            $type = if ($name -eq 'pet-assets') { 'filesandordirs' } else { 'files' }
+            $deletes | Should Match ([regex]::Escape(('Type: {0}; Name: "{{app}}\{1}"' -f $type, $name)))
+            $guard | Should Match ([regex]::Escape("'$name'"))
+        }
+    }
+}
+
 Describe 'Installer maintenance decisions and language requests' {
-    It 'runs the compiled Pascal helpers without a wizard, installation, or profile access' {
+    It 'runs the compiled maintenance helpers and upgrade cleanup in isolated install directories' {
+        $retiredNames = Get-RetiredFixtureNames
         $compiler = Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'
         $installer = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\installer\SayFlex.iss'))
         foreach ($testChannel in @($false, $true)) {
@@ -22,7 +135,21 @@ SourceDir=$(Split-Path -Parent $installer)
 "@ | Set-Content -LiteralPath $wrapper -Encoding UTF8
             $output = & $compiler /Q "/O$fixture" /O- $wrapper 2>&1
             if ($LASTEXITCODE -ne 0) { throw "Installer preprocessing failed: $output" }
-            $policy = Get-Content -LiteralPath $processed -Raw
+            $policy = Get-Content -LiteralPath $processed -Encoding UTF8 -Raw
+            Test-RetiredFileCleanup $compiler $fixture $policy $retiredNames
+            foreach ($name in $retiredNames) {
+                $stale = Join-Path $fixture $name
+                $type = if ($name -eq 'pet-assets') { 'Directory' } else { 'File' }
+                New-Item -ItemType $type -Path $stale | Out-Null
+                # Windows PowerShell exposes the expected compiler stderr as ErrorRecords.
+                $rejected = & {
+                    $ErrorActionPreference = 'Continue'
+                    & $compiler /Q "/O$fixture" /O- $wrapper 2>&1
+                }
+                $LASTEXITCODE | Should Not Be 0
+                ($rejected -join "`n") | Should Match 'retired'
+                Remove-Item -LiteralPath $stale -Force
+            }
             $code = [regex]::Match($policy, '(?ms)^\[Code\]\r?\n(.*)\z').Groups[1].Value
             $messages = [regex]::Match($policy, '(?ms)^\[CustomMessages\]\r?\n(.*?)(?=^\[|\z)').Groups[1].Value
             $languages = [regex]::Match($policy, '(?ms)^\[Languages\]\r?\n(.*?)(?=^\[|\z)').Groups[1].Value

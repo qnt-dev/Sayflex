@@ -587,7 +587,7 @@ export component GlossaryPage inherits VerticalLayout {
     ListHead {
         index: "08 / 11";
         title: @tr("Personal glossary");
-        lede: @tr("Only translations you corrected and saved or explicitly confirmed appear here. Rules remain separate for different languages and contexts.");
+        lede: @tr("This glossary contains terms you saved. Each rule applies to its own languages and context.");
         claim: @tr("Stored on this device");
     }
 
@@ -622,7 +622,7 @@ export component GlossaryPage inherits VerticalLayout {
                 y: 34px; width: min(parent.width, 520px); spacing: 9px;
                 Text { text: @tr("No approved translations yet"); color: Sheet.ink; font-size: 15px; font-weight: 650; }
                 Text {
-                    text: @tr("Double-click translated text on a screen result, then save a correction or confirm the existing translation.");
+                    text: @tr("Double-click a text block on the image and choose Save to glossary.");
                     color: Sheet.muted; font-size: Sheet.detail-size; wrap: word-wrap;
                 }
             }

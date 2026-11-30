@@ -4,7 +4,13 @@
 // state in UI code.
 #![allow(dead_code)]
 
-use std::{collections::HashMap, sync::Arc};
+#[cfg(test)]
+mod receipt_probe;
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use rust_ocr_engine::{
     ReconstructedElement, reconstruct_visual_paragraphs, reconstruct_visual_rows,
@@ -12,7 +18,7 @@ use rust_ocr_engine::{
 use rust_platform_windows::screen_capture::RgbaFrame;
 use rust_protocol::{
     BlockCompletion, PhysicalQuad, PhysicalRect, RequestId, ScreenBlockId, ScreenTextBlock,
-    SourceContext, TranslatedScreenBlock,
+    SourceContext, TranslatedScreenBlock, TranslationBackendCapabilities,
 };
 
 const LOW_CONFIDENCE_MILLI: u16 = 650;
@@ -31,6 +37,7 @@ pub(crate) fn screen_blocks_from_ocr(elements: Vec<ReconstructedElement>) -> Vec
             bounds: row.bounds,
             fragments: row.fragments,
             confidence_milli: row.confidence_milli,
+            ocr_readings_disagree: row.ocr_readings_disagree,
         })
         .collect()
 }
@@ -45,12 +52,39 @@ pub(crate) enum DocumentError {
     MissingBlockId,
     RequestMismatch,
     RevisionMismatch,
+    DirectionMismatch,
+    ConflictingPartial,
     MachineResultAlreadyApplied,
     EmptyUserEdit,
     IncompleteBlock,
+    LanguageDirectionUnavailable,
     TranslationInProgress,
     PixelsExpired,
     RetryUnavailable,
+    InvalidOcrEdit,
+}
+
+pub(crate) enum OcrBlockEdit {
+    Replace(String),
+    Split { first: String, second: String, cut_fragment: usize },
+    MergeNext,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OcrSplitBoundary {
+    pub(crate) cut_fragment: usize,
+    pub(crate) before: PhysicalRect,
+    pub(crate) after: PhysicalRect,
+}
+
+pub(crate) fn parse_ocr_split(text: &str) -> Option<(&str, &str)> {
+    let (first, second) = text.split_once('\n')?;
+    if second.contains('\n') {
+        return None;
+    }
+    let first = first.trim();
+    let second = second.trim();
+    (!first.is_empty() && !second.is_empty()).then_some((first, second))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +120,7 @@ pub(crate) struct ScreenBlockState {
     pub(crate) quad: Option<PhysicalQuad>,
     pub(crate) fragment_quads: Vec<PhysicalQuad>,
     pub(crate) confidence_milli: u16,
+    pub(crate) ocr_readings_disagree: bool,
     pub(crate) machine: Option<TranslatedScreenBlock>,
     pub(crate) user_edit: Option<UserTranslationEdit>,
     warnings: Vec<PreservationWarning>,
@@ -103,18 +138,126 @@ pub(crate) struct ScreenResultBlockSnapshot {
     pub(crate) quad: Option<PhysicalQuad>,
     pub(crate) fragment_quads: Vec<PhysicalQuad>,
     pub(crate) confidence_milli: u16,
+    pub(crate) ocr_readings_disagree: bool,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct ScreenResultSnapshot {
     pub(crate) request_id: RequestId,
+    pub(crate) capture_id: RequestId,
     pub(crate) revision: u64,
+    pub(crate) route_capabilities: Option<TranslationBackendCapabilities>,
     pub(crate) crop: Option<Arc<RgbaFrame>>,
     pub(crate) crop_rect: PhysicalRect,
     pub(crate) blocks: Vec<ScreenResultBlockSnapshot>,
     pub(crate) context: SourceContext,
     pub(crate) created_unix_ms: u64,
     pub(crate) expires_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScreenCopyMode {
+    Selected,
+    Translation,
+    Original,
+    Both,
+}
+
+impl ScreenCopyMode {
+    pub(crate) fn from_ui(value: &str) -> Option<Self> {
+        match value {
+            "selected" => Some(Self::Selected),
+            "translation" => Some(Self::Translation),
+            "original" => Some(Self::Original),
+            "both" => Some(Self::Both),
+            _ => None,
+        }
+    }
+}
+
+impl ScreenResultBlockSnapshot {
+    pub(crate) fn copyable_translation(&self) -> Option<&str> {
+        (self.completion == BlockCompletion::Completed
+            && self.failure_message.is_none()
+            && !self.translation.trim().is_empty())
+        .then_some(self.translation.as_str())
+    }
+}
+
+impl ScreenResultSnapshot {
+    pub(crate) fn copy_snapshot(&self) -> ScreenCopySnapshot {
+        ScreenCopySnapshot {
+            rows: self
+                .blocks
+                .iter()
+                .map(|block| ScreenCopyRow {
+                    source: block.source.clone(),
+                    translation: block.copyable_translation().map(str::to_owned),
+                })
+                .collect(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn copy_contents(
+        &self,
+        mode: ScreenCopyMode,
+        selected: Option<usize>,
+        not_translated: &str,
+    ) -> Option<String> {
+        self.copy_snapshot().contents(mode, selected, not_translated)
+    }
+}
+
+struct ScreenCopyRow {
+    source: String,
+    translation: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct ScreenCopySnapshot {
+    rows: Vec<ScreenCopyRow>,
+}
+
+impl ScreenCopySnapshot {
+    pub(crate) fn contents(
+        &self,
+        mode: ScreenCopyMode,
+        selected: Option<usize>,
+        not_translated: &str,
+    ) -> Option<String> {
+        let text = match mode {
+            ScreenCopyMode::Selected => {
+                let row = self.rows.get(selected?)?;
+                row.translation.as_ref().unwrap_or(&row.source).clone()
+            }
+            ScreenCopyMode::Translation => self
+                .rows
+                .iter()
+                .filter_map(|row| row.translation.as_deref())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+            ScreenCopyMode::Original => self
+                .rows
+                .iter()
+                .map(|row| row.source.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+            ScreenCopyMode::Both => self
+                .rows
+                .iter()
+                .map(|row| {
+                    format!(
+                        "{}\n{}",
+                        row.source,
+                        row.translation.as_deref().unwrap_or(not_translated)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        };
+        (!text.trim().is_empty()).then_some(text)
+    }
 }
 
 impl ScreenBlockState {
@@ -145,6 +288,10 @@ impl ScreenBlockState {
                 .is_some_and(|machine| machine.completion == BlockCompletion::Completed)
     }
 
+    fn is_unchanged_numeric(&self, text: &str) -> bool {
+        self.source == text && rust_app_core::text_values::is_numeric_only_text(&self.source)
+    }
+
     fn refresh_warnings(&mut self) {
         self.warnings = self
             .effective_translation()
@@ -156,9 +303,12 @@ impl ScreenBlockState {
 #[derive(Debug, Clone)]
 pub(crate) struct ScreenTranslationDocument {
     request_id: RequestId,
+    capture_id: RequestId,
     revision: u64,
     machine_base_revision: u64,
     machine_applied: bool,
+    route_capabilities: Option<TranslationBackendCapabilities>,
+    retry_blocks: Option<HashSet<ScreenBlockId>>,
     crop: Option<Arc<RgbaFrame>>,
     crop_rect: PhysicalRect,
     reading_order: Vec<ScreenBlockId>,
@@ -173,6 +323,7 @@ pub(crate) struct PersistedScreenResult {
     pub(crate) crop: Arc<RgbaFrame>,
     pub(crate) blocks: Vec<ScreenTextBlock>,
     pub(crate) translations: Vec<TranslatedScreenBlock>,
+    pub(crate) route_capabilities: Option<TranslationBackendCapabilities>,
     pub(crate) context: SourceContext,
     pub(crate) revision: u64,
     pub(crate) created_unix_ms: u64,
@@ -234,6 +385,7 @@ impl ScreenTranslationDocument {
                     quad: block.quad,
                     fragment_quads: block.fragment_quads,
                     confidence_milli: block.confidence_milli,
+                    ocr_readings_disagree: block.ocr_readings_disagree,
                     machine: None,
                     user_edit: None,
                     warnings: Vec::new(),
@@ -243,9 +395,12 @@ impl ScreenTranslationDocument {
         let crop_rect = crop.rect;
         Ok(Self {
             request_id,
+            capture_id: request_id,
             revision: 0,
             machine_base_revision: 0,
             machine_applied: false,
+            route_capabilities: None,
+            retry_blocks: None,
             crop: Some(crop),
             crop_rect,
             reading_order,
@@ -267,6 +422,9 @@ impl ScreenTranslationDocument {
         )?;
         if !persisted.translations.is_empty() {
             document.apply_machine_blocks(persisted.request_id, 0, persisted.translations)?;
+            document.route_capabilities = persisted.route_capabilities;
+        } else {
+            document.retain_interrupted_translation(None)?;
         }
         document.revision = document.revision.max(persisted.revision);
         Ok(document)
@@ -274,6 +432,18 @@ impl ScreenTranslationDocument {
 
     pub(crate) fn request_id(&self) -> RequestId {
         self.request_id
+    }
+
+    pub(crate) fn capture_id(&self) -> RequestId {
+        self.capture_id
+    }
+
+    pub(crate) fn capture_order(&self) -> (u64, String) {
+        (self.created_unix_ms, self.capture_id.to_string())
+    }
+
+    pub(crate) fn has_pixels_at(&self, now_unix_ms: u64) -> bool {
+        self.has_pixels() && self.expires_unix_ms > now_unix_ms
     }
 
     pub(crate) fn revision(&self) -> u64 {
@@ -292,12 +462,207 @@ impl ScreenTranslationDocument {
             return Err(DocumentError::PixelsExpired);
         }
         self.result_snapshot()?;
+        let retry_blocks: HashSet<_> = self
+            .blocks
+            .iter()
+            .filter(|(_, block)| !block.is_safe_for_copy())
+            .map(|(id, _)| id.clone())
+            .collect();
+        if !self.machine_applied || retry_blocks.is_empty() {
+            return Err(DocumentError::RetryUnavailable);
+        }
         let mut retried = self.clone();
         retried.request_id = request_id;
         retried.revision = self.revision.saturating_add(1);
         retried.machine_base_revision = retried.revision;
         retried.machine_applied = false;
+        retried.route_capabilities = None;
+        retried.retry_blocks = Some(retry_blocks);
         Ok(retried)
+    }
+
+    pub(crate) fn retranslate(
+        &self,
+        request_id: RequestId,
+        expected_revision: u64,
+        now_unix_ms: u64,
+    ) -> Result<Self, DocumentError> {
+        if expected_revision != self.revision {
+            return Err(DocumentError::RevisionMismatch);
+        }
+        if !self.has_pixels_at(now_unix_ms) {
+            return Err(DocumentError::PixelsExpired);
+        }
+        self.result_snapshot()?;
+        let crop = self.crop.as_ref().ok_or(DocumentError::PixelsExpired)?;
+        // A different language gets its own saved result. Reuse the actual
+        // pixels and expiry without overwriting translations or edits saved
+        // in the previous language.
+        Self::new(
+            request_id,
+            Arc::clone(crop),
+            self.source_blocks(),
+            self.context.clone(),
+            now_unix_ms.max(self.created_unix_ms),
+            self.expires_unix_ms,
+        )
+    }
+
+    pub(crate) fn ocr_split_boundaries(&self, block_id: &ScreenBlockId) -> Vec<OcrSplitBoundary> {
+        if self.blocks.len() >= rust_protocol::MAX_SCREEN_BLOCKS {
+            return Vec::new();
+        }
+        let cuts = self.blocks.get(block_id).and_then(split_boundaries).unwrap_or_default();
+        let pixels = PhysicalRect { x: 0, y: 0, ..self.crop_rect };
+        if cuts.len() > 1 && cuts.iter().any(|c| {
+            !physical_rect_contains(pixels, c.before) || !physical_rect_contains(pixels, c.after)
+        }) {
+            return Vec::new();
+        }
+        cuts
+    }
+
+    pub(crate) fn can_merge_ocr_block(&self, block_id: &ScreenBlockId) -> bool {
+        self.ocr_merge_regions(block_id).is_some()
+    }
+
+    pub(crate) fn retry_after_ocr_edit(
+        &self,
+        next_request_id: RequestId,
+        expected_revision: u64,
+        block_id: &ScreenBlockId,
+        edit: OcrBlockEdit,
+    ) -> Result<Self, DocumentError> {
+        if expected_revision != self.revision {
+            return Err(DocumentError::RevisionMismatch);
+        }
+        if self.crop.is_none() {
+            return Err(DocumentError::PixelsExpired);
+        }
+        self.result_snapshot()?;
+        let before = self
+            .blocks
+            .get(block_id)
+            .ok_or(DocumentError::UnknownBlockId)?;
+        let mut edited = self.clone();
+        let mut requested = HashSet::from([block_id.clone()]);
+        match edit {
+            OcrBlockEdit::Replace(source) => {
+                let state = edited
+                    .blocks
+                    .get_mut(block_id)
+                    .ok_or(DocumentError::UnknownBlockId)?;
+                state.source = source;
+                state.ocr_readings_disagree = false;
+            }
+            OcrBlockEdit::Split { first, second, cut_fragment } => {
+                let split = self.ocr_split_boundaries(block_id).into_iter()
+                    .find(|boundary| boundary.cut_fragment == cut_fragment)
+                    .map(|boundary| boundary.cut_fragment)
+                    .ok_or(DocumentError::InvalidOcrEdit)?;
+                let second_id = ScreenBlockId::from(format!("ocr-split-{next_request_id}"));
+                let mut left = before.clone();
+                let mut right = before.clone();
+                left.source = first;
+                right.source = second;
+                right.fragments = left.fragments.split_off(split);
+                if !left.fragment_quads.is_empty() {
+                    right.fragment_quads = left.fragment_quads.split_off(split);
+                }
+                for block in [&mut left, &mut right] {
+                    block.ocr_readings_disagree = false;
+                    block.bounds =
+                        fragment_bounds(&block.fragments).ok_or(DocumentError::InvalidOcrEdit)?;
+                    block.quad = if block.fragment_quads.len() == 1 {
+                        Some(block.fragment_quads[0])
+                    } else {
+                        None
+                    };
+                }
+                let index = edited
+                    .reading_order
+                    .iter()
+                    .position(|id| id == block_id)
+                    .ok_or(DocumentError::UnknownBlockId)?;
+                edited.reading_order.insert(index + 1, second_id.clone());
+                edited.blocks.insert(block_id.clone(), left);
+                edited.blocks.insert(second_id.clone(), right);
+                requested.insert(second_id);
+            }
+            OcrBlockEdit::MergeNext => {
+                let (next_id, bounds) = self
+                    .ocr_merge_regions(block_id)
+                    .ok_or(DocumentError::InvalidOcrEdit)?;
+                let next = edited
+                    .blocks
+                    .remove(next_id)
+                    .ok_or(DocumentError::UnknownBlockId)?;
+                let state = edited
+                    .blocks
+                    .get_mut(block_id)
+                    .ok_or(DocumentError::UnknownBlockId)?;
+                state.source.push(' ');
+                state.source.push_str(&next.source);
+                state.bounds = bounds;
+                state.quad = None;
+                state.fragments.extend(next.fragments);
+                state.fragment_quads.extend(next.fragment_quads);
+                state.confidence_milli = state.confidence_milli.min(next.confidence_milli);
+                state.ocr_readings_disagree |= next.ocr_readings_disagree;
+                edited.reading_order.retain(|id| id != next_id);
+            }
+        }
+        for id in &requested {
+            let block = edited
+                .blocks
+                .get_mut(id)
+                .ok_or(DocumentError::UnknownBlockId)?;
+            if block.source.trim().is_empty()
+                || block.source.len() > rust_protocol::MAX_SCREEN_BLOCK_TEXT_BYTES
+            {
+                return Err(DocumentError::InvalidOcrEdit);
+            }
+            block.machine = None;
+            block.user_edit = None;
+            block.refresh_warnings();
+        }
+        edited.request_id = next_request_id;
+        edited.revision = self.revision.saturating_add(1);
+        edited.machine_base_revision = edited.revision;
+        edited.machine_applied = false;
+        edited.route_capabilities = None;
+        edited.retry_blocks = Some(requested);
+        if edited.context.nearby_text.is_some() {
+            let source = edited.source_text();
+            edited.context = crate::source_context::ContextCollector::attach_nearby_text(
+                edited.context,
+                &source,
+            );
+        }
+        Ok(edited)
+    }
+
+    fn ocr_merge_regions(
+        &self,
+        block_id: &ScreenBlockId,
+    ) -> Option<(&ScreenBlockId, PhysicalRect)> {
+        let index = self.reading_order.iter().position(|id| id == block_id)?;
+        let next_id = self.reading_order.get(index + 1)?;
+        let first = self.blocks.get(block_id)?;
+        let next = self.blocks.get(next_id)?;
+        if first.fragment_quads.is_empty() != next.fragment_quads.is_empty()
+            || !adjacent_ocr_regions(first.bounds, next.bounds)
+        {
+            return None;
+        }
+        let bounds = fragment_bounds(&[first.bounds, next.bounds])?;
+        // A merge must not enclose a third source region between the two boxes.
+        if self.blocks.iter().any(|(id, block)| {
+            id != block_id && id != next_id && contains_rect_center(bounds, block.bounds)
+        }) {
+            return None;
+        }
+        Some((next_id, bounds))
     }
 
     pub(crate) fn crop_rect(&self) -> PhysicalRect {
@@ -306,6 +671,36 @@ impl ScreenTranslationDocument {
 
     pub(crate) fn has_pixels(&self) -> bool {
         self.crop.is_some()
+    }
+
+    pub(crate) fn can_retry(&self) -> bool {
+        self.has_pixels()
+            && self.machine_applied
+            && self.blocks.values().any(|block| !block.is_safe_for_copy())
+    }
+
+    pub(crate) fn is_unchanged_numeric(&self, block_id: &ScreenBlockId, text: &str) -> bool {
+        self.blocks
+            .get(block_id)
+            .is_some_and(|block| block.is_unchanged_numeric(text))
+    }
+
+    pub(crate) fn has_translation_requiring_direction(&self) -> bool {
+        self.blocks.values().any(|block| {
+            block.user_edit.is_some()
+                || (block.is_safe_for_copy()
+                    && block
+                        .effective_translation()
+                        .is_some_and(|text| !block.is_unchanged_numeric(text)))
+        })
+    }
+
+    pub(crate) fn has_requested_block(&self, block_id: &ScreenBlockId) -> bool {
+        self.blocks.contains_key(block_id)
+            && self
+                .retry_blocks
+                .as_ref()
+                .is_none_or(|requested| requested.contains(block_id))
     }
 
     pub(crate) fn block(&self, block_id: &ScreenBlockId) -> Option<&ScreenBlockState> {
@@ -325,9 +720,52 @@ impl ScreenTranslationDocument {
                     bounds: state.bounds,
                     fragments: state.fragments.clone(),
                     confidence_milli: state.confidence_milli,
+                    ocr_readings_disagree: state.ocr_readings_disagree,
                 })
             })
             .collect()
+    }
+
+    pub(crate) fn machine_input_blocks(&self) -> Vec<ScreenTextBlock> {
+        self.source_blocks()
+            .into_iter()
+            .filter(|block| self.has_requested_block(&block.block_id))
+            .collect()
+    }
+
+    pub(crate) fn retain_interrupted_translation(
+        &mut self,
+        partials: Option<&HashMap<ScreenBlockId, String>>,
+    ) -> Result<bool, DocumentError> {
+        if self.machine_applied {
+            return Ok(false);
+        }
+        let results = self
+            .reading_order
+            .iter()
+            .filter(|block_id| self.has_requested_block(block_id))
+            .map(|block_id| {
+                if let Some(text) = partials.and_then(|partial| partial.get(block_id)) {
+                    return TranslatedScreenBlock {
+                        block_id: block_id.clone(),
+                        translated_text: text.clone(),
+                        completion: BlockCompletion::Completed,
+                        failure_message: None,
+                    };
+                }
+                self.blocks
+                    .get(block_id)
+                    .and_then(|state| state.machine.clone())
+                    .unwrap_or_else(|| TranslatedScreenBlock {
+                        block_id: block_id.clone(),
+                        translated_text: String::new(),
+                        completion: BlockCompletion::Failed,
+                        failure_message: None,
+                    })
+            })
+            .collect();
+        self.apply_machine_blocks(self.request_id, self.machine_base_revision, results)?;
+        Ok(true)
     }
 
     pub(crate) fn source_text(&self) -> String {
@@ -361,6 +799,28 @@ impl ScreenTranslationDocument {
         Ok(translations.join("\n\n"))
     }
 
+    pub(crate) fn apply_reported_blocks(
+        &mut self,
+        request_id: RequestId,
+        base_revision: u64,
+        blocks: Vec<TranslatedScreenBlock>,
+        capabilities: TranslationBackendCapabilities,
+    ) -> Result<(), DocumentError> {
+        // The worker also reports limited capabilities when it merely copied
+        // numbers or already translated text, before selecting any engine.
+        let route_known = capabilities != TranslationBackendCapabilities::limited()
+            || blocks.iter().any(|row| {
+                row.completion != BlockCompletion::Completed
+                    || self
+                        .blocks
+                        .get(&row.block_id)
+                        .is_some_and(|block| block.source != row.translated_text)
+            });
+        self.apply_machine_blocks(request_id, base_revision, blocks)?;
+        self.route_capabilities = route_known.then_some(capabilities);
+        Ok(())
+    }
+
     pub(crate) fn apply_machine_blocks(
         &mut self,
         request_id: RequestId,
@@ -376,33 +836,35 @@ impl ScreenTranslationDocument {
         if self.machine_applied {
             return Err(DocumentError::MachineResultAlreadyApplied);
         }
-        if translated.len() < self.blocks.len() {
+        let expected = self
+            .retry_blocks
+            .as_ref()
+            .map_or(self.blocks.len(), HashSet::len);
+        if translated.len() < expected {
             return Err(DocumentError::MissingBlockId);
         }
         let mut by_id = HashMap::with_capacity(translated.len());
         for block in translated {
-            if !self.blocks.contains_key(&block.block_id) {
+            if !self.has_requested_block(&block.block_id) {
                 return Err(DocumentError::UnknownBlockId);
             }
             if by_id.insert(block.block_id.clone(), block).is_some() {
                 return Err(DocumentError::DuplicateBlockId);
             }
         }
-        if by_id.len() != self.blocks.len() {
+        if by_id.len() != expected {
             return Err(DocumentError::MissingBlockId);
         }
-        for block_id in &self.reading_order {
-            let machine = by_id
-                .remove(block_id)
-                .ok_or(DocumentError::MissingBlockId)?;
+        for (block_id, machine) in by_id {
             let state = self
                 .blocks
-                .get_mut(block_id)
+                .get_mut(&block_id)
                 .ok_or(DocumentError::UnknownBlockId)?;
             state.machine = Some(machine);
             state.refresh_warnings();
         }
         self.machine_applied = true;
+        self.retry_blocks = None;
         self.revision = self.revision.saturating_add(1);
         Ok(())
     }
@@ -493,11 +955,14 @@ impl ScreenTranslationDocument {
                 bounds: state.bounds,
                 fragments: state.fragments.clone(),
                 confidence_milli: state.confidence_milli,
+                ocr_readings_disagree: state.ocr_readings_disagree,
             });
         }
         Ok(ScreenResultSnapshot {
             request_id: self.request_id,
+            capture_id: self.capture_id,
             revision: self.revision,
+            route_capabilities: self.route_capabilities,
             crop: self.crop.clone(),
             crop_rect: self.crop_rect,
             blocks,
@@ -506,6 +971,144 @@ impl ScreenTranslationDocument {
             expires_unix_ms: self.expires_unix_ms,
         })
     }
+}
+
+fn rect_edges(rect: PhysicalRect) -> (i64, i64, i64, i64) {
+    let x = i64::from(rect.x);
+    let y = i64::from(rect.y);
+    (x, y, x + i64::from(rect.width), y + i64::from(rect.height))
+}
+
+fn fragment_bounds(fragments: &[PhysicalRect]) -> Option<PhysicalRect> {
+    let (mut left, mut top, mut right, mut bottom) = rect_edges(*fragments.first()?);
+    for &fragment in &fragments[1..] {
+        let (x, y, r, b) = rect_edges(fragment);
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(r);
+        bottom = bottom.max(b);
+    }
+    Some(PhysicalRect {
+        x: i32::try_from(left).ok()?,
+        y: i32::try_from(top).ok()?,
+        width: u32::try_from(right - left).ok()?,
+        height: u32::try_from(bottom - top).ok()?,
+    })
+}
+
+fn contains_rect_center(container: PhysicalRect, rect: PhysicalRect) -> bool {
+    let (left, top, right, bottom) = rect_edges(container);
+    let (x, y, r, b) = rect_edges(rect);
+    left * 2 <= x + r && x + r < right * 2 && top * 2 <= y + b && y + b < bottom * 2
+}
+
+fn adjacent_ocr_regions(first: PhysicalRect, second: PhysicalRect) -> bool {
+    let (x, y, right, bottom) = rect_edges(first);
+    let (next_x, next_y, next_right, next_bottom) = rect_edges(second);
+    let x_shared = right.min(next_right) - x.max(next_x);
+    let y_shared = bottom.min(next_bottom) - y.max(next_y);
+    let height = i64::from(first.height.min(second.height));
+    let width = i64::from(first.width.min(second.width));
+    if y_shared * 2 >= height {
+        // Side-by-side pieces, including overlapping padding from OCR.
+        x_shared >= -height && x_shared * 2 < width
+    } else {
+        // Consecutive baselines aligned in the same column.
+        next_y > y && next_y - bottom <= height && x_shared * 2 >= width
+    }
+}
+
+fn split_boundaries(block: &ScreenBlockState) -> Option<Vec<OcrSplitBoundary>> {
+    let fragments = block.fragments.as_slice();
+    if let [first, second] = fragments
+        && adjacent_ocr_regions(*first, *second)
+    {
+        return Some(vec![OcrSplitBoundary {
+            cut_fragment: 1,
+            before: *first,
+            after: *second,
+        }]);
+    }
+    if fragments.len() < 2 {
+        return None;
+    }
+    let geometry = split_reading_geometry(block)?;
+    let same_row = |a, b| {
+        let (_, y, _, bottom) = rect_edges(a);
+        let (_, next_y, _, next_bottom) = rect_edges(b);
+        let overlap = bottom.min(next_bottom) - y.max(next_y);
+        overlap * 2 >= i64::from(a.height.min(b.height))
+    };
+    let mut rows = Vec::new();
+    let mut start = 0;
+    for end in 1..=geometry.len() {
+        if end < geometry.len() && same_row(geometry[end - 1], geometry[end]) {
+            continue;
+        }
+        let mut horizontal = geometry[start..end].to_vec();
+        horizontal.sort_by_key(|rect| rect.x);
+        if horizontal.iter().any(|&rect| !same_row(geometry[start], rect))
+            || horizontal.windows(2).any(|p| !adjacent_ocr_regions(p[0], p[1]))
+        {
+            return None;
+        }
+        rows.push((start, fragment_bounds(&horizontal)?, fragment_bounds(&fragments[start..end])?));
+        start = end;
+    }
+    let mut boundaries = Vec::new();
+    for pair in rows.windows(2) {
+        let (_, upper, before) = pair[0];
+        let (cut_fragment, lower, after) = pair[1];
+        if same_row(upper, lower) || lower.y <= upper.y || !adjacent_ocr_regions(upper, lower) {
+            return None;
+        }
+        if rows.len() > 2 {
+            let (x1, _, r1, _) = rect_edges(upper);
+            let (x2, _, r2, _) = rect_edges(lower);
+            let shift = (x1 - x2).abs().min((r1 - r2).abs())
+                .min((x1 + r1 - x2 - r2).abs() / 2);
+            if shift > i64::from(upper.height.min(lower.height)) {
+                return None;
+            }
+        }
+        boundaries.push(OcrSplitBoundary { cut_fragment, before, after });
+    }
+    Some(boundaries)
+}
+
+// Group in the reading direction, but always cut and show the original physical fragments.
+fn split_reading_geometry(block: &ScreenBlockState) -> Option<Vec<PhysicalRect>> {
+    let Some(first) = block.fragment_quads.first() else {
+        return Some(block.fragments.clone());
+    };
+    let axis = |quad: &PhysicalQuad| {
+        let [a, b, c, d] = quad.points;
+        let x = f64::from(b.x) - f64::from(a.x) + f64::from(c.x) - f64::from(d.x);
+        let y = f64::from(b.y) - f64::from(a.y) + f64::from(c.y) - f64::from(d.y);
+        let length = x.hypot(y);
+        (x / length, y / length)
+    };
+    let (ux, uy) = axis(first);
+    block.fragment_quads.iter().map(|quad| {
+        let (vx, vy) = axis(quad);
+        let alignment = ux * vx + uy * vy;
+        if !alignment.is_finite() || alignment < 5_f64.to_radians().cos() {
+            return None;
+        }
+        let project = |dx: f64, dy: f64| {
+            let points = quad.points.map(|p| {
+                let x = f64::from(p.x) - f64::from(first.points[0].x);
+                let y = f64::from(p.y) - f64::from(first.points[0].y);
+                (x * dx + y * dy).round() as i64
+            });
+            let start = points.iter().min().copied()?;
+            let extent = u32::try_from(points.iter().max().copied()? - start).ok()?;
+            (extent > 0).then_some((i32::try_from(start).ok()?, extent))
+        };
+        let (x, width) = project(ux, uy)?;
+        let (y, height) = project(-uy, ux)?;
+        Some(PhysicalRect { x, y, width, height })
+    }).collect()
 }
 
 fn physical_rect_contains(outer: PhysicalRect, inner: PhysicalRect) -> bool {
@@ -660,8 +1263,9 @@ mod tests {
     };
 
     use super::{
-        DocumentError, PersistedScreenResult, PreservationKind, ScreenTranslationDocument,
-        UserTranslationEdit, preservation_warnings, screen_blocks_from_ocr,
+        DocumentError, OcrBlockEdit, PersistedScreenResult, PreservationKind,
+        ScreenTranslationDocument, UserTranslationEdit, preservation_warnings,
+        screen_blocks_from_ocr,
     };
 
     fn block(id: &str, source: &str, confidence_milli: u16) -> ScreenTextBlock {
@@ -678,6 +1282,7 @@ mod tests {
             },
             fragments: Vec::new(),
             confidence_milli,
+            ocr_readings_disagree: false,
         }
     }
 
@@ -719,9 +1324,323 @@ mod tests {
     }
 
     #[test]
+    fn editing_an_unchanged_numeric_machine_row_requires_a_language_direction() {
+        let id = RequestId::new();
+        let block_id = ScreenBlockId::from("number");
+        let mut doc = ScreenTranslationDocument::new(
+            id,
+            crop(),
+            vec![block("number", "+25 %", 990)],
+            SourceContext::default(),
+            1_000,
+            2_000,
+        )
+        .unwrap();
+        doc.apply_machine_blocks(id, 0, vec![translated("number", "+25 %")])
+            .unwrap();
+        assert!(doc.is_unchanged_numeric(&block_id, "+25 %"));
+        assert!(!doc.is_unchanged_numeric(&block_id, "+25%"));
+        assert!(!doc.is_unchanged_numeric(&ScreenBlockId::from("missing"), "+25 %"));
+        assert!(!doc.has_translation_requiring_direction());
+        doc.save_user_edit(&block_id, doc.revision(), UserTranslationEdit::new("+25 %"))
+            .unwrap();
+        assert!(doc.has_translation_requiring_direction());
+    }
+
+    #[test]
+    fn correcting_one_ocr_row_restarts_only_that_row_without_losing_other_edits() {
+        let old_id = RequestId::new();
+        let mut old = ScreenTranslationDocument::restore(PersistedScreenResult {
+            request_id: old_id,
+            route_capabilities: None,
+            crop: crop(),
+            blocks: vec![
+                ScreenTextBlock {
+                    ocr_readings_disagree: true,
+                    ..block("a", "Ul 25", 920)
+                },
+                ScreenTextBlock {
+                    ocr_readings_disagree: true,
+                    ..block("b", "Cooldown", 910)
+                },
+            ],
+            translations: vec![translated("a", "Ул 25"), translated("b", "Перезарядка")],
+            context: SourceContext {
+                nearby_text: Some("Ul 25\nCooldown".into()),
+                ..SourceContext::default()
+            },
+            revision: 3,
+            created_unix_ms: 1_000,
+            expires_unix_ms: 2_000,
+        })
+        .unwrap();
+        let first = ScreenBlockId::from("a");
+        let other = ScreenBlockId::from("b");
+        old.save_user_edit(&other, 3, UserTranslationEdit::new("Ручное значение"))
+            .unwrap();
+        let next_id = RequestId::new();
+        let mut updated = old
+            .retry_after_ocr_edit(next_id, 4, &first, OcrBlockEdit::Replace("UI 25".into()))
+            .unwrap();
+        assert_eq!(updated.capture_id(), old_id);
+        assert_eq!(updated.revision(), 5);
+        assert_eq!(updated.machine_input_blocks()[0].source_text, "UI 25");
+        assert!(!updated.machine_input_blocks()[0].ocr_readings_disagree);
+        assert!(updated.block(&other).unwrap().ocr_readings_disagree);
+        assert!(old.block(&first).unwrap().ocr_readings_disagree);
+        assert_eq!(updated.machine_input_blocks().len(), 1);
+        assert_eq!(
+            updated.effective_translation(&other),
+            Some("Ручное значение")
+        );
+        assert_eq!(old.block(&first).unwrap().source, "Ul 25");
+        assert!(
+            updated
+                .context
+                .nearby_text
+                .as_ref()
+                .unwrap()
+                .contains("UI 25")
+        );
+        assert_eq!(
+            updated.apply_machine_blocks(old_id, 4, vec![translated("a", "old")]),
+            Err(DocumentError::RequestMismatch)
+        );
+        updated
+            .apply_machine_blocks(next_id, 5, vec![translated("a", "Интерфейс 25")])
+            .unwrap();
+        assert_eq!(
+            updated.copy_text().unwrap(),
+            "Интерфейс 25\n\nРучное значение"
+        );
+    }
+
+    #[test]
+    fn four_line_review_splits_only_the_selected_geometry_and_preserves_the_link() {
+        let rect = |x, y, width, height| PhysicalRect { x, y, width, height };
+        let fragments = [
+            rect(14, 94, 393, 18), rect(14, 110, 403, 18),
+            rect(15, 128, 398, 15), rect(14, 141, 330, 20),
+        ];
+        let first = "Software is downloaded through a QR code. The software UI is basic and isn't intuitive, however, the instructions that come with";
+        let second = "the device will help. This thing is AMAZiNG! I copied the .exe file to my work computer (scanned it for viruses before d";
+        let quads = [
+            [(14,94),(407,94),(407,112),(14,112)], [(14,110),(417,110),(417,128),(14,128)],
+            [(15,128),(413,128),(413,143),(15,143)], [(14,142),(344,141),(344,160),(14,161)],
+        ].map(|points| rust_protocol::PhysicalQuad {
+            points: points.map(|(x,y)| rust_protocol::PhysicalPoint { x, y }),
+        });
+        let review = ScreenTextBlock {
+            bounds: super::fragment_bounds(&fragments).unwrap(),
+            fragments: fragments.to_vec(), fragment_quads: quads.to_vec(),
+            ..block("review", &format!("{first} {second}"), 990)
+        };
+        let link = ScreenTextBlock { bounds: rect(344, 141, 83, 19), ..block("link", "Читать ещё", 990) };
+        let id = RequestId::new();
+        let frame = Arc::new(RgbaFrame::try_new(rect(970,1000,439,222), 439*4, vec![255;439*222*4]).unwrap());
+        let mut doc = ScreenTranslationDocument::new(id, frame, vec![review, link], SourceContext::default(), 100, 200).unwrap();
+        doc.apply_machine_blocks(id, 0, vec![translated("review", "Отзыв"), translated("link", "Читать ещё")]).unwrap();
+        let review_id = ScreenBlockId::from("review");
+        let boundaries = doc.ocr_split_boundaries(&review_id);
+        assert_eq!(boundaries.iter().map(|cut| cut.cut_fragment).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!((boundaries[1].before, boundaries[1].after), (fragments[1], fragments[2]));
+        let split = |revision, cut_fragment| doc.retry_after_ocr_edit(
+            RequestId::new(), revision, &review_id,
+            OcrBlockEdit::Split { first: first.into(), second: second.into(), cut_fragment },
+        );
+        assert_eq!(split(0, 2).unwrap_err(), DocumentError::RevisionMismatch);
+        assert_eq!(split(doc.revision(), 4).unwrap_err(), DocumentError::InvalidOcrEdit);
+        let mut next = split(doc.revision(), 2).unwrap();
+        let rows = next.machine_input_blocks();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].fragments, fragments[..2]);
+        assert_eq!(rows[1].fragments, fragments[2..]);
+        assert_eq!(rows[0].fragment_quads, quads[..2]);
+        assert_eq!(rows[1].fragment_quads, quads[2..]);
+        assert_eq!(rows[0].source_text, first);
+        assert_eq!(rows[1].source_text, second);
+        next.apply_machine_blocks(next.request_id(), next.revision(), vec![
+            translated(rows[0].block_id.as_str(), "Первая"), translated(rows[1].block_id.as_str(), "Вторая"),
+        ]).unwrap();
+        assert_eq!(next.copy_text().unwrap(), "Первая\n\nВторая\n\nЧитать ещё");
+        assert_eq!(next.source_blocks()[2].bounds, rect(344, 141, 83, 19));
+    }
+
+    #[test]
+    fn legacy_multiline_splits_keep_whole_rows_and_reject_disconnected_columns() {
+        let rect = |x, y, width| PhysicalRect { x, y, width, height: 16 };
+        let cuts = |fragments: &[PhysicalRect]| {
+            let combined = ScreenTextBlock {
+                bounds: super::fragment_bounds(fragments).unwrap(), fragments: fragments.to_vec(),
+                ..block("a", "Several saved rows", 980)
+            };
+            let frame = Arc::new(RgbaFrame::try_new(
+                PhysicalRect { x: 800, y: 200, width: 772, height: 294 },
+                772 * 4, vec![255; 772 * 294 * 4],
+            ).unwrap());
+            let doc = ScreenTranslationDocument::new(RequestId::new(), frame, vec![combined],
+                SourceContext::default(), 100, 200).unwrap();
+            doc.ocr_split_boundaries(&ScreenBlockId::from("a")).into_iter()
+                .map(|b| b.cut_fragment).collect::<Vec<_>>()
+        };
+        let rows: Vec<_> = (0..8).flat_map(|i| [
+            rect(12, 10 + 18*i, 40), rect(56, 10 + 18*i, 30)
+        ]).collect();
+        assert_eq!(cuts(&rows), [2, 4, 6, 8, 10, 12, 14]);
+        let spanish = [
+            PhysicalRect { x: 158, y: 109, width: 581, height: 23 },
+            PhysicalRect { x: 159, y: 131, width: 567, height: 18 },
+            PhysicalRect { x: 160, y: 151, width: 510, height: 18 },
+        ];
+        assert_eq!(cuts(&spanish), [1, 2]);
+        let mut columns = rows.clone();
+        columns[5].x = 200;
+        assert!(cuts(&columns).is_empty());
+        let mut reordered = rows;
+        reordered[4..8].rotate_left(2);
+        assert!(cuts(&reordered).is_empty());
+    }
+
+    #[test]
+    fn splitting_and_merging_use_the_original_fragments_and_reject_other_columns() {
+        use rust_protocol::{PhysicalPoint, PhysicalQuad};
+
+        let rect = |x, y| PhysicalRect {
+            x,
+            y,
+            width: 100,
+            height: 18,
+        };
+        let quad = |r: PhysicalRect| PhysicalQuad {
+            points: [
+                PhysicalPoint { x: r.x, y: r.y },
+                PhysicalPoint {
+                    x: r.x + r.width as i32,
+                    y: r.y,
+                },
+                PhysicalPoint {
+                    x: r.x + r.width as i32,
+                    y: r.y + r.height as i32,
+                },
+                PhysicalPoint {
+                    x: r.x,
+                    y: r.y + r.height as i32,
+                },
+            ],
+        };
+        let fragments = [rect(10, 10), rect(10, 30)];
+        let quads = fragments.map(quad);
+        let combined = ScreenTextBlock {
+            bounds: super::fragment_bounds(&fragments).unwrap(),
+            fragments: fragments.to_vec(),
+            fragment_quads: quads.to_vec(),
+            ocr_readings_disagree: true,
+            ..block("a", "Left next", 990)
+        };
+        let separate = ScreenTextBlock {
+            bounds: rect(280, 30),
+            ..block("col", "Other column", 990)
+        };
+        let mut doc = ScreenTranslationDocument::new(
+            RequestId::new(),
+            crop(),
+            vec![combined, separate],
+            SourceContext::default(),
+            1_000,
+            2_000,
+        )
+        .unwrap();
+        doc.retain_interrupted_translation(None).unwrap();
+        let id = ScreenBlockId::from("a");
+        assert_eq!(doc.ocr_split_boundaries(&id)[0].cut_fragment, 1);
+        assert!(!doc.can_merge_ocr_block(&id));
+        assert_eq!(
+            super::parse_ocr_split("Left\r\nnext"),
+            Some(("Left", "next"))
+        );
+        assert_eq!(super::parse_ocr_split("Left\n\nnext"), None);
+        let mut split = doc
+            .retry_after_ocr_edit(
+                RequestId::new(),
+                doc.revision(),
+                &id,
+                OcrBlockEdit::Split {
+                    first: "Left".into(),
+                    second: "Next".into(),
+                    cut_fragment: 1,
+                },
+            )
+            .unwrap();
+        let input = split.machine_input_blocks();
+        assert_eq!(input.len(), 2);
+        for (i, block) in input.iter().enumerate() {
+            assert_eq!(block.bounds, fragments[i]);
+            assert_eq!(block.fragment_quads, [quads[i]]);
+            assert!(!block.ocr_readings_disagree);
+        }
+        assert!(!split.can_merge_ocr_block(&input[1].block_id));
+        split.retain_interrupted_translation(None).unwrap();
+        split
+            .blocks
+            .get_mut(&input[1].block_id)
+            .unwrap()
+            .ocr_readings_disagree = true;
+        let merged = split
+            .retry_after_ocr_edit(
+                RequestId::new(),
+                split.revision(),
+                &id,
+                OcrBlockEdit::MergeNext,
+            )
+            .unwrap();
+        let input = merged.machine_input_blocks();
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0].source_text, "Left Next");
+        assert_eq!(input[0].fragment_quads, quads);
+        assert!(input[0].ocr_readings_disagree);
+        assert_eq!(merged.source_blocks().len(), 2);
+    }
+
+    #[test]
+    fn explicit_copy_choices_handle_ready_and_unfinished_rows() {
+        use super::ScreenCopyMode;
+        let result = document();
+        let mut snapshot = result
+            .partial_snapshot(&std::collections::HashMap::from([(
+                ScreenBlockId::from("a"),
+                "Урон 25".to_owned(),
+            )]))
+            .unwrap();
+        snapshot.blocks[1].translation = "Rejected provider text".into();
+        let copy = |mode, selected| snapshot.copy_contents(mode, selected, "[Not translated]");
+        assert_eq!(
+            copy(ScreenCopyMode::Selected, Some(0)).as_deref(),
+            Some("Урон 25")
+        );
+        assert_eq!(
+            copy(ScreenCopyMode::Selected, Some(1)).as_deref(),
+            Some("Cooldown")
+        );
+        assert!(copy(ScreenCopyMode::Selected, None).is_none());
+        assert_eq!(
+            copy(ScreenCopyMode::Translation, None).as_deref(),
+            Some("Урон 25")
+        );
+        assert_eq!(
+            copy(ScreenCopyMode::Original, None).as_deref(),
+            Some("Damage 25\n\nCooldown")
+        );
+        assert_eq!(
+            copy(ScreenCopyMode::Both, None).as_deref(),
+            Some("Damage 25\nУрон 25\n\nCooldown\n[Not translated]")
+        );
+    }
+
+    #[test]
     fn persisted_effective_translation_restores_with_its_monotonic_revision() {
         let request_id = RequestId::new();
         let restored = ScreenTranslationDocument::restore(PersistedScreenResult {
+            route_capabilities: None,
             request_id,
             crop: crop(),
             blocks: vec![block("a", "Cooldown", 900)],
@@ -751,6 +1670,7 @@ mod tests {
                     height: 10,
                 },
                 confidence_milli: 900,
+                ocr_readings_disagree: false,
             },
             rust_ocr_engine::ReconstructedElement {
                 quad: None,
@@ -762,6 +1682,7 @@ mod tests {
                     height: 10,
                 },
                 confidence_milli: 800,
+                ocr_readings_disagree: false,
             },
         ]);
 
@@ -784,6 +1705,7 @@ mod tests {
                 height: 21,
             },
             confidence_milli: 990,
+            ocr_readings_disagree: false,
         };
         let magical = rust_ocr_engine::ReconstructedElement {
             quad: None,
@@ -795,6 +1717,7 @@ mod tests {
                 height: 14,
             },
             confidence_milli: 980,
+            ocr_readings_disagree: false,
         };
         let blocks = screen_blocks_from_ocr(vec![damage_type.clone(), magical.clone()]);
 
@@ -852,6 +1775,7 @@ mod tests {
                     height: 20,
                 },
                 confidence_milli: 990,
+                ocr_readings_disagree: false,
             },
             rust_ocr_engine::ReconstructedElement {
                 quad: None,
@@ -863,6 +1787,7 @@ mod tests {
                     height: 16,
                 },
                 confidence_milli: 990,
+                ocr_readings_disagree: false,
             },
         ]);
         assert_eq!(blocks.len(), 1);

@@ -1,4 +1,4 @@
-use rust_protocol::{CompanionRendererEvent, InputHostEvent, TranslationWorkerEvent};
+use rust_protocol::{InputHostEvent, TranslationWorkerEvent};
 
 use super::{RuntimeEvent, WorkerKind};
 
@@ -279,31 +279,13 @@ fn translation_history(instance_id: u64) -> RuntimeEvent {
     )
 }
 
-fn companion_ready(instance_id: u64) -> RuntimeEvent {
-    RuntimeEvent::companion(
-        instance_id,
-        CompanionRendererEvent::Ready {
-            protocol_version: 1,
-        },
-    )
-}
-
-fn companion_home(instance_id: u64) -> RuntimeEvent {
-    RuntimeEvent::companion(
-        instance_id,
-        CompanionRendererEvent::HomePositionChanged { x: 25, y: 50 },
-    )
-}
-
 #[test]
 fn buffered_generic_worker_events_cannot_reach_replacement_handlers() {
     type EventFixture = (WorkerKind, fn(u64) -> RuntimeEvent);
-    let fixtures: [EventFixture; 5] = [
+    let fixtures: [EventFixture; 3] = [
         (WorkerKind::Input, input_ready),
         (WorkerKind::Translation, translation_ready),
         (WorkerKind::Translation, translation_history),
-        (WorkerKind::Companion, companion_ready),
-        (WorkerKind::Companion, companion_home),
     ];
     for (expected_kind, event) in fixtures {
         assert!(

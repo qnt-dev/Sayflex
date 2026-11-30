@@ -14,6 +14,7 @@ fn line(text: &str, x: i32, y: i32, width: u32, confidence_milli: u16) -> OcrLin
             height: 18,
         },
         confidence_milli,
+        ocr_readings_disagree: false,
     }
 }
 
@@ -48,6 +49,7 @@ fn element(
             height,
         },
         confidence_milli,
+        ocr_readings_disagree: false,
     }
 }
 
@@ -109,6 +111,19 @@ fn a_caption_and_the_link_beside_it_stay_separate_rows() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].text, "LATEST NEWS");
     assert_eq!(rows[1].text, "VIEW ALL");
+}
+
+#[test]
+fn read_more_label_does_not_join_the_ocr_rows_of_a_review() {
+    let body = element("I copied the file to my computer", 15, 140, 311, 20, 997);
+    let label = element("Читать ещё", 329, 140, 74, 20, 995);
+    let rows = reconstruct_visual_rows(&[body, label]);
+    let blocks = reconstruct_visual_paragraphs(&rows);
+
+    assert_eq!(rows.len(), 2);
+    assert_eq!(blocks[0].text, "I copied the file to my computer");
+    assert_eq!(blocks[1].text, "Читать ещё");
+    assert_eq!(blocks[0].bounds.width, 311);
 }
 
 #[test]
@@ -191,6 +206,63 @@ fn tilted_word_fragments_merge_in_local_baseline_coordinates() {
 }
 
 #[test]
+fn arabic_row_reads_from_the_right_without_reversing_recognized_words() {
+    let left = tilted_element("اليومية", 0.0, 0.0, 58.0, 12.0);
+    let right = tilted_element("مهامك", 63.0, 0.0, 43.0, 12.0);
+    let rows = reconstruct_visual_rows(&[left.clone(), right.clone()]);
+
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text, "مهامك اليومية");
+    assert_eq!(rows[0].fragments, [right.bounds, left.bounds]);
+    assert_eq!(
+        rows[0].fragment_quads,
+        [right.quad.unwrap(), left.quad.unwrap()]
+    );
+
+    let lines = [left, right].map(|part| OcrLine {
+        text: part.text,
+        quad: part.quad,
+        bounds: part.bounds,
+        confidence_milli: part.confidence_milli,
+        ocr_readings_disagree: part.ocr_readings_disagree,
+    });
+    assert_eq!(reconstruct_text(&lines, 650).unwrap().text, "مهامك اليومية");
+}
+
+#[test]
+fn a_latin_title_and_year_keep_their_order_inside_an_arabic_row() {
+    let elements = [
+        tilted_element("جاهز", 0.0, 0.0, 38.0, 0.0),
+        tilted_element("Open", 41.0, 0.0, 36.0, 0.0),
+        tilted_element("File", 80.0, 0.0, 30.0, 0.0),
+        tilted_element("2026", 113.0, 0.0, 36.0, 0.0),
+        tilted_element("التقرير", 152.0, 0.0, 55.0, 0.0),
+    ];
+    let rows = reconstruct_visual_rows(&elements);
+    let order = [4, 1, 2, 3, 0];
+
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text, "التقرير Open File 2026 جاهز");
+    assert_eq!(rows[0].fragments, order.map(|i| elements[i].bounds));
+    assert_eq!(
+        rows[0].fragment_quads,
+        order.map(|i| elements[i].quad.unwrap())
+    );
+}
+
+#[test]
+fn english_row_uses_physical_reading_order_when_ocr_returns_the_right_box_first() {
+    let left = element("Open", 10, 20, 40, 18, 980);
+    let right = element("File 2026", 54, 19, 84, 18, 980);
+    let rows = reconstruct_visual_rows(&[right.clone(), left.clone()]);
+
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text, "Open File 2026");
+    assert_eq!(rows[0].fragments, [left.bounds, right.bounds]);
+    assert!(rows[0].fragment_quads.is_empty());
+}
+
+#[test]
 fn perspective_quad_survives_reconstruction_without_becoming_a_rectangle() {
     let quad = PhysicalQuad {
         points: [
@@ -210,11 +282,14 @@ fn perspective_quad_survives_reconstruction_without_becoming_a_rectangle() {
         },
         quad: Some(quad),
         confidence_milli: 980,
+        ocr_readings_disagree: true,
     };
     let reconstructed = reconstruct_text(&[source], 650).unwrap();
     let rows = reconstruct_visual_rows(&reconstructed.elements);
     assert_eq!(rows[0].quad, Some(quad));
     assert_eq!(rows[0].fragment_quads, vec![quad]);
+    assert_eq!(rows[0].confidence_milli, 980);
+    assert!(rows[0].ocr_readings_disagree);
 }
 
 #[test]
@@ -239,6 +314,7 @@ fn tilted_reading_order_uses_baselines_instead_of_box_tops() {
         bounds: element.bounds,
         quad: element.quad,
         confidence_milli: element.confidence_milli,
+        ocr_readings_disagree: element.ocr_readings_disagree,
     });
     let reconstructed = reconstruct_text(&lines, 650).unwrap();
     assert_eq!(reconstructed.elements[0].text, "First short line");
@@ -247,7 +323,7 @@ fn tilted_reading_order_uses_baselines_instead_of_box_tops() {
 
 #[test]
 fn document_paragraphs_keep_date_short_signature_and_line_masks_separate() {
-    let elements = [
+    let mut elements = [
         ("Recipient", 0.0, 0.0, 140.0),
         ("April 12,2030", 800.0, 40.0, 220.0),
         ("First paragraph begins", 0.0, 100.0, 1000.0),
@@ -262,6 +338,7 @@ fn document_paragraphs_keep_date_short_signature_and_line_masks_separate() {
         ("A. Example", 0.0, 452.0, 150.0),
     ]
     .map(|(text, x, y, width)| tilted_element(text, x, y, width, 11.0));
+    elements[4].ocr_readings_disagree = true;
     let rows = reconstruct_visual_rows(&elements);
     assert_eq!(rows.len(), elements.len());
     let blocks = reconstruct_visual_paragraphs(&rows);
@@ -269,6 +346,9 @@ fn document_paragraphs_keep_date_short_signature_and_line_masks_separate() {
     assert_eq!(blocks[1].text, "April 12,2030");
     assert_eq!(blocks[2].fragments.len(), 4);
     assert_eq!(blocks[3].fragments.len(), 3);
+    assert!(blocks[2].ocr_readings_disagree);
+    assert!(!blocks[3].ocr_readings_disagree);
+    assert_eq!(blocks[2].confidence_milli, 980);
     assert_eq!(blocks[4].text, "Thank you.");
     assert_eq!(blocks[5].text, "Sincerely,");
     assert_eq!(blocks[6].text, "A. Example");
@@ -283,6 +363,87 @@ fn document_paragraphs_keep_date_short_signature_and_line_masks_separate() {
         blocks
             .iter()
             .all(|block| block.quad.unwrap().is_within(block.bounds))
+    );
+}
+
+#[test]
+fn dense_product_description_keeps_numbered_items_and_headings_apart() {
+    // These box sizes and baseline steps reproduce the two incomplete
+    // sentences from the saved keyboard description.
+    let elements = [
+        ("1. Four precision knobs that", 32, 73, 1011, 24),
+        ("rotate 360 degrees for optimal control.", 33, 90, 1009, 21),
+        ("2. Three layers with LED indicators.", 32, 105, 1024, 23),
+        ("5. It meets the needs of users from", 32, 217, 975, 23),
+        ("designers to gamers.", 32, 233, 994, 24),
+        ("Specification:", 33, 249, 110, 21),
+        ("Name: Mechanical keyboard", 32, 264, 274, 22),
+        ("Material: ABS", 32, 280, 150, 21),
+    ]
+    .map(|(text, x, y, width, height)| {
+        let mut row = element(text, x, y, width, height, 980);
+        let right = x + width as i32;
+        let bottom = y + height as i32;
+        row.quad = Some(PhysicalQuad {
+            points: [
+                PhysicalPoint { x, y },
+                PhysicalPoint { x: right, y },
+                PhysicalPoint {
+                    x: right,
+                    y: bottom,
+                },
+                PhysicalPoint { x, y: bottom },
+            ],
+        });
+        row
+    });
+    let rows = reconstruct_visual_rows(&elements);
+    let blocks = reconstruct_visual_paragraphs(&rows);
+    assert_eq!(
+        blocks
+            .iter()
+            .map(|block| block.text.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "1. Four precision knobs that rotate 360 degrees for optimal control.",
+            "2. Three layers with LED indicators.",
+            "5. It meets the needs of users from designers to gamers.",
+            "Specification:",
+            "Name: Mechanical keyboard",
+            "Material: ABS",
+        ]
+    );
+    assert_eq!(
+        blocks[0].fragment_quads,
+        [elements[0].quad.unwrap(), elements[1].quad.unwrap()]
+    );
+    assert_eq!(
+        blocks[2].fragments,
+        [elements[3].bounds, elements[4].bounds]
+    );
+}
+
+#[test]
+fn numbered_markers_are_not_decimal_values_or_product_labels() {
+    let lines = [
+        line("1. Connect the device over", 10, 10, 490, 990),
+        line("2.4 GHz or a cable.", 10, 30, 300, 980),
+        line("2) Select the mode called", 10, 50, 532, 970),
+        line("3 layer function.", 10, 70, 290, 960),
+        line("(3) Apply the settings.", 10, 90, 320, 950),
+    ];
+    let result = reconstruct_text(&lines, 650).unwrap();
+    assert_eq!(
+        result
+            .blocks
+            .iter()
+            .map(|block| block.text.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "1. Connect the device over\n2.4 GHz or a cable.",
+            "2) Select the mode called\n3 layer function.",
+            "(3) Apply the settings.",
+        ]
     );
 }
 
@@ -361,13 +522,67 @@ fn columns_are_read_top_to_bottom_then_left_to_right() {
 }
 
 #[test]
-fn lowercase_lexical_hyphenation_is_joined() {
+fn a_visible_discretionary_hyphen_is_removed_when_the_document_confirms_the_spelling() {
+    let mut lines = hyphenated("trans-", "lation");
+    lines.push(line("translation", 10, 100, 100, 950));
     assert_eq!(
-        reconstruct_text(&hyphenated("trans-", "lation"), 650)
-            .unwrap()
-            .text,
-        "translation"
+        reconstruct_text(&lines, 650).unwrap().text,
+        "translation\n\ntranslation"
     );
+}
+
+fn assert_wrapped_word(lines: [(&str, f64); 2], expected: &str) {
+    let [(first, first_width), (second, second_width)] = lines;
+    let lines = [
+        tilted_element(first, 0.0, 0.0, first_width, 0.0),
+        tilted_element(second, 0.0, 26.0, second_width, 0.0),
+    ]
+    .map(|element| OcrLine {
+        text: element.text,
+        bounds: element.bounds,
+        quad: element.quad,
+        confidence_milli: element.confidence_milli,
+        ocr_readings_disagree: element.ocr_readings_disagree,
+    });
+    let reconstructed = reconstruct_text(&lines, 650).unwrap();
+    let rows = reconstruct_visual_rows(&reconstructed.elements);
+    let paragraphs = reconstruct_visual_paragraphs(&rows);
+
+    assert_eq!(rows.len(), 2);
+    assert_eq!(reconstructed.text, expected);
+    assert_eq!(paragraphs.len(), 1);
+    assert_eq!(paragraphs[0].text, expected);
+    assert_eq!(paragraphs[0].fragments, [lines[0].bounds, lines[1].bounds]);
+    assert_eq!(
+        paragraphs[0].fragment_quads,
+        [lines[0].quad.unwrap(), lines[1].quad.unwrap()]
+    );
+}
+
+#[test]
+fn wrapped_compound_keeps_its_visible_hyphen_in_context_and_translation() {
+    assert_wrapped_word(
+        [("two-", 38.0), ("factor authentication", 176.0)],
+        "two-factor authentication",
+    );
+}
+
+#[test]
+fn a_soft_hyphen_disappears_at_a_line_break_in_context_and_translation() {
+    assert_wrapped_word([("trans\u{00AD}", 45.0), ("lation", 47.0)], "translation");
+}
+
+#[test]
+fn adjacent_chinese_characters_form_one_word_without_an_inserted_space() {
+    let elements = [
+        tilted_element("中", 0.0, 0.0, 18.0, 0.0),
+        tilted_element("文", 20.0, 0.0, 18.0, 0.0),
+    ];
+    let rows = reconstruct_visual_rows(&elements);
+
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text, "中文");
+    assert_eq!(rows[0].fragments, [elements[0].bounds, elements[1].bounds]);
 }
 
 #[test]
@@ -503,7 +718,7 @@ fn lexical_hyphen_pair_never_pushes_a_dense_block_past_the_limit() {
         line("Dense rendered line 2", 10, 50, 420, 990),
         line("Dense rendered line 3", 10, 70, 420, 990),
         line("Dense rendered line 4", 10, 90, 420, 990),
-        line("trans-", 10, 110, 420, 990),
+        line("trans\u{00AD}", 10, 110, 420, 990),
         line("lation", 10, 130, 420, 990),
         line("Dense rendered line 7", 10, 150, 420, 990),
     ];

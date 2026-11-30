@@ -133,6 +133,63 @@ msgstr "Аудіо надсилається до {audio}, текст — до {t
 msgid "Audio leaves this device for {audio}"
 msgstr "Аудіо надсилається до {audio}"
 
+msgid "Target language for this image"
+msgstr "Мова перекладу цього знімка"
+
+msgid "Edit block"
+msgstr "Редагування блоку"
+
+msgid "Recognized text"
+msgstr "Розпізнаний текст"
+
+msgid "Change one field to save a correction, or save both to the glossary."
+msgstr "Для виправлення змініть одне поле. Обидві зміни можна зберегти у словнику."
+
+msgid "Where should the original image be split?"
+msgstr "Де розділити вихідне зображення?"
+
+msgid "Split after original line {}"
+msgstr "Розділити після рядка {} оригіналу"
+
+msgid "Split at line break"
+msgstr "Розділити за розривом рядка"
+
+msgid "Merge with next block"
+msgstr "Об’єднати з наступним блоком"
+
+msgid "Retry saving to glossary"
+msgstr "Повторити запис у словник"
+
+msgid "Save to glossary"
+msgstr "Зберегти у словник"
+
+msgid "This block cannot be changed with the selected action."
+msgstr "Для цього блоку вибрана дія недоступна."
+
+msgid "This glossary contains terms you saved. Each rule applies to its own languages and context."
+msgstr "Тут зберігаються додані вами терміни. Кожне правило діє для своєї пари мов і контексту."
+
+msgid "Double-click a text block on the image and choose Save to glossary."
+msgstr "Двічі клацніть текстовий блок на знімку й виберіть «Зберегти у словник»."
+
+msgid "Saving will translate this block again."
+msgstr "Після збереження цей блок буде перекладено заново."
+
+msgid "Review original text"
+msgstr "Переглянути вихідний фрагмент"
+
+msgid "Low OCR confidence."
+msgstr "Низька впевненість розпізнавання тексту."
+
+msgid "Text recognition produced conflicting readings."
+msgstr "Розпізнавання дало різні варіанти цього фрагмента."
+
+msgid "The source text may be cut off."
+msgstr "Вихідний текст може бути обрізаний."
+
+msgid "Zoom in on the text in the original app and select the area again."
+msgstr "Збільште текст у вихідній програмі й знову виділіть ділянку."
+
 msgid "Auto"
 msgstr "Авто"
 
@@ -250,24 +307,6 @@ msgstr "не завантажено"
 msgid "COLOUR"
 msgstr "КОЛІР"
 
-msgid "Companion orb"
-msgstr "Помічник"
-
-msgid "Companion Orb is active on the desktop."
-msgstr "Companion Orb активний на робочому столі."
-
-msgid "Companion Orb is unavailable: {error}"
-msgstr "Companion Orb недоступний: {error}"
-
-msgid "Companion Orb protocol mismatch. Reinstall the complete application."
-msgstr "Протокол сфери-компаньйона не збігається. Повністю перевстановіть програму."
-
-msgid "Companion Orb restarted. Dictation continued normally."
-msgstr "Companion Orb перезапущено. Диктування тривало нормально."
-
-msgid "Companion Orb: {message}"
-msgstr "Куля-супутник: {message}"
-
 msgid "Cooling down"
 msgstr "Охолодження"
 
@@ -306,9 +345,6 @@ msgstr "Не вдалося завершити запис: {error}"
 
 msgid "Could not remove the local model: {error}"
 msgstr "Не вдалося видалити локальну модель: {error}"
-
-msgid "Could not start Companion Orb: {error}"
-msgstr "Не вдалося запустити Companion Orb: {error}"
 
 msgid "Could not start recording: {error}"
 msgstr "Не вдалося почати запис: {error}"
@@ -587,9 +623,6 @@ msgstr "Менше навантаження на графічний процес
 
 msgid "Level bars beside a studio microphone"
 msgstr "Смуги рівнів біля студійного мікрофона"
-
-msgid "Listening; Companion Orb unavailable: {error}"
-msgstr "аудіювання; Супутня сфера недоступна: {error}"
 
 msgid "Listening…"
 msgstr "Слухаю…"
@@ -1076,9 +1109,6 @@ msgstr "Запуск"
 msgid "Starting workers…"
 msgstr "Запуск робочих процесів…"
 
-msgid "Stays where you put it, between dictations"
-msgstr "Залишається на вибраному місці між диктуваннями"
-
 msgid "Stored encrypted with Windows DPAPI, in its own file and never in settings.json. Once saved it is never shown again — only the last four characters."
 msgstr "Зберігається у зашифрованому вигляді за допомогою Windows DPAPI у власному файлі, а не у файлі settings.json. Після збереження більше не відображається — показуються лише останні чотири символи."
 
@@ -1205,9 +1235,6 @@ msgstr "Цю модель не навчено перекладу. Скорист
 
 msgid "This shortcut was not accepted. Choose another."
 msgstr "Це сполучення не прийнято. Виберіть інше."
-
-msgid "Between dictations, point to the companion, hold Ctrl + Alt, and drag with the left mouse button. Its position is saved."
-msgstr "Між диктуваннями наведіть курсор на помічника, утримуйте Ctrl + Alt і перетягніть його лівою кнопкою миші. Положення збережеться."
 
 msgid "Tools"
 msgstr "Інструменти"
@@ -1504,14 +1531,14 @@ msgstr "Цей вміст захищено, тому його не можна з
 msgid "Select an area that contains text."
 msgstr "Виділіть область, що містить текст."
 
-msgid "No readable text was found in the selected area."
-msgstr "У виділеній області не знайдено читабельного тексту."
+msgid "No readable text. Zoom in on the original text and select the area again."
+msgstr "Текст не розпізнано. Збільште його у вихідній програмі й знову виділіть ділянку."
 
 msgid "The local screen-reading model is not installed. Install it in Models."
 msgstr "Локальну модель розпізнавання тексту на екрані не встановлено. Установіть її в розділі «Моделі»."
 
-msgid "This language is not available for local screen reading."
-msgstr "Ця мова недоступна для локального розпізнавання тексту на екрані."
+msgid "This language isn’t available for screen reading. Select the text’s language in Settings → Translation."
+msgstr "Мова розпізнавання недоступна. Виберіть мову тексту в розділі «Налаштування → Переклад»."
 
 msgid "Screen text recognition stopped unexpectedly. Try again."
 msgstr "Розпізнавання тексту на екрані несподівано зупинилося. Спробуйте ще раз."
@@ -1589,9 +1616,6 @@ msgstr "Відкрити останній"
 msgid "Do not keep"
 msgstr "Не зберігати"
 
-msgid "Double-click translated text on a screen result, then save a correction or confirm the existing translation."
-msgstr "Двічі клацніть перекладений текст на знімку, потім збережіть виправлення або підтвердьте поточний переклад."
-
 msgid "Edit"
 msgstr "Змінити"
 
@@ -1603,9 +1627,6 @@ msgstr "Зберігати тимчасово"
 
 msgid "No approved translations yet"
 msgstr "Затверджених перекладів ще немає"
-
-msgid "Only translations you corrected and saved or explicitly confirmed appear here. Rules remain separate for different languages and contexts."
-msgstr "Тут з’являються лише переклади, які ви виправили й зберегли або явно підтвердили. Правила для різних мов і контекстів зберігаються окремо."
 
 msgid "Personal glossary"
 msgstr "Особистий глосарій"
@@ -1633,6 +1654,15 @@ msgstr "Збережені знімки екрана"
 
 msgid "Temporary screen captures are kept for up to 24 hours and 500 MB. The size limit can remove older captures sooner."
 msgstr "Тимчасові знімки екрана зберігаються до 24 годин і займають не більше 500 МБ. Через обмеження розміру старі знімки можуть видалятися раніше."
+
+msgid "Save original image"
+msgstr "Зберегти оригінал"
+
+msgid "Save translated image"
+msgstr "Зберегти зображення з перекладом"
+
+msgid "No translated text is visible on the image."
+msgstr "На зображенні немає видимого перекладу."
 
 msgid "Save file"
 msgstr "Зберегти файл"
@@ -1667,14 +1697,29 @@ msgstr "КОПІЮВАТИ ТЕКСТ"
 msgid "Saved to glossary"
 msgstr "Збережено до глосарія"
 
-msgid "Confirm"
-msgstr "Підтвердити"
-
-msgid "Correct translation"
-msgstr "Виправити переклад"
-
 msgid "Save failed. Your correction is still here."
 msgstr "Не вдалося зберегти. Ваше виправлення не втрачено."
+
+msgid "Saving correction…"
+msgstr "Зберігаємо виправлення…"
+
+msgid "Save or cancel this correction before selecting another block."
+msgstr "Збережіть або скасуйте це виправлення, перш ніж вибрати інший блок."
+
+msgid "Selected block"
+msgstr "Вибраний блок"
+
+msgid "No block selected"
+msgstr "Блок не вибрано"
+
+msgid "No translated blocks"
+msgstr "Немає перекладених блоків"
+
+msgid "{} of {} blocks translated"
+msgstr "Перекладено {} з {} блоків"
+
+msgid "Copy failed"
+msgstr "Не вдалося скопіювати"
 
 msgid "SayFlex total"
 msgstr "SayFlex — усього"
@@ -1684,6 +1729,12 @@ msgstr "SayFlex може вивантажувати невикористовув
 
 msgid "The saved screen translation could not be restored."
 msgstr "Не вдалося відновити збережений переклад знімка екрана."
+
+msgid "The translation changed a protected value."
+msgstr "Під час перекладу змінилося захищене значення."
+
+msgid "This block could not be translated in time."
+msgstr "Не вдалося перекласти цей фрагмент вчасно."
 
 msgid "Some parts could not be translated. The original text is marked."
 msgstr "Частину тексту не перекладено. Оригінальні фрагменти позначено."
@@ -1865,5 +1916,71 @@ msgstr "Друкувати текст"
 msgid "Fast. Clipboard tools and remote sessions can read the text for a moment"
 msgstr "Швидко. Програми буфера обміну й віддалені сеанси можуть на мить прочитати текст"
 
+msgid "Retry translation to determine the languages before editing."
+msgstr "Повторіть переклад, щоб визначити мови перед редагуванням."
+
+msgid "This block is unavailable for editing."
+msgstr "Цей блок недоступний для редагування."
+
+msgid "The original capture is unavailable."
+msgstr "Початковий знімок недоступний."
+
+msgid "Saving the original PNG…"
+msgstr "Зберігаємо початковий PNG…"
+
+msgid "Saving the translated PNG…"
+msgstr "Збереження PNG із перекладом…"
+
+msgid "Translated PNG saved. Text applied to {applied} of {total} blocks."
+msgstr "PNG із перекладом збережено. Написи нанесено у {applied} із {total} блоків."
+
+msgid "Original PNG saved."
+msgstr "Початковий PNG збережено."
+
+msgid "Preparing the translated PNG…"
+msgstr "Підготовка PNG із перекладом…"
+
+msgid "No translated text fits on the image."
+msgstr "Перекладений текст не вміщується на зображенні."
+
+msgid "Could not save the PNG. Check the destination and try again."
+msgstr "Не вдалося зберегти PNG. Перевірте папку та спробуйте ще раз."
+
+msgid "Could not delete the screenshot. It may be open in another app."
+msgstr "Не вдалося видалити знімок. Можливо, він відкритий в іншій програмі."
+
 msgid "No clipboard. Slower; editors with auto-completion may change the text"
 msgstr "Без буфера обміну. Повільніше; редактори з автодоповненням можуть змінити текст"
+
+msgid "Translation engine capabilities"
+msgstr "Можливості рушія перекладу"
+
+msgid "Supported"
+msgstr "Підтримується"
+
+msgid "Not confirmed"
+msgstr "Не підтверджено"
+
+msgid "Waiting for this attempt to finish."
+msgstr "Очікуємо завершення цієї спроби перекладу."
+
+msgid "No engine capabilities were reported for this attempt."
+msgstr "Рушій не повідомив про свої можливості для цієї спроби."
+
+msgid "Support reported for this attempt"
+msgstr "Можливості, підтверджені для цієї спроби"
+
+msgid "Structured text blocks"
+msgstr "Структуровані блоки тексту"
+
+msgid "Context instructions"
+msgstr "Вказівки щодо контексту"
+
+msgid "Glossary guidance"
+msgstr "Підказки глосарія"
+
+msgid "An exact glossary match can still apply to a whole block."
+msgstr "Якщо весь блок точно збігається із записом глосарія, можна застосувати переклад із нього."
+
+msgid "Engine"
+msgstr "Рушій"

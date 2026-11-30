@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use rust_protocol::{OcrFailureKind, OcrLine, PhysicalPoint, PhysicalQuad, PhysicalRect};
 
 const MAX_DENSE_BLOCK_LINES: u64 = 6;
@@ -27,6 +29,7 @@ pub struct ReconstructedElement {
     pub bounds: rust_protocol::PhysicalRect,
     pub quad: Option<PhysicalQuad>,
     pub confidence_milli: u16,
+    pub ocr_readings_disagree: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,10 +40,18 @@ pub struct ReconstructedVisualRow {
     pub fragments: Vec<rust_protocol::PhysicalRect>,
     pub fragment_quads: Vec<PhysicalQuad>,
     pub confidence_milli: u16,
+    pub ocr_readings_disagree: bool,
 }
 
 pub fn reconstruct_visual_rows(elements: &[ReconstructedElement]) -> Vec<ReconstructedVisualRow> {
-    let mut rows: Vec<VisualRowBuilder> = Vec::new();
+    group_visual_rows(elements)
+        .into_iter()
+        .map(VisualRowBuilder::finish)
+        .collect()
+}
+
+fn group_visual_rows(elements: &[ReconstructedElement]) -> Vec<VisualRowBuilder<'_>> {
+    let mut rows: Vec<VisualRowBuilder<'_>> = Vec::new();
     for element in elements {
         let target = rows
             .iter()
@@ -54,7 +65,7 @@ pub fn reconstruct_visual_rows(elements: &[ReconstructedElement]) -> Vec<Reconst
             rows.push(VisualRowBuilder::new(element));
         }
     }
-    rows.into_iter().map(VisualRowBuilder::finish).collect()
+    rows
 }
 
 /// Conservatively join wrapped document lines after detecting visual rows.
@@ -63,16 +74,20 @@ pub fn reconstruct_visual_rows(elements: &[ReconstructedElement]) -> Vec<Reconst
 pub fn reconstruct_visual_paragraphs(
     rows: &[ReconstructedVisualRow],
 ) -> Vec<ReconstructedVisualRow> {
+    let spellings = written_spellings(rows.iter().map(|row| row.text.as_str()));
     let mut paragraphs: Vec<ReconstructedVisualRow> = Vec::new();
     let mut previous: Option<&ReconstructedVisualRow> = None;
     let mut line_count = 0_u64;
     let mut previous_step: Option<f64> = None;
-    for row in rows {
+    for (index, row) in rows.iter().enumerate() {
         let step = previous.and_then(|previous| {
             let frame = QuadFrame::new(previous.quad?);
             let a = frame.extent(previous.quad?);
             let b = frame.extent(row.quad?);
             Some((b.1 + b.3 - a.1 - a.3) * 0.5)
+        });
+        let begins_wrapped_word = rows.get(index + 1).is_some_and(|next| {
+            hyphenated_word(&row.text, &next.text).is_some() && paragraph_continues(row, next)
         });
         let joins = previous.is_some_and(|previous| paragraph_continues(previous, row))
             // Detector polygons include padding around the ink. Once a
@@ -80,6 +95,7 @@ pub fn reconstruct_visual_paragraphs(
             // must not be mistaken for another line of that paragraph.
             && previous_step.zip(step).is_none_or(|(previous, next)| next <= previous * 1.5)
             && line_count < MAX_DENSE_BLOCK_LINES
+            && (!begins_wrapped_word || line_count + 1 < MAX_DENSE_BLOCK_LINES)
             && paragraphs.last().is_some_and(|paragraph| {
                 paragraph.text.len() + row.text.len()
                     < rust_protocol::MAX_SCREEN_BLOCK_TEXT_BYTES
@@ -90,22 +106,25 @@ pub fn reconstruct_visual_paragraphs(
             let next_count = row.fragments.len() as u64;
             let confidence = u64::from(paragraph.confidence_milli) * old_count
                 + u64::from(row.confidence_milli) * next_count;
-            if lexical_hyphen_continuation(&paragraph.text, &row.text) {
-                paragraph.text.pop();
-                paragraph.text.push_str(row.text.trim());
-            } else {
-                append_visual_fragment(&mut paragraph.text, &row.text);
+            let previous = previous.expect("previous visual row");
+            match hyphen_at_break(&previous.text, &row.text, &spellings) {
+                Some(hyphen) => {
+                    hyphen.apply(&mut paragraph.text);
+                    paragraph.text.push_str(row.text.trim());
+                }
+                None => append_visual_fragment(&mut paragraph.text, &row.text),
             }
             paragraph.fragments.extend_from_slice(&row.fragments);
             paragraph
                 .fragment_quads
                 .extend_from_slice(&row.fragment_quads);
             let quad = QuadFrame::new(paragraph.quad.expect("validated paragraph geometry"))
-                .enclose(&paragraph.fragment_quads);
+                .enclose(paragraph.fragment_quads.iter().copied());
             paragraph.quad = Some(quad);
             paragraph.bounds =
                 union_rect(union_rect(paragraph.bounds, row.bounds), quad_bounds(quad));
             paragraph.confidence_milli = (confidence / (old_count + next_count).max(1)) as u16;
+            paragraph.ocr_readings_disagree |= row.ocr_readings_disagree;
             line_count += 1;
         } else {
             paragraphs.push(row.clone());
@@ -128,6 +147,10 @@ fn paragraph_continues(previous: &ReconstructedVisualRow, next: &ReconstructedVi
         || previous.fragment_quads.len() != previous.fragments.len()
         || next.fragment_quads.len() != next.fragments.len()
         || starts_list_item(&next.text)
+        || labeled_field_value(&next.text).is_some()
+        || labeled_field_value(&previous.text) == Some("")
+        || is_russian_read_more_label(&previous.text)
+        || is_russian_read_more_label(&next.text)
     {
         return false;
     }
@@ -143,43 +166,56 @@ fn paragraph_continues(previous: &ReconstructedVisualRow, next: &ReconstructedVi
     let step = (b.1 + b.3 - a.1 - a.3) * 0.5;
     let minimum_height = height.min(next_height);
     let maximum_height = height.max(next_height);
+    let indent = b.0 - a.0;
+    let aligned = indent.abs() <= maximum_height
+        || (starts_list_item(&previous.text) && indent > 0.0 && indent <= 2.0 * maximum_height);
+    // A detector's box includes padding above and below the ink. Lines that
+    // visibly wrap in a dense list can therefore overlap by more than 25%.
+    let unfinished = previous.text.trim_end().ends_with(|character: char| {
+        character.is_alphabetic() || matches!(character, '-' | '\u{00AD}')
+    });
+    let minimum_step = minimum_height * if unfinished { 0.65 } else { 0.75 };
     // A short final line ends a paragraph. A full-width line may contain a
     // sentence ending, so punctuation alone is not a paragraph boundary.
-    a.2 - a.0 >= height * 12.0
+    let wrapped_word = indent.abs() <= maximum_height * 0.5
+        && hyphenated_word(&previous.text, &next.text).is_some();
+    (a.2 - a.0 >= height * 12.0 || wrapped_word)
         && maximum_height <= minimum_height * 1.4
-        && (a.0 - b.0).abs() <= maximum_height
-        && step >= minimum_height * 0.75
+        && aligned
+        && step >= minimum_step
         && step <= maximum_height * 1.8
 }
 
-struct VisualRowBuilder {
-    text: String,
+struct VisualRowBuilder<'a> {
     bounds: rust_protocol::PhysicalRect,
     quad: Option<PhysicalQuad>,
-    fragments: Vec<rust_protocol::PhysicalRect>,
-    fragment_quads: Vec<PhysicalQuad>,
+    parts: Vec<&'a ReconstructedElement>,
     confidence_total: u64,
-    fragment_count: u64,
     contains_unmergeable_noise: bool,
 }
 
-impl VisualRowBuilder {
-    fn new(element: &ReconstructedElement) -> Self {
+impl<'a> VisualRowBuilder<'a> {
+    fn new(element: &'a ReconstructedElement) -> Self {
         let quad = element.quad.filter(|quad| quad.is_within(element.bounds));
         Self {
-            text: element.text.clone(),
             bounds: element.bounds,
             quad,
-            fragments: vec![element.bounds],
-            fragment_quads: quad.into_iter().collect(),
+            parts: vec![element],
             confidence_total: u64::from(element.confidence_milli),
-            fragment_count: 1,
             contains_unmergeable_noise: is_unmergeable_noise(element),
         }
     }
 
     fn accepts(&self, element: &ReconstructedElement) -> bool {
-        if self.contains_unmergeable_noise || is_unmergeable_noise(element) {
+        if self.contains_unmergeable_noise
+            || is_unmergeable_noise(element)
+            || read_more_words(
+                self.parts
+                    .iter()
+                    .flat_map(|part| part.text.split_whitespace()),
+            )
+            || is_russian_read_more_label(&element.text)
+        {
             return false;
         }
         match (
@@ -241,31 +277,123 @@ impl VisualRowBuilder {
         row_baseline.abs_diff(element_baseline)
     }
 
-    fn push(&mut self, element: &ReconstructedElement) {
-        append_visual_fragment(&mut self.text, &element.text);
-        self.fragments.push(element.bounds);
+    fn push(&mut self, element: &'a ReconstructedElement) {
+        self.parts.push(element);
         self.bounds = union_rect(self.bounds, element.bounds);
-        if let (Some(row), Some(next)) = (self.quad, element.quad) {
-            self.fragment_quads.push(next);
-            let quad = QuadFrame::new(row).enclose(&self.fragment_quads);
+        if let Some(row) = self.quad {
+            let quad = QuadFrame::new(row).enclose(self.parts.iter().filter_map(|part| part.quad));
             self.bounds = union_rect(self.bounds, quad_bounds(quad));
             self.quad = Some(quad);
         }
         self.confidence_total = self
             .confidence_total
             .saturating_add(u64::from(element.confidence_milli));
-        self.fragment_count = self.fragment_count.saturating_add(1);
     }
 
-    fn finish(self) -> ReconstructedVisualRow {
+    fn finish(mut self) -> ReconstructedVisualRow {
+        let text = if self.parts.len() == 1 {
+            self.parts[0].text.clone()
+        } else {
+            order_row_fragments(&mut self.parts, self.quad);
+            let mut text = String::new();
+            for part in &self.parts {
+                append_visual_fragment(&mut text, &part.text);
+            }
+            text
+        };
         ReconstructedVisualRow {
-            text: self.text,
+            text,
             bounds: self.bounds,
             quad: self.quad,
-            fragments: self.fragments,
-            fragment_quads: self.fragment_quads,
-            confidence_milli: u16::try_from(self.confidence_total / self.fragment_count.max(1))
+            fragments: self.parts.iter().map(|part| part.bounds).collect(),
+            fragment_quads: self
+                .parts
+                .iter()
+                .filter_map(|part| part.quad.filter(|quad| quad.is_within(part.bounds)))
+                .collect(),
+            confidence_milli: u16::try_from(self.confidence_total / self.parts.len() as u64)
                 .unwrap_or(u16::MAX),
+            ocr_readings_disagree: self.parts.iter().any(|part| part.ocr_readings_disagree),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextDirection {
+    LeftToRight,
+    RightToLeft,
+}
+
+fn fragment_direction(text: &str) -> Option<TextDirection> {
+    let letter = text.chars().find(|ch| ch.is_alphabetic())?;
+    // Arabic and Hebrew letters, including their presentation forms. Numbers
+    // carry no evidence for the base direction and retain their internal order.
+    Some(
+        if matches!(
+            letter,
+            '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FDFF}' |
+            '\u{FE70}'..='\u{FEFC}' | '\u{1EE00}'..='\u{1EEFF}'
+        ) {
+            TextDirection::RightToLeft
+        } else {
+            TextDirection::LeftToRight
+        },
+    )
+}
+
+fn order_row_fragments(parts: &mut [&ReconstructedElement], quad: Option<PhysicalQuad>) {
+    let frame = quad.map(QuadFrame::new);
+    let position = |part: &ReconstructedElement| {
+        if let (Some(frame), Some(quad)) = (frame, part.quad) {
+            frame.extent(quad).0
+        } else {
+            f64::from(part.bounds.x)
+        }
+    };
+    parts.sort_by(|left, right| position(left).total_cmp(&position(right)));
+
+    let mut directions = parts
+        .iter()
+        .filter_map(|part| fragment_direction(&part.text));
+    let Some(first) = directions.next() else {
+        return;
+    };
+    let mut last = first;
+    let mut rtl = usize::from(first == TextDirection::RightToLeft);
+    let mut ltr = 1 - rtl;
+    for direction in directions {
+        last = direction;
+        if direction == TextDirection::RightToLeft {
+            rtl += 1;
+        } else {
+            ltr += 1;
+        }
+    }
+    if rtl == 0 {
+        return;
+    }
+    // Matching edges identify the surrounding phrase even when it contains a
+    // long foreign title. Without a supplied paragraph direction, use the
+    // predominant fragment direction for conflicting edges, preferring LTR on ties.
+    let base = if first == last {
+        first
+    } else if rtl > ltr {
+        TextDirection::RightToLeft
+    } else {
+        TextDirection::LeftToRight
+    };
+    if base == TextDirection::RightToLeft {
+        parts.reverse();
+    }
+    // An embedded phrase is read in its own direction. Its year or other weak
+    // fragments follow it, while a standalone number keeps its place in the
+    // surrounding phrase. Characters inside OCR fragments are already logical.
+    for run in parts.split_mut(|part| fragment_direction(&part.text) == Some(base)) {
+        if run
+            .iter()
+            .any(|part| fragment_direction(&part.text).is_some())
+        {
+            run.reverse();
         }
     }
 }
@@ -306,8 +434,8 @@ impl QuadFrame {
         )
     }
 
-    fn enclose(self, quads: &[PhysicalQuad]) -> PhysicalQuad {
-        let (left, top, right, bottom) = quads.iter().map(|quad| self.extent(*quad)).fold(
+    fn enclose(self, quads: impl Iterator<Item = PhysicalQuad>) -> PhysicalQuad {
+        let (left, top, right, bottom) = quads.map(|quad| self.extent(quad)).fold(
             (
                 f64::INFINITY,
                 f64::INFINITY,
@@ -345,7 +473,7 @@ fn oriented_fragments_share_row(row: PhysicalQuad, next: PhysicalQuad) -> bool {
         && -horizontal_overlap <= 12_f64.max(height * 0.5)
 }
 
-fn quad_bounds(quad: PhysicalQuad) -> PhysicalRect {
+pub(super) fn quad_bounds(quad: PhysicalQuad) -> PhysicalRect {
     let left = quad
         .points
         .iter()
@@ -373,6 +501,19 @@ fn quad_bounds(quad: PhysicalQuad) -> PhysicalRect {
     }
 }
 
+pub fn is_russian_read_more_label(text: &str) -> bool {
+    read_more_words(text.split_whitespace())
+}
+
+fn read_more_words<'a>(mut words: impl Iterator<Item = &'a str>) -> bool {
+    matches!(words.next(), Some("Читать" | "читать" | "ЧИТАТЬ"))
+        && matches!(
+            words.next(),
+            Some("ещё" | "еще" | "Ещё" | "Еще" | "ЕЩЁ" | "ЕЩЕ")
+        )
+        && words.next().is_none()
+}
+
 fn is_unmergeable_noise(element: &ReconstructedElement) -> bool {
     element.confidence_milli < 650 && !element.text.chars().any(char::is_alphabetic)
 }
@@ -390,14 +531,26 @@ fn append_visual_fragment(row: &mut String, fragment: &str) {
         .chars()
         .next_back()
         .is_some_and(|character| "([{«".contains(character));
+    let adjacent_han = row.ends_with(is_han) && fragment.starts_with(is_han);
     if !row.is_empty()
         && !row.ends_with(char::is_whitespace)
         && !fragment_starts_with_closing_punctuation
         && !row_ends_with_opening_punctuation
+        && !adjacent_han
     {
         row.push(' ');
     }
     row.push_str(fragment);
+}
+
+fn is_han(character: char) -> bool {
+    matches!(
+        character,
+        '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{323AF}'
+    ) && character.is_alphabetic()
 }
 
 fn union_rect(
@@ -473,6 +626,52 @@ impl<'a> Column<'a> {
 }
 
 pub fn reconstruct_text(
+    lines: &[OcrLine],
+    min_confidence_milli: u16,
+) -> Result<ReconstructedText, OcrFailureKind> {
+    let mut document = reconstruct_lines(lines, min_confidence_milli)?;
+    let starts_rtl = |part: &ReconstructedElement| {
+        fragment_direction(&part.text) == Some(TextDirection::RightToLeft)
+    };
+    if document.elements.len() > 1 && document.elements.iter().any(starts_rtl) {
+        let rows = group_visual_rows(&document.elements);
+        let joins_rtl = |row: &VisualRowBuilder<'_>| {
+            row.parts.len() > 1 && row.parts.iter().any(|part| starts_rtl(part))
+        };
+        if rows.iter().any(joins_rtl) {
+            // Screen translation uses these same visual rows. Merge the RTL
+            // lines for nearby text context too, retaining the original
+            // elements, masks and recognition statistics in the document.
+            let mut context_lines = Vec::with_capacity(document.elements.len());
+            for row in rows {
+                if joins_rtl(&row) {
+                    let row = row.finish();
+                    context_lines.push(OcrLine {
+                        text: row.text,
+                        bounds: row.bounds,
+                        quad: row.quad,
+                        confidence_milli: row.confidence_milli,
+                        ocr_readings_disagree: row.ocr_readings_disagree,
+                    });
+                } else {
+                    context_lines.extend(row.parts.iter().map(|part| OcrLine {
+                        text: part.text.clone(),
+                        bounds: part.bounds,
+                        quad: part.quad,
+                        confidence_milli: part.confidence_milli,
+                        ocr_readings_disagree: part.ocr_readings_disagree,
+                    }));
+                }
+            }
+            let context = reconstruct_lines(&context_lines, min_confidence_milli)?;
+            document.text = context.text;
+            document.blocks = context.blocks;
+        }
+    }
+    Ok(document)
+}
+
+fn reconstruct_lines(
     lines: &[OcrLine],
     min_confidence_milli: u16,
 ) -> Result<ReconstructedText, OcrFailureKind> {
@@ -562,6 +761,7 @@ pub fn reconstruct_text(
     columns.sort_by_key(Column::anchor_x);
 
     let paragraph_gap = i64::from(median_height) * 7 / 5;
+    let spellings = written_spellings(accepted.iter().map(|line| line.text));
     let mut blocks = Vec::new();
     let mut elements = Vec::with_capacity(accepted.len());
     for column in &mut columns {
@@ -577,9 +777,10 @@ pub fn reconstruct_text(
                     .quad
                     .filter(|quad| quad.is_within(line.source.bounds)),
                 confidence_milli: line.source.confidence_milli,
+                ocr_readings_disagree: line.source.ocr_readings_disagree,
             }
         }));
-        blocks.extend(reconstruct_column(&column.lines, paragraph_gap));
+        blocks.extend(reconstruct_column(&column.lines, paragraph_gap, &spellings));
     }
     let text = blocks
         .iter()
@@ -606,41 +807,43 @@ pub fn reconstruct_text(
     })
 }
 
-fn reconstruct_column(lines: &[AcceptedLine<'_>], paragraph_gap: i64) -> Vec<ReconstructedBlock> {
+fn reconstruct_column(
+    lines: &[AcceptedLine<'_>],
+    paragraph_gap: i64,
+    spellings: &HashSet<&str>,
+) -> Vec<ReconstructedBlock> {
     let mut blocks = Vec::new();
     let mut current: Option<ReconstructedBlockBuilder> = None;
     let mut previous: Option<AcceptedLine<'_>> = None;
     for (index, line) in lines.iter().enumerate() {
-        let lexical_continuation =
-            previous.is_some_and(|previous| lexical_hyphen_continuation(previous.text, line.text));
         let begins_lexical_pair = lines
             .get(index + 1)
-            .is_some_and(|next| lexical_hyphen_continuation(line.text, next.text));
+            .is_some_and(|next| hyphenated_word(line.text, next.text).is_some());
         let starts_paragraph = previous.is_some_and(|previous| {
             let previous_bottom = i64::from(previous.reading_bounds.y)
                 .saturating_add(i64::from(previous.reading_bounds.height));
             let vertical_gap =
                 i64::from(line.reading_bounds.y).saturating_sub(previous_bottom) > paragraph_gap;
-            let explicit_list_item = starts_list_item(line.text);
+            let structural_boundary = starts_list_item(line.text)
+                || labeled_field_value(line.text).is_some()
+                || labeled_field_value(previous.text) == Some("");
             let dense_block_limit = current.as_ref().is_some_and(|block| {
                 block.line_count >= MAX_DENSE_BLOCK_LINES
                     || (begins_lexical_pair && block.line_count + 1 >= MAX_DENSE_BLOCK_LINES)
             });
-            vertical_gap || explicit_list_item || dense_block_limit
+            vertical_gap || structural_boundary || dense_block_limit
         });
         if starts_paragraph && let Some(block) = current.take() {
             blocks.push(block.finish());
         }
         let new_block = current.is_none();
         let block = current.get_or_insert_with(|| ReconstructedBlockBuilder::new(*line));
-        if previous.is_some() {
-            if lexical_continuation {
-                block.text.pop();
-            } else if !starts_paragraph {
-                block.text.push('\n');
-            }
-        }
         if !new_block {
+            let previous = previous.expect("previous line in a continuing column");
+            match hyphen_at_break(previous.text, line.text, spellings) {
+                Some(hyphen) => hyphen.apply(&mut block.text),
+                None => block.text.push('\n'),
+            }
             block.include(*line);
         }
         block.text.push_str(line.text);
@@ -654,9 +857,46 @@ fn reconstruct_column(lines: &[AcceptedLine<'_>], paragraph_gap: i64) -> Vec<Rec
 
 fn starts_list_item(text: &str) -> bool {
     let text = text.trim_start();
-    ["- ", "• ", "‣ ", "◦ ", "▪ ", "– ", "— "]
+    if ["- ", "• ", "‣ ", "◦ ", "▪ ", "– ", "— "]
         .iter()
         .any(|marker| text.starts_with(marker))
+    {
+        return true;
+    }
+    let number = text.strip_prefix('(').unwrap_or(text);
+    let digits = number.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=3).contains(&digits) {
+        return false;
+    }
+    let after_number = &number[digits..];
+    let body = if text.starts_with('(') {
+        after_number.strip_prefix(')')
+    } else {
+        after_number
+            .strip_prefix('.')
+            .or_else(|| after_number.strip_prefix(')'))
+    };
+    // Requiring a space distinguishes a numbered item from a decimal.
+    body.is_some_and(|body| body.starts_with(char::is_whitespace))
+}
+
+fn labeled_field_value(text: &str) -> Option<&str> {
+    let (label, value) = text.trim_start().split_once([':', '：'])?;
+    let label = label.trim_end();
+    let first = label.chars().next()?;
+    if !first.is_alphabetic()
+        || first.is_lowercase()
+        || label.chars().count() > 36
+        || label.split_whitespace().count() > 5
+        || label.chars().any(|character| {
+            !character.is_alphabetic()
+                && !character.is_whitespace()
+                && !matches!(character, '-' | '/')
+        })
+    {
+        return None;
+    }
+    Some(value.trim())
 }
 
 struct ReconstructedBlockBuilder {
@@ -714,22 +954,62 @@ impl ReconstructedBlockBuilder {
     }
 }
 
-fn lexical_hyphen_continuation(previous: &str, next: &str) -> bool {
-    let Some(prefix) = previous.strip_suffix('-') else {
-        return false;
-    };
-    let previous_word = prefix
+enum HyphenAtBreak {
+    Visible,
+    Discretionary,
+}
+
+impl HyphenAtBreak {
+    fn apply(self, text: &mut String) {
+        if matches!(self, Self::Discretionary) {
+            text.pop();
+        }
+    }
+}
+
+fn written_spellings<'a>(lines: impl Iterator<Item = &'a str>) -> HashSet<&'a str> {
+    lines
+        .flat_map(|line| {
+            line.split(|character: char| {
+                !character.is_alphabetic() && !matches!(character, '-' | '\u{2010}')
+            })
+        })
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+fn hyphenated_word<'a>(previous: &'a str, next: &'a str) -> Option<(&'a str, char, &'a str)> {
+    let previous = previous.trim_end();
+    let hyphen = previous.chars().next_back()?;
+    let prefix = previous
+        .strip_suffix(hyphen)
+        .filter(|_| matches!(hyphen, '-' | '\u{2010}' | '\u{00AD}'))?;
+    let left = prefix
         .rsplit(|character: char| !character.is_alphabetic())
         .next()
         .unwrap_or_default();
-    let Some(next_character) = next.chars().next() else {
-        return false;
-    };
-    !previous_word.is_empty()
-        && previous_word.chars().all(char::is_alphabetic)
-        && !previous_word.chars().any(char::is_uppercase)
-        && next_character.is_alphabetic()
-        && !next_character.is_uppercase()
+    let right = next
+        .trim_start()
+        .split(|character: char| !character.is_alphabetic())
+        .next()?;
+    (!left.is_empty()
+        && !left.chars().any(char::is_uppercase)
+        && right
+            .starts_with(|character: char| character.is_alphabetic() && !character.is_uppercase()))
+    .then_some((left, hyphen, right))
+}
+
+fn hyphen_at_break(previous: &str, next: &str, spellings: &HashSet<&str>) -> Option<HyphenAtBreak> {
+    let (left, mark, right) = hyphenated_word(previous, next)?;
+    // OCR can report a visible discretionary hyphen as an ordinary hyphen.
+    // Remove it only when this document also supplies the unbroken spelling.
+    if mark == '\u{00AD}'
+        || (spellings.contains(format!("{left}{right}").as_str())
+            && !spellings.contains(format!("{left}{mark}{right}").as_str()))
+    {
+        return Some(HyphenAtBreak::Discretionary);
+    }
+    Some(HyphenAtBreak::Visible)
 }
 
 fn median(values: impl Iterator<Item = u32>) -> u32 {

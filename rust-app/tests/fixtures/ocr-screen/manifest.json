@@ -21,6 +21,18 @@
     {"file":"light-hi.png","language":"hi","category":"light","expected":"चुने हुए स्क्रीन क्षेत्र का अनुवाद","font":"Nirmala UI"},
     {"file":"dark-ar.png","language":"ar","category":"dark","expected":"ترجمة منطقة الشاشة المحددة","font":"Segoe UI"},
     {"file":"small-mixed.png","language":"auto","category":"small","expected":"Status: готово — build 42","font":"Segoe UI"},
+    {"file":"small-4k-en.png","language":"en","category":"screen-small","expected":"SayFlex keeps the source text.","font":"Segoe UI","contrast":1.0,"rows":1},
+    {"file":"small-4k-en-low.png","language":"en","category":"screen-small","expected":"SayFlex keeps the source text.","font":"Segoe UI","contrast":0.4,"rows":1},
+    {"file":"small-4k-en-neighbours.png","language":"en","category":"screen-small","expected":"SayFlex keeps the source text.\nSayFlex keeps the source text.","font":"Segoe UI","contrast":1.0,"rows":2},
+    {"file":"missing-4k-faint.png","language":"en","category":"screen-recovery","expected":"Open the file\nOpen the file\nOpen the file\nOpen the file","font":"Segoe UI","labels":[[8,0.45,252,511],[10,0.19,2932,845],[10,0.30,921,1180],[11,0.10,2260,1180]]},
+    {"file":"missing-4k-small.png","language":"en","category":"screen-recovery","expected":"Open the file\nOpen the file\nOpen the file\nOpen the file","font":"Segoe UI","labels":[[8,0.19,1592,175],[8,0.45,252,511],[9,0.30,251,845],[12,0.45,2932,1851]]},
+    {"file":"blank-4k.png","language":"auto","category":"screen-recovery","expected":"","font":"Segoe UI","labels":[]},
+    {"file":"faint-screen-light.png","language":"en","category":"screen-low-contrast","expected":"Open the file.\nKeep the screen.","font":"Segoe UI","font_size":14,"colors":[247,236],"origin":[230,238]},
+    {"file":"faint-screen-dark.png","language":"en","category":"screen-low-contrast","expected":"Open the file.\nKeep the screen.","font":"Segoe UI","font_size":14,"colors":[27,37],"origin":[278,271]},
+    {"file":"faint-screen-partial.png","language":"en","category":"screen-low-contrast","expected":"Open the file.\nKeep the screen.","font":"Segoe UI","font_size":18,"colors":[247,237],"origin":[256,231]},
+    {"file":"faint-screen-clipped.png","language":"auto","category":"screen-low-contrast","expected":"Open the file.\nKeep the screen.","font":"Segoe UI","font_size":14,"colors":[247,234],"origin":[228,261]},
+    {"file":"faint-symbols.png","language":"auto","category":"screen-decorative","expected":"","font":"none"},
+    {"file":"protected-text.png","language":"en","category":"screen-protected","expected":"Run \"MINI KeyBoard.exe\" after download.\n\\Release\n/v1/openFile","font":"Segoe UI","font_size":28,"colors":[247,23],"origin":[104,50],"dimensions":[1000,300],"line_step":57},
     {"file":"two-columns.png","language":"en","category":"columns","expected":"Left one\nLeft two\n\nRight one\nRight two","font":"Segoe UI"},
     {"file":"blank.png","language":"auto","category":"blank","expected":"","font":"Segoe UI"}
   ]

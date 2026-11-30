@@ -8,14 +8,18 @@ use image::RgbaImage;
 use rust_protocol::{OcrLanguagePolicy, OcrLine};
 use thiserror::Error;
 
+mod avatar_icons;
 mod homoglyphs;
+mod rating_stars;
 mod reconstruct;
+mod repeated_menu;
 
 pub use homoglyphs::normalize_homoglyphs;
 
 pub use reconstruct::{
     ReconstructedBlock, ReconstructedElement, ReconstructedText, ReconstructedVisualRow,
-    reconstruct_text, reconstruct_visual_paragraphs, reconstruct_visual_rows,
+    is_russian_read_more_label, reconstruct_text, reconstruct_visual_paragraphs,
+    reconstruct_visual_rows,
 };
 
 #[cfg(feature = "ppocr")]
@@ -110,9 +114,16 @@ impl OcrEngine {
         if image.width() == 0 || image.height() == 0 {
             return Err(OcrError::InvalidImage);
         }
-        let document = self
+        let mut document = self
             .adapter
             .recognize(image, language_policy, cancellation)?;
+        document
+            .lines
+            .retain(|line| cancellation.is_cancelled() || !rating_stars::is_five_icon_row(image, line));
+        if !cancellation.is_cancelled() {
+            repeated_menu::omit_confirmed_controls(image, &mut document.lines);
+            avatar_icons::omit_picture_fragments(image, &mut document.lines);
+        }
         if cancellation.is_cancelled() {
             return Err(OcrError::Cancelled);
         }
@@ -239,12 +250,143 @@ mod tests {
                 height: 16,
             },
             confidence_milli: 920,
+            ocr_readings_disagree: false,
         };
         let image = RgbaImage::from_pixel(2, 1, Rgba([1, 2, 3, 255]));
         let document = engine_with(vec![line.clone()])
             .recognize(&image, &OcrLanguagePolicy::Auto, &CancellationToken::new())
             .unwrap();
         assert_eq!(document.lines, vec![line]);
+    }
+
+    #[test]
+    fn only_a_row_of_five_filled_rating_icons_is_removed_from_ocr() {
+        let star = [
+            "......#.......", "......##......", "......##......", ".....###......",
+            ".....####.....", "##############", "#############.", "..##########..",
+            "...########...", "...#######....", "...########...", "...###.####...",
+            "..###....##...", "..##......##..",
+        ];
+        let asterisk = [
+            "....##....", ".#..##..#.", ".##.##.##.", "..######..", "....##....",
+            "..######..", ".##.##.##.", ".#..##..#.", "....##....",
+        ];
+        let mut image = RgbaImage::from_pixel(88, 64, Rgba([252, 252, 253, 255]));
+        for (top, pitch, glyph) in [(3, 16, star.as_slice()), (27, 11, asterisk.as_slice())] {
+            for slot in 0..5 {
+                for (y, row) in glyph.iter().enumerate() {
+                    for (x, byte) in row.bytes().enumerate() {
+                        if byte == b'#' {
+                            image.put_pixel(
+                                4 + slot * pitch + x as u32,
+                                top + y as u32,
+                                Rgba([255, 108, 2, 255]),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let line = |text: &str, y| OcrLine {
+            text: text.to_owned(),
+            bounds: PhysicalRect { x: 1, y, width: 82, height: 20 },
+            quad: None,
+            confidence_milli: 667,
+            ocr_readings_disagree: false,
+        };
+        // Both strings occurred on the same five shapes in the two reviews.
+        let ordinary = line("*****", 24);
+        let text = line("score: *****", 0);
+        for y in 48..55 {
+            image.put_pixel(12, y, Rgba([36, 36, 36, 255]));
+        }
+        image.put_pixel(11, 49, Rgba([36, 36, 36, 255]));
+        let digit = OcrLine {
+            bounds: PhysicalRect { x: 10, y: 47, width: 4, height: 9 },
+            confidence_milli: 440,
+            ..line("1", 47)
+        };
+        let original = image.clone();
+        for reading in ["**", "*****"] {
+            let kept = vec![ordinary.clone(), text.clone(), digit.clone()];
+            let mut lines = vec![line(reading, 0)];
+            lines.extend(kept.clone());
+            let document = engine_with(lines)
+                .recognize(&image, &OcrLanguagePolicy::Auto, &CancellationToken::new())
+                .unwrap();
+            assert_eq!(document.lines, kept);
+            assert_eq!(image, original);
+        }
+    }
+
+    // Ink of one 11 × 13 symbol in the low-contrast capture.
+    const SOLID_HEXAGON: [&str; 13] = [
+        ".....#.....", "....###....", "...#####...", ".#########.", "###########",
+        "###########", "###########", "###########", "###########", "###########",
+        "..#######..", "...#####...", ".....#.....",
+    ];
+
+    fn symbol_strip(shape: &[&str], paper: u8, ink: u8) -> RgbaImage {
+        let mut image = RgbaImage::from_pixel(91, 22, Rgba([paper, paper, paper, 255]));
+        for slot in 0..5 {
+            for (y, row) in shape.iter().enumerate() {
+                for (x, byte) in row.bytes().enumerate() {
+                    if byte == b'#' {
+                        image.put_pixel(4 + slot * 18 + x as u32, 5 + y as u32,
+                            Rgba([ink, ink, ink, 255]));
+                    }
+                }
+            }
+        }
+        image
+    }
+
+    fn recognize_strip(image: &RgbaImage, reading: &str, confidence_milli: u16) -> Vec<OcrLine> {
+        let line = OcrLine {
+            text: reading.to_owned(),
+            bounds: PhysicalRect { x: 0, y: 0, width: 91, height: 22 },
+            quad: None,
+            confidence_milli,
+            ocr_readings_disagree: false,
+        };
+        engine_with(vec![line])
+            .recognize(image, &OcrLanguagePolicy::Auto, &CancellationToken::new())
+            .unwrap().lines
+    }
+
+    #[test]
+    fn five_solid_hexagons_are_omitted_for_both_recorded_ocr_readings() {
+        for (paper, ink) in [(247, 235), (27, 39)] {
+            let image = symbol_strip(&SOLID_HEXAGON, paper, ink);
+            let original = image.clone();
+            for (reading, score) in [("•••••", 520), ("00000", 998)] {
+                assert!(recognize_strip(&image, reading, score).is_empty());
+            }
+            assert_eq!(recognize_strip(&image, "Code 00000", 998).len(), 1);
+            assert_eq!(image, original);
+        }
+    }
+
+    #[test]
+    fn printed_zeroes_round_bullets_and_incomplete_hexagons_are_kept() {
+        let zero = [ // Segoe UI Bold 18 px, thresholded to the same two tones as the symbols.
+            "..####...", ".#######.", "###..###.", "###...##.", "###...###",
+            "##....###", "##....###", "##....###", "###...###", "###...##.",
+            "###..###.", ".######..", "..####...",
+        ];
+        let bullet = [
+            "....###....", "..#######..", ".#########.", ".#########.", "###########",
+            "###########", "###########", "###########", "###########", ".#########.",
+            ".#########.", "..#######..", "....###....",
+        ];
+        let mut hollow = SOLID_HEXAGON;
+        hollow[6] = "#####.#####";
+        for (shape, reading) in [(&zero, "00000"), (&bullet, "•••••"), (&hollow, "00000")] {
+            assert_eq!(recognize_strip(&symbol_strip(shape, 247, 235), reading, 998).len(), 1);
+        }
+        let mut incomplete = symbol_strip(&SOLID_HEXAGON, 247, 235);
+        incomplete.put_pixel(4 + 4 * 18 + 5, 5, Rgba([247, 247, 247, 255]));
+        assert_eq!(recognize_strip(&incomplete, "•••••", 520).len(), 1);
     }
 
     #[test]

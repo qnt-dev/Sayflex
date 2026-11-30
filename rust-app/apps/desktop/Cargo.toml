@@ -10,14 +10,13 @@ build = "build.rs"
 
 [dependencies]
 base64 = { version = "0.22.1", optional = true }
-pet_orb = { version = "0.1.0", path = "../../../desktop-pet/crates/pet_orb" }
-pet_particles = { version = "0.1.0", path = "../../../desktop-pet/crates/pet_particles" }
-pet_render = { version = "0.1.0", path = "../../../desktop-pet/crates/pet_render" }
 rust-app-core = { version = "0.8.0", path = "../../crates/app-core" }
 rust-model-manager = { version = "0.8.0", path = "../../crates/model-manager" }
 rust-platform-windows = { version = "0.8.0", path = "../../crates/platform-windows" }
 rust-protocol = { version = "0.8.0", path = "../../crates/protocol" }
 rust-ocr-engine = { version = "0.8.0", path = "../../crates/ocr-engine", optional = true }
+# Software Skia draws the shared Slint canvas for PNG export, including rotation.
+i-slint-renderer-skia = { version = "=1.17.1", default-features = false, features = ["softbuffer"], optional = true }
 qrcode = { version = "0.14.1", default-features = false }
 png = "0.18.1"
 serde.workspace = true
@@ -34,8 +33,7 @@ winresource = "0.1.23"
 
 [dev-dependencies]
 i-slint-backend-testing = { version = "1.17.1", features = ["renderer-software", "renderer-skia"] }
-# Slint 1.17's Windows Skia crate requires a surface feature even for its
-# headless CPU renderer. This is test-only and is not shipped in the desktop.
+# Also enable software Skia for render tests without the screen-translation feature.
 i-slint-renderer-skia = { version = "=1.17.1", default-features = false, features = ["softbuffer"] }
 i-slint-core = { version = "=1.17.1", default-features = false }
 rqrr = { version = "0.11.0", default-features = false }
@@ -52,6 +50,6 @@ default = ["screen-translation"]
 # screen-capture APIs return blank for. Off by default: a shipped binary has no
 # use for a second renderer.
 inspect = ["slint/renderer-software"]
-screen-translation = ["dep:base64", "dep:rust-ocr-engine"]
+screen-translation = ["dep:base64", "dep:rust-ocr-engine", "dep:i-slint-renderer-skia"]
 # Temporary compatibility alias for existing developer commands.
 screen-translation-dev = ["screen-translation"]

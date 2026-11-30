@@ -17,11 +17,10 @@ use rust_app_core::{
 #[cfg(feature = "screen-translation")]
 use rust_protocol::GlossaryOrigin;
 use rust_protocol::{
-    CompanionRendererCommand, DictationLanguage, HistoryEntry, HotkeyAction, HotkeyBindings,
-    HotkeyConfiguration, HotkeyModifiers, HotkeyRejection, HotkeySpec, InputHostCommand, RequestId,
-    SpeechOutputMode, SpeechWorkerCommand, TargetSnapshot, TranscriptionProviderEntry,
-    TranslationLanguage, TranslationLanguagePolicy, TranslationProviderEntry,
-    TranslationWorkerCommand,
+    DictationLanguage, HistoryEntry, HotkeyAction, HotkeyBindings, HotkeyConfiguration,
+    HotkeyModifiers, HotkeyRejection, HotkeySpec, InputHostCommand, RequestId, SpeechOutputMode,
+    SpeechWorkerCommand, TargetSnapshot, TranscriptionProviderEntry, TranslationLanguage,
+    TranslationLanguagePolicy, TranslationProviderEntry, TranslationWorkerCommand,
 };
 use slint::{
     ComponentHandle, Model, ModelRc, PhysicalPosition, SharedString, VecModel,
@@ -257,7 +256,7 @@ fn settings_window_event_handler(
     }
 }
 
-const fn translation_language_text(language: TranslationLanguage) -> UiText {
+pub(crate) const fn translation_language_text(language: TranslationLanguage) -> UiText {
     match language {
         TranslationLanguage::English => UiText::EnglishLanguage,
         TranslationLanguage::Russian => UiText::RussianLanguage,
@@ -653,10 +652,6 @@ pub(crate) fn sync_visualizer_copy(settings: &SettingsWindow, style: VisualizerS
             text(locale, UiText::WritingSlate),
             text(locale, UiText::VisualWordsDetail),
         ),
-        VisualizerStyle::CompanionOrb => (
-            text(locale, UiText::CompanionOrb),
-            text(locale, UiText::VisualCompanionDetail),
-        ),
         VisualizerStyle::Off => (
             text(locale, UiText::Off),
             text(locale, UiText::VisualNoneDetail),
@@ -679,8 +674,6 @@ pub(crate) fn sync_visualizer_copy(settings: &SettingsWindow, style: VisualizerS
     settings.set_visuals_note(
         if style == VisualizerStyle::Off {
             text(locale, UiText::VisualDisabledDetail)
-        } else if style == VisualizerStyle::CompanionOrb {
-            text(locale, UiText::VisualCompanionHelp)
         } else if native {
             text(locale, UiText::VisualExternalDetail)
         } else {
@@ -2072,30 +2065,10 @@ pub(crate) fn wire_settings(
         let state = Rc::clone(state);
         let recording_overlays = recording_overlays.clone();
         let indicator_animation = Rc::clone(indicator_animation);
-        let workers = Rc::clone(workers);
         settings.on_select_visualizer(move |index| {
             let Some(style) = VisualizerStyle::from_selectable_index(index) else {
                 return;
             };
-            if style.uses_external_renderer() {
-                if let Err(error) = workers.ensure_companion().and_then(|()| {
-                    workers.send_companion(&CompanionRendererCommand::SetEnabled { enabled: true })
-                }) {
-                    set_indicator_status(
-                        &settings_weak,
-                        &render(
-                            active_locale(state.borrow().ui_locale),
-                            UiText::CouldNotStartCompanion,
-                            &[("error", &error.to_string())],
-                        ),
-                    );
-                    return;
-                }
-            } else {
-                let _ = workers.send_companion_if_running(&CompanionRendererCommand::SetEnabled {
-                    enabled: false,
-                });
-            }
             let session_active = state.borrow().indicator_session.is_some();
             state.borrow_mut().visualizer_style = style;
             if !session_active {
@@ -2106,17 +2079,10 @@ pub(crate) fn wire_settings(
             sync_action_settings(&settings_weak, &state);
             set_indicator_status(
                 &settings_weak,
-                if style.uses_external_renderer() {
-                    text(
-                        active_locale(state.borrow().ui_locale),
-                        UiText::CompanionActive,
-                    )
-                } else {
-                    text(
-                        active_locale(state.borrow().ui_locale),
-                        UiText::VisualizerUpdated,
-                    )
-                },
+                text(
+                    active_locale(state.borrow().ui_locale),
+                    UiText::VisualizerUpdated,
+                ),
             );
         });
     }

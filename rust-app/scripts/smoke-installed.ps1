@@ -1,24 +1,41 @@
 [CmdletBinding()]
 param(
-    [string]$AppDirectory = (Join-Path $env:LOCALAPPDATA 'Programs\SayFlex'),
+    [string]$AppDirectory,
     [string]$StagedDirectory,
     [string]$InstallerPath,
     [string]$EvidencePath,
     [string]$DelayedImageReceiptPath,
     [string]$ReceiptPath,
     [switch]$RequireComplete,
-    [switch]$RequireSignature
+    [switch]$RequireSignature,
+    [switch]$TestNvidia
 )
 
 $ErrorActionPreference = 'Stop'
 $validationModule = Join-Path $PSScriptRoot 'release-validation.psm1'
 Import-Module $validationModule -Force
 $rustRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$channel = if ($TestNvidia) { 'test-nvidia' } else { 'production' }
+$profileName = if ($TestNvidia) { 'SayFlex-Test-Nvidia' } else { 'SayFlex' }
+$installedRoot = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA "Programs\$profileName"))
+if (-not [string]::IsNullOrWhiteSpace($AppDirectory)) {
+    $requestedRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($AppDirectory).TrimEnd('\')
+    if (-not $installedRoot.Equals($requestedRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "For channel '$channel', the validator checks the installed directory '$installedRoot'. Requested '$requestedRoot'."
+    }
+}
+$AppDirectory = $installedRoot
+$dist = if ($TestNvidia) { Join-Path $rustRoot 'dist\test-nvidia' } else { Join-Path $rustRoot 'dist' }
 if ([string]::IsNullOrWhiteSpace($StagedDirectory)) {
-    $StagedDirectory = Join-Path $rustRoot 'dist\app'
+    $StagedDirectory = Join-Path $dist 'app'
+} else {
+    $StagedDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StagedDirectory)
 }
 if ([string]::IsNullOrWhiteSpace($ReceiptPath)) {
-    $ReceiptPath = Join-Path $rustRoot 'dist\smoke-receipt.json'
+    $ReceiptPath = Join-Path $dist 'smoke-receipt.json'
+}
+if (-not [string]::IsNullOrWhiteSpace($InstallerPath)) {
+    $InstallerPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallerPath)
 }
 $installerHash = if (-not [string]::IsNullOrWhiteSpace($InstallerPath) -and
     (Test-Path -LiteralPath $InstallerPath -PathType Leaf)) {
@@ -46,6 +63,7 @@ try {
         $arguments += @('-InstallerPath', $InstallerPath)
     }
     if ($RequireSignature) { $arguments += '-RequireSignature' }
+    if ($TestNvidia) { $arguments += '-TestNvidia' }
     $validation = & powershell.exe @arguments 2>&1
     if ($LASTEXITCODE -ne 0) {
         throw ($validation -join [Environment]::NewLine)
@@ -94,6 +112,10 @@ if (-not [string]::IsNullOrWhiteSpace($EvidencePath)) {
             $property.Name `
             "$($property.Value.status)".ToUpperInvariant() `
             "$($property.Value.detail)"
+        if ($property.Name -eq 'screen_translation_monitor_dpi' -and
+            $null -ne $property.Value.PSObject.Properties['scale_percentages']) {
+            $checks[$property.Name]['scale_percentages'] = $property.Value.scale_percentages
+        }
     }
 }
 
@@ -134,9 +156,11 @@ if (-not [string]::IsNullOrWhiteSpace($DelayedImageReceiptPath)) {
 $receipt = [ordered]@{
     schema_version = 1
     product = 'SayFlex'
+    channel = $channel
     version = if ($manifest) { $manifest.version } else { $null }
     git_commit = if ($manifest) { $manifest.git_commit } else { $null }
-    installed_directory = [System.IO.Path]::GetFullPath($AppDirectory)
+    installed_directory = $installedRoot
+    canonical_profile_directory = Join-Path $env:LOCALAPPDATA $profileName
     staged_directory = [System.IO.Path]::GetFullPath($StagedDirectory)
     created_utc = [DateTime]::UtcNow.ToString('o')
     witnessed_utc = if ($evidence) { $evidence.witnessed_utc } else { $null }

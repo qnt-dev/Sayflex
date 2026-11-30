@@ -46,6 +46,7 @@ into a pass.
 | `provider_fallback` | Provider order and fallback match the configured rows. |
 | `settings_wheel_touchpad_rail` | Wheel, touchpad, and scroll rail remain responsive on every long settings page. |
 | `recording_visuals` | Every shipped visualizer has a live preview and recording state. |
+| `screen_translation_monitor_dpi` | Capture text with the installed app at two different Windows display scales. At each scale, verify the selected region matches the capture and the translated text aligns with its source. Record each observed percentage once in `scale_percentages`, for example `[100, 125]`. If the first capture passes and a second scale is unavailable, record `BLOCKED` and the observed percentage. |
 | `fresh_install` | First run waits for explicit Continue and respects the model-download choice. |
 | `upgrade_install` | Existing settings, models, provider order, and shortcuts survive upgrade. |
 

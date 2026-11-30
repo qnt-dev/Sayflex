@@ -131,6 +131,7 @@ fn contextual_screen_commands_cross_the_worker_pipe_whole() {
             fragments: Vec::new(),
             fragment_quads: Vec::new(),
             confidence_milli: 944,
+            ocr_readings_disagree: false,
         }],
         context: SourceContext {
             application_id: Some("org.example.game".to_owned()),

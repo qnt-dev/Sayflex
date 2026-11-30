@@ -75,7 +75,7 @@ Describe 'Local NVIDIA test payload boundary' {
 }
 
 Describe 'Compiled local test installer policy' {
-    It 'compiles an isolated test package without autostart or legacy deletion actions' {
+    It 'compiles an isolated test package with only channel-local retired companion cleanup' {
         $compiler = Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'
         $installer = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\installer\SayFlex.iss'))
         $fixture = Join-Path $TestDrive 'inno-fixture'
@@ -112,7 +112,15 @@ SourceDir=$(Split-Path -Parent $installer)
         $icons = [regex]::Match($policy, '(?ms)^\[Icons\]\r?\n(.*?)(?=^\[|\z)').Groups[1].Value
         $icons | Should Match '\{group\}\\SayFlex Test'
         $icons | Should Not Match '\{userstartup\}'
-        $policy | Should Not Match '(?m)^\[InstallDelete\]'
+        $cleanup = [regex]::Match($policy, '(?ms)^\[InstallDelete\]\r?\n(.*?)(?=^\[|\z)').Groups[1].Value
+        $rules = @($cleanup -split '\r?\n' | Where-Object { $_.Trim() -and -not $_.Trim().StartsWith(';') })
+        $allowed = @(
+            'Type: files; Name: "{app}\SayFlex.Companion.exe"'
+            'Type: files; Name: "{app}\SayFlex.Pet.exe"'
+            'Type: files; Name: "{app}\sayflex-companion-renderer.exe"'
+            'Type: filesandordirs; Name: "{app}\pet-assets"'
+        )
+        Compare-Object $allowed $rules | Should BeNullOrEmpty
     }
 
     It 'preserves the normal installer upgrade identity and directory reuse by default' {

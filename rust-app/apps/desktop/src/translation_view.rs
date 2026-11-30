@@ -412,7 +412,9 @@ pub(crate) fn create_translation_preview_slot(
         preview.window(),
         "translation_preview_overlay",
         OverlayContract::Interactive,
-        Some(Arc::new(rust_platform_windows::activate_popup_dismiss)),
+        Some(Arc::new(|ticket| {
+            rust_platform_windows::activate_popup_dismiss(ticket.window_handle)
+        })),
     )?;
     wire_translation_preview(&preview, &presenter);
     Ok(TranslationPreviewSlot {

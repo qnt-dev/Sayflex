@@ -1,0 +1,166 @@
+$ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot '..\speech-native-build.psm1') -Force
+
+function New-SpeechBuildFixture {
+    param([string]$Directory, [string]$Backend)
+
+    $out = Join-Path $Directory 'out'
+    $build = New-Item -ItemType Directory -Force -Path (Join-Path $out 'build')
+    $cache = Join-Path $build.FullName 'CMakeCache.txt'
+    $avx = if ($Backend -eq 'cpu-compat') { 'OFF' } else { 'ON' }
+    $cuda = if ($Backend -eq 'cuda') { 'ON' } else { 'OFF' }
+    $vulkan = if ($Backend -eq 'vulkan') { 'ON' } else { 'OFF' }
+    @(
+        'CMAKE_C_FLAGS_RELEASE:STRING=/MD /O2 /Ob2 /DNDEBUG'
+        'CMAKE_CXX_FLAGS_RELEASE:STRING=/MD /O2 /Ob2 /DNDEBUG'
+        'GGML_NATIVE:BOOL=OFF'
+        'GGML_AVX512:BOOL=OFF'
+        "GGML_AVX2:BOOL=$avx"
+        "GGML_AVX:BOOL=$avx"
+        "GGML_FMA:BOOL=$avx"
+        "GGML_F16C:BOOL=$avx"
+        "GGML_BMI2:BOOL=$avx"
+        'GGML_SSE42:BOOL=ON'
+        "GGML_CUDA:BOOL=$cuda"
+        "GGML_VULKAN:BOOL=$vulkan"
+        if ($Backend -eq 'cuda') {
+            'GGML_STATIC:BOOL=OFF'
+            'CMAKE_CUDA_ARCHITECTURES:STRING=75;86;120'
+            'CMAKE_CUDA_RUNTIME_LIBRARY:STRING=Shared'
+        }
+        if ($Backend -eq 'vulkan') { 'CMAKE_GENERATOR:INTERNAL=Ninja' }
+    ) | Set-Content -LiteralPath $cache
+
+    $isa = if ($Backend -eq 'cpu-compat') { '/arch:SSE4.2 GGML_SSE42' }
+           else { '/arch:AVX2 GGML_AVX2;GGML_FMA;GGML_F16C;__BMI2__;GGML_BMI2' }
+    $log = Join-Path $Directory 'output'
+    @(
+        "-- Adding CPU backend variant ggml-cpu: $isa"
+        if ($Backend -eq 'cuda') {
+            '-- Using CMAKE_CUDA_ARCHITECTURES=75;86;120 CMAKE_CUDA_ARCHITECTURES_NATIVE=86-real'
+        }
+        if ($Backend -eq 'vulkan') { '-- Vulkan found' }
+    ) | Set-Content -LiteralPath $log
+
+    $record = @{
+        reason = 'build-script-executed'
+        package_id = 'registry+https://github.com/rust-lang/crates.io-index#whisper-rs-sys@0.15.0'
+        out_dir = $out
+    }
+    $messages = Join-Path $Directory 'cargo.jsonl'
+    $record | ConvertTo-Json -Compress | Set-Content -LiteralPath $messages
+    [pscustomobject]@{ Messages = $messages; Record = $record; Cache = $cache; Log = $log }
+}
+
+Describe 'Speech native build evidence for the active Cargo package' {
+    It 'accepts the active <backend> native build' -TestCases @(
+        @{ Backend = 'cpu' }
+        @{ Backend = 'cpu-compat' }
+        @{ Backend = 'cuda' }
+        @{ Backend = 'vulkan' }
+    ) {
+        param($Backend)
+        $fixture = New-SpeechBuildFixture (Join-Path $TestDrive "valid-$Backend") $Backend
+        $params = @{ CargoMessagesPath = $fixture.Messages; Backend = $Backend }
+        if ($Backend -eq 'cuda') { $params.CudaArchitectures = '75;86;120' }
+        Assert-SpeechNativeBuild @params
+    }
+
+    It 'rejects <issue> in the selected <backend> CMake cache' -TestCases @(
+        @{ Issue = 'missing C++ optimization'; Backend = 'cpu'; From = 'CMAKE_CXX_FLAGS_RELEASE:STRING=/MD /O2 /Ob2 /DNDEBUG'; To = 'CMAKE_CXX_FLAGS_RELEASE:STRING=/MD /Ob2 /DNDEBUG' }
+        @{ Issue = 'disabled FMA'; Backend = 'cpu'; From = 'GGML_FMA:BOOL=ON'; To = 'GGML_FMA:BOOL=OFF' }
+        @{ Issue = 'unexpected AVX2'; Backend = 'cpu-compat'; From = 'GGML_AVX2:BOOL=OFF'; To = 'GGML_AVX2:BOOL=ON' }
+        @{ Issue = 'missing architecture'; Backend = 'cuda'; From = 'STRING=75;86;120'; To = 'STRING=75;86' }
+        @{ Issue = 'static CUDA runtime'; Backend = 'cuda'; From = 'STRING=Shared'; To = 'STRING=Static' }
+        @{ Issue = 'disabled Vulkan'; Backend = 'vulkan'; From = 'GGML_VULKAN:BOOL=ON'; To = 'GGML_VULKAN:BOOL=OFF' }
+        @{ Issue = 'different Vulkan generator'; Backend = 'vulkan'; From = 'INTERNAL=Ninja'; To = 'INTERNAL=Visual Studio 17 2022' }
+    ) {
+        param($Issue, $Backend, $From, $To)
+        $fixture = New-SpeechBuildFixture (Join-Path $TestDrive $Issue) $Backend
+        $cache = Get-Content -LiteralPath $fixture.Cache -Raw
+        Set-Content -LiteralPath $fixture.Cache -Value ($cache.Replace($From, $To))
+        $params = @{ CargoMessagesPath = $fixture.Messages; Backend = $Backend }
+        if ($Backend -eq 'cuda') { $params.CudaArchitectures = '75;86;120' }
+        { Assert-SpeechNativeBuild @params } | Should Throw 'CMake cache has'
+    }
+
+    It 'rejects a compatibility build whose compiler actually selected AVX2' {
+        $fixture = New-SpeechBuildFixture (Join-Path $TestDrive 'wrong-isa') 'cpu-compat'
+        Set-Content -LiteralPath $fixture.Log -Value '-- Adding CPU backend variant ggml-cpu: /arch:AVX2 GGML_AVX2;GGML_FMA;GGML_F16C;__BMI2__;GGML_BMI2'
+        { Assert-SpeechNativeBuild -CargoMessagesPath $fixture.Messages -Backend cpu-compat } | Should Throw 'Unexpected effective CPU variant'
+    }
+
+    It 'rejects effective CUDA architectures that disagree with the expected list despite a correct cache' {
+        $fixture = New-SpeechBuildFixture (Join-Path $TestDrive 'effective-cuda') 'cuda'
+        $log = Get-Content -LiteralPath $fixture.Log -Raw
+        Set-Content -LiteralPath $fixture.Log -Value ($log.Replace('=75;86;120 ', '=86 '))
+        { Assert-SpeechNativeBuild -CargoMessagesPath $fixture.Messages -Backend cuda -CudaArchitectures '75;86;120' } | Should Throw 'Unexpected effective CUDA architectures'
+    }
+
+    It 'does not use a valid cache belonging to another Cargo package' {
+        $fixture = New-SpeechBuildFixture (Join-Path $TestDrive 'active') 'cpu-compat'
+        $unrelated = New-SpeechBuildFixture (Join-Path $TestDrive 'unrelated') 'cpu'
+        $unrelated.Record.package_id = 'registry+https://github.com/rust-lang/crates.io-index#other-whisper-rs-sys@0.15.0'
+        $unrelated.Record | ConvertTo-Json -Compress | Add-Content -LiteralPath $fixture.Messages
+        { Assert-SpeechNativeBuild -CargoMessagesPath $fixture.Messages -Backend cpu } | Should Throw 'CMake cache has'
+    }
+
+    It 'rejects two different active output directories for the same package' {
+        $fixture = New-SpeechBuildFixture (Join-Path $TestDrive 'first') 'cpu'
+        $other = New-SpeechBuildFixture (Join-Path $TestDrive 'second') 'cpu'
+        $other.Record | ConvertTo-Json -Compress | Add-Content -LiteralPath $fixture.Messages
+        { Assert-SpeechNativeBuild -CargoMessagesPath $fixture.Messages -Backend cpu } | Should Throw 'found 2'
+    }
+
+    It 'rejects Cargo output with no build-script-executed record for the package' {
+        $fixture = New-SpeechBuildFixture (Join-Path $TestDrive 'missing-record') 'cpu'
+        $fixture.Record.reason = 'compiler-artifact'
+        $fixture.Record | ConvertTo-Json -Compress | Set-Content -LiteralPath $fixture.Messages
+        { Assert-SpeechNativeBuild -CargoMessagesPath $fixture.Messages -Backend cpu } | Should Throw 'found 0'
+    }
+}
+
+Describe 'Speech validation in the publish script' {
+    It 'checks the <Backend> build result and native configuration before staging its worker' -TestCases @(
+        @{ Backend = 'cpu'; Build = '\$cpuTarget.*--workspace'; StagingSource = '$cpuTarget'; StagingName = '$binaryMap[$sourceName]' }
+        @{ Backend = 'cpu-compat'; Build = '\$compatTarget.*--features cpu-compat'; StagingSource = '$compatTarget'; StagingName = 'SayFlex.Speech.CpuCompat.exe' }
+        @{ Backend = 'cuda'; Build = '\$cudaTarget.*--features cuda'; StagingSource = '$cudaTarget'; StagingName = 'SayFlex.Speech.Cuda.exe' }
+        @{ Backend = 'vulkan'; Build = '\$vulkanTarget.*--features vulkan'; StagingSource = '$vulkanTarget'; StagingName = 'SayFlex.Speech.Vulkan.exe' }
+    ) {
+        param($Backend, $Build, $StagingSource, $StagingName)
+        $path = Join-Path $PSScriptRoot '..\publish.ps1'
+        $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errors)
+        $errors.Count | Should Be 0
+        $commands = $ast.FindAll({param($node) $node -is [System.Management.Automation.Language.CommandAst]}, $true)
+        $gate = @($commands | Where-Object {
+            $_.GetCommandName() -eq 'Assert-SpeechNativeBuild' -and $_.Extent.Text -match "-Backend $Backend(?:\s|$)"
+        })
+        $gate.Count | Should Be 1
+        $gate[0].Extent.Text | Should Match '-CargoMessagesPath \$cargoMessagesPath'
+        if ($Backend -eq 'cuda') { $gate[0].Extent.Text | Should Match '-CudaArchitectures \$cudaArchitectures' }
+
+        $statement = $gate[0].Parent
+        $statements = @($statement.Parent.Statements)
+        $index = [array]::IndexOf($statements, $statement)
+        ($index -ge 2) | Should Be $true
+        $buildCommand = $statements[$index - 2].Extent.Text
+        $statements[$index - 1].Extent.Text | Should Match '(?s)if\s*\(\$LASTEXITCODE -ne 0\)\s*\{\s*throw\b'
+        $buildCommand | Should Match '>\s*\$cargoMessagesPath\s*$'
+        if ($Backend -eq 'vulkan') {
+            $buildCommand | Should Match '\$env:ComSpec\s+/d\s+/s\s+/c\s+\$vulkanBuildCommand'
+            $buildCommand = $statements[$index - 3].Extent.Text
+            $buildCommand | Should Match '\$vulkanBuildCommand\s*='
+        }
+        $buildCommand | Should Match ('(?s)' + $Build + '.*\$cargoJson\b')
+
+        $copies = @($commands | Where-Object {
+            $_.GetCommandName() -eq 'Copy-Item' -and $_.Extent.Text.Contains($StagingSource) -and $_.Extent.Text.Contains($StagingName)
+        })
+        $copies.Count | Should Be 1
+        ($gate[0].Extent.EndOffset -lt $copies[0].Extent.StartOffset) | Should Be $true
+        if ($Backend -eq 'cpu') {
+            $ast.Extent.Text | Should Match "'sayflex-speech-worker\.exe'\s*=\s*'SayFlex\.Speech\.Cpu\.exe'"
+        }
+    }
+}

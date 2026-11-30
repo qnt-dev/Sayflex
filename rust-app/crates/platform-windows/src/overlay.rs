@@ -714,6 +714,40 @@ pub fn overlay_window_is_cloaked(window_handle: u64) -> Result<bool, String> {
     overlay_window_is_app_cloaked(window_handle)
 }
 
+/// Native screen bounds of an owned, shown overlay after its application
+/// cloak has been removed. Coordinates are left, top, right, bottom.
+pub fn visible_overlay_bounds(window_handle: u64) -> Result<Option<[i32; 4]>, String> {
+    overlay_bounds(window_handle, true)
+}
+
+/// Physical bounds of an owned overlay, including while DWM hides it for capture.
+pub fn owned_overlay_bounds(window_handle: u64) -> Result<Option<[i32; 4]>, String> {
+    overlay_bounds(window_handle, false)
+}
+
+fn overlay_bounds(window_handle: u64, require_visible: bool) -> Result<Option<[i32; 4]>, String> {
+    let hwnd = window_handle as usize as HWND;
+    if hwnd.is_null() {
+        return Ok(None);
+    }
+    let mut owner = 0;
+    if unsafe { GetWindowThreadProcessId(hwnd, &mut owner) } == 0
+        || owner != unsafe { GetCurrentProcessId() }
+    {
+        return Err("overlay window is unavailable or belongs to another process".to_owned());
+    }
+    if require_visible
+        && (unsafe { IsWindowVisible(hwnd) } == 0 || overlay_window_is_app_cloaked(window_handle)?)
+    {
+        return Ok(None);
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+        return Err("GetWindowRect failed while observing the overlay".to_owned());
+    }
+    Ok(Some([rect.left, rect.top, rect.right, rect.bottom]))
+}
+
 fn overlay_window_is_app_cloaked(window_handle: u64) -> Result<bool, String> {
     let hwnd = window_handle as usize as HWND;
     if hwnd.is_null() {
@@ -1270,6 +1304,36 @@ pub fn position_screen_result_window_for_region(
     Ok(())
 }
 
+/// Restores the physical bounds of an owned result window without activating it.
+pub fn restore_screen_result_window_bounds(
+    window_handle: u64,
+    position: (i32, i32),
+    size: (u32, u32),
+) -> Result<(), String> {
+    let hwnd = window_handle as usize as HWND;
+    let mut owner = 0;
+    if hwnd.is_null()
+        || unsafe { GetWindowThreadProcessId(hwnd, &mut owner) } == 0
+        || owner != unsafe { GetCurrentProcessId() }
+    {
+        return Err("screen-result window is unavailable or belongs to another process".to_owned());
+    }
+    let width = i32::try_from(size.0).map_err(|_| "invalid screen-result width")?;
+    let height = i32::try_from(size.1).map_err(|_| "invalid screen-result height")?;
+    if width == 0 || height == 0 {
+        return Err("empty screen-result size".to_owned());
+    }
+    if unsafe {
+        SetWindowPos(
+            hwnd, null_mut(), position.0, position.1, width, height,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        )
+    } == 0 {
+        return Err("could not restore screen-result window bounds".to_owned());
+    }
+    Ok(())
+}
+
 /// Returns the monitor work area in logical pixels for the selected physical
 /// screen region. Layout is computed before the result HWND exists, so the
 /// monitor is resolved from the frozen capture geometry rather than from a
@@ -1412,7 +1476,7 @@ fn place_near(hwnd: HWND, anchor: POINT) -> Result<(), String> {
     unsafe {
         let monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
         if monitor.is_null() {
-            return Ok(());
+            return Err("Windows could not resolve the translation-preview monitor".to_owned());
         }
         let mut monitor_info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -1421,10 +1485,11 @@ fn place_near(hwnd: HWND, anchor: POINT) -> Result<(), String> {
             dwFlags: 0,
         };
         let mut window_rect = RECT::default();
-        if GetMonitorInfoW(monitor, &mut monitor_info) == 0
-            || GetWindowRect(hwnd, &mut window_rect) == 0
-        {
-            return Ok(());
+        if GetMonitorInfoW(monitor, &mut monitor_info) == 0 {
+            return Err("GetMonitorInfoW failed while positioning translation preview".to_owned());
+        }
+        if GetWindowRect(hwnd, &mut window_rect) == 0 {
+            return Err("GetWindowRect failed while positioning translation preview".to_owned());
         }
         let fitted = fit_window_near_anchor(
             anchor,
@@ -1561,57 +1626,27 @@ fn fit_window_to_work_area(
     }
 }
 
-/// Places the preview with nothing to go on but the pointer.
-///
-/// Kept for the paths that have no target — the translator window opened from
-/// Settings, and the preview modes.
+/// Places a preview without a target or a selected screen region.
 pub fn configure_translation_window(window_handle: u64) -> Result<(), String> {
+    configure_translation_window_at(window_handle, cursor_anchor())
+}
+
+fn configure_translation_window_at(
+    window_handle: u64,
+    cursor: Option<POINT>,
+) -> Result<(), String> {
     configure_action_window(window_handle)?;
     let hwnd = window_handle as usize as HWND;
     apply_translation_window_contract(hwnd);
-    // SAFETY: hwnd is the live translation preview window owned by this
-    // process. Cursor, monitor and rectangle buffers are fully initialized.
-    unsafe {
-        let mut cursor = POINT::default();
-        if GetCursorPos(&mut cursor) == 0 {
-            return Ok(());
-        }
-        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-        if monitor.is_null() {
-            return Ok(());
-        }
-        let mut monitor_info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            rcMonitor: RECT::default(),
-            rcWork: RECT::default(),
-            dwFlags: 0,
-        };
-        let mut window_rect = RECT::default();
-        if GetMonitorInfoW(monitor, &mut monitor_info) == 0
-            || GetWindowRect(hwnd, &mut window_rect) == 0
-        {
-            return Ok(());
-        }
-        let fitted = fit_window_near_anchor(
-            cursor,
-            window_rect.right - window_rect.left,
-            window_rect.bottom - window_rect.top,
-            monitor_info.rcWork,
+    // The input desktop may be unavailable, e.g. while reporting a selection
+    // timeout. The virtual coordinate origin belongs to the primary monitor.
+    let anchor = cursor.unwrap_or_else(|| {
+        rust_app_core::diagnostics::log_line(
+            "translation_preview placement=anchor source=primary_monitor",
         );
-        if SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            fitted.x,
-            fitted.y,
-            fitted.width,
-            fitted.height,
-            SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        ) == 0
-        {
-            return Err("SetWindowPos failed for translation window".to_owned());
-        }
-    }
-    Ok(())
+        POINT::default()
+    });
+    place_near(hwnd, anchor)
 }
 
 pub fn prepare_translation_window(window_handle: u64) -> Result<(), String> {
@@ -2421,6 +2456,40 @@ mod screen_result_contract_tests {
         let error = reveal_overlay_window(window.handle())
             .expect_err("an off-screen parked result must not count as presented");
         assert!(error.contains("parked"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn parked_translation_error_without_a_cursor_moves_into_the_primary_work_area() {
+        use super::{
+            GetMonitorInfoW, GetWindowRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+            MonitorFromPoint, POINT, PREWARM_WINDOW_COORDINATE, RECT,
+            configure_translation_window_at, prepare_translation_window,
+        };
+
+        let window = TestWindow::create();
+        prepare_translation_window(window.handle()).unwrap();
+        let mut rect = RECT::default();
+        assert_ne!(unsafe { GetWindowRect(window.0, &mut rect) }, 0);
+        assert_eq!(
+            (rect.left, rect.top),
+            (PREWARM_WINDOW_COORDINATE, PREWARM_WINDOW_COORDINATE)
+        );
+
+        configure_translation_window_at(window.handle(), None).unwrap();
+
+        let primary = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTONEAREST) };
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            rcMonitor: RECT::default(),
+            rcWork: RECT::default(),
+            dwFlags: 0,
+        };
+        assert_ne!(unsafe { GetMonitorInfoW(primary, &mut monitor) }, 0);
+        assert_ne!(unsafe { GetWindowRect(window.0, &mut rect) }, 0);
+        let work = monitor.rcWork;
+        assert!(work.left <= rect.left && rect.left < rect.right && rect.right <= work.right);
+        assert!(work.top <= rect.top && rect.top < rect.bottom && rect.bottom <= work.bottom);
+        assert!(overlay_window_is_app_cloaked(window.handle()).unwrap());
     }
 
     #[test]

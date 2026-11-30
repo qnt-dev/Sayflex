@@ -6,7 +6,7 @@ build dependency of this workspace.
 
 ## Process architecture
 
-The release contains six failure-isolated process roles and eight executables:
+The release contains five process roles and eight SayFlex executables:
 
 - `SayFlex.exe` — Slint settings, tray, history, model selection and
   recording/selection overlays.
@@ -19,7 +19,6 @@ The release contains six failure-isolated process roles and eight executables:
   translation history and the personal glossary.
 - `SayFlex.Ocr.exe` — CPU-only PP-OCRv5 screen-text recognition. It starts on
   first use and can be released independently.
-- `SayFlex.Companion.exe` — the isolated optional Companion renderer.
 
 When translation is enabled, its worker owns one authenticated
 `llama-server.exe` sidecar from the verified optional Vulkan runtime. The

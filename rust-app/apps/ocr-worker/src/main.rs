@@ -570,6 +570,7 @@ mod tests {
                         height: 4,
                     },
                     confidence_milli: 950,
+                    ocr_readings_disagree: false,
                 }],
                 language: Some("en".to_owned()),
             })

@@ -9,7 +9,8 @@ use std::{
 
 use rust_platform_windows::screen_capture::{CaptureError, RgbaFrame};
 use rust_protocol::{
-    PhysicalRect, RequestId, ScreenTextBlock, SourceContext, TranslatedScreenBlock,
+    PhysicalRect, RequestId, ScreenTextBlock, ScreenTranslationDirection, SourceContext,
+    TranslatedScreenBlock, TranslationBackendCapabilities,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -43,6 +44,10 @@ pub(crate) struct ScreenshotMetadata {
     pub(crate) request_id: RequestId,
     #[serde(default)]
     pub(crate) revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) checkpoint_blocks: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) route_capabilities: Option<TranslationBackendCapabilities>,
     pub(crate) crop_x: i32,
     pub(crate) crop_y: i32,
     pub(crate) width: u32,
@@ -59,11 +64,33 @@ pub(crate) struct ScreenshotMetadata {
     pub(crate) crop_filename: String,
 }
 
+impl ScreenshotMetadata {
+    fn matches_document_path(&self, path: &Path) -> bool {
+        let stem = request_stem(self.request_id);
+        path.file_stem().and_then(|name| name.to_str()) == Some(stem.as_str())
+            && self.crop_filename == format!("{stem}.png")
+    }
+
+    fn save_order(&self) -> (u64, u8, usize) {
+        if let Some(blocks) = self.checkpoint_blocks {
+            (self.revision, 1, blocks)
+        } else {
+            let phase = if self.translations.is_empty() { 0 } else { 2 };
+            (self.revision, phase, 0)
+        }
+    }
+}
+
 #[derive(Debug)]
 #[allow(dead_code)] // Consumed by the approved screenshot-history UI in Task 14.
 pub(crate) struct StoredScreenshot {
     pub(crate) metadata: ScreenshotMetadata,
     pub(crate) crop: RgbaFrame,
+}
+
+pub(crate) struct RestoredScreenTranslation {
+    pub(crate) document: ScreenTranslationDocument,
+    pub(crate) direction: Option<ScreenTranslationDirection>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -82,6 +109,12 @@ pub(crate) enum ScreenshotStoreError {
     Metadata(#[from] serde_json::Error),
     #[error("screenshot image is invalid: {0}")]
     Png(String),
+    #[error("the image for the latest saved screenshot is unavailable")]
+    MissingImage {
+        request_id: RequestId,
+        created_unix_ms: u64,
+        expires_unix_ms: u64,
+    },
     #[error("screenshot pixels are invalid: {0}")]
     Pixels(#[from] CaptureError),
     #[error("the stored screenshot dimensions do not match its metadata")]
@@ -102,10 +135,6 @@ pub(crate) struct ScreenshotStore {
 impl ScreenshotStore {
     // Register before the asynchronous capture/OCR/write pipeline begins.
     pub(crate) fn register_capture(&self, request_id: RequestId) {
-        let _write = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         self.pending_captures
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -154,11 +183,7 @@ impl ScreenshotStore {
             .write_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let deleted = self
-            .deleted
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if deleted.contains(&metadata.request_id) {
+        if self.was_deleted(metadata.request_id) {
             return Ok(None);
         }
         let retention = *self
@@ -189,14 +214,13 @@ impl ScreenshotStore {
         let image_previous = self.root.join(format!("{stem}.png.previous"));
         let document_previous = self.root.join(format!("{stem}.json.previous"));
 
-        let stored_revision = fs::read(&document)
+        let incoming = metadata.save_order();
+        let stored = fs::read(&document)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<ScreenshotMetadata>(&bytes).ok())
-            .map(|stored| stored.revision);
-        if stored_revision.is_some_and(|revision| revision > metadata.revision) {
-            return Ok(Some(document));
-        }
-        if stored_revision == Some(metadata.revision) && image.is_file() {
+            .map(|stored| stored.save_order());
+        if stored.is_some_and(|stored| stored > incoming || (stored == incoming && image.is_file()))
+        {
             return Ok(Some(document));
         }
 
@@ -246,13 +270,40 @@ impl ScreenshotStore {
             rust_protocol::TranslationLanguage,
         )>,
     ) -> Result<Option<PathBuf>, ScreenshotStoreError> {
+        self.persist_snapshot_version(snapshot, languages, None)
+    }
+
+    pub(crate) fn persist_checkpoint(
+        &self,
+        snapshot: &ScreenResultSnapshot,
+        direction: Option<ScreenTranslationDirection>,
+        blocks: usize,
+    ) -> Result<Option<PathBuf>, ScreenshotStoreError> {
+        self.persist_snapshot_version(
+            snapshot,
+            direction.map(|direction| (direction.source_language, direction.target_language)),
+            Some(blocks),
+        )
+    }
+
+    fn persist_snapshot_version(
+        &self,
+        snapshot: &ScreenResultSnapshot,
+        languages: Option<(
+            rust_protocol::TranslationLanguage,
+            rust_protocol::TranslationLanguage,
+        )>,
+        checkpoint_blocks: Option<usize>,
+    ) -> Result<Option<PathBuf>, ScreenshotStoreError> {
         let Some(crop) = snapshot.crop.as_deref() else {
             return Ok(None);
         };
         self.persist_crop(
             ScreenshotMetadata {
-                request_id: snapshot.request_id,
+                request_id: snapshot.capture_id,
                 revision: snapshot.revision,
+                checkpoint_blocks,
+                route_capabilities: snapshot.route_capabilities.filter(|_| checkpoint_blocks.is_none()),
                 crop_x: snapshot.crop_rect.x,
                 crop_y: snapshot.crop_rect.y,
                 width: snapshot.crop_rect.width,
@@ -268,6 +319,7 @@ impl ScreenshotStore {
                         fragments: block.fragments.clone(),
                         fragment_quads: block.fragment_quads.clone(),
                         confidence_milli: block.confidence_milli,
+                        ocr_readings_disagree: block.ocr_readings_disagree,
                     })
                     .collect(),
                 translations: snapshot
@@ -307,11 +359,7 @@ impl ScreenshotStore {
             .write_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let deleted = self
-            .deleted
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if deleted.contains(&request_id) {
+        if self.was_deleted(request_id) {
             return Ok(None);
         }
         let stem = request_stem(request_id);
@@ -319,10 +367,17 @@ impl ScreenshotStore {
         if !document.exists() {
             return Ok(None);
         }
-        let metadata: ScreenshotMetadata = serde_json::from_slice(&fs::read(document)?)?;
-        if metadata.request_id != request_id || metadata.crop_filename != format!("{stem}.png") {
+        let metadata: ScreenshotMetadata = serde_json::from_slice(&fs::read(&document)?)?;
+        if !metadata.matches_document_path(&document) {
             return Err(ScreenshotStoreError::DimensionMismatch);
         }
+        self.read_crop_image(metadata)
+    }
+
+    fn read_crop_image(
+        &self,
+        metadata: ScreenshotMetadata,
+    ) -> Result<Option<StoredScreenshot>, ScreenshotStoreError> {
         let image = self.root.join(&metadata.crop_filename);
         if !image.is_file() {
             return Ok(None);
@@ -339,31 +394,32 @@ impl ScreenshotStore {
         Ok(Some(StoredScreenshot { metadata, crop }))
     }
 
+    #[allow(dead_code)] // Direct lookup by capture ID is also used by archive tests.
     pub(crate) fn load_result(
         &self,
         request_id: RequestId,
-    ) -> Result<
-        Option<(
-            ScreenTranslationDocument,
-            rust_protocol::TranslationLanguage,
-            rust_protocol::TranslationLanguage,
-        )>,
-        ScreenshotStoreError,
-    > {
-        let Some(stored) = self.load_crop(request_id)? else {
-            return Ok(None);
-        };
-        let Some(source_language) = stored.metadata.source_language else {
-            return Ok(None);
-        };
-        let Some(target_language) = stored.metadata.target_language else {
-            return Ok(None);
-        };
-        if stored.metadata.translations.is_empty() {
-            return Ok(None);
-        }
+    ) -> Result<Option<RestoredScreenTranslation>, ScreenshotStoreError> {
+        self.load_crop(request_id)?
+            .map(Self::restore_result)
+            .transpose()
+    }
+
+    fn restore_result(
+        stored: StoredScreenshot,
+    ) -> Result<RestoredScreenTranslation, ScreenshotStoreError> {
+        let direction = stored
+            .metadata
+            .source_language
+            .zip(stored.metadata.target_language)
+            .map(
+                |(source_language, target_language)| ScreenTranslationDirection {
+                    source_language,
+                    target_language,
+                },
+            );
         let document = ScreenTranslationDocument::restore(PersistedScreenResult {
             request_id: stored.metadata.request_id,
+            route_capabilities: stored.metadata.route_capabilities.filter(|_| stored.metadata.checkpoint_blocks.is_none()),
             crop: std::sync::Arc::new(stored.crop),
             blocks: stored.metadata.blocks,
             translations: stored.metadata.translations,
@@ -373,79 +429,84 @@ impl ScreenshotStore {
             expires_unix_ms: stored.metadata.expires_unix_ms,
         })
         .map_err(ScreenshotStoreError::Document)?;
-        Ok(Some((document, source_language, target_language)))
+        Ok(RestoredScreenTranslation { document, direction })
     }
 
     pub(crate) fn load_latest_result(
         &self,
         now_unix_ms: u64,
-    ) -> Result<
-        Option<(
-            ScreenTranslationDocument,
-            rust_protocol::TranslationLanguage,
-            rust_protocol::TranslationLanguage,
-        )>,
-        ScreenshotStoreError,
-    > {
-        let mut candidates = {
+    ) -> Result<Option<RestoredScreenTranslation>, ScreenshotStoreError> {
+        let stored = {
             let _write = self
                 .write_lock
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            fs::read_dir(&self.root)?
+            let latest = fs::read_dir(&self.root)?
                 .filter_map(Result::ok)
-                .filter(|entry| {
-                    entry
-                        .path()
-                        .extension()
-                        .is_some_and(|value| value == "json")
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|value| value == "json"))
+                .filter_map(|path| {
+                    let metadata: ScreenshotMetadata =
+                        serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+                    metadata.matches_document_path(&path).then_some(metadata)
                 })
-                .filter_map(|entry| fs::read(entry.path()).ok())
-                .filter_map(|bytes| serde_json::from_slice::<ScreenshotMetadata>(&bytes).ok())
                 .filter(|metadata| {
                     metadata.expires_unix_ms > now_unix_ms
-                        && metadata.source_language.is_some()
-                        && metadata.target_language.is_some()
-                        && !metadata.translations.is_empty()
+                        && !metadata.blocks.is_empty()
+                        && !self.was_deleted(metadata.request_id)
                 })
-                .map(|metadata| (metadata.created_unix_ms, metadata.request_id))
-                .collect::<Vec<_>>()
+                .max_by_key(|metadata| (metadata.created_unix_ms, metadata.request_id.to_string()));
+            let Some(latest) = latest else {
+                return Ok(None);
+            };
+            let missing = ScreenshotStoreError::MissingImage {
+                request_id: latest.request_id,
+                created_unix_ms: latest.created_unix_ms,
+                expires_unix_ms: latest.expires_unix_ms,
+            };
+            self.read_crop_image(latest)?.ok_or(missing)?
         };
-        candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
-        for (_, request_id) in candidates {
-            if let Some(result) = self.load_result(request_id)? {
-                return Ok(Some(result));
-            }
-        }
-        Ok(None)
+        Self::restore_result(stored).map(Some)
     }
 
-    #[allow(dead_code)] // Public module contract; wired to history in Task 14.
+    pub(crate) fn was_deleted(&self, request_id: RequestId) -> bool {
+        self.deleted
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(&request_id)
+    }
+
+    fn mark_deleted(&self, request_ids: impl IntoIterator<Item = RequestId>) {
+        self.deleted
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .extend(request_ids);
+    }
+
     pub(crate) fn delete_now(&self, request_id: RequestId) -> Result<(), ScreenshotStoreError> {
         let _write = self
             .write_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let mut deleted = self
-            .deleted
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        deleted.insert(request_id);
         let stem = request_stem(request_id);
-        remove_if_present(&self.root.join(format!("{stem}.json")))?;
-        remove_if_present(&self.root.join(format!("{stem}.png")))?;
-        remove_if_present(&self.root.join(format!("{stem}.json.previous")))?;
-        remove_if_present(&self.root.join(format!("{stem}.png.previous")))?;
+        let paths = [
+            "png",
+            "png.tmp",
+            "png.previous",
+            "png.rollback",
+            "json.tmp",
+            "json.previous",
+            "json",
+        ]
+        .map(|suffix| self.root.join(format!("{stem}.{suffix}")));
+        rust_platform_windows::remove_files_if_unlocked(&paths)?;
+        self.mark_deleted([request_id]);
         Ok(())
     }
 
     pub(crate) fn delete_all(&self) -> Result<usize, ScreenshotStoreError> {
         let _write = self
             .write_lock
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let mut deleted = self
-            .deleted
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let paths = fs::read_dir(&self.root)?
@@ -463,24 +524,28 @@ impl ScreenshotStore {
                 request_ids.insert(metadata.request_id);
             }
         }
-        deleted.extend(request_ids.iter().copied());
-        // A capture can still be in OCR, with no metadata on disk yet. The
-        // same lock serializes registration, writes and this deletion barrier.
-        deleted.extend(
+        let stored_count = request_ids.len();
+        let paths = paths
+            .into_iter()
+            .filter(|path| {
+                matches!(
+                    path.extension().and_then(|extension| extension.to_str()),
+                    Some("json" | "png" | "tmp" | "previous" | "rollback")
+                )
+            })
+            .collect::<Vec<_>>();
+        rust_platform_windows::remove_files_if_unlocked(&paths)?;
+        // Include captures registered before this drain even when OCR has
+        // not written metadata yet. The writer lock excludes their writes
+        // until the tombstones are installed.
+        request_ids.extend(
             self.pending_captures
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .drain(),
         );
-        for path in paths {
-            if matches!(
-                path.extension().and_then(|extension| extension.to_str()),
-                Some("json" | "png" | "tmp" | "previous" | "rollback")
-            ) {
-                remove_if_present(&path)?;
-            }
-        }
-        Ok(request_ids.len())
+        self.mark_deleted(request_ids);
+        Ok(stored_count)
     }
 
     #[allow(dead_code)] // Public module contract; wired to history in Task 14.
@@ -493,11 +558,7 @@ impl ScreenshotStore {
             .write_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let deleted = self
-            .deleted
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if deleted.contains(&request_id) {
+        if self.was_deleted(request_id) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "the temporary screenshot was deleted",
@@ -516,10 +577,6 @@ impl ScreenshotStore {
     pub(crate) fn cleanup(&self, now_unix_ms: u64) -> CleanupReport {
         let _write = self
             .write_lock
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let mut deleted = self
-            .deleted
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let mut report = CleanupReport::default();
@@ -566,10 +623,7 @@ impl ScreenshotStore {
                 }
                 continue;
             };
-            let stem = request_stem(metadata.request_id);
-            let expected_document = self.root.join(format!("{stem}.json"));
-            let expected_filename = format!("{stem}.png");
-            if path != &expected_document || metadata.crop_filename != expected_filename {
+            if !metadata.matches_document_path(path) {
                 if remove_if_present(path).is_err() {
                     report.error_count += 1;
                 } else {
@@ -579,22 +633,14 @@ impl ScreenshotStore {
             }
             let image = self.root.join(&metadata.crop_filename);
             referenced_images.insert(image.clone());
-            if metadata.expires_unix_ms <= now_unix_ms || !image.is_file() {
-                if remove_pair(path, &image).is_err() {
-                    report.error_count += 1;
-                } else {
-                    report.removed_entries += 1;
-                    report.removed_request_ids.push(metadata.request_id);
-                    deleted.insert(metadata.request_id);
-                }
-                continue;
-            }
             let bytes = file_len(path).saturating_add(file_len(&image));
             entries.push(StoredEntry {
                 request_id: metadata.request_id,
                 document: path.clone(),
                 image,
                 created_unix_ms: metadata.created_unix_ms,
+                expires_unix_ms: metadata.expires_unix_ms,
+                recognized: !metadata.blocks.is_empty(),
                 bytes,
             });
         }
@@ -608,22 +654,49 @@ impl ScreenshotStore {
                 }
             }
         }
-        entries.sort_by_key(|entry| entry.created_unix_ms);
+        // The canonical filename breaks capture-time ties in the same order as Open Latest.
+        entries.sort_by(|a, b| {
+            (a.created_unix_ms, &a.document).cmp(&(b.created_unix_ms, &b.document))
+        });
+        let latest = entries
+            .iter()
+            .rfind(|entry| {
+                entry.recognized
+                    && entry.expires_unix_ms > now_unix_ms
+                    && !self.was_deleted(entry.request_id)
+            })
+            .map(|entry| entry.request_id);
+        entries.retain(|entry| {
+            // A missing latest PNG must remain distinguishable from an intentional deletion.
+            if entry.expires_unix_ms > now_unix_ms
+                && (Some(entry.request_id) == latest || entry.image.is_file())
+            {
+                return true;
+            }
+            self.evict_entry(entry, &mut report);
+            false
+        });
         let mut total = entries.iter().map(|entry| entry.bytes).sum::<u64>();
         for entry in entries {
             if total <= retention.max_bytes {
                 break;
             }
-            if remove_pair(&entry.document, &entry.image).is_err() {
-                report.error_count += 1;
-            } else {
+            if self.evict_entry(&entry, &mut report) {
                 total = total.saturating_sub(entry.bytes);
-                report.removed_entries += 1;
-                report.removed_request_ids.push(entry.request_id);
-                deleted.insert(entry.request_id);
             }
         }
         report
+    }
+
+    fn evict_entry(&self, entry: &StoredEntry, report: &mut CleanupReport) -> bool {
+        if remove_pair(&entry.document, &entry.image).is_err() {
+            report.error_count += 1;
+            return false;
+        }
+        report.removed_entries += 1;
+        report.removed_request_ids.push(entry.request_id);
+        self.mark_deleted([entry.request_id]);
+        true
     }
 }
 
@@ -632,6 +705,8 @@ struct StoredEntry {
     document: PathBuf,
     image: PathBuf,
     created_unix_ms: u64,
+    expires_unix_ms: u64,
+    recognized: bool,
     bytes: u64,
 }
 
@@ -640,7 +715,10 @@ fn request_stem(request_id: RequestId) -> String {
 }
 
 fn write_png(path: &Path, crop: &RgbaFrame) -> Result<(), ScreenshotStoreError> {
-    let file = File::create(path)?;
+    encode_png(File::create(path)?, crop)
+}
+
+fn encode_png(file: File, crop: &RgbaFrame) -> Result<(), ScreenshotStoreError> {
     let writer = BufWriter::new(file);
     let mut encoder = png::Encoder::new(writer, crop.rect.width, crop.rect.height);
     encoder.set_color(png::ColorType::Rgba);
@@ -662,12 +740,28 @@ pub(crate) fn save_frame_permanent(
     crop: &RgbaFrame,
     destination: &Path,
 ) -> Result<(), ScreenshotStoreError> {
-    let temporary = destination.with_extension("png.tmp");
-    let previous = destination.with_extension("png.previous");
-    write_png(&temporary, crop)?;
-    rust_platform_windows::replace_file_atomically(destination, &temporary, &previous)?;
-    let _ = fs::remove_file(previous);
-    Ok(())
+    let write_id = RequestId::new();
+    let temporary = destination.with_file_name(format!(".sayflex-{write_id}.tmp"));
+    let previous = destination.with_file_name(format!(".sayflex-{write_id}.previous"));
+    let file = File::options()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let result = encode_png(file, crop).and_then(|()| {
+        // Two windows may intentionally choose the same destination. Only the
+        // replacement needs to be serialized once each complete PNG is ready.
+        static REPLACE_LOCK: Mutex<()> = Mutex::new(());
+        let _lock = REPLACE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        rust_platform_windows::replace_file_atomically(destination, &temporary, &previous)?;
+        let _ = fs::remove_file(previous);
+        Ok(())
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
 }
 
 #[allow(dead_code)] // Used by load_crop once the history surface is connected.
@@ -750,12 +844,13 @@ fn file_len(path: &Path) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, time::Duration};
+    use std::{collections::HashMap, fs, sync::Arc, time::Duration};
 
     use rust_platform_windows::screen_capture::RgbaFrame;
     use rust_protocol::{
         BlockCompletion, PhysicalPoint, PhysicalQuad, PhysicalRect, RequestId, ScreenBlockId,
-        ScreenTextBlock, SourceContext, TranslatedScreenBlock, TranslationLanguage,
+        ScreenTextBlock, ScreenTranslationDirection, SourceContext, TranslatedScreenBlock,
+        TranslationBackendCapabilities, TranslationLanguage,
     };
     use tempfile::tempdir;
 
@@ -860,6 +955,8 @@ mod tests {
         ScreenshotMetadata {
             request_id,
             revision: 0,
+            checkpoint_blocks: None,
+            route_capabilities: None,
             crop_x: -20,
             crop_y: 10,
             width: 2,
@@ -877,6 +974,7 @@ mod tests {
                 fragments: Vec::new(),
                 fragment_quads: Vec::new(),
                 confidence_milli: 900,
+                ocr_readings_disagree: false,
             }],
             translations: Vec::new(),
             context: SourceContext::default(),
@@ -886,6 +984,63 @@ mod tests {
             expires_unix_ms: expires,
             crop_filename: String::new(),
         }
+    }
+
+    #[test]
+    fn saved_result_restores_the_reported_route_but_legacy_and_checkpoint_have_none() {
+        let directory = tempdir().unwrap();
+        let store =
+            ScreenshotStore::open_at(directory.path(), ScreenshotRetention::default()).unwrap();
+        let id = RequestId::new();
+        let initial = metadata(id, 100, 200);
+        let block_id = initial.blocks[0].block_id.clone();
+        let mut document = ScreenTranslationDocument::new(
+            id,
+            std::sync::Arc::new(frame(4)),
+            initial.blocks,
+            initial.context,
+            100,
+            200,
+        )
+        .unwrap();
+        let limited = TranslationBackendCapabilities::limited();
+        document
+            .apply_reported_blocks(
+                id,
+                0,
+                vec![TranslatedScreenBlock {
+                    block_id,
+                    translated_text: "Перевод".into(),
+                    completion: BlockCompletion::Completed,
+                    failure_message: None,
+                }],
+                limited,
+            )
+            .unwrap();
+        let snapshot = document.result_snapshot().unwrap();
+        let pair = Some((TranslationLanguage::English, TranslationLanguage::Russian));
+        store.persist_snapshot(&snapshot, pair).unwrap();
+        let restored = || {
+            store
+                .load_result(id)
+                .unwrap()
+                .unwrap()
+                .document
+                .result_snapshot()
+                .unwrap()
+                .route_capabilities
+        };
+        assert_eq!(restored(), Some(limited));
+        let mut value =
+            serde_json::to_value(store.load_crop(id).unwrap().unwrap().metadata).unwrap();
+        let json = directory.path().join(format!("{id}.json"));
+        value.as_object_mut().unwrap().remove("route_capabilities");
+        std::fs::write(&json, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(restored(), None);
+        value["route_capabilities"] = serde_json::to_value(limited).unwrap();
+        value["checkpoint_blocks"] = serde_json::json!(1);
+        std::fs::write(json, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(restored(), None);
     }
 
     #[test]
@@ -952,6 +1107,7 @@ mod tests {
                 fragments: vec![bounds],
                 fragment_quads: vec![quad],
                 confidence_milli: 900,
+                ocr_readings_disagree: true,
             }],
             SourceContext::default(),
             100,
@@ -977,6 +1133,7 @@ mod tests {
         assert_eq!(loaded.metadata.revision, 1);
         assert_eq!(loaded.metadata.blocks[0].quad, Some(quad));
         assert_eq!(loaded.metadata.blocks[0].fragment_quads, vec![quad]);
+        assert!(loaded.metadata.blocks[0].ocr_readings_disagree);
         assert_eq!(
             loaded.metadata.translations[0].translated_text,
             "перезарядка"
@@ -989,27 +1146,95 @@ mod tests {
             loaded.metadata.target_language,
             Some(TranslationLanguage::Russian)
         );
-        let (restored, source, target) = store.load_result(request_id).unwrap().unwrap();
-        assert_eq!(source, TranslationLanguage::English);
-        assert_eq!(target, TranslationLanguage::Russian);
+        let loaded = store.load_result(request_id).unwrap().unwrap();
+        let direction = loaded.direction.unwrap();
+        assert_eq!(direction.source_language, TranslationLanguage::English);
+        assert_eq!(direction.target_language, TranslationLanguage::Russian);
+        let restored = loaded.document;
         assert_eq!(restored.revision(), 1);
         assert_eq!(restored.copy_text().unwrap(), "перезарядка");
         assert_eq!(restored.source_blocks()[0].quad, Some(quad));
         assert_eq!(restored.source_blocks()[0].fragment_quads, vec![quad]);
+        let reopened = restored.result_snapshot().unwrap();
+        assert!(reopened.blocks[0].ocr_readings_disagree);
+        assert_eq!(reopened.blocks[0].confidence_milli, 900);
+    }
+
+    #[test]
+    fn retry_updates_the_saved_crop_and_deletion_blocks_late_retry_writes() {
+        let directory = tempdir().unwrap();
+        let store =
+            ScreenshotStore::open_at(directory.path(), ScreenshotRetention::default()).unwrap();
+        let capture_id = RequestId::new();
+        let retry_id = RequestId::new();
+        let metadata = metadata(capture_id, 100, 200);
+        let block_id = metadata.blocks[0].block_id.clone();
+        let mut document = ScreenTranslationDocument::new(
+            capture_id,
+            std::sync::Arc::new(frame(4)),
+            metadata.blocks,
+            metadata.context,
+            100,
+            200,
+        )
+        .unwrap();
+        document
+            .apply_machine_blocks(
+                capture_id,
+                0,
+                vec![TranslatedScreenBlock {
+                    block_id: block_id.clone(),
+                    translated_text: String::new(),
+                    completion: BlockCompletion::Failed,
+                    failure_message: Some("protected_values_changed".into()),
+                }],
+            )
+            .unwrap();
+        let languages = Some((TranslationLanguage::English, TranslationLanguage::Russian));
+        let before = document.result_snapshot().unwrap();
+        store.persist_snapshot(&before, languages).unwrap();
+
+        let mut retried = document.retry(retry_id, document.revision()).unwrap();
+        retried
+            .apply_machine_blocks(
+                retry_id,
+                retried.revision(),
+                vec![TranslatedScreenBlock {
+                    block_id,
+                    translated_text: "Восстановление".into(),
+                    completion: BlockCompletion::Completed,
+                    failure_message: None,
+                }],
+            )
+            .unwrap();
+        let after = retried.result_snapshot().unwrap();
+        store.persist_snapshot(&after, languages).unwrap();
+        store.persist_snapshot(&before, languages).unwrap(); // an older write arrived late
+        assert!(store.load_crop(retry_id).unwrap().is_none());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+
+        let restored = store.load_latest_result(110).unwrap().unwrap().document;
+        assert_eq!(restored.request_id(), capture_id);
+        assert_eq!(restored.revision(), retried.revision());
+        assert_eq!(restored.copy_text().unwrap(), "Восстановление");
+
+        store.delete_now(capture_id).unwrap();
+        assert!(store.persist_snapshot(&after, languages).unwrap().is_none());
+        assert!(store.load_latest_result(110).unwrap().is_none());
     }
 
     #[test]
     fn legacy_metadata_without_fragments_restores_bounds_as_one_fragment() {
         let request_id = RequestId::new();
         let mut value = serde_json::to_value(metadata(request_id, 100, 200)).unwrap();
-        value["blocks"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("fragments");
+        let old_block = value["blocks"][0].as_object_mut().unwrap();
+        old_block.remove("fragments");
+        old_block.remove("ocr_readings_disagree");
         let legacy: ScreenshotMetadata = serde_json::from_value(value).unwrap();
         assert!(legacy.blocks[0].fragments.is_empty());
         assert!(legacy.blocks[0].quad.is_none());
         assert!(legacy.blocks[0].fragment_quads.is_empty());
+        assert!(!legacy.blocks[0].ocr_readings_disagree);
 
         let document = ScreenTranslationDocument::new(
             request_id,
@@ -1023,6 +1248,287 @@ mod tests {
         let restored = document.source_blocks();
 
         assert_eq!(restored[0].fragments, vec![restored[0].bounds]);
+    }
+
+    #[test]
+    fn interrupted_checkpoint_reopens_ready_rows_and_respects_save_order() {
+        let directory = tempdir().unwrap();
+        let id = RequestId::new();
+        let first_id = ScreenBlockId::from("block-1");
+        let second_id = ScreenBlockId::from("block-2");
+        let direction = ScreenTranslationDirection {
+            source_language: TranslationLanguage::English,
+            target_language: TranslationLanguage::Russian,
+        };
+        let mut capture = metadata(id, 100, 10_000);
+        let mut other = capture.blocks[0].clone();
+        other.block_id = second_id.clone();
+        other.source_text = "Second original".into();
+        capture.blocks.push(other);
+        let mut document = ScreenTranslationDocument::new(
+            id,
+            Arc::new(frame(7)),
+            capture.blocks.clone(),
+            capture.context.clone(),
+            capture.created_unix_ms,
+            capture.expires_unix_ms,
+        )
+        .unwrap();
+        let first = document
+            .partial_snapshot(&HashMap::from([(first_id.clone(), "Первая".to_owned())]))
+            .unwrap();
+        {
+            let store =
+                ScreenshotStore::open_at(directory.path(), ScreenshotRetention::default()).unwrap();
+            store.persist_crop(capture.clone(), &frame(7)).unwrap();
+            store.persist_checkpoint(&first, Some(direction), 1).unwrap();
+            // The asynchronous OCR-only writer may finish after the first checkpoint.
+            store.persist_crop(capture, &frame(7)).unwrap();
+        }
+
+        let store =
+            ScreenshotStore::open_at(directory.path(), ScreenshotRetention::default()).unwrap();
+        let restored = store.load_latest_result(150).unwrap().unwrap();
+        assert_eq!(restored.direction, Some(direction));
+        let result = restored.document.result_snapshot().unwrap();
+        assert_eq!(result.blocks[0].translation, "Первая");
+        assert_eq!(result.blocks[1].completion, BlockCompletion::Failed);
+        assert!(restored.document.can_retry());
+        assert_eq!(
+            restored
+                .document
+                .retry(RequestId::new(), result.revision)
+                .unwrap()
+                .machine_input_blocks()[0]
+                .block_id,
+            second_id
+        );
+
+        let png = directory.path().join(format!("{id}.png"));
+        let original_png = fs::read(&png).unwrap();
+        let mut second = document
+            .partial_snapshot(&HashMap::from([
+                (first_id.clone(), "Первая".to_owned()),
+                (second_id, "Вторая".to_owned()),
+            ]))
+            .unwrap();
+        second.crop = Some(Arc::new(frame(137)));
+        store.persist_checkpoint(&second, Some(direction), 2).unwrap();
+        store.persist_checkpoint(&first, Some(direction), 1).unwrap();
+        assert_eq!(fs::read(&png).unwrap(), original_png);
+        assert_eq!(
+            store
+                .load_crop(id)
+                .unwrap()
+                .unwrap()
+                .metadata
+                .checkpoint_blocks,
+            Some(2)
+        );
+
+        let final_blocks = second
+            .blocks
+            .iter()
+            .map(|block| TranslatedScreenBlock {
+                block_id: block.block_id.clone(),
+                translated_text: block.translation.clone(),
+                completion: block.completion,
+                failure_message: None,
+            })
+            .collect();
+        document.apply_machine_blocks(id, 0, final_blocks).unwrap();
+        document
+            .save_user_edit(&first_id, 1, UserTranslationEdit::new("Правка"))
+            .unwrap();
+        store
+            .persist_snapshot(
+                &document.result_snapshot().unwrap(),
+                Some((direction.source_language, direction.target_language)),
+            )
+            .unwrap();
+        store.persist_checkpoint(&second, Some(direction), 2).unwrap();
+        let final_result = store.load_result(id).unwrap().unwrap();
+        assert_eq!(
+            final_result.document.copy_text().unwrap(),
+            "Правка\n\nВторая"
+        );
+        assert!(
+            store
+                .load_crop(id)
+                .unwrap()
+                .unwrap()
+                .metadata
+                .checkpoint_blocks
+                .is_none()
+        );
+
+        store.delete_now(id).unwrap();
+        assert!(
+            store
+                .persist_checkpoint(&second, Some(direction), 2)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!png.exists());
+        assert!(store.load_result(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn newest_recognized_capture_wins_even_if_only_its_ocr_was_saved() {
+        let directory = tempdir().unwrap();
+        let older = RequestId::new();
+        let newer = RequestId::new();
+        {
+            let store =
+                ScreenshotStore::open_at(directory.path(), ScreenshotRetention::default()).unwrap();
+            let mut completed = metadata(older, 100, 10_000);
+            completed.source_language = Some(TranslationLanguage::English);
+            completed.target_language = Some(TranslationLanguage::Russian);
+            completed.translations = vec![TranslatedScreenBlock {
+                block_id: ScreenBlockId::from("block-1"),
+                translated_text: "Старый перевод".into(),
+                completion: BlockCompletion::Completed,
+                failure_message: None,
+            }];
+            store.persist_crop(completed, &frame(9)).unwrap();
+            let mut pending = metadata(newer, 200, 10_000);
+            pending.blocks[0].source_text = "Newest original".into();
+            store.persist_crop(pending, &frame(10)).unwrap();
+        }
+        let store =
+            ScreenshotStore::open_at(directory.path(), ScreenshotRetention::default()).unwrap();
+        let restored = store.load_latest_result(300).unwrap().unwrap();
+        assert_eq!(restored.document.capture_id(), newer);
+        assert!(restored.direction.is_none());
+        let snapshot = restored.document.result_snapshot().unwrap();
+        assert_eq!(snapshot.blocks[0].source, "Newest original");
+        assert!(snapshot.blocks[0].translation.is_empty());
+        assert_eq!(snapshot.blocks[0].completion, BlockCompletion::Failed);
+        assert!(restored.document.can_retry());
+
+        fs::remove_file(directory.path().join(format!("{newer}.png"))).unwrap();
+        assert!(matches!(
+            store.load_latest_result(300),
+            Err(super::ScreenshotStoreError::MissingImage {
+                request_id,
+                created_unix_ms: 200,
+                expires_unix_ms: 10_000,
+            }) if request_id == newer
+        ));
+    }
+
+    #[test]
+    fn startup_cleanup_reports_the_missing_latest_image_until_its_record_expires() {
+        let directory = tempdir().unwrap();
+        let discarded = RequestId::new();
+        let available = RequestId::new();
+        let latest = RequestId::new();
+        let empty = RequestId::new();
+        {
+            let store =
+                ScreenshotStore::open_at(directory.path(), ScreenshotRetention::default()).unwrap();
+            for (id, created, expiry) in [
+                (discarded, 100, 1_000),
+                (available, 200, 1_000),
+                (latest, 300, 500),
+                (empty, 400, 1_000),
+            ] {
+                let mut record = metadata(id, created, expiry);
+                if id == empty {
+                    record.blocks.clear();
+                }
+                store.persist_crop(record, &frame(7)).unwrap();
+                if id != available {
+                    fs::remove_file(directory.path().join(format!("{id}.png"))).unwrap();
+                }
+            }
+        }
+        let store =
+            ScreenshotStore::open_at(directory.path(), ScreenshotRetention::default()).unwrap();
+        let report = store.cleanup(450);
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.removed_entries, 2);
+        assert!(report.removed_request_ids.contains(&discarded));
+        assert!(report.removed_request_ids.contains(&empty));
+        assert!(store.load_crop(latest).unwrap().is_none());
+        assert!(store.load_result(latest).unwrap().is_none());
+        drop(store);
+
+        let store =
+            ScreenshotStore::open_at(directory.path(), ScreenshotRetention::default()).unwrap();
+        assert!(matches!(
+            store.load_latest_result(451),
+            Err(super::ScreenshotStoreError::MissingImage {
+                request_id,
+                created_unix_ms: 300,
+                expires_unix_ms: 500,
+            }) if request_id == latest
+        ));
+        assert_eq!(store.cleanup(500).removed_request_ids, vec![latest]);
+        assert_eq!(
+            store
+                .load_latest_result(500)
+                .unwrap()
+                .unwrap()
+                .document
+                .capture_id(),
+            available
+        );
+    }
+
+    #[test]
+    fn deleting_the_missing_latest_capture_allows_opening_the_previous_capture() {
+        let directory = tempdir().unwrap();
+        let store =
+            ScreenshotStore::open_at(directory.path(), ScreenshotRetention::default()).unwrap();
+        let older = RequestId::new();
+        let latest = RequestId::new();
+        store
+            .persist_crop(metadata(older, 100, 1_000), &frame(1))
+            .unwrap();
+        let record = metadata(latest, 200, 1_000);
+        store.persist_crop(record.clone(), &frame(2)).unwrap();
+        fs::remove_file(directory.path().join(format!("{latest}.png"))).unwrap();
+        assert_eq!(store.cleanup(300).removed_entries, 0);
+
+        store.delete_now(latest).unwrap();
+        assert!(store.persist_crop(record, &frame(2)).unwrap().is_none());
+        drop(store);
+        let store =
+            ScreenshotStore::open_at(directory.path(), ScreenshotRetention::default()).unwrap();
+        assert_eq!(
+            store
+                .load_latest_result(300)
+                .unwrap()
+                .unwrap()
+                .document
+                .capture_id(),
+            older
+        );
+    }
+
+    #[test]
+    fn missing_latest_image_metadata_still_counts_toward_the_byte_limit() {
+        let directory = tempdir().unwrap();
+        let store =
+            ScreenshotStore::open_at(directory.path(), ScreenshotRetention::default()).unwrap();
+        let id = RequestId::new();
+        store
+            .persist_crop(metadata(id, 100, 1_000), &frame(7))
+            .unwrap();
+        fs::remove_file(directory.path().join(format!("{id}.png"))).unwrap();
+        let document = directory.path().join(format!("{id}.json"));
+        let bytes = fs::metadata(&document).unwrap().len();
+        for (limit, removed) in [(bytes, 0), (bytes - 1, 1)] {
+            store.set_retention(ScreenshotRetention {
+                max_bytes: limit,
+                ..ScreenshotRetention::default()
+            });
+            assert_eq!(store.cleanup(200).removed_entries, removed);
+        }
+        assert!(!document.exists());
+        assert!(store.was_deleted(id));
+        assert!(store.load_latest_result(200).unwrap().is_none());
     }
 
     #[test]
@@ -1048,15 +1554,17 @@ mod tests {
             store.persist_crop(stored, &frame(7)).unwrap();
         }
 
-        let (restored, source, target) = store
+        let loaded = store
             .load_latest_result(1_000)
             .unwrap()
             .expect("latest completed screen result");
 
+        let restored = loaded.document;
+        let direction = loaded.direction.unwrap();
         assert_eq!(restored.request_id(), newer);
         assert_eq!(restored.copy_text().unwrap(), "исправленный");
-        assert_eq!(source, TranslationLanguage::English);
-        assert_eq!(target, TranslationLanguage::Russian);
+        assert_eq!(direction.source_language, TranslationLanguage::English);
+        assert_eq!(direction.target_language, TranslationLanguage::Russian);
     }
 
     #[test]
@@ -1081,6 +1589,7 @@ mod tests {
                 fragments: Vec::new(),
                 fragment_quads: Vec::new(),
                 confidence_milli: 900,
+                ocr_readings_disagree: false,
             }],
             SourceContext::default(),
             100,
@@ -1106,7 +1615,7 @@ mod tests {
                 Some((TranslationLanguage::English, TranslationLanguage::Russian)),
             )
             .unwrap();
-        let (restored, _, _) = store.load_result(request_id).unwrap().unwrap();
+        let restored = store.load_result(request_id).unwrap().unwrap().document;
 
         assert_eq!(restored.copy_text(), Err(DocumentError::IncompleteBlock));
     }
@@ -1160,6 +1669,63 @@ mod tests {
 
         assert!(destination.is_file());
         assert!(!destination.with_extension("png.tmp").exists());
+    }
+
+    #[test]
+    fn exports_to_the_same_path_keep_one_whole_png_and_leave_other_files_alone() {
+        let directory = tempdir().unwrap();
+        let destination = directory.path().join("permanent.png");
+        let unrelated_temp = destination.with_extension("png.tmp");
+        let unrelated_backup = destination.with_extension("png.previous");
+        fs::write(&unrelated_temp, "one user's file").unwrap();
+        fs::write(&unrelated_backup, "another user's file").unwrap();
+        save_frame_permanent(&frame(7), &destination).unwrap();
+
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for color in [35, 80] {
+                let start = &start;
+                let destination = &destination;
+                scope.spawn(move || {
+                    start.wait();
+                    save_frame_permanent(&frame(color), destination).unwrap();
+                });
+            }
+        });
+        let saved = super::read_png(&destination, frame(7).rect).unwrap();
+        assert!([frame(35), frame(80)].contains(&saved));
+        assert_eq!(
+            fs::read_to_string(unrelated_temp).unwrap(),
+            "one user's file"
+        );
+        assert_eq!(
+            fs::read_to_string(unrelated_backup).unwrap(),
+            "another user's file"
+        );
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn busy_export_destination_preserves_the_previous_png_and_allows_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let directory = tempdir().unwrap();
+        let destination = directory.path().join("permanent.png");
+        save_frame_permanent(&frame(7), &destination).unwrap();
+        let locked = fs::File::options()
+            .read(true)
+            .share_mode(3) // Allow reads and writes, deny deletion during atomic replacement.
+            .open(&destination)
+            .unwrap();
+        assert!(save_frame_permanent(&frame(35), &destination).is_err());
+        assert_eq!(super::read_png(&destination, frame(7).rect).unwrap(), frame(7));
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+
+        drop(locked);
+        save_frame_permanent(&frame(35), &destination).unwrap();
+        assert_eq!(super::read_png(&destination, frame(35).rect).unwrap(), frame(35));
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -1309,6 +1875,94 @@ mod tests {
         assert_eq!(report.removed_request_ids, vec![oldest]);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn locked_capture_stays_in_history_until_delete_can_remove_every_copy() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::{
+            Foundation::ERROR_SHARING_VIOLATION,
+            Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE},
+        };
+
+        let directory = tempdir().unwrap();
+        let store =
+            ScreenshotStore::open_at(directory.path(), ScreenshotRetention::default()).unwrap();
+        let older = RequestId::new();
+        let latest = RequestId::new();
+        let pending = RequestId::new();
+        store.register_capture(pending);
+        store
+            .persist_crop(metadata(older, 100, 300), &frame(1))
+            .unwrap();
+        store
+            .persist_crop(metadata(latest, 150, 300), &frame(9))
+            .unwrap();
+        let stem = super::request_stem(latest);
+        let image = directory.path().join(format!("{stem}.png"));
+        let document = directory.path().join(format!("{stem}.json"));
+        let recoveries = ["png.previous", "png.tmp", "png.rollback", "json.previous", "json.tmp"]
+            .map(|suffix| directory.path().join(format!("{stem}.{suffix}")));
+        let image_bytes = fs::read(&image).unwrap();
+        let document_bytes = fs::read(&document).unwrap();
+        for path in &recoveries {
+            fs::write(path, b"temporary capture bytes").unwrap();
+        }
+
+        for locked_path in [&image, &document, &recoveries[3]] {
+            let locked = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(locked_path)
+                .unwrap();
+            for error in [
+                store.delete_now(latest).unwrap_err(),
+                store.delete_all().unwrap_err(),
+            ] {
+                assert!(matches!(
+                    error,
+                    ScreenshotStoreError::Io(ref error)
+                        if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+                ));
+            }
+            assert!(!store.was_deleted(older));
+            assert!(!store.was_deleted(latest));
+            assert!(!store.was_deleted(pending));
+            assert_eq!(fs::read(&image).unwrap(), image_bytes);
+            assert_eq!(fs::read(&document).unwrap(), document_bytes);
+            for path in &recoveries {
+                assert_eq!(fs::read(path).unwrap(), b"temporary capture bytes");
+            }
+            let restored = store.load_latest_result(200).unwrap().unwrap();
+            assert_eq!(restored.document.capture_id(), latest);
+            drop(locked);
+        }
+
+        store.delete_now(latest).unwrap();
+        assert!(store.was_deleted(latest));
+        assert!(!image.exists());
+        assert!(!document.exists());
+        for path in &recoveries {
+            assert!(!path.exists(), "{path:?}");
+        }
+        let restored = store.load_latest_result(200).unwrap().unwrap();
+        assert_eq!(restored.document.capture_id(), older);
+        assert!(
+            store
+                .persist_crop(metadata(latest, 150, 300), &frame(9))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.delete_all().unwrap(), 1);
+        assert!(store.was_deleted(pending));
+        assert!(
+            store
+                .persist_crop(metadata(pending, 200, 300), &frame(9))
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.load_latest_result(200).unwrap().is_none());
+    }
+
     #[test]
     fn delete_now_and_permanent_save_are_independent() {
         let directory = tempdir().unwrap();
@@ -1369,6 +2023,28 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn registration_does_not_wait_for_an_image_write() {
+        let directory = tempdir().unwrap();
+        let store =
+            ScreenshotStore::open_at(directory.path(), ScreenshotRetention::default()).unwrap();
+        let request_id = RequestId::new();
+        let (done, registered) = std::sync::mpsc::channel();
+        let store_ref = &store;
+        std::thread::scope(|scope| {
+            let writer = store.write_lock.lock().unwrap();
+            scope.spawn(move || {
+                store_ref.register_capture(request_id);
+                done.send(()).unwrap();
+            });
+            let result = registered.recv_timeout(std::time::Duration::from_secs(2));
+            drop(writer);
+            result.expect("capture registration waited for an image writer");
+        });
+        store.delete_all().unwrap();
+        assert!(store.was_deleted(request_id));
     }
 
     #[test]

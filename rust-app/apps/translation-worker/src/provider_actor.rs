@@ -422,11 +422,11 @@ fn run_job(
     if let Some(snapshot) = providers {
         let _ = commands.send(ProviderCommand::Adopt(snapshot));
     }
-    let cancelled = !generation_is_current(generation, job_generation)
-        || result
-            .as_ref()
-            .err()
-            .is_some_and(|error| error.downcast_ref::<TranslationCancelled>().is_some());
+    // A successful translation already sent its terminal event. The consumer
+    // can start a new request while this job is handing back its provider ledger.
+    let cancelled = result.as_ref().is_err_and(|error| {
+        !generation_is_current(generation, job_generation) || error.is::<TranslationCancelled>()
+    });
     if cancelled {
         let _ = writer.send(&TranslationWorkerEvent::Cancelled { request_id });
     } else if let Err(error) = result {
@@ -495,11 +495,138 @@ mod tests {
     };
     use crate::providers::Providers;
 
+    fn screen_request(
+        request_id: rust_protocol::RequestId,
+        text: &str,
+        glossary: crate::GlossaryActor,
+    ) -> crate::Asked {
+        use rust_protocol::{PhysicalRect, ScreenTextBlock, SourceContext, TranslationLanguage};
+
+        crate::Asked::Blocks {
+            request_id,
+            base_revision: 7,
+            blocks: vec![ScreenTextBlock {
+                block_id: "a".into(),
+                source_text: text.into(),
+                bounds: PhysicalRect {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 20,
+                },
+                quad: None,
+                fragment_quads: Vec::new(),
+                fragments: Vec::new(),
+                confidence_milli: 900,
+                ocr_readings_disagree: false,
+            }],
+            context: SourceContext::default(),
+            source_language: Some(TranslationLanguage::English),
+            target_language: Some(TranslationLanguage::Russian),
+            language_policy: Default::default(),
+            glossary,
+        }
+    }
+
+    #[test]
+    fn completed_screen_request_is_not_cancelled_while_adopting_its_provider_snapshot() {
+        use rust_protocol::{RequestId, TranslationWorkerEvent};
+        use std::sync::{Arc, Mutex};
+
+        let directory = tempfile::tempdir().unwrap();
+        let (history, history_thread) =
+            crate::TranslationHistoryActor::start(directory.path().join("history.json")).unwrap();
+        let (glossary, glossary_thread) =
+            crate::GlossaryActor::start(directory.path().join("glossary.json")).unwrap();
+        let request_id = RequestId::new();
+        let next_id = RequestId::new();
+        let generation = Arc::new(AtomicU64::new(1));
+        let current = Arc::new(Mutex::new(Some(request_id)));
+        let providers = Providers::new(directory.path().join("credentials.dat"));
+        let (events, received) = mpsc::channel();
+        let job = super::Job {
+            state: Arc::new(Mutex::new(
+                crate::WorkerState::new(history.clone()).unwrap(),
+            )),
+            providers: Some(providers.snapshot()),
+            writer: crate::EventWriter { events },
+            asked: screen_request(request_id, "42", glossary.clone()),
+            generation: 1,
+        };
+        let (commands, adopt) = mpsc::sync_channel(0);
+        let worker_generation = Arc::clone(&generation);
+        let worker_current = Arc::clone(&current);
+        let worker = thread::spawn(move || {
+            super::run_job(job, &worker_generation, &worker_current, &commands)
+        });
+        let timeout = Duration::from_secs(2);
+        assert!(matches!(
+            received.recv_timeout(timeout),
+            Ok(TranslationWorkerEvent::ScreenBlockPartial { request_id: id, .. }) if id == request_id
+        ));
+        assert!(matches!(
+            received.recv_timeout(timeout),
+            Ok(TranslationWorkerEvent::ScreenBlocksCompleted { request_id: id, .. }) if id == request_id
+        ));
+        // The consumer starts the next request after observing completion.
+        // Adopt cannot return to the old worker until we receive it below.
+        generation.fetch_add(1, Ordering::AcqRel);
+        *current.lock().unwrap() = Some(next_id);
+        assert!(matches!(
+            adopt.recv_timeout(timeout),
+            Ok(ProviderCommand::Adopt(_))
+        ));
+        worker.join().unwrap();
+        history.shutdown();
+        history_thread.join().unwrap();
+        glossary.shutdown();
+        glossary_thread.join().unwrap();
+        assert_eq!(*current.lock().unwrap(), Some(next_id));
+        let extra: Vec<_> = received.try_iter().collect();
+        assert!(extra.is_empty(), "events after completion: {extra:?}");
+    }
+
+    #[test]
+    fn superseded_text_failure_emits_only_cancelled() {
+        use rust_protocol::{RequestId, TranslationWorkerEvent};
+        use std::sync::{Arc, Mutex};
+
+        let directory = tempfile::tempdir().unwrap();
+        let (history, history_thread) =
+            crate::TranslationHistoryActor::start(directory.path().join("history.json")).unwrap();
+        let request_id = RequestId::new();
+        let (events, received) = mpsc::channel();
+        let (commands, _receiver) = mpsc::sync_channel(0);
+        let job = super::Job {
+            state: Arc::new(Mutex::new(
+                crate::WorkerState::new(history.clone()).unwrap(),
+            )),
+            providers: None,
+            writer: crate::EventWriter { events },
+            asked: crate::Asked::Text {
+                request_id,
+                text: String::new(),
+                source_language: None,
+                target_language: None,
+                language_policy: Default::default(),
+            },
+            generation: 1,
+        };
+        // Empty text produces a genuine NoText error before checking generation.
+        super::run_job(job, &AtomicU64::new(2), &Mutex::new(None), &commands);
+        history.shutdown();
+        history_thread.join().unwrap();
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TranslationWorkerEvent::Cancelled { request_id: id }) if id == request_id
+        ));
+        assert!(received.try_recv().is_err());
+    }
+
     #[test]
     fn screen_model_failure_is_typed_and_releases_the_request_lock_and_cold_engine() {
         use rust_protocol::{
-            ScreenTextBlock, SourceContext, TranslationFailureKind, TranslationLanguage,
-            TranslationLanguagePolicy, TranslationTier, TranslationWorkerEvent,
+            TranslationFailureKind, TranslationLanguage, TranslationTier, TranslationWorkerEvent,
         };
         use std::sync::{Arc, Mutex};
         let directory = tempfile::tempdir().unwrap();
@@ -532,29 +659,7 @@ mod tests {
             .submit(
                 Arc::clone(&state),
                 crate::EventWriter { events },
-                crate::Asked::Blocks {
-                    request_id,
-                    base_revision: 7,
-                    blocks: vec![ScreenTextBlock {
-                        block_id: "a".into(),
-                        source_text: "Damage 25".into(),
-                        bounds: rust_protocol::PhysicalRect {
-                            x: 0,
-                            y: 0,
-                            width: 100,
-                            height: 20,
-                        },
-                        quad: None,
-                        fragment_quads: Vec::new(),
-                        fragments: Vec::new(),
-                        confidence_milli: 900,
-                    }],
-                    context: SourceContext::default(),
-                    source_language: Some(TranslationLanguage::English),
-                    target_language: Some(TranslationLanguage::Russian),
-                    language_policy: TranslationLanguagePolicy::default(),
-                    glossary: glossary.clone(),
-                },
+                screen_request(request_id, "Damage 25", glossary.clone()),
             )
             .unwrap();
         let mut released = false;

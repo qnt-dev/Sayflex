@@ -28,6 +28,10 @@
 #endif
 #define AppPublisher "SayFlex contributors"
 #define AppExeName "SayFlex.exe"
+#define StageDir AddBackslash(AppSourceDir)
+#if FileExists(StageDir + "SayFlex.Companion.exe") || FileExists(StageDir + "SayFlex.Pet.exe") || FileExists(StageDir + "sayflex-companion-renderer.exe") || DirExists(StageDir + "pet-assets")
+  #error Staged payload contains retired companion components.
+#endif
 
 [Setup]
 AppId={#InstallerAppId}
@@ -81,6 +85,15 @@ Name: "italian"; MessagesFile: "compiler:Languages\Italian.isl"
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
 
 [CustomMessages]
+RetiredFileInUse=Setup could not remove the following old SayFlex file or folder. Close applications using it and run Setup again.
+russian.RetiredFileInUse=Не удалось удалить старый файл или папку SayFlex. Закройте приложения, которые их используют, и повторите установку.
+ukrainian.RetiredFileInUse=Не вдалося видалити старий файл або папку SayFlex. Закрийте програми, які їх використовують, і повторіть установлення.
+spanish.RetiredFileInUse=No se pudo eliminar el siguiente archivo o carpeta de una versión anterior de SayFlex. Cierre las aplicaciones que lo usen y vuelva a ejecutar el instalador.
+brazilianportuguese.RetiredFileInUse=Não foi possível remover o seguinte arquivo ou pasta de uma versão anterior do SayFlex. Feche os aplicativos que o utilizam e execute o instalador novamente.
+german.RetiredFileInUse=Diese Datei oder dieser Ordner einer älteren SayFlex-Version konnte nicht entfernt werden. Schließen Sie die Anwendungen, die darauf zugreifen, und starten Sie das Setup erneut.
+french.RetiredFileInUse=Impossible de supprimer ce fichier ou dossier d’une ancienne version de SayFlex. Fermez les applications qui l’utilisent, puis relancez l’installation.
+italian.RetiredFileInUse=Impossibile rimuovere il file o la cartella di una versione precedente di SayFlex. Chiudere le applicazioni che lo utilizzano e riprovare.
+korean.RetiredFileInUse=이전 SayFlex 파일 또는 폴더를 삭제할 수 없습니다. 해당 파일이나 폴더를 사용 중인 앱을 닫고 설치 프로그램을 다시 실행하세요.
 InstallAction=Install
 UpdateAction=Update
 ReinstallAction=Reinstall
@@ -164,25 +177,30 @@ Name: "autostart"; Description: "{cm:AutostartTask}"; Flags: unchecked
 #endif
 Name: "desktopicon"; Description: "{cm:DesktopIconTask}"; Flags: unchecked
 
-#ifndef TestNvidia
 [InstallDelete]
+; Remove retired companion files only from this channel's installation.
+Type: files; Name: "{app}\SayFlex.Companion.exe"
+Type: files; Name: "{app}\SayFlex.Pet.exe"
+Type: files; Name: "{app}\sayflex-companion-renderer.exe"
+Type: filesandordirs; Name: "{app}\pet-assets"
+#ifndef TestNvidia
 Type: files; Name: "{autodesktop}\Rust Voice.lnk"
 Type: files; Name: "{userstartup}\Rust Voice.lnk"
 Type: files; Name: "{group}\Rust Voice.lnk"
 Type: files; Name: "{autodesktop}\StyleFlex.lnk"
 Type: files; Name: "{userstartup}\StyleFlex.lnk"
 Type: files; Name: "{group}\StyleFlex.lnk"
-; Remove files from the short-lived development build that accidentally
-; bundled an unrelated experimental product into SayFlex.
-Type: files; Name: "{app}\SayFlex.Pet.exe"
-Type: filesandordirs; Name: "{app}\pet-assets"
 ; Earlier universal installers bundled NVIDIA cuBLAS here. No installer ships
 ; NVIDIA files any more; the app downloads them on the user's request.
 Type: filesandordirs; Name: "{app}\runtimes\cuda"
 #endif
 
 [Files]
-Source: "{#AppSourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#AppSourceDir}\*"; DestDir: "{app}"; Excludes: "SayFlex.Companion.exe,SayFlex.Pet.exe,sayflex-companion-renderer.exe,pet-assets"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Dirs]
+; Inno processes directories after Restart Manager and InstallDelete, before copying files.
+Name: "{code:VerifiedInstallDirectory}"
 
 [UninstallDelete]
 ; Written after installation, separately from the versioned application payload.
@@ -383,6 +401,25 @@ begin
   while (Length(Result) > 0) and
     ((Result[Length(Result)] = '.') or (Result[Length(Result)] = ' ')) do
     Delete(Result, Length(Result), 1);
+end;
+
+function VerifiedInstallDirectory(const Param: String): String;
+var
+  Paths: TArrayOfString;
+  I: Integer;
+  Path, MessageText: String;
+begin
+  Result := ExpandConstant('{app}');
+  Paths := ['SayFlex.Companion.exe', 'SayFlex.Pet.exe', 'sayflex-companion-renderer.exe', 'pet-assets'];
+  for I := 0 to GetArrayLength(Paths) - 1 do begin
+    Path := AddBackslash(Result) + Paths[I];
+    if FileExists(Path) or DirExists(Path) then begin
+      MessageText := CustomMessage('RetiredFileInUse') + #13#10 + Path;
+      Log(MessageText);
+      SuppressibleMsgBox(MessageText, mbCriticalError, MB_OK, IDOK);
+      Abort;
+    end;
+  end;
 end;
 
 #ifdef TestNvidia

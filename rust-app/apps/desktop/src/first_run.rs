@@ -20,12 +20,15 @@ pub(crate) struct RecommendedSpeechModel {
 
 /// The model that suits this computer. On the processor, Large v3 Turbo took
 /// 11-15 s per phrase and Small about 2 s (audit 2026-10-21, M4), so a computer
-/// without a dedicated graphics card starts with Small. A user can switch.
+/// without dedicated graphics or the CPU features required by the GPU workers starts with Small.
 const CPU_SPEECH_MODEL: &str = "whisper-small";
 const GPU_SPEECH_MODEL: &str = "whisper-large-v3-turbo";
 
-pub(crate) fn recommended_speech_model_id(has_dedicated_gpu: bool) -> &'static str {
-    if has_dedicated_gpu {
+pub(crate) fn recommended_speech_model_id(
+    has_dedicated_gpu: bool,
+    cpu_supports_avx2_level: bool,
+) -> &'static str {
+    if has_dedicated_gpu && cpu_supports_avx2_level {
         GPU_SPEECH_MODEL
     } else {
         CPU_SPEECH_MODEL
@@ -33,14 +36,18 @@ pub(crate) fn recommended_speech_model_id(has_dedicated_gpu: bool) -> &'static s
 }
 
 pub(crate) fn recommended_speech_model() -> Result<RecommendedSpeechModel, Box<dyn Error>> {
-    recommended_speech_model_for(rust_platform_windows::has_dedicated_gpu())
+    recommended_speech_model_for(
+        rust_platform_windows::has_dedicated_gpu(),
+        rust_platform_windows::cpu_supports_avx2_level(),
+    )
 }
 
 fn recommended_speech_model_for(
     has_dedicated_gpu: bool,
+    cpu_supports_avx2_level: bool,
 ) -> Result<RecommendedSpeechModel, Box<dyn Error>> {
     let catalog = BuiltInCatalog::load()?;
-    let id = recommended_speech_model_id(has_dedicated_gpu);
+    let id = recommended_speech_model_id(has_dedicated_gpu, cpu_supports_avx2_level);
     let model = catalog.find(id).unwrap_or_else(|| catalog.recommended());
     Ok(RecommendedSpeechModel {
         id,
@@ -101,7 +108,7 @@ mod tests {
 
     #[test]
     fn first_run_uses_the_catalog_name_and_human_download_size() {
-        let model = recommended_speech_model_for(true).unwrap();
+        let model = recommended_speech_model_for(true, true).unwrap();
 
         assert_eq!(model.id, "whisper-large-v3-turbo");
         assert_eq!(model.name, "Whisper Large v3 Turbo");
@@ -111,7 +118,16 @@ mod tests {
 
     #[test]
     fn a_computer_without_a_dedicated_gpu_starts_with_the_small_model() {
-        let model = recommended_speech_model_for(false).unwrap();
+        let model = recommended_speech_model_for(false, true).unwrap();
+
+        assert_eq!(model.id, "whisper-small");
+        assert_eq!(model.name, "Whisper Small");
+        assert_eq!(model.size, "0.5 GB");
+    }
+
+    #[test]
+    fn a_dedicated_gpu_with_a_compatibility_cpu_starts_with_the_small_model() {
+        let model = recommended_speech_model_for(true, false).unwrap();
 
         assert_eq!(model.id, "whisper-small");
         assert_eq!(model.name, "Whisper Small");

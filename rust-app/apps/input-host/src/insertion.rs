@@ -114,6 +114,7 @@ impl InsertionService {
                                     ));
                                     let _ = events.send(InputHostEvent::Failed {
                                         session_id: Some(transcript.session_id),
+                                        request_id: None,
                                         code: code.to_owned(),
                                         message,
                                     });
@@ -135,6 +136,7 @@ impl InsertionService {
                                 Err(error) => {
                                     let _ = events.send(InputHostEvent::Failed {
                                         session_id: Some(transcript.session_id),
+                                        request_id: None,
                                         code: "copy_transcript".to_owned(),
                                         message: error.to_string(),
                                     });
@@ -150,6 +152,7 @@ impl InsertionService {
                                 Err(error) => {
                                     let _ = events.send(InputHostEvent::Failed {
                                         session_id: None,
+                                        request_id: Some(request_id),
                                         code: "copy_text".to_owned(),
                                         message: error.to_string(),
                                     });
@@ -173,6 +176,7 @@ impl InsertionService {
                                 Err(error) => {
                                     let _ = events.send(InputHostEvent::Failed {
                                         session_id: None,
+                                        request_id: None,
                                         code: "replace_selection".to_owned(),
                                         message: error,
                                     });
@@ -234,10 +238,13 @@ impl InsertionService {
         let _ = self.commands.send(InsertionCommand::Copy { transcript });
     }
 
-    pub fn copy_text(&self, request_id: RequestId, text: String) {
-        let _ = self
-            .commands
-            .send(InsertionCommand::CopyText { request_id, text });
+    pub fn copy_text(&self, request_id: RequestId, text: String) -> std::io::Result<()> {
+        self.commands
+            .send(InsertionCommand::CopyText { request_id, text })
+            .map_err(|_| std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the input dispatcher is unavailable",
+            ))
     }
 
     pub fn replace_selection(&self, request_id: RequestId, target: TargetSnapshot, text: String) {

@@ -914,11 +914,13 @@ mod tests {
             "Screen capture is unavailable. Try again.",
             "This content is protected and cannot be captured.",
             "Select an area that contains text.",
-            "No readable text was found in the selected area.",
+            "No readable text. Zoom in on the original text and select the area again.",
             "The local screen-reading model is not installed. Install it in Models.",
-            "This language is not available for local screen reading.",
+            "This language isn’t available for screen reading. Select the text’s language in Settings → Translation.",
             "Screen text recognition stopped unexpectedly. Try again.",
             "Screen translation was cancelled.",
+            "The translation changed a protected value.",
+            "This block could not be translated in time.",
         ];
         for (language, source) in [
             (
@@ -964,6 +966,29 @@ mod tests {
                     "{language}: screen translation outcome leaked English"
                 );
             }
+            let language_hint = super::screen_translation_outcome_text(
+                UiLocale::from_code(language).unwrap(),
+                super::ScreenTranslationOutcome::LanguageUnavailable,
+            );
+            let page = entries.get("Translation").expect("settings navigation label");
+            assert!(language_hint.contains(page.as_str()), "{language}: {language_hint}");
+        }
+    }
+
+    #[test]
+    fn empty_ocr_and_unavailable_language_offer_distinct_recovery_actions() {
+        use super::{ScreenTranslationOutcome, screen_translation_outcome_text};
+
+        for (locale, zoom, select, settings, models) in [
+            (UiLocale::English, "Zoom in", "select the area again", "Settings → Translation", "Models"),
+            (UiLocale::Russian, "Увеличьте", "выделите область заново", "Настройки → Перевод", "Модели"),
+        ] {
+            let no_text = screen_translation_outcome_text(locale, ScreenTranslationOutcome::NoText);
+            assert!(no_text.contains(zoom) && no_text.contains(select), "{no_text}");
+            let language = screen_translation_outcome_text(locale, ScreenTranslationOutcome::LanguageUnavailable);
+            assert!(language.contains(settings), "{language}");
+            let missing_model = screen_translation_outcome_text(locale, ScreenTranslationOutcome::ModelUnavailable);
+            assert!(missing_model.contains(models), "{missing_model}");
         }
     }
 
@@ -980,7 +1005,7 @@ mod tests {
         );
         assert_eq!(
             screen_translation_outcome_text(UiLocale::Korean, ScreenTranslationOutcome::NoText),
-            "선택한 영역에서 읽을 수 있는 텍스트를 찾지 못했습니다."
+            "텍스트를 읽을 수 없습니다. 원래 앱에서 글자를 확대하고 영역을 다시 선택하세요."
         );
     }
 
@@ -1228,15 +1253,23 @@ mod tests {
             settings.set_active_page(5);
             i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
 
-            let companion =
-                ElementHandle::find_by_accessible_label(&settings, &entries["Companion orb"])
+            for label in [
+                "Broadcast mic",
+                "Circular",
+                "Flow sphere",
+                "Writing slate",
+                "Pulse matrix",
+                "Off",
+            ] {
+                let tile = ElementHandle::find_by_accessible_label(&settings, &entries[label])
                     .next()
-                    .unwrap_or_else(|| panic!("{locale}: companion visualizer tile"));
-            assert!(
-                companion.size().width >= 88.0,
-                "{locale}: visualizer tile is only {}px wide",
-                companion.size().width,
-            );
+                    .unwrap_or_else(|| panic!("{locale}: missing visualizer tile {label}"));
+                assert!(
+                    tile.size().width >= 88.0,
+                    "{locale}: {label} tile is only {}px wide",
+                    tile.size().width,
+                );
+            }
         }
         drop(seed);
     }
@@ -1252,7 +1285,7 @@ mod tests {
         settings.set_active_page(5);
         i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
 
-        for retired in ["Voice orb", "Spectrum", "Fluid ribbon"] {
+        for retired in ["Voice orb", "Spectrum", "Fluid ribbon", "Companion orb"] {
             assert!(
                 ElementHandle::find_by_accessible_label(&settings, retired)
                     .next()
@@ -1265,7 +1298,6 @@ mod tests {
             "Circular",
             "Flow sphere",
             "Writing slate",
-            "Companion orb",
             "Pulse matrix",
             "Off",
         ] {
@@ -1860,28 +1892,6 @@ mod tests {
             );
         }
         drop(seed);
-    }
-
-    #[test]
-    fn companion_help_is_contextual_and_names_the_complete_gesture() {
-        i_slint_backend_testing::init_no_event_loop();
-        let settings = crate::SettingsWindow::new().expect("settings surface");
-        settings.set_ui_locale("en".into());
-
-        crate::settings_view::sync_visualizer_copy(
-            &settings,
-            crate::visualizer::VisualizerStyle::CompanionOrb,
-        );
-        let companion_help = settings.get_visuals_note().to_string();
-        assert!(companion_help.contains("Ctrl + Alt"));
-        assert!(companion_help.contains("left mouse button"));
-        assert!(companion_help.contains("position is saved"));
-
-        crate::settings_view::sync_visualizer_copy(
-            &settings,
-            crate::visualizer::VisualizerStyle::BroadcastMic,
-        );
-        assert_ne!(settings.get_visuals_note().as_str(), companion_help);
     }
 
     #[test]

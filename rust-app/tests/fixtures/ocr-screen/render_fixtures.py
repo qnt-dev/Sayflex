@@ -76,6 +76,18 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="sayflex-ocr-fixtures-") as temp_dir:
         temp = pathlib.Path(temp_dir)
         for fixture in manifest["fixtures"]:
+            if fixture["category"] == "screen-small":
+                render_small_screen(fixture)
+                continue
+            if fixture["category"] == "screen-recovery":
+                render_recovery_screen(fixture)
+                continue
+            if fixture["category"] in {"screen-low-contrast", "screen-protected"}:
+                render_text_screen(fixture)
+                continue
+            if fixture["category"] == "screen-decorative":
+                render_faint_icons(fixture)
+                continue
             document, width, height = fixture_html(fixture)
             source = temp / f"{fixture['file']}.html"
             source.write_text(document, encoding="utf-8")
@@ -97,6 +109,64 @@ def main() -> None:
             )
             if not output.is_file():
                 raise RuntimeError(f"Edge did not create {output}")
+
+
+def render_small_screen(fixture: dict) -> None:
+    # Derive the same tiny text from the checked-in Segoe UI raster. The
+    # physical glyph height is nine pixels in a 3840 × 2160 desktop selection.
+    from PIL import Image
+
+    with Image.open(ROOT / "light-en.png") as original:
+        original = original.convert("RGB")
+        background = original.getpixel((0, 0))
+        patch = original.crop((191, 64, 809, 130))
+    patch = patch.resize((124, 13), Image.Resampling.LANCZOS)
+    patch = Image.blend(Image.new("RGB", patch.size, background), patch, fixture["contrast"])
+    desktop = Image.new("RGB", (3840, 2160), background)
+    for row in range(fixture["rows"]):
+        desktop.paste(patch, (2113, 943 + 26 * row))
+    desktop.save(ROOT / fixture["file"], compress_level=3)
+
+
+def render_recovery_screen(fixture: dict) -> None:
+    from PIL import Image, ImageDraw, ImageFont
+
+    background = (243, 245, 247)
+    desktop = Image.new("RGB", (3840, 2160), background)
+    for text, (size, contrast, x, y) in zip(fixture["expected"].splitlines(), fixture["labels"], strict=True):
+        tile = Image.new("RGB", (141, 50), background)
+        color = tuple(round(channel + (18 - channel) * contrast) for channel in background)
+        font = ImageFont.truetype(r"C:\Windows\Fonts\segoeui.ttf", size)
+        ImageDraw.Draw(tile).text((35, 17), text, fill=color, font=font)
+        desktop.paste(tile, (x, y))
+    desktop.save(ROOT / fixture["file"], compress_level=3)
+
+
+def render_text_screen(fixture: dict) -> None:
+    from PIL import Image, ImageDraw, ImageFont
+
+    paper, ink = fixture["colors"]
+    left, top = fixture["origin"]
+    desktop = Image.new("RGB", tuple(fixture.get("dimensions", [1000, 600])), (paper,) * 3)
+    font = ImageFont.truetype(r"C:\Windows\Fonts\segoeui.ttf", fixture["font_size"])
+    draw = ImageDraw.Draw(desktop)
+    step = fixture.get("line_step", fixture["font_size"] + 9)
+    for row, text in enumerate(fixture["expected"].splitlines()):
+        draw.text((left, top + row * step), text, fill=(ink,) * 3, font=font)
+    desktop.save(ROOT / fixture["file"], compress_level=3)
+
+
+def render_faint_icons(fixture: dict) -> None:
+    from PIL import Image, ImageDraw
+
+    desktop = Image.new("L", (1000, 600), 247)
+    draw = ImageDraw.Draw(desktop)
+    for x in range(276, 349, 18):
+        draw.polygon(
+            [(x, 285), (x + 5, 289), (x + 5, 294), (x, 297), (x - 5, 294), (x - 5, 289)],
+            fill=235,
+        )
+    desktop.save(ROOT / fixture["file"], compress_level=3)
 
 
 if __name__ == "__main__":

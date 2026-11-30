@@ -48,7 +48,7 @@ fn script(character: char) -> Option<Script> {
     }
 }
 
-fn is_lookalike(character: char) -> bool {
+pub(super) fn is_lookalike(character: char) -> bool {
     PAIRS
         .iter()
         .any(|(latin, cyrillic)| *latin == character || *cyrillic == character)
@@ -106,30 +106,67 @@ fn normalize_word(word: &[char], previous: Option<char>, output: &mut String) {
     }
 }
 
-/// Rewrites look-alike letters of mixed-script words into the word's script.
+fn normalize_token(token: &[char], mut previous: Option<char>, output: &mut String) {
+    if !token.iter().any(char::is_ascii_digit) {
+        normalize_word(token, previous, output);
+        return;
+    }
+
+    // A digit can separate identical glyphs from the letter that identifies
+    // the alphabet (Q7Н2). Only infer an alphabet for uppercase codes whose
+    // non-look-alike letters all agree.
+    if token.iter().all(|c| c.is_ascii_digit() || c.is_uppercase()) {
+        let anchors = token.iter().copied().filter(|&c| !is_lookalike(c));
+        let latin = anchors.clone().any(|c| script(c) == Some(Script::Latin));
+        let cyrillic = anchors.clone().any(|c| script(c) == Some(Script::Cyrillic));
+        let target = match (latin, cyrillic) {
+            (true, false) => Some(Script::Latin),
+            (false, true) => Some(Script::Cyrillic),
+            _ => None,
+        };
+        match target {
+            Some(target) => output.extend(token.iter().map(|&c| to_script(c, target))),
+            None => output.extend(token),
+        }
+        return;
+    }
+
+    for run in token.split_inclusive(char::is_ascii_digit) {
+        if let Some((&digit, letters)) = run.split_last().filter(|(last, _)| last.is_ascii_digit())
+        {
+            normalize_word(letters, previous, output);
+            output.push(digit);
+            previous = Some(digit);
+        } else {
+            normalize_word(run, previous, output);
+        }
+    }
+}
+
+/// Rewrites look-alike letters in words and uppercase codes when their script is clear.
 #[must_use]
 pub fn normalize_homoglyphs(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
-    let mut word = Vec::new();
-    let mut before_word = None;
+    let mut token = Vec::new();
+    let mut before_token = None;
     let mut previous = None;
     for character in text.chars() {
-        if script(character).is_some() {
-            if word.is_empty() {
-                before_word = previous;
+        if script(character).is_some() || character.is_ascii_digit() {
+            if token.is_empty() {
+                before_token = previous;
             }
-            word.push(character);
+            token.push(character);
         } else {
-            if !word.is_empty() {
-                normalize_word(&word, before_word, &mut output);
-                word.clear();
+            if !token.is_empty() {
+                normalize_token(&token, before_token, &mut output);
+                token.clear();
             }
             output.push(character);
         }
         previous = Some(character);
     }
-    if !word.is_empty() {
-        normalize_word(&word, before_word, &mut output);
+    if !token.is_empty() {
+        normalize_token(&token, before_token, &mut output);
     }
     output
 }
@@ -159,6 +196,15 @@ mod tests {
     }
 
     #[test]
+    fn an_unambiguous_letter_can_recover_the_script_across_digits() {
+        assert_eq!(
+            normalize_homoglyphs("Модель: Q7Н2 — версия 14"),
+            "Модель: Q7H2 — версия 14"
+        );
+        assert_eq!(normalize_homoglyphs("Код: Ж7H2 и 5А2Z"), "Код: Ж7Н2 и 5A2Z");
+    }
+
+    #[test]
     fn single_script_and_ambiguous_words_are_left_alone() {
         for text in [
             "Привет мир",
@@ -166,6 +212,12 @@ mod tests {
             "ВАС",
             "BAC",
             "Status: готово — build 42",
+            "C7Н2",
+            "Д7Q2Н",
+            "АZ7ЖH2",
+            "q7Н2",
+            "Модель2PRO",
+            "42",
         ] {
             assert_eq!(normalize_homoglyphs(text), text, "{text}");
         }

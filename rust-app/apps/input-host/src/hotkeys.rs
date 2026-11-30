@@ -711,6 +711,7 @@ fn dispatch_actions(actions: mpsc::Receiver<HookAction>, events: Sender<InputHos
                 let Some(target) = target::capture_text_target() else {
                     let _ = events.send(InputHostEvent::Failed {
                         session_id: None,
+                        request_id: None,
                         code: "protected_field".to_owned(),
                         message: "Dictation is disabled in password or protected fields."
                             .to_owned(),
@@ -746,6 +747,7 @@ fn dispatch_actions(actions: mpsc::Receiver<HookAction>, events: Sender<InputHos
                 let Some(target) = target::capture_text_target() else {
                     let _ = events.send(InputHostEvent::Failed {
                         session_id: None,
+                        request_id: None,
                         code: "protected_field".to_owned(),
                         message: "Text insertion is disabled in password or protected fields."
                             .to_owned(),

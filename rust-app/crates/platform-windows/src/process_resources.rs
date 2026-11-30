@@ -19,11 +19,22 @@ use windows_sys::Win32::{
         },
         ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
         Threading::{
-            ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetProcessTimes, OpenProcess,
-            PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+            ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetCurrentProcess,
+            GetProcessAffinityMask, GetProcessTimes, OpenProcess, PROCESS_QUERY_INFORMATION,
+            PROCESS_VM_READ,
         },
     },
 };
+
+/// Logical processors available to the current process in its primary group.
+pub fn current_process_affinity_count() -> Option<usize> {
+    let mut process_mask = 0;
+    let mut system_mask = 0;
+    // SAFETY: The pseudo-handle needs no cleanup. Both output pointers are valid for the call.
+    let status =
+        unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process_mask, &mut system_mask) };
+    (status != 0 && process_mask != 0).then_some(process_mask.count_ones() as usize)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ProcessResourceUsage {

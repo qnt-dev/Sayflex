@@ -170,6 +170,27 @@ function Get-SmokeEvidenceFailures {
         if ([string]::IsNullOrWhiteSpace("$($property.Value.detail)")) {
             $failures.Add("smoke evidence check '$($property.Name)' has no detail")
         }
+        if ($property.Name -eq 'screen_translation_monitor_dpi') {
+            $scales = $property.Value.PSObject.Properties['scale_percentages']
+            if ($null -eq $scales -and $status -ne 'PASS') { continue }
+            if ($null -eq $scales -or $scales.Value -isnot [array]) {
+                $failures.Add('screen_translation_monitor_dpi needs a scale_percentages array.')
+                continue
+            }
+            $seen = New-Object 'System.Collections.Generic.HashSet[double]'
+            foreach ($scale in $scales.Value) {
+                $numeric = $scale -is [int] -or $scale -is [long] -or
+                    $scale -is [double] -or $scale -is [decimal]
+                if (-not $numeric -or $scale -le 0 -or [double]::IsNaN($scale) -or
+                    [double]::IsInfinity($scale) -or -not $seen.Add($scale)) {
+                    $failures.Add('scale_percentages must list each measured positive percentage once, as a number.')
+                    break
+                }
+            }
+            if ($status -eq 'PASS' -and $seen.Count -lt 2) {
+                $failures.Add('A screen_translation_monitor_dpi PASS needs two distinct scale_percentages.')
+            }
+        }
     }
     return $failures
 }
@@ -301,6 +322,15 @@ function Get-DelayedClipboardImageReceiptFailures {
     return $failures
 }
 
+function Get-RetiredCompanionPayloadFailures([string[]]$Paths) {
+    foreach ($path in $Paths) {
+        $relative = $path.Replace('\', '/')
+        if ($relative -match '(^|/)(SayFlex\.(Companion|Pet)\.exe|sayflex-companion-renderer\.exe|pet-assets)(/|$)') {
+            "retired application component in payload: $relative"
+        }
+    }
+}
+
 function Get-MsixLayoutFailures {
     [CmdletBinding()]
     param(
@@ -372,8 +402,11 @@ function Get-MsixLayoutFailures {
         'Assets/Square44x44Logo.png'
         'Assets/Square150x150Logo.png'
     ) | Sort-Object -Unique
+    $layoutItems = @(Get-ChildItem -LiteralPath $layoutRoot -Recurse -Force)
+    $paths = $layoutItems | ForEach-Object { $_.FullName.Substring($layoutRoot.Length + 1).Replace('\', '/') }
+    Get-RetiredCompanionPayloadFailures $paths | ForEach-Object { $failures.Add($_) }
     $actualPackageFiles = @(
-        Get-ChildItem -LiteralPath $layoutRoot -File -Recurse |
+        $layoutItems | Where-Object { -not $_.PSIsContainer } |
             ForEach-Object { $_.FullName.Substring($layoutRoot.Length + 1).Replace('\', '/') } |
             Sort-Object -Unique
     )
@@ -383,6 +416,12 @@ function Get-MsixLayoutFailures {
         } else {
             $failures.Add("MSIX layout is missing '$($difference.InputObject)'")
         }
+    }
+    $layoutManifest = Join-Path $layoutRoot 'build-manifest.json'
+    if ((Test-Path -LiteralPath $layoutManifest -PathType Leaf) -and
+        (Get-FileHash -LiteralPath $layoutManifest -Algorithm SHA256).Hash -ne
+            (Get-FileHash -LiteralPath $buildManifestFile -Algorithm SHA256).Hash) {
+        $failures.Add('MSIX layout build-manifest.json differs from the staged build manifest')
     }
 
     foreach ($entry in @($build.files)) {
@@ -405,6 +444,8 @@ function Get-MsixArtifactFailures {
         [Parameter(Mandatory)]
         [string]$MsixPath,
         [Parameter(Mandatory)]
+        [string]$BuildManifestPath,
+        [Parameter(Mandatory)]
         [string]$ExpectedVersion,
         [Parameter(Mandatory)]
         [string]$ExpectedIdentityName,
@@ -418,6 +459,11 @@ function Get-MsixArtifactFailures {
         $failures.Add("MSIX package is not there: $packagePath")
         return $failures
     }
+    if (-not (Test-Path -LiteralPath $BuildManifestPath -PathType Leaf)) {
+        $failures.Add("staged build manifest is not there: $BuildManifestPath")
+        return $failures
+    }
+    $stagedManifestHash = (Get-FileHash -LiteralPath $BuildManifestPath -Algorithm SHA256).Hash
     $package = Get-Item -LiteralPath $packagePath
     if ($package.Name -notlike "*-$ExpectedVersion-*") {
         $failures.Add("$($package.Name) is not a $ExpectedVersion package")
@@ -441,6 +487,8 @@ function Get-MsixArtifactFailures {
     try {
         $archive = [System.IO.Compression.ZipFile]::OpenRead($packagePath)
         $entries = @{}
+        Get-RetiredCompanionPayloadFailures ($archive.Entries | ForEach-Object FullName) |
+            ForEach-Object { $failures.Add($_) }
         foreach ($entry in $archive.Entries) {
             if (-not [string]::IsNullOrEmpty($entry.Name)) {
                 $entries[$entry.FullName.Replace('\', '/')] = $entry
@@ -461,6 +509,20 @@ function Get-MsixArtifactFailures {
             } finally {
                 $stream.Dispose()
             }
+        }
+
+        function Get-PackageEntryHash([System.IO.Compression.ZipArchiveEntry]$Entry) {
+            $stream = $Entry.Open()
+            try {
+                return (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash
+            } finally {
+                $stream.Dispose()
+            }
+        }
+
+        if ((Get-PackageEntryHash $entries['build-manifest.json']) -ne $stagedManifestHash) {
+            $failures.Add('MSIX package build-manifest.json differs from the staged build manifest')
+            return $failures
         }
 
         [xml]$appx = Read-PackageText $entries['AppxManifest.xml']
@@ -501,20 +563,9 @@ function Get-MsixArtifactFailures {
             $name = "$($declared.path)".Replace('\', '/')
             if (-not $entries.ContainsKey($name)) { continue }
             $entry = $entries[$name]
-            $stream = $entry.Open()
-            try {
-                $sha = [System.Security.Cryptography.SHA256]::Create()
-                try {
-                    $bytes = $sha.ComputeHash($stream)
-                    $hash = ([BitConverter]::ToString($bytes)).Replace('-', '').ToLowerInvariant()
-                } finally {
-                    $sha.Dispose()
-                }
-            } finally {
-                $stream.Dispose()
-            }
+            $hash = Get-PackageEntryHash $entry
             if ($entry.Length -ne $declared.bytes -or
-                $hash -ne "$($declared.sha256)".ToLowerInvariant()) {
+                $hash -ne "$($declared.sha256)") {
                 $failures.Add("$name does not match the packaged build manifest")
             }
         }
@@ -609,4 +660,4 @@ function Get-DesktopInferenceImportFailures {
     }
 }
 
-Export-ModuleMember -Function Get-SayFlexInteractiveSmokeCheckIds, Get-SayFlexAutomatedSmokeCheckIds, Get-InstallerArtifactFailures, Get-SmokeEvidenceFailures, Get-DelayedClipboardImageReceiptFailures, Get-MsixLayoutFailures, Get-MsixArtifactFailures, Get-DesktopInferenceImportFailures, Get-InstalledPayloadFilePaths
+Export-ModuleMember -Function Get-SayFlexInteractiveSmokeCheckIds, Get-SayFlexAutomatedSmokeCheckIds, Get-InstallerArtifactFailures, Get-SmokeEvidenceFailures, Get-DelayedClipboardImageReceiptFailures, Get-MsixLayoutFailures, Get-MsixArtifactFailures, Get-DesktopInferenceImportFailures, Get-InstalledPayloadFilePaths, Get-RetiredCompanionPayloadFailures

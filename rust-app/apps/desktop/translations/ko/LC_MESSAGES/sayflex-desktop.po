@@ -133,6 +133,63 @@ msgstr "오디오는 {audio}로, 텍스트는 {text}로 나갑니다"
 msgid "Audio leaves this device for {audio}"
 msgstr "오디오 전송 대상: {audio}"
 
+msgid "Target language for this image"
+msgstr "이 이미지의 번역 대상 언어"
+
+msgid "Edit block"
+msgstr "블록 편집"
+
+msgid "Recognized text"
+msgstr "인식된 텍스트"
+
+msgid "Change one field to save a correction, or save both to the glossary."
+msgstr "수정 사항을 적용하려면 한 필드만 변경하세요. 두 필드의 변경 사항은 용어집에 저장할 수 있습니다."
+
+msgid "Where should the original image be split?"
+msgstr "원본 이미지의 어느 줄에서 나눌까요?"
+
+msgid "Split after original line {}"
+msgstr "원본의 {}번째 줄 뒤에서 나누기"
+
+msgid "Split at line break"
+msgstr "줄바꿈에서 분할"
+
+msgid "Merge with next block"
+msgstr "다음 블록과 병합"
+
+msgid "Retry saving to glossary"
+msgstr "용어집에 다시 저장"
+
+msgid "Save to glossary"
+msgstr "용어집에 저장"
+
+msgid "This block cannot be changed with the selected action."
+msgstr "이 블록에는 선택한 작업을 적용할 수 없습니다."
+
+msgid "This glossary contains terms you saved. Each rule applies to its own languages and context."
+msgstr "직접 저장한 용어가 표시됩니다. 각 규칙은 해당 언어 쌍과 문맥에 적용됩니다."
+
+msgid "Double-click a text block on the image and choose Save to glossary."
+msgstr "이미지에서 텍스트 블록을 두 번 클릭하고 ‘용어집에 저장’을 선택하세요."
+
+msgid "Saving will translate this block again."
+msgstr "저장하면 이 블록을 다시 번역합니다."
+
+msgid "Review original text"
+msgstr "원본 텍스트 영역 보기"
+
+msgid "Low OCR confidence."
+msgstr "텍스트 인식의 신뢰도가 낮습니다."
+
+msgid "Text recognition produced conflicting readings."
+msgstr "같은 부분의 텍스트 인식 결과가 서로 다릅니다."
+
+msgid "The source text may be cut off."
+msgstr "원문이 잘렸을 수 있습니다."
+
+msgid "Zoom in on the text in the original app and select the area again."
+msgstr "원래 앱에서 글자를 확대하고 영역을 다시 선택하세요."
+
 msgid "Auto"
 msgstr "자동"
 
@@ -250,24 +307,6 @@ msgstr "로드 안 됨"
 msgid "COLOUR"
 msgstr "색상"
 
-msgid "Companion orb"
-msgstr "도우미"
-
-msgid "Companion Orb is active on the desktop."
-msgstr "Companion Orb가 데스크탑에서 활성화되어 있습니다."
-
-msgid "Companion Orb is unavailable: {error}"
-msgstr "동반자 오브를 사용할 수 없습니다: {error}"
-
-msgid "Companion Orb protocol mismatch. Reinstall the complete application."
-msgstr "컴패니언 오브 프로토콜이 일치하지 않습니다. 애플리케이션 전체를 다시 설치하세요."
-
-msgid "Companion Orb restarted. Dictation continued normally."
-msgstr "컴패니언 오브가 다시 시작되었습니다. 받아쓰기는 정상적으로 진행되었습니다."
-
-msgid "Companion Orb: {message}"
-msgstr "동반자 오브: {message}"
-
 msgid "Cooling down"
 msgstr "쿨다운 중"
 
@@ -306,9 +345,6 @@ msgstr "녹음을 마칠 수 없습니다: {error}"
 
 msgid "Could not remove the local model: {error}"
 msgstr "로컬 모델을 삭제하지 못했습니다: {error}"
-
-msgid "Could not start Companion Orb: {error}"
-msgstr "컴패니언 오브를 시작할 수 없습니다: {error}"
 
 msgid "Could not start recording: {error}"
 msgstr "녹음을 시작할 수 없습니다: {error}"
@@ -587,9 +623,6 @@ msgstr "GPU 및 배터리 사용량이 적고, 속도가 약간 느림"
 
 msgid "Level bars beside a studio microphone"
 msgstr "스튜디오 마이크 옆의 레벨 바"
-
-msgid "Listening; Companion Orb unavailable: {error}"
-msgstr "청취; 사용할 수 없는 동반자 오브: {error}"
 
 msgid "Listening…"
 msgstr "듣는 중…"
@@ -1076,9 +1109,6 @@ msgstr "시작 중"
 msgid "Starting workers…"
 msgstr "작업자 시작 중…"
 
-msgid "Stays where you put it, between dictations"
-msgstr "받아쓰기 사이에도 입력한 위치에 그대로 유지됩니다."
-
 msgid "Stored encrypted with Windows DPAPI, in its own file and never in settings.json. Once saved it is never shown again — only the last four characters."
 msgstr "Windows DPAPI를 사용하여 암호화되어 별도의 파일에 저장되며, settings.json에는 절대 저장되지 않습니다. 한번 저장되면 다시는 표시되지 않으며, 마지막 네 글자만 표시됩니다."
 
@@ -1205,9 +1235,6 @@ msgstr "이 모델은 번역용으로 학습되지 않았습니다. 선택 영�
 
 msgid "This shortcut was not accepted. Choose another."
 msgstr "이 바로 가기를 사용할 수 없습니다. 다른 조합을 선택하세요."
-
-msgid "Between dictations, point to the companion, hold Ctrl + Alt, and drag with the left mouse button. Its position is saved."
-msgstr "받아쓰지 않는 동안 도우미에 포인터를 놓고 Ctrl + Alt를 누른 채 마우스 왼쪽 버튼으로 드래그하세요. 위치는 저장됩니다."
 
 msgid "Tools"
 msgstr "도구"
@@ -1504,14 +1531,14 @@ msgstr "이 콘텐츠는 보호되어 있어 캡처할 수 없습니다."
 msgid "Select an area that contains text."
 msgstr "텍스트가 있는 영역을 선택하세요."
 
-msgid "No readable text was found in the selected area."
-msgstr "선택한 영역에서 읽을 수 있는 텍스트를 찾지 못했습니다."
+msgid "No readable text. Zoom in on the original text and select the area again."
+msgstr "텍스트를 읽을 수 없습니다. 원래 앱에서 글자를 확대하고 영역을 다시 선택하세요."
 
 msgid "The local screen-reading model is not installed. Install it in Models."
 msgstr "로컬 화면 텍스트 인식 모델이 설치되어 있지 않습니다. 모델에서 설치하세요."
 
-msgid "This language is not available for local screen reading."
-msgstr "이 언어는 로컬 화면 텍스트 인식을 지원하지 않습니다."
+msgid "This language isn’t available for screen reading. Select the text’s language in Settings → Translation."
+msgstr "화면의 텍스트를 이 언어로 인식할 수 없습니다. 설정 → 번역에서 원문의 언어를 선택하세요."
 
 msgid "Screen text recognition stopped unexpectedly. Try again."
 msgstr "화면 텍스트 인식이 예기치 않게 중단되었습니다. 다시 시도하세요."
@@ -1589,9 +1616,6 @@ msgstr "최근 항목 열기"
 msgid "Do not keep"
 msgstr "보관하지 않음"
 
-msgid "Double-click translated text on a screen result, then save a correction or confirm the existing translation."
-msgstr "화면 결과의 번역된 텍스트를 두 번 클릭한 다음 수정 내용을 저장하거나 기존 번역을 확인하세요."
-
 msgid "Edit"
 msgstr "편집"
 
@@ -1603,9 +1627,6 @@ msgstr "임시 보관"
 
 msgid "No approved translations yet"
 msgstr "아직 승인된 번역이 없습니다"
-
-msgid "Only translations you corrected and saved or explicitly confirmed appear here. Rules remain separate for different languages and contexts."
-msgstr "직접 수정하여 저장했거나 명시적으로 확인한 번역만 여기에 표시됩니다. 언어와 문맥이 다르면 규칙도 별도로 유지됩니다."
 
 msgid "Personal glossary"
 msgstr "개인 용어집"
@@ -1633,6 +1654,15 @@ msgstr "저장된 화면 캡처"
 
 msgid "Temporary screen captures are kept for up to 24 hours and 500 MB. The size limit can remove older captures sooner."
 msgstr "임시 화면 캡처는 최대 24시간, 총 500MB까지 보관됩니다. 용량 제한에 따라 오래된 캡처가 더 일찍 삭제될 수 있습니다."
+
+msgid "Save original image"
+msgstr "원본 이미지 저장"
+
+msgid "Save translated image"
+msgstr "번역된 이미지 저장"
+
+msgid "No translated text is visible on the image."
+msgstr "이미지에 표시된 번역문이 없습니다."
 
 msgid "Save file"
 msgstr "파일 저장"
@@ -1667,14 +1697,29 @@ msgstr "텍스트 복사"
 msgid "Saved to glossary"
 msgstr "용어집에 저장됨"
 
-msgid "Confirm"
-msgstr "확인"
-
-msgid "Correct translation"
-msgstr "번역 수정"
-
 msgid "Save failed. Your correction is still here."
 msgstr "저장하지 못했습니다. 수정 내용은 그대로 있습니다."
+
+msgid "Saving correction…"
+msgstr "수정 사항을 저장하는 중…"
+
+msgid "Save or cancel this correction before selecting another block."
+msgstr "다른 블록을 선택하기 전에 이 수정을 저장하거나 취소하세요."
+
+msgid "Selected block"
+msgstr "선택한 블록"
+
+msgid "No block selected"
+msgstr "선택한 블록이 없음"
+
+msgid "No translated blocks"
+msgstr "번역된 블록이 없음"
+
+msgid "{} of {} blocks translated"
+msgstr "{}개 번역됨 (전체 {}개)"
+
+msgid "Copy failed"
+msgstr "복사 실패"
 
 msgid "SayFlex total"
 msgstr "SayFlex 전체"
@@ -1684,6 +1729,12 @@ msgstr "SayFlex는 시스템 리소스를 보호하기 위해 유휴 엔진을 �
 
 msgid "The saved screen translation could not be restored."
 msgstr "저장된 화면 번역을 복원하지 못했습니다."
+
+msgid "The translation changed a protected value."
+msgstr "번역 과정에서 보호된 값이 변경되었습니다."
+
+msgid "This block could not be translated in time."
+msgstr "이 블록을 제한 시간 내에 번역하지 못했습니다."
 
 msgid "Some parts could not be translated. The original text is marked."
 msgstr "일부 내용을 번역하지 못했습니다. 원문이 표시되어 있습니다."
@@ -1865,5 +1916,71 @@ msgstr "텍스트 입력"
 msgid "Fast. Clipboard tools and remote sessions can read the text for a moment"
 msgstr "빠름. 클립보드 도구와 원격 세션이 잠시 텍스트를 읽을 수 있음"
 
+msgid "Retry translation to determine the languages before editing."
+msgstr "편집하기 전에 언어를 확인할 수 있도록 번역을 다시 시도하세요."
+
+msgid "This block is unavailable for editing."
+msgstr "이 블록은 편집할 수 없습니다."
+
+msgid "The original capture is unavailable."
+msgstr "원본 캡처를 사용할 수 없습니다."
+
+msgid "Saving the original PNG…"
+msgstr "원본 PNG 저장 중…"
+
+msgid "Saving the translated PNG…"
+msgstr "번역된 PNG를 저장하는 중…"
+
+msgid "Translated PNG saved. Text applied to {applied} of {total} blocks."
+msgstr "번역된 PNG를 저장했습니다. 전체 {total}개 블록 중 {applied}개에 텍스트를 적용했습니다."
+
+msgid "Original PNG saved."
+msgstr "원본 PNG를 저장했습니다."
+
+msgid "Preparing the translated PNG…"
+msgstr "번역된 PNG를 준비하는 중…"
+
+msgid "No translated text fits on the image."
+msgstr "이미지에 번역문을 배치할 공간이 없습니다."
+
+msgid "Could not save the PNG. Check the destination and try again."
+msgstr "PNG를 저장할 수 없습니다. 저장 폴더를 확인한 후 다시 시도하세요."
+
+msgid "Could not delete the screenshot. It may be open in another app."
+msgstr "스크린샷을 삭제하지 못했습니다. 다른 앱에서 열려 있을 수 있습니다."
+
 msgid "No clipboard. Slower; editors with auto-completion may change the text"
 msgstr "클립보드 없음. 더 느리며 자동 완성 편집기가 텍스트를 바꿀 수 있음"
+
+msgid "Translation engine capabilities"
+msgstr "번역 엔진 기능"
+
+msgid "Supported"
+msgstr "지원됨"
+
+msgid "Not confirmed"
+msgstr "확인되지 않음"
+
+msgid "Waiting for this attempt to finish."
+msgstr "이번 번역이 끝나기를 기다리는 중입니다."
+
+msgid "No engine capabilities were reported for this attempt."
+msgstr "이번 번역에서 엔진이 지원 기능을 보고하지 않았습니다."
+
+msgid "Support reported for this attempt"
+msgstr "이번 번역에서 확인된 기능"
+
+msgid "Structured text blocks"
+msgstr "구조화된 텍스트 블록"
+
+msgid "Context instructions"
+msgstr "문맥 지침"
+
+msgid "Glossary guidance"
+msgstr "용어집 제안"
+
+msgid "An exact glossary match can still apply to a whole block."
+msgstr "블록 전체가 용어집 항목과 정확히 일치하면 해당 번역을 적용할 수 있습니다."
+
+msgid "Engine"
+msgstr "엔진"

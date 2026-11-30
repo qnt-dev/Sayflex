@@ -82,16 +82,38 @@ impl Shortlist {
             if shared {
                 set.insert(w);
             }
-            let w = w as usize;
-            if w + 1 < self.word_to_offset.len() {
-                let start = self.word_to_offset[w] as usize;
-                let end = self.word_to_offset[w + 1] as usize;
-                for &cand in &self.short_lists[start..end] {
-                    set.insert(cand);
-                }
-            }
+            set.extend(self.translations(w).iter().copied());
         }
 
+        self.padded(set)
+    }
+
+    fn translations(&self, id: u32) -> &[u32] {
+        let index = id as usize;
+        let Some(&end) = self.word_to_offset.get(index + 1) else {
+            return &[];
+        };
+        &self.short_lists[self.word_to_offset[index] as usize..end as usize]
+    }
+
+    pub(crate) fn shared_lexical_translations(&self, word: &[u32]) -> Vec<u32> {
+        let Some((&first, rest)) = word.split_first() else {
+            return Vec::new();
+        };
+        if rest.iter().all(|&id| id == first) {
+            return Vec::new();
+        }
+        self.translations(first)
+            .iter()
+            .copied()
+            .filter(|id| {
+                rest.iter()
+                    .all(|&piece| self.translations(piece).contains(id))
+            })
+            .collect()
+    }
+
+    pub(crate) fn padded(&self, mut set: std::collections::BTreeSet<u32>) -> Vec<u32> {
         // Pad to a multiple of 8 with sequential ids (intgemm needs it), matching
         // the reference so the candidate column set is identical.
         let mut i = self.first_num;
@@ -129,5 +151,18 @@ mod tests {
         assert!(cands.contains(&0) && cands.contains(&1));
         assert!(cands.contains(&100) && cands.contains(&200));
         assert_eq!(cands.len() % 8, 0);
+    }
+
+    #[test]
+    fn title_evidence_requires_two_distinct_source_pieces_to_list_the_same_translation() {
+        let shortlist = Shortlist {
+            first_num: 8,
+            word_to_offset: vec![0, 2, 4, 5],
+            short_lists: vec![11, 12, 12, 13, 14],
+        };
+        assert_eq!(shortlist.shared_lexical_translations(&[0, 1]), [12]);
+        for input in [&[0][..], &[0, 0], &[0, 2], &[0, 1, 2]] {
+            assert!(shortlist.shared_lexical_translations(input).is_empty());
+        }
     }
 }

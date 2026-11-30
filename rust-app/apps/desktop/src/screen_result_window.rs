@@ -16,19 +16,48 @@ use std::{
 };
 
 use rust_protocol::{PhysicalRect, RequestId};
-use slint::{ComponentHandle, PhysicalPosition, winit_030::WinitWindowAccessor};
+use slint::{ComponentHandle, Model, PhysicalPosition, PhysicalSize, winit_030::WinitWindowAccessor};
 
 use crate::{
-    RuntimeEvent, ScreenTranslationWindow, dispatch_runtime_event, native_window_handle,
+    RuntimeEvent, ScreenEditorAction, ScreenTranslationWindow, dispatch_runtime_event,
+    native_window_handle,
     overlay_presenter::{
         CaptureExcludedOverlay, OverlayContract, OverlayPresenter, PresentationTicket,
     },
+    screen_result::{ScreenCopyMode, ScreenCopySnapshot, ScreenResultSnapshot},
+    screen_result_view::{self, BlockLayout},
     slint_window_handle,
 };
 
 #[derive(Clone)]
+pub(crate) struct ScreenCopyOwner {
+    request_id: RequestId,
+    retired: Arc<AtomicBool>,
+}
+
+impl ScreenCopyOwner {
+    pub(crate) fn current_slot(&self, registry: &ScreenResultWindowRegistry) -> Option<ScreenResultWindowSlot> {
+        if self.retired.load(Ordering::Acquire) {
+            return None;
+        }
+        registry.slot_for_request(self.request_id)
+            .filter(|slot| Arc::ptr_eq(&slot.retired, &self.retired))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ScreenResultReplacementView {
+    mode: i32,
+    selected: Option<String>,
+    scroll: (f32, f32),
+    pinned: bool,
+    pose: Option<(PhysicalPosition, PhysicalSize)>,
+}
+
+#[derive(Clone)]
 pub(crate) struct ScreenResultWindowSlot {
     pub(crate) window: Rc<ScreenTranslationWindow>,
+    displayed_copy: Rc<RefCell<ScreenCopySnapshot>>,
     presenter: Option<OverlayPresenter>,
     request_id: RequestId,
     native_handle: Rc<Cell<u64>>,
@@ -36,12 +65,98 @@ pub(crate) struct ScreenResultWindowSlot {
     shown: Rc<Cell<bool>>,
     pinned: Rc<Cell<bool>>,
     retired: Arc<AtomicBool>,
+    capture_id: Rc<Cell<RequestId>>,
+    inherited_pose: Rc<Cell<Option<(PhysicalPosition, PhysicalSize)>>>,
+    inherited_scroll: Rc<Cell<Option<(f32, f32)>>>,
     retire_count: Rc<Cell<u32>>,
     presentation_anchor: Arc<Mutex<Option<PhysicalRect>>>,
     attachment_failure: Rc<Cell<Option<u64>>>,
 }
 
 impl ScreenResultWindowSlot {
+    pub(crate) fn apply_snapshot(
+        &self,
+        snapshot: &ScreenResultSnapshot,
+    ) -> Result<Vec<BlockLayout>, String> {
+        let layout = screen_result_view::apply_snapshot(&self.window, snapshot)?;
+        self.capture_id.set(snapshot.capture_id);
+        // Accepted partials can advance before the queued refresh updates the copy menu.
+        self.displayed_copy.replace(snapshot.copy_snapshot());
+        Ok(layout)
+    }
+
+    pub(crate) fn replacement_view(&self) -> ScreenResultReplacementView {
+        let window = &self.window;
+        let selected = usize::try_from(window.get_screen_selected_block()).ok()
+            .and_then(|index| window.get_screen_blocks().row_data(index))
+            .map(|row| row.block_id.to_string());
+        let pose = if self.is_presented() {
+            #[cfg(windows)]
+            let native = rust_platform_windows::owned_overlay_bounds(self.handle()).ok().flatten()
+                .and_then(|[x, y, right, bottom]| {
+                    let width = u32::try_from(right.checked_sub(x)?).ok()?;
+                    let height = u32::try_from(bottom.checked_sub(y)?).ok()?;
+                    (width > 0 && height > 0).then_some((PhysicalPosition::new(x, y), PhysicalSize::new(width, height)))
+                });
+            #[cfg(not(windows))]
+            let native = Some((window.window().position(), window.window().size()));
+            native
+        } else {
+            self.inherited_pose.get()
+        };
+        ScreenResultReplacementView {
+            mode: window.get_screen_view_mode(),
+            selected,
+            scroll: self.inherited_scroll.get().unwrap_or_else(|| {
+                (window.get_screen_scroll_x(), window.get_screen_scroll_offset())
+            }),
+            pinned: self.is_pinned(),
+            pose,
+        }
+    }
+
+    pub(crate) fn inherit_view(&self, state: &ScreenResultReplacementView) {
+        self.window.set_screen_view_mode(state.mode);
+        self.pinned.set(state.pinned);
+        self.window.set_pinned(state.pinned);
+        self.inherited_pose.set(state.pose);
+        self.inherited_scroll.set(Some(state.scroll));
+    }
+
+    pub(crate) fn restore_selection_and_scroll(&self, state: &ScreenResultReplacementView, preferred: Option<&str>) {
+        let rows = self.window.get_screen_blocks();
+        let selected = preferred.or(state.selected.as_deref())
+            .and_then(|id| rows.iter().position(|row| row.block_id.as_str() == id));
+        self.window.set_screen_selected_block(selected.map_or(-1, |i| i as i32));
+        self.window.invoke_screen_restore_scroll(state.scroll.0, state.scroll.1);
+    }
+
+    pub(crate) fn is_presented(&self) -> bool {
+        self.presenter.as_ref().is_some_and(|presenter| presenter.is_presented_at(self.handle()))
+    }
+
+    pub(crate) fn wire_copy_action(&self, dispatch: impl Fn(RuntimeEvent) + 'static) {
+        let window = self.window.as_weak();
+        let displayed = Rc::clone(&self.displayed_copy);
+        let owner = ScreenCopyOwner {
+            request_id: self.request_id,
+            retired: Arc::clone(&self.retired),
+        };
+        self.window.on_screen_copy_text_requested(move |choice| {
+            let (Some(window), Some(mode)) = (window.upgrade(), ScreenCopyMode::from_ui(choice.as_str())) else {
+                return;
+            };
+            let selected = usize::try_from(window.get_screen_selected_block()).ok();
+            let not_translated = window.get_screen_untranslated_label();
+            // Freeze the payload at the click. A refresh may precede delivery of the UI event.
+            if let Some(text) = displayed.borrow().contents(mode, selected, not_translated.as_str()) {
+                dispatch(RuntimeEvent::ScreenCopyTextRequested { owner: owner.clone(), text });
+            } else {
+                window.set_screen_copy_failed(true);
+            }
+        });
+    }
+
     pub(crate) fn request_id(&self) -> RequestId {
         self.request_id
     }
@@ -57,6 +172,14 @@ impl ScreenResultWindowSlot {
 
     pub(crate) fn is_pinned(&self) -> bool {
         self.pinned.get()
+    }
+
+    pub(crate) fn is_current_presentation(&self, ticket: PresentationTicket) -> bool {
+        !self.retired.load(Ordering::Acquire)
+            && self
+                .presenter
+                .as_ref()
+                .is_some_and(|presenter| presenter.is_current_presentation(ticket))
     }
 
     pub(crate) fn is_current_presentation_failure(&self, ticket: PresentationTicket) -> bool {
@@ -84,9 +207,10 @@ impl ScreenResultWindowSlot {
     }
 
     #[cfg(test)]
-    fn test_slot(request_id: RequestId, handle: u64) -> Self {
+    pub(crate) fn test_slot(request_id: RequestId, handle: u64) -> Self {
         Self {
             window: Rc::new(ScreenTranslationWindow::new().expect("test screen window")),
+            displayed_copy: Default::default(),
             presenter: None,
             request_id,
             native_handle: Rc::new(Cell::new(handle)),
@@ -94,6 +218,9 @@ impl ScreenResultWindowSlot {
             shown: Rc::new(Cell::new(true)),
             pinned: Rc::new(Cell::new(false)),
             retired: Arc::new(AtomicBool::new(false)),
+            capture_id: Rc::new(Cell::new(request_id)),
+            inherited_pose: Default::default(),
+            inherited_scroll: Default::default(),
             retire_count: Rc::new(Cell::new(0)),
             presentation_anchor: Arc::new(Mutex::new(None)),
             attachment_failure: Rc::new(Cell::new(None)),
@@ -114,9 +241,53 @@ impl ScreenResultWindowSlot {
 #[derive(Default)]
 pub(crate) struct ScreenResultWindowRegistry {
     slots: HashMap<RequestId, ScreenResultWindowSlot>,
+    // Only physically displayed. Queued UI actions and clipboard/worker replies
+    // resolve through slots, so an old handle can never address its successor.
+    predecessors: HashMap<RequestId, ScreenResultWindowSlot>,
 }
 
 impl ScreenResultWindowRegistry {
+    pub(crate) fn start_handoff(&mut self, old: &ScreenResultWindowSlot, next: &ScreenResultWindowSlot, old_presented: bool) {
+        self.slots.remove(&old.request_id());
+        let waiting = self.predecessors.remove(&old.request_id());
+        let visible = if old_presented {
+            if let Some(waiting) = waiting {
+                retire_screen_result(&waiting, "replacement_presented");
+            }
+            // Drag and resize operate directly on the native handle.
+            old.window.on_begin_drag(|| {});
+            old.window.on_begin_resize(|| {});
+            Some(old.clone())
+        } else {
+            retire_screen_result(old, "replacement_superseded");
+            waiting
+        };
+        if let Some(visible) = visible {
+            self.predecessors.insert(next.request_id(), visible);
+        }
+        self.insert(next.clone());
+    }
+
+    pub(crate) fn finish_handoff(&mut self, request_id: RequestId, reason: &str) {
+        if let Some(slot) = self.slots.get(&request_id) {
+            slot.inherited_pose.take();
+            slot.inherited_scroll.take();
+        }
+        if let Some(old) = self.predecessors.remove(&request_id) {
+            retire_screen_result(&old, reason);
+        }
+    }
+
+    pub(crate) fn expire_predecessor_pixels(&mut self, capture_id: RequestId) {
+        self.predecessors.retain(|_, old| {
+            let keep = old.capture_id.get() != capture_id;
+            if !keep {
+                retire_screen_result(old, "pixels_expired");
+            }
+            keep
+        });
+    }
+
     pub(crate) fn insert(
         &mut self,
         slot: ScreenResultWindowSlot,
@@ -144,22 +315,32 @@ impl ScreenResultWindowRegistry {
         request_id: RequestId,
         reason: &str,
     ) -> Option<ScreenResultWindowSlot> {
+        self.finish_handoff(request_id, reason);
         let slot = self.slots.remove(&request_id)?;
         retire_screen_result(&slot, reason);
         Some(slot)
     }
 
     pub(crate) fn retire_all(&mut self, reason: &str) {
+        for (_, slot) in self.predecessors.drain() {
+            retire_screen_result(&slot, reason);
+        }
         for (_, slot) in self.slots.drain() {
             retire_screen_result(&slot, reason);
         }
     }
 
-    pub(crate) fn retire_unpinned(&mut self, reason: &str) -> Vec<RequestId> {
+    pub(crate) fn retire_unpinned_except(
+        &mut self,
+        keep_request: Option<RequestId>,
+        reason: &str,
+    ) -> Vec<RequestId> {
         let requests = self
             .slots
             .iter()
-            .filter_map(|(request_id, slot)| (!slot.is_pinned()).then_some(*request_id))
+            .filter_map(|(&request_id, slot)| {
+                (!slot.is_pinned() && Some(request_id) != keep_request).then_some(request_id)
+            })
             .collect::<Vec<_>>();
         for request_id in &requests {
             self.retire(*request_id, reason);
@@ -204,6 +385,7 @@ pub(crate) fn retire_screen_result_slot_by_handle(
 
 pub(crate) fn create_screen_result_window(
     request_id: RequestId,
+    previous_compact: Option<RequestId>,
 ) -> Result<ScreenResultWindowSlot, String> {
     let window = Rc::new(
         ScreenTranslationWindow::new()
@@ -215,9 +397,14 @@ pub(crate) fn create_screen_result_window(
         window.window(),
         "screen_result_window",
         OverlayContract::Interactive,
-        Some(Arc::new(move |_| {
+        Some(Arc::new(move |presentation| {
             if let Some(window) = weak.upgrade() {
                 window.set_prepared(true);
+                dispatch_runtime_event(RuntimeEvent::ScreenResultPresented {
+                    request_id,
+                    presentation,
+                    previous_compact,
+                });
             }
         })),
     )?;
@@ -238,8 +425,9 @@ pub(crate) fn create_screen_result_window(
         }
     });
     wire_screen_result_window(&window);
-    Ok(ScreenResultWindowSlot {
+    let slot = ScreenResultWindowSlot {
         window,
+        displayed_copy: Default::default(),
         presenter: Some(presenter),
         request_id,
         native_handle: Rc::new(Cell::new(0)),
@@ -247,10 +435,15 @@ pub(crate) fn create_screen_result_window(
         shown: Rc::new(Cell::new(false)),
         pinned: Rc::new(Cell::new(false)),
         retired: Arc::new(AtomicBool::new(false)),
+        capture_id: Rc::new(Cell::new(request_id)),
+        inherited_pose: Default::default(),
+        inherited_scroll: Default::default(),
         retire_count: Rc::new(Cell::new(0)),
         presentation_anchor,
         attachment_failure: Rc::new(Cell::new(None)),
-    })
+    };
+    slot.wire_copy_action(dispatch_runtime_event);
+    Ok(slot)
 }
 
 pub(crate) fn present_screen_result(
@@ -267,10 +460,23 @@ pub(crate) fn present_screen_result(
         .presentation_anchor
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(anchor);
-    slot.window.window().set_size(slint::LogicalSize::new(
-        slot.window.get_screen_content_width(),
-        slot.window.get_screen_content_height() + 38.0 + slot.window.get_screen_notice_height(),
-    ));
+    if slot.attached.get()
+        && let Some(presenter) = slot.presenter.as_ref()
+        && presenter.is_presented_at(slot.handle())
+    {
+        // The user may have moved or resized this HWND since its first frame.
+        presenter.content_changed(slot.window.window(), true);
+        slot.window.window().request_redraw();
+        return Ok(());
+    }
+    if let Some((_, size)) = slot.inherited_pose.get() {
+        slot.window.window().set_size(size);
+    } else {
+        slot.window.window().set_size(slint::LogicalSize::new(
+            slot.window.get_screen_content_width(),
+            slot.window.get_screen_content_height() + 38.0 + slot.window.get_screen_notice_height(),
+        ));
+    }
     if slot.attached.get() {
         return present_attached(slot, anchor);
     }
@@ -377,22 +583,25 @@ fn present_attached(slot: &ScreenResultWindowSlot, anchor: PhysicalRect) -> Resu
     // frame. content_changed has already invalidated its queued reveal; keep
     // that ticket and its watchdog instead of trying to prepare a second one.
     let pending = presenter.pending_ticket();
-    let ticket = if let Some(ticket) = pending {
-        ticket
-    } else if slot.window.get_prepared() && presenter.has_active_presentation() {
-        presenter.begin_refresh()?
-    } else {
-        presenter.begin_prepare()?
+    let ticket = match pending {
+        Some(ticket) => ticket,
+        None => presenter.begin_prepare()?,
     };
     // begin_prepare parks the HWND while waiting for its first rendered frame.
     // Placement must happen after that parking step, or reveal succeeds while
     // the result is still at the off-screen prewarm coordinate.
-    if let Err(error) = rust_platform_windows::position_screen_result_window_for_region(
-        handle,
-        (anchor.x, anchor.y, right, bottom),
-    ) {
+    let position = match slot.inherited_pose.get() {
+        Some((position, size)) => restore_native_pose(slot, position, size),
+        None => rust_platform_windows::position_screen_result_window_for_region(
+            handle, (anchor.x, anchor.y, right, bottom),
+        ),
+    };
+    if let Err(error) = position {
         presenter.abort_prepare(slot.window.window(), ticket, "position", &error);
         return Err(error);
+    }
+    if let Some((x, y)) = slot.inherited_scroll.get() {
+        slot.window.invoke_screen_restore_scroll(x, y);
     }
     if pending.is_none()
         && let Err(error) = presenter.await_frame(slot.window.window(), ticket)
@@ -401,6 +610,23 @@ fn present_attached(slot: &ScreenResultWindowSlot, anchor: PhysicalRect) -> Resu
         return Err(error);
     }
     Ok(())
+}
+
+fn restore_native_pose(slot: &ScreenResultWindowSlot, position: PhysicalPosition, size: PhysicalSize) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        // Restore the outer physical rectangle after begin_prepare parks the HWND.
+        // Applying the position first via winit can resize it again on a DPI change.
+        rust_platform_windows::restore_screen_result_window_bounds(
+            slot.handle(), (position.x, position.y), (size.width, size.height),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        slot.window.window().set_position(position);
+        slot.window.window().set_size(size);
+        Ok(())
+    }
 }
 
 pub(crate) fn pin_screen_result(slot: &ScreenResultWindowSlot, pinned: bool) -> Result<(), String> {
@@ -421,6 +647,7 @@ pub(crate) fn retire_screen_result(slot: &ScreenResultWindowSlot, reason: &str) 
     if slot.retired.swap(true, Ordering::AcqRel) {
         return;
     }
+    slot.displayed_copy.replace(ScreenCopySnapshot::default());
     slot.retire_count
         .set(slot.retire_count.get().saturating_add(1));
     slot.window.set_screen_editor_visible(false);
@@ -444,7 +671,7 @@ pub(crate) fn cloak_screen_results_for_capture(
     registry: &ScreenResultWindowRegistry,
 ) -> Result<Vec<CaptureExcludedOverlay>, String> {
     let mut excluded = Vec::new();
-    for slot in registry.slots.values() {
+    for slot in registry.slots.values().chain(registry.predecessors.values()) {
         let Some(presenter) = &slot.presenter else {
             continue;
         };
@@ -462,6 +689,17 @@ pub(crate) fn cloak_screen_results_for_capture(
     Ok(excluded)
 }
 
+fn dispatch_screen_editor_action(
+    window: &slint::Weak<ScreenTranslationWindow>,
+    action: ScreenEditorAction,
+) {
+    if let Some(window) = window.upgrade()
+        && let Some(session_id) = RequestId::parse(window.get_screen_editor_session_id().as_str())
+    {
+        dispatch_runtime_event(RuntimeEvent::ScreenEditorAction { session_id, action });
+    }
+}
+
 fn wire_screen_result_window(window: &ScreenTranslationWindow) {
     {
         let weak = window.as_weak();
@@ -473,17 +711,35 @@ fn wire_screen_result_window(window: &ScreenTranslationWindow) {
             }
         });
     }
-    window.on_screen_editor_save_requested(|| {
-        dispatch_runtime_event(RuntimeEvent::ScreenEditorCommit);
+    let weak = window.as_weak();
+    window.on_screen_editor_save_requested(move || {
+        dispatch_screen_editor_action(&weak, ScreenEditorAction::Commit);
     });
-    window.on_screen_editor_confirm_requested(|| {
-        dispatch_runtime_event(RuntimeEvent::ScreenEditorCommit);
+    let weak = window.as_weak();
+    window.on_screen_editor_confirm_requested(move || {
+        dispatch_screen_editor_action(&weak, ScreenEditorAction::Confirm);
     });
-    window.on_screen_editor_cancel_requested(|| {
-        dispatch_runtime_event(RuntimeEvent::ScreenEditorCancel);
+    window.on_screen_editor_valid_split(|text| crate::screen_result::parse_ocr_split(text.as_str()).is_some());
+    let weak = window.as_weak();
+    window.on_screen_editor_split_requested(move |cut| {
+        if let (Ok(cut_fragment), Some(window)) = (usize::try_from(cut), weak.upgrade()) {
+            dispatch_screen_editor_action(&weak, ScreenEditorAction::Split {
+                cut_fragment,
+                confirmed_source: window.get_screen_editor_original().to_string(),
+            });
+        }
     });
-    window.on_screen_editor_retry_requested(|| {
-        dispatch_runtime_event(RuntimeEvent::ScreenEditorRetry);
+    let weak = window.as_weak();
+    window.on_screen_editor_merge_requested(move || {
+        dispatch_screen_editor_action(&weak, ScreenEditorAction::Merge);
+    });
+    let weak = window.as_weak();
+    window.on_screen_editor_cancel_requested(move || {
+        dispatch_screen_editor_action(&weak, ScreenEditorAction::Cancel);
+    });
+    let weak = window.as_weak();
+    window.on_screen_editor_retry_requested(move || {
+        dispatch_screen_editor_action(&weak, ScreenEditorAction::Retry);
     });
     {
         let weak = window.as_weak();
@@ -493,6 +749,19 @@ fn wire_screen_result_window(window: &ScreenTranslationWindow) {
             {
                 dispatch_runtime_event(RuntimeEvent::ScreenTranslationRetryRequested {
                     window_handle,
+                });
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        window.on_screen_target_language_requested(move |code| {
+            if let Some(window) = weak.upgrade()
+                && let Some(window_handle) = slint_window_handle(window.window())
+            {
+                dispatch_runtime_event(RuntimeEvent::ScreenTargetLanguageRequested {
+                    window_handle,
+                    code: code.to_string(),
                 });
             }
         });
@@ -525,21 +794,12 @@ fn wire_screen_result_window(window: &ScreenTranslationWindow) {
     }
     {
         let weak = window.as_weak();
-        window.on_screen_copy_text_requested(move || {
+        window.on_screen_save_file_requested(move |kind| {
             if let Some(window) = weak.upgrade()
                 && let Some(window_handle) = slint_window_handle(window.window())
+                && let Some(kind) = crate::screen_image_export::ScreenImageExportKind::from_ui(&kind)
             {
-                dispatch_runtime_event(RuntimeEvent::ScreenCopyTextRequested { window_handle });
-            }
-        });
-    }
-    {
-        let weak = window.as_weak();
-        window.on_screen_save_file_requested(move || {
-            if let Some(window) = weak.upgrade()
-                && let Some(window_handle) = slint_window_handle(window.window())
-            {
-                dispatch_runtime_event(RuntimeEvent::ScreenSaveFileRequested { window_handle });
+                dispatch_runtime_event(RuntimeEvent::ScreenSaveFileRequested { window_handle, kind });
             }
         });
     }
@@ -665,6 +925,121 @@ mod screen_result_window_tests {
     }
 
     #[test]
+    fn a_new_capture_keeps_the_editor_host_and_pinned_results() {
+        i_slint_backend_testing::init_no_event_loop();
+        let editor = ScreenResultWindowSlot::test_slot(RequestId::new(), 61);
+        let pinned = ScreenResultWindowSlot::test_slot(RequestId::new(), 62);
+        pinned.set_test_pinned(true);
+        let unpinned = ScreenResultWindowSlot::test_slot(RequestId::new(), 63);
+        let mut registry = ScreenResultWindowRegistry::default();
+        for slot in [&editor, &pinned, &unpinned] {
+            registry.insert(slot.clone());
+        }
+
+        assert_eq!(
+            registry.retire_unpinned_except(Some(editor.request_id()), "superseded"),
+            vec![unpinned.request_id()]
+        );
+        assert_eq!(unpinned.test_retire_count(), 1);
+        assert!(registry.slot_by_handle(editor.handle()).is_some());
+        assert!(registry.slot_by_handle(pinned.handle()).is_some());
+        assert_eq!(
+            registry.retire_unpinned_except(None, "superseded"),
+            vec![editor.request_id()]
+        );
+        assert!(registry.slot_by_handle(pinned.handle()).is_some());
+    }
+
+    #[test]
+    fn replacement_detaches_old_commands_and_retires_only_its_own_visible_predecessor() {
+        i_slint_backend_testing::init_no_event_loop();
+        let mut registry = ScreenResultWindowRegistry::default();
+        let old = ScreenResultWindowSlot::test_slot(RequestId::new(), 81);
+        let pending = ScreenResultWindowSlot::test_slot(RequestId::new(), 82);
+        let latest = ScreenResultWindowSlot::test_slot(RequestId::new(), 83);
+        let unrelated = ScreenResultWindowSlot::test_slot(RequestId::new(), 84);
+        let owner = super::ScreenCopyOwner {
+            request_id: old.request_id(),
+            retired: std::sync::Arc::clone(&old.retired),
+        };
+        registry.insert(old.clone());
+        registry.insert(unrelated.clone());
+        registry.start_handoff(&old, &pending, true);
+        assert!(registry.slot_by_handle(old.handle()).is_none());
+        assert!(owner.current_slot(&registry).is_none());
+        assert_eq!(old.test_retire_count(), 0);
+        registry.start_handoff(&pending, &latest, false);
+        registry.finish_handoff(pending.request_id(), "stale_reveal");
+        assert_eq!(pending.test_retire_count(), 1);
+        assert_eq!(old.test_retire_count(), 0);
+        registry.retire(latest.request_id(), "cancel_before_reveal");
+        assert_eq!(old.test_retire_count(), 1);
+        assert_eq!(latest.test_retire_count(), 1);
+        assert_eq!(unrelated.test_retire_count(), 0);
+    }
+
+    #[test]
+    fn replacement_reveal_and_expiry_retire_only_the_matching_predecessor() {
+        i_slint_backend_testing::init_no_event_loop();
+        let mut registry = ScreenResultWindowRegistry::default();
+        let parent = ScreenResultWindowSlot::test_slot(RequestId::new(), 85);
+        let target = ScreenResultWindowSlot::test_slot(RequestId::new(), 86);
+        let other = ScreenResultWindowSlot::test_slot(RequestId::new(), 87);
+        let retry = ScreenResultWindowSlot::test_slot(RequestId::new(), 88);
+        let stored_capture = RequestId::new();
+        parent.capture_id.set(stored_capture);
+        registry.insert(parent.clone());
+        registry.insert(other.clone());
+        registry.start_handoff(&parent, &target, true);
+        registry.start_handoff(&other, &retry, true);
+        registry.expire_predecessor_pixels(stored_capture);
+        assert_eq!(parent.test_retire_count(), 1);
+        assert_eq!(other.test_retire_count(), 0);
+        assert!(registry.slot_by_handle(target.handle()).is_some());
+        registry.finish_handoff(retry.request_id(), "replacement_presented");
+        assert_eq!(other.test_retire_count(), 1);
+        assert_eq!(retry.test_retire_count(), 0);
+        assert!(registry.predecessors.is_empty());
+    }
+
+    #[test]
+    fn replacement_restores_mode_selection_by_id_pin_and_both_scroll_axes() {
+        use crate::ScreenBlockOverlay;
+        use slint::{ComponentHandle, LogicalSize, ModelRc, VecModel};
+        i_slint_backend_testing::init_no_event_loop();
+        let old = ScreenResultWindowSlot::test_slot(RequestId::new(), 91);
+        let next = ScreenResultWindowSlot::test_slot(RequestId::new(), 92);
+        let shape = |window: &crate::ScreenTranslationWindow, ids: [&str; 2]| {
+            window.set_screen_content_width(420.);
+            window.set_screen_content_height(312.);
+            window.show().unwrap();
+            window.window().set_size(LogicalSize::new(420., 350.));
+            window.set_screen_image_content_width(800.);
+            window.set_screen_total_content_height(900.);
+            window.set_screen_blocks(ModelRc::new(VecModel::from(ids.map(|id| ScreenBlockOverlay {
+                block_id: id.into(), ..Default::default()
+            }).to_vec())));
+        };
+        shape(&old.window, ["first", "second"]);
+        old.window.set_screen_view_mode(2);
+        old.window.set_screen_selected_block(1);
+        old.set_test_pinned(true);
+        old.window.invoke_screen_restore_scroll(115., 270.);
+        assert_eq!(old.window.get_screen_scroll_offset(), 270.);
+        let state = old.replacement_view();
+        shape(&next.window, ["second", "first"]);
+        next.inherit_view(&state);
+        next.restore_selection_and_scroll(&state, None);
+        assert_eq!(next.window.get_screen_view_mode(), 2);
+        assert!(next.is_pinned());
+        assert_eq!(next.window.get_screen_selected_block(), 0);
+        assert_eq!(next.window.get_screen_scroll_x(), 115.);
+        assert_eq!(next.window.get_screen_scroll_offset(), 270.);
+        next.restore_selection_and_scroll(&state, Some("missing"));
+        assert_eq!(next.window.get_screen_selected_block(), -1);
+    }
+
+    #[test]
     fn registry_owns_identity_pin_and_idempotent_retirement() {
         i_slint_backend_testing::init_no_event_loop();
         let compact_source = include_str!("../ui/app.slint");
@@ -704,6 +1079,12 @@ mod screen_result_window_tests {
 
     #[cfg(windows)]
     fn native_test_slot() -> (ScreenResultWindowSlot, windows_sys::Win32::Foundation::HWND) {
+        i_slint_backend_testing::init_no_event_loop();
+        create_native_test_slot()
+    }
+
+    #[cfg(windows)]
+    fn create_native_test_slot() -> (ScreenResultWindowSlot, windows_sys::Win32::Foundation::HWND) {
         use std::{
             ptr::null_mut,
             rc::Rc,
@@ -714,7 +1095,6 @@ mod screen_result_window_tests {
 
         use super::ScreenTranslationWindow;
 
-        i_slint_backend_testing::init_no_event_loop();
         let class = "STATIC\0".encode_utf16().collect::<Vec<_>>();
         let native = unsafe {
             CreateWindowExW(
@@ -740,6 +1120,7 @@ mod screen_result_window_tests {
         rust_platform_windows::conceal_overlay_window(handle).unwrap();
         let slot = ScreenResultWindowSlot {
             window,
+            displayed_copy: Default::default(),
             presenter: Some(presenter),
             request_id: RequestId::new(),
             native_handle: Rc::new(Cell::new(handle)),
@@ -747,6 +1128,9 @@ mod screen_result_window_tests {
             shown: Rc::new(Cell::new(true)),
             pinned: Rc::new(Cell::new(false)),
             retired: Arc::new(AtomicBool::new(false)),
+            capture_id: Rc::new(Cell::new(RequestId::new())),
+            inherited_pose: Default::default(),
+            inherited_scroll: Default::default(),
             retire_count: Rc::new(Cell::new(0)),
             presentation_anchor: Arc::new(Mutex::new(None)),
             attachment_failure: Rc::new(Cell::new(None)),
@@ -829,6 +1213,140 @@ mod screen_result_window_tests {
         );
         assert_eq!(attachment_attempt, None);
         clean_up_native_test_slot(&slot, native);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replacement_restores_user_native_rectangle_after_prepare_parks_the_successor() {
+        use windows_sys::Win32::{
+            Foundation::RECT,
+            UI::WindowsAndMessaging::{GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER},
+        };
+        let (mut slot, native) = native_test_slot();
+        let handle = slot.handle();
+        slot.presenter = Some(crate::overlay_presenter::test_utils::presented_presenter(handle));
+        assert_ne!(unsafe { SetWindowPos(native, std::ptr::null_mut(), 114, 135, 529, 381,
+            SWP_NOACTIVATE | SWP_NOZORDER) }, 0);
+        rust_platform_windows::reveal_overlay_window(handle).unwrap();
+        let state = slot.replacement_view();
+        let (position, size) = state.pose.expect("observed native rectangle");
+        assert_eq!((position.x, position.y, size.width, size.height), (114, 135, 529, 381));
+        slot.presenter = Some(crate::overlay_presenter::test_utils::attached_presenter(handle));
+        slot.inherit_view(&state);
+        super::present_screen_result(&slot, rust_protocol::PhysicalRect {
+            x: 440, y: 410, width: 200, height: 100,
+        }).unwrap();
+        let mut rect = RECT::default();
+        assert_ne!(unsafe { GetWindowRect(native, &mut rect) }, 0);
+        assert_eq!((rect.left, rect.top, rect.right, rect.bottom), (114, 135, 643, 516));
+        assert!(slot.presenter.as_ref().unwrap().pending_ticket().is_some());
+        clean_up_native_test_slot(&slot, native);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replacement_keeps_user_bounds_when_capture_has_cloaked_the_presented_hwnd() {
+        use rust_platform_windows::{restore_screen_result_window_bounds, reveal_overlay_window, visible_overlay_bounds};
+        use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};
+
+        let (mut old, old_hwnd) = native_test_slot();
+        let (next, next_hwnd) = create_native_test_slot();
+        assert_ne!(old_hwnd, next_hwnd);
+        let old_handle = old.handle();
+        old.presenter = Some(crate::overlay_presenter::test_utils::presented_presenter(old_handle));
+        restore_screen_result_window_bounds(old_handle, (137, 159), (517, 373)).unwrap();
+        reveal_overlay_window(old_handle).unwrap();
+        let expected = [137, 159, 654, 532];
+        assert_eq!(visible_overlay_bounds(old_handle).unwrap(), Some(expected));
+
+        let capture = crate::overlay_presenter::PhysicalCapture::begin();
+        old.presenter.as_ref().unwrap().cloak_for_capture().unwrap().unwrap();
+        assert!(old.is_presented());
+        assert_eq!(visible_overlay_bounds(old_handle).unwrap(), None);
+        let state = old.replacement_view();
+        let (position, size) = state.pose.expect("the temporary capture cloak preserves physical bounds");
+        assert_eq!((position.x, position.y, size.width, size.height), (137, 159, 517, 373));
+        next.inherit_view(&state);
+        super::present_screen_result(&next, rust_protocol::PhysicalRect {
+            x: 820, y: 640, width: 125, height: 65,
+        }).unwrap();
+        let mut rect = RECT::default();
+        assert_ne!(unsafe { GetWindowRect(next_hwnd, &mut rect) }, 0);
+        assert_eq!([rect.left, rect.top, rect.right, rect.bottom], expected);
+        assert_eq!(visible_overlay_bounds(next.handle()).unwrap(), None);
+        drop(capture);
+        clean_up_native_test_slot(&next, next_hwnd);
+        clean_up_native_test_slot(&old, old_hwnd);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_result_refresh_keeps_visible_hwnd_and_user_geometry() {
+        use slint::{ComponentHandle, LogicalSize};
+        use windows_sys::Win32::{
+            Foundation::RECT,
+            UI::WindowsAndMessaging::{
+                GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+            },
+        };
+        let (mut slot, native) = native_test_slot();
+        let handle = slot.handle();
+        slot.presenter = Some(crate::overlay_presenter::test_utils::presented_presenter(handle));
+        slot.window.set_prepared(true);
+        super::pin_screen_result(&slot, true).unwrap();
+        slot.window.set_screen_view_mode(2);
+        slot.window.window().set_size(LogicalSize::new(620.0, 450.0));
+        let user_size = slot.window.window().size();
+        assert_ne!(
+            unsafe {
+                SetWindowPos(
+                    native,
+                    std::ptr::null_mut(),
+                    140,
+                    160,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                )
+            },
+            0
+        );
+        rust_platform_windows::reveal_overlay_window(handle).unwrap();
+
+        let rect = || {
+            let mut rect = RECT::default();
+            assert_ne!(unsafe { GetWindowRect(native, &mut rect) }, 0);
+            (rect.left, rect.top, rect.right, rect.bottom)
+        };
+        let user_rect = rect();
+        let anchor = rust_protocol::PhysicalRect {
+            x: 440,
+            y: 410,
+            width: 200,
+            height: 100,
+        };
+        let states = [(true, ""), (false, ""), (false, "Translation failed")];
+        let outcomes = states.map(|(translating, notice)| {
+            slot.window.set_screen_translating(translating);
+            slot.window.set_screen_translation_notice(notice.into());
+            super::present_screen_result(&slot, anchor).unwrap();
+            (
+                rust_platform_windows::overlay_window_is_cloaked(handle).unwrap(),
+                slot.presenter.as_ref().unwrap().pending_ticket(),
+                rect(),
+                slot.window.window().size(),
+            )
+        });
+        clean_up_native_test_slot(&slot, native);
+
+        for (cloaked, pending, after_rect, after_size) in outcomes {
+            assert!(!cloaked, "live refresh concealed a presented HWND");
+            assert!(pending.is_none(), "live refresh restarted its initial frame gate");
+            assert_eq!(after_rect, user_rect, "live refresh moved the HWND back to the capture");
+            assert_eq!(after_size, user_size, "live refresh discarded a user resize");
+        }
+        assert!(slot.is_pinned());
+        assert_eq!(slot.window.get_screen_view_mode(), 2);
     }
 
     #[cfg(windows)]

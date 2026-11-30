@@ -1,6 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod block_translation;
+mod compact_glossary;
+mod compact_pivot;
+mod compact_spanish;
 mod glossary;
 mod glossary_actor;
 mod history;
@@ -8,6 +11,7 @@ mod history_actor;
 mod provider_actor;
 mod providers;
 mod runtime;
+mod screen_diagnostics;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -29,7 +33,8 @@ use runtime::{LlamaRuntimeManager, RUNTIME_DOWNLOAD_BYTES};
 use rust_model_manager::{BundleInstaller, CancelToken, HttpFetcher, ModelInstallError};
 use rust_protocol::{
     BlockCompletion, GlossaryOrigin, PROTOCOL_VERSION, RequestId, ScreenBlockId, ScreenTextBlock,
-    SourceContext, TranslatedScreenBlock, TranslationAttemptReport, TranslationBackendCapabilities,
+    ScreenTranslationDirection, SourceContext, TranslatedScreenBlock, TranslationAttemptReport,
+    TranslationBackendCapabilities,
     TranslationFailureKind, TranslationFailureReport, TranslationHistoryEntry, TranslationLanguage,
     TranslationLanguagePolicy, TranslationModelSummary, TranslationProviderEntry,
     TranslationResult, TranslationTier, TranslationWorkerCommand, TranslationWorkerEvent,
@@ -37,6 +42,7 @@ use rust_protocol::{
 use rust_translation_engine::{
     TRANSLATION_OPERATION_TIMEOUT, TranslationCancelled, TranslationCatalog, TranslationEngine,
     TranslationPackDescriptor, detect_language_with_policy, same_script,
+    screen_text_already_in_target,
 };
 
 use crate::providers::{Providers, Routed};
@@ -372,6 +378,44 @@ impl std::fmt::Display for LocalPackSelectionError {
 
 impl std::error::Error for LocalPackSelectionError {}
 
+enum RequestEngine<'a> {
+    Direct(&'a mut TranslationEngine),
+    ViaEnglish(Box<compact_pivot::CompactPivot>),
+}
+
+fn compact_pivot_packs(
+    catalog: &TranslationCatalog,
+    source: TranslationLanguage,
+    target: TranslationLanguage,
+) -> Option<(&TranslationPackDescriptor, &TranslationPackDescriptor)> {
+    let english = TranslationLanguage::English;
+    if source == target
+        || source == english
+        || target == english
+        || catalog.compact_for_pair(source, target).is_some()
+    {
+        return None;
+    }
+    Some((
+        catalog.compact_for_pair(source, english)?,
+        catalog.compact_for_pair(english, target)?,
+    ))
+}
+
+fn require_installed_pivot(
+    packs: (&TranslationPackDescriptor, &TranslationPackDescriptor),
+    mut installed: impl FnMut(&str) -> bool,
+) -> std::result::Result<(), LocalPackSelectionError> {
+    for pack in [packs.0, packs.1] {
+        if !installed(&pack.id) {
+            return Err(LocalPackSelectionError::Missing {
+                catalog_id: pack.id.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn select_local_catalog_id(
     catalog: &TranslationCatalog,
     selected_tier: Option<TranslationTier>,
@@ -417,6 +461,14 @@ fn local_direction_fallback(
     policy: TranslationLanguagePolicy,
     is_installed: impl Fn(&str) -> bool,
 ) -> (TranslationLanguage, TranslationLanguage) {
+    // An explicit destination or a catalog-supported pivot keeps the detected
+    // pair, so a missing required leg can be reported under its actual name.
+    if target_named.is_some()
+        || selected_tier == Some(TranslationTier::Compact)
+            && compact_pivot_packs(catalog, detected.0, detected.1).is_some()
+    {
+        return detected;
+    }
     let selectable = |source: TranslationLanguage, target: TranslationLanguage| {
         source != target
             && select_local_catalog_id(
@@ -443,12 +495,7 @@ fn local_direction_fallback(
         .into_iter()
         .chain(installed)
         .filter(|candidate| *candidate != source && same_script(*candidate, source))
-        .map(|candidate| {
-            (
-                candidate,
-                target_named.unwrap_or_else(|| policy.target_for(candidate)),
-            )
-        })
+        .map(|candidate| (candidate, policy.target_for(candidate)))
         .find(|(candidate, target)| selectable(*candidate, *target))
         .unwrap_or(detected)
 }
@@ -599,9 +646,9 @@ impl WorkerState {
     }
 
     /// A short phrase can be read as a language no local pack speaks: an
-    /// English phrase detected as German. When the request named no source
-    /// language, use a language of an installed pack written in the same
-    /// script instead of failing with "model missing".
+    /// English phrase detected as German. With both languages automatic, use
+    /// a language of an installed pack written in the same script instead of
+    /// failing with "model missing".
     fn local_direction(
         &self,
         detected: (TranslationLanguage, TranslationLanguage),
@@ -621,6 +668,56 @@ impl WorkerState {
             policy,
             |candidate| self.model_installed(candidate),
         )
+    }
+
+    fn request_engine(
+        &mut self,
+        writer: &EventWriter,
+        source: TranslationLanguage,
+        target: TranslationLanguage,
+        deadline: Instant,
+        is_current: &impl Fn() -> bool,
+    ) -> Result<RequestEngine<'_>> {
+        if self.selected_tier == Some(TranslationTier::Compact)
+            && let Some((first, second)) = compact_pivot_packs(&self.catalog, source, target)
+        {
+            compact_pivot::check_active(deadline, is_current)?;
+            if !self.local_model_enabled {
+                bail!("the local translation engine is disabled");
+            }
+            let installation = require_installed_pivot((first, second), |id| {
+                is_current() && Instant::now() < deadline && self.model_installed(id)
+            });
+            compact_pivot::check_active(deadline, is_current)?;
+            installation?;
+            // These request-local legs load lazily and leave the user's selected
+            // pack and resident engine alone. Load only the direction each leg uses.
+            let leg = |pack: &TranslationPackDescriptor, from, to| {
+                let root = self.installer.bundle_path(&pack.as_bundle());
+                let mut pack = pack.clone();
+                if let rust_translation_engine::TranslationBackendDescriptor::Firefox {
+                    directions,
+                } = &mut pack.backend
+                {
+                    directions
+                        .retain(|direction| direction.source == from && direction.target == to);
+                }
+                TranslationEngine::new(pack, root, self.runtime.runtime_path())
+            };
+            let english = TranslationLanguage::English;
+            return Ok(RequestEngine::ViaEnglish(Box::new(
+                compact_pivot::CompactPivot::new(
+                    leg(first, source, english),
+                    leg(second, english, target),
+                    source,
+                    target,
+                ),
+            )));
+        }
+        self.ensure_engine(writer, source, target, deadline, is_current)?;
+        Ok(RequestEngine::Direct(self.engine.as_mut().ok_or_else(
+            || anyhow!("translation engine failed to initialize"),
+        )?))
     }
 
     fn ensure_engine(
@@ -1527,34 +1624,25 @@ fn translate_text_request(
             target_language,
             language_policy,
         );
-        let tier = state
-            .ensure_engine(
-                writer,
-                source,
-                target,
-                started + TRANSLATION_OPERATION_TIMEOUT,
-                &is_current,
-            )
+        let deadline = started + TRANSLATION_OPERATION_TIMEOUT;
+        let engine = state
+            .request_engine(writer, source, target, deadline, &is_current)
             .map_err(|error| {
                 local_engine_failure(error, local_failure_kind.clone(), provider_attempts.clone())
             })?;
+        let tier = match &engine {
+            RequestEngine::Direct(engine) => engine.tier(),
+            RequestEngine::ViaEnglish(_) => TranslationTier::Compact,
+        };
         let mut last_partial_at = None;
         let mut last_partial_text = String::new();
-        let output = state
-            .engine
-            .as_mut()
-            .ok_or_else(|| {
-                request_failure(
-                    local_failure_kind,
-                    "translation engine failed to initialize",
-                    provider_attempts.clone(),
-                )
-            })?
-            .translate_streaming_until(
+        let output = match engine {
+            RequestEngine::ViaEnglish(mut pivot) => pivot.translate(&text, deadline, &is_current),
+            RequestEngine::Direct(engine) => engine.translate_streaming_until(
                 &text,
                 Some(source),
                 Some(target),
-                started + TRANSLATION_OPERATION_TIMEOUT,
+                deadline,
                 &is_current,
                 |partial, progress| {
                     if !is_current() {
@@ -1585,18 +1673,15 @@ fn translate_text_request(
                     }
                     true
                 },
+            ),
+        }
+        .map_err(|error| {
+            local_engine_failure(
+                error,
+                TranslationFailureKind::Internal,
+                provider_attempts.clone(),
             )
-            .map_err(|error| {
-                if error.downcast_ref::<TranslationCancelled>().is_some() {
-                    error
-                } else {
-                    request_failure(
-                        TranslationFailureKind::Internal,
-                        format!("{error:#}"),
-                        provider_attempts.clone(),
-                    )
-                }
-            })?;
+        })?;
         if !is_current() {
             return Err(TranslationCancelled.into());
         }
@@ -1654,39 +1739,29 @@ fn translate_blocks_request(
     if !is_current() {
         return Err(TranslationCancelled.into());
     }
+    eprintln!(
+        "screen_translation request={request_id} stage=direction source={} target={} blocks={}",
+        source.code(),
+        target.code(),
+        blocks.len()
+    );
 
-    let mut glossary_matches = Vec::new();
     let mut published = HashMap::new();
-    let mut glossary_ids = HashSet::new();
-    for block in &blocks {
-        if rust_app_core::text_values::is_numeric_only_text(&block.source_text) {
-            continue;
-        }
-        for entry in glossary.lookup(
-            block.source_text.clone(),
-            source,
-            target,
-            context.clone(),
-            8,
-        )? {
-            if glossary_ids.insert(entry.entry_id.clone()) {
-                glossary_matches.push(entry);
-            }
-        }
-    }
 
     let plan = BlockTranslationPlan::new(
         blocks,
         context,
-        glossary_matches,
+        Vec::new(),
         TranslationBackendCapabilities::structured(),
     )?;
 
     let publication_context = ScreenBlockPublicationContext {
         request_id,
         base_revision,
-        source_language: source,
-        target_language: target,
+        direction: Some(ScreenTranslationDirection {
+            source_language: source,
+            target_language: target,
+        }),
         started,
     };
     publish_numeric_screen_blocks(
@@ -1710,25 +1785,26 @@ fn translate_blocks_request(
     }
 
     if let Some(snapshot) = providers {
-        let publication_context = ScreenBlockPublicationContext {
-            request_id,
-            base_revision,
-            source_language: source,
-            target_language: target,
-            started,
-        };
+        publish_approved_provider_blocks(
+            &plan,
+            writer,
+            publication_context,
+            &mut published,
+            glossary,
+            &is_current,
+        )?;
         if let Some(translated) = translate_provider_blocks(
             &plan,
             writer,
             publication_context,
             &mut published,
             &is_current,
-            |block| {
+            |block, block_started| {
                 snapshot.translate_started(
                     &block.source_text,
                     Some(source.code()),
                     target.code(),
-                    started,
+                    block_started,
                     &is_current,
                 )
             },
@@ -1736,13 +1812,7 @@ fn translate_blocks_request(
             let translated = validate_completed_blocks(&plan, translated)?;
             publish_screen_blocks(
                 writer,
-                ScreenBlockPublicationContext {
-                    request_id,
-                    base_revision,
-                    source_language: source,
-                    target_language: target,
-                    started,
-                },
+                publication_context,
                 translated,
                 TranslationBackendCapabilities::limited(),
                 &mut published,
@@ -1752,72 +1822,127 @@ fn translate_blocks_request(
         }
     }
 
-    let retained_cloud_blocks = published.len() > preserved_numeric_count;
+    let retained_directional_blocks = published.len() > preserved_numeric_count;
     with_request_engine(state, writer, |state| {
         let failure_kind = if state.selected_tier.is_some() {
             TranslationFailureKind::Internal
         } else {
             TranslationFailureKind::LocalModelMissing
         };
-        let (source, target) = state.local_direction(
-            (source, target),
-            source_language.is_some(),
-            target_language,
-            language_policy,
-        );
-        let _tier = state
-            .ensure_engine(
+        // Once a provider or approved translation has been shown, keep its pair.
+        // Copied numeric blocks do not bind the language of a later translation.
+        let (source, target) = if retained_directional_blocks {
+            (source, target)
+        } else {
+            state.local_direction(
+                (source, target),
+                source_language.is_some(),
+                target_language,
+                language_policy,
+            )
+        };
+        let publication_context = ScreenBlockPublicationContext {
+            direction: Some(ScreenTranslationDirection {
+                source_language: source,
+                target_language: target,
+            }),
+            ..publication_context
+        };
+        publish_screen_passthrough(
+            &plan,
+            writer,
+            publication_context,
+            &mut published,
+            |text| screen_text_already_in_target(text, source, target),
+            &is_current,
+        )?;
+        if published.len() == plan.blocks.len() {
+            let rows = merge_screen_blocks(&plan, Vec::new(), &published)?;
+            return publish_screen_blocks(
                 writer,
+                publication_context,
+                rows,
+                TranslationBackendCapabilities::limited(),
+                &mut published,
+                &is_current,
+            );
+        }
+        let compact =
+            state.local_model_enabled && state.selected_tier == Some(TranslationTier::Compact);
+        if compact {
+            return translate_compact_screen_plan(
+                state,
+                writer,
+                publication_context,
+                &plan,
+                &mut published,
+                glossary,
+                &is_current,
+            );
+        }
+        let model_blocks = unpublished_screen_blocks(&plan, &published);
+        let mut guidance = Vec::new();
+        let mut guidance_ids = HashSet::new();
+        for block in &model_blocks {
+            if !is_current() {
+                return Err(TranslationCancelled.into());
+            }
+            let entries = glossary.lookup(
+                block.source_text.clone(),
                 source,
                 target,
-                started + TRANSLATION_OPERATION_TIMEOUT,
-                &is_current,
-            )
+                plan.context.clone(),
+                8,
+            );
+            guidance.extend(
+                entries?
+                    .into_iter()
+                    .filter(|entry| guidance_ids.insert(entry.entry_id.clone())),
+            );
+        }
+        let local_deadline = Instant::now() + TRANSLATION_OPERATION_TIMEOUT;
+        let engine = state
+            .request_engine(writer, source, target, local_deadline, &is_current)
             .map_err(|error| local_engine_failure(error, failure_kind, Vec::new()))?;
         let local_plan = BlockTranslationPlan::new(
-            unpublished_screen_blocks(&plan, &published),
+            model_blocks,
             plan.context.clone(),
-            plan.glossary_matches.clone(),
+            guidance,
             plan.backend_capabilities,
         )?;
-        let publication_context = ScreenBlockPublicationContext {
-            request_id,
-            base_revision,
-            source_language: source,
-            target_language: target,
-            started,
-        };
         let mut publication_error = None;
-        let output = state
-            .engine
-            .as_mut()
-            .ok_or_else(|| anyhow!("translation engine failed to initialize"))?
-            .translate_blocks_streaming_until(
+        let on_block = |block: &TranslatedScreenBlock| {
+            let result = validate_partial_block(&plan, block).and_then(|()| {
+                publish_screen_block(
+                    writer,
+                    publication_context,
+                    block,
+                    &mut published,
+                    &is_current,
+                )
+            });
+            if let Err(error) = result {
+                publication_error = Some(error);
+                false
+            } else {
+                true
+            }
+        };
+        let output = match engine {
+            RequestEngine::ViaEnglish(mut pivot) => {
+                pivot.translate_blocks(&local_plan.blocks, local_deadline, &is_current, on_block)
+            }
+            RequestEngine::Direct(engine) => engine.translate_blocks_streaming_until(
                 &local_plan.blocks,
                 &local_plan.context,
                 &local_plan.glossary_matches,
                 Some(source),
                 Some(target),
-                started + TRANSLATION_OPERATION_TIMEOUT,
+                local_deadline,
                 &is_current,
-                |block| {
-                    let result = validate_partial_block(&local_plan, block).and_then(|()| {
-                        publish_screen_block(
-                            writer,
-                            publication_context,
-                            block,
-                            &mut published,
-                            &is_current,
-                        )
-                    });
-                    if let Err(error) = result {
-                        publication_error = Some(error);
-                        false
-                    } else {
-                        true
-                    }
-                },
-            );
+                on_block,
+            ),
+        };
         if let Some(error) = publication_error {
             return Err(error);
         }
@@ -1826,15 +1951,9 @@ fn translate_blocks_request(
         let translated = merge_screen_blocks(&plan, translated, &published)?;
         publish_screen_blocks(
             writer,
-            ScreenBlockPublicationContext {
-                request_id,
-                base_revision,
-                source_language: source,
-                target_language: target,
-                started,
-            },
+            publication_context,
             translated,
-            if retained_cloud_blocks {
+            if retained_directional_blocks {
                 TranslationBackendCapabilities::limited()
             } else {
                 output.capabilities
@@ -1846,6 +1965,160 @@ fn translate_blocks_request(
     })
 }
 
+fn translate_compact_screen_plan(
+    state: &mut WorkerState,
+    writer: &EventWriter,
+    context: ScreenBlockPublicationContext,
+    plan: &BlockTranslationPlan,
+    published: &mut HashMap<ScreenBlockId, String>,
+    glossary: &GlossaryActor,
+    is_current: &impl Fn() -> bool,
+) -> Result<()> {
+    use compact_glossary::CompactRow;
+    let direction = context
+        .direction
+        .ok_or_else(|| anyhow!("missing compact screen direction"))?;
+    let mut pending = Vec::new();
+    let mut rows = Vec::new();
+    for block in unpublished_screen_blocks(plan, published) {
+        if !is_current() {
+            return Err(TranslationCancelled.into());
+        }
+        let prepared = glossary.compact_row(
+            &block,
+            direction.source_language,
+            direction.target_language,
+            &plan.context,
+        )?;
+        if let CompactRow::Fixed(row) = prepared {
+            if row.completion == BlockCompletion::Completed {
+                validate_partial_block(plan, &row)?;
+            }
+            publish_screen_block(writer, context, &row, published, is_current)?;
+            rows.push(row);
+        } else {
+            pending.push((block, prepared));
+        }
+    }
+    if !pending.is_empty() {
+        let deadline = Instant::now() + TRANSLATION_OPERATION_TIMEOUT;
+        let mut engine = state
+            .request_engine(
+                writer,
+                direction.source_language,
+                direction.target_language,
+                deadline,
+                is_current,
+            )
+            .map_err(|error| {
+                local_engine_failure(error, TranslationFailureKind::Internal, Vec::new())
+            })?;
+        for (block, prepared) in pending {
+            if !is_current() {
+                return Err(TranslationCancelled.into());
+            }
+            let mut input = block.clone();
+            let mut translate = |text: &str| {
+                let source = direction.source_language;
+                let target = direction.target_language;
+                let model_input = compact_spanish::screen_model_input(text, source, target);
+                input.source_text.clear();
+                input.source_text.push_str(model_input.as_deref().unwrap_or(text));
+                let mut row = translate_compact_screen_fragment(
+                    &mut engine,
+                    &input,
+                    direction,
+                    deadline,
+                    is_current,
+                )?;
+                if row.completion == BlockCompletion::Completed
+                    && let Some(repaired) = compact_spanish::repair_screen_translation(
+                        text, &row.translated_text, source, target,
+                    )
+                {
+                    row.translated_text = repaired;
+                }
+                Ok(row)
+            };
+            let row = match prepared {
+                CompactRow::Sentences(sentences) => sentences.translate(&block, translate)?,
+                CompactRow::Masked(mask) => mask.restore(translate(&mask.input)?),
+                CompactRow::Plain => translate(&block.source_text)?,
+                CompactRow::Fixed(_) => {
+                    unreachable!("approved rows were published before inference")
+                }
+            };
+            if row.completion == BlockCompletion::Completed {
+                validate_partial_block(plan, &row)?;
+            }
+            publish_screen_block(writer, context, &row, published, is_current)?;
+            rows.push(row);
+        }
+    }
+    let rows = merge_screen_blocks(plan, rows, published)?;
+    publish_screen_blocks(
+        writer,
+        context,
+        rows,
+        TranslationBackendCapabilities::limited(),
+        published,
+        is_current,
+    )
+}
+
+fn translate_compact_screen_fragment(
+    engine: &mut RequestEngine<'_>,
+    block: &ScreenTextBlock,
+    direction: ScreenTranslationDirection,
+    deadline: Instant,
+    is_current: &impl Fn() -> bool,
+) -> Result<TranslatedScreenBlock> {
+    if !is_current() {
+        return Err(TranslationCancelled.into());
+    }
+    let expired = || TranslatedScreenBlock {
+        block_id: block.block_id.clone(),
+        translated_text: String::new(),
+        completion: BlockCompletion::Failed,
+        failure_message: Some("operation_deadline".into()),
+    };
+    if Instant::now() >= deadline {
+        return Ok(expired());
+    }
+    let blocks = std::slice::from_ref(block);
+    // A fragment is internal to this OCR block. Only the assembled block is published.
+    let result = match engine {
+        RequestEngine::ViaEnglish(pivot) => {
+            pivot.translate_blocks(blocks, deadline, is_current, |_| is_current())
+        }
+        RequestEngine::Direct(engine) => engine.translate_blocks_streaming_until(
+            blocks,
+            &SourceContext::default(),
+            &[],
+            Some(direction.source_language),
+            Some(direction.target_language),
+            deadline,
+            is_current,
+            |_| is_current(),
+        ),
+    };
+    if !is_current() {
+        return Err(TranslationCancelled.into());
+    }
+    if Instant::now() >= deadline {
+        return Ok(expired());
+    }
+    let mut rows = result?.blocks.into_iter();
+    let row = rows
+        .next()
+        .ok_or_else(|| anyhow!("translation omitted a screen block id"))?;
+    anyhow::ensure!(
+        row.block_id == block.block_id && rows.next().is_none(),
+        "translation returned unexpected screen block IDs"
+    );
+    Ok(row)
+}
+
 fn publish_numeric_screen_blocks(
     plan: &BlockTranslationPlan,
     writer: &EventWriter,
@@ -1853,23 +2126,47 @@ fn publish_numeric_screen_blocks(
     published: &mut HashMap<ScreenBlockId, String>,
     is_current: &impl Fn() -> bool,
 ) -> Result<()> {
+    publish_screen_passthrough(
+        plan,
+        writer,
+        ScreenBlockPublicationContext {
+            direction: None,
+            ..context
+        },
+        published,
+        rust_app_core::text_values::is_numeric_only_text,
+        is_current,
+    )
+}
+
+fn publish_screen_passthrough(
+    plan: &BlockTranslationPlan,
+    writer: &EventWriter,
+    context: ScreenBlockPublicationContext,
+    published: &mut HashMap<ScreenBlockId, String>,
+    keep_source: impl Fn(&str) -> bool,
+    is_current: &impl Fn() -> bool,
+) -> Result<()> {
     for block in &plan.blocks {
         if !is_current() {
             return Err(TranslationCancelled.into());
         }
-        if !rust_app_core::text_values::is_numeric_only_text(&block.source_text) {
-            continue;
+        if !published.contains_key(&block.block_id) && keep_source(&block.source_text) {
+            let preserved = unchanged_screen_block(block);
+            validate_partial_block(plan, &preserved)?;
+            publish_screen_block(writer, context, &preserved, published, is_current)?;
         }
-        let preserved = TranslatedScreenBlock {
-            block_id: block.block_id.clone(),
-            translated_text: block.source_text.clone(),
-            completion: BlockCompletion::Completed,
-            failure_message: None,
-        };
-        validate_partial_block(plan, &preserved)?;
-        publish_screen_block(writer, context, &preserved, published, is_current)?;
     }
     Ok(())
+}
+
+fn unchanged_screen_block(block: &ScreenTextBlock) -> TranslatedScreenBlock {
+    TranslatedScreenBlock {
+        block_id: block.block_id.clone(),
+        translated_text: block.source_text.clone(),
+        completion: BlockCompletion::Completed,
+        failure_message: None,
+    }
 }
 
 fn unpublished_screen_blocks(
@@ -1904,7 +2201,20 @@ fn local_engine_failure(
         })
         .into();
     }
-    let kind = if error
+    let kind = if error.is::<compact_pivot::PivotDeadline>() {
+        TranslationFailureKind::Timeout
+    } else if let Some(content) = error.downcast_ref::<block_translation::BlockContentError>() {
+        match content {
+            block_translation::BlockContentError::Empty => TranslationFailureKind::EmptyResponse,
+            block_translation::BlockContentError::ProtectedValuesChanged => {
+                TranslationFailureKind::Rejected
+            }
+        }
+    } else if error.is::<rust_translation_engine::TranslationInputTooLong>() {
+        TranslationFailureKind::UnsupportedRequest
+    } else if error.is::<rust_translation_engine::TranslationIncomplete>() {
+        TranslationFailureKind::Rejected
+    } else if error
         .downcast_ref::<LocalPackSelectionError>()
         .is_some_and(|error| matches!(error, LocalPackSelectionError::UnsupportedPair))
     {
@@ -1953,16 +2263,79 @@ fn with_request_engine<T>(
     result.and_then(|value| cleanup.map(|()| value))
 }
 
+fn publish_approved_provider_blocks(
+    plan: &BlockTranslationPlan,
+    writer: &EventWriter,
+    context: ScreenBlockPublicationContext,
+    published: &mut HashMap<ScreenBlockId, String>,
+    glossary: &GlossaryActor,
+    is_current: &impl Fn() -> bool,
+) -> Result<()> {
+    let direction = context
+        .direction
+        .ok_or_else(|| anyhow!("missing provider screen direction"))?;
+    let sources = plan
+        .blocks
+        .iter()
+        .filter(|block| !published.contains_key(&block.block_id))
+        .map(|block| block.source_text.clone())
+        .collect();
+    let approved = match glossary.approved_whole_blocks(
+        sources,
+        direction.source_language,
+        direction.target_language,
+        &plan.context,
+    ) {
+        Ok(approved) => approved,
+        Err(_) => {
+            eprintln!(
+                "screen_translation request={} stage=glossary result=unavailable",
+                context.request_id
+            );
+            return Ok(());
+        }
+    };
+    for block in &plan.blocks {
+        if !is_current() {
+            return Err(TranslationCancelled.into());
+        }
+        let Some(text) = approved.get(block.source_text.trim()) else {
+            continue;
+        };
+        if published.contains_key(&block.block_id)
+            || screen_text_already_in_target(
+                &block.source_text,
+                direction.source_language,
+                direction.target_language,
+            )
+        {
+            continue;
+        }
+        let row = TranslatedScreenBlock {
+            block_id: block.block_id.clone(),
+            translated_text: text.clone(),
+            completion: BlockCompletion::Completed,
+            failure_message: None,
+        };
+        // An unsafe saved candidate cannot replace a verified provider translation.
+        // The ordinary route sees only the original source of this block.
+        if validate_partial_block(plan, &row).is_ok() {
+            publish_screen_block(writer, context, &row, published, is_current)?;
+        }
+    }
+    Ok(())
+}
+
 fn translate_provider_blocks(
     plan: &BlockTranslationPlan,
     writer: &EventWriter,
     context: ScreenBlockPublicationContext,
     published: &mut HashMap<ScreenBlockId, String>,
     is_current: &impl Fn() -> bool,
-    mut route: impl FnMut(&ScreenTextBlock) -> Routed,
+    mut route: impl FnMut(&ScreenTextBlock, Instant) -> Routed,
 ) -> Result<Option<Vec<TranslatedScreenBlock>>> {
     let mut translated = Vec::with_capacity(plan.blocks.len());
-    for block in &plan.blocks {
+    for (index, block) in plan.blocks.iter().enumerate() {
         if !is_current() {
             return Err(TranslationCancelled.into());
         }
@@ -1975,21 +2348,82 @@ fn translate_provider_blocks(
             });
             continue;
         }
-        match route(block) {
+        if context.direction.is_some_and(|pair| {
+            screen_text_already_in_target(
+                &block.source_text,
+                pair.source_language,
+                pair.target_language,
+            )
+        }) {
+            // If routing later falls back to a different pair, decide again
+            // with the local target before publishing any of these rows.
+            translated.push(unchanged_screen_block(block));
+            continue;
+        }
+        // Share the budget across providers for this block. Accepted work on
+        // earlier blocks uses none of the next block's response time.
+        match route(block, Instant::now()) {
             Routed::Translated { text, .. } => {
-                let translated_block = TranslatedScreenBlock {
+                let mut translated_block = TranslatedScreenBlock {
                     block_id: block.block_id.clone(),
                     translated_text: text,
                     completion: BlockCompletion::Completed,
                     failure_message: None,
                 };
-                validate_partial_block(plan, &translated_block)?;
-                publish_screen_block(writer, context, &translated_block, published, is_current)?;
+                if let Err(error) = validate_partial_block(plan, &translated_block) {
+                    let Some(content_error) =
+                        error.downcast_ref::<block_translation::BlockContentError>()
+                    else {
+                        return Err(error);
+                    };
+                    let code = content_error.code();
+                    eprintln!(
+                        "screen_translation_block request_id={} ordinal={} block_id={:?} code={code}",
+                        context.request_id,
+                        index + 1,
+                        screen_diagnostics::safe_block_id(&translated_block.block_id)
+                    );
+                    translated_block.translated_text.clear();
+                    translated_block.completion = BlockCompletion::Failed;
+                    translated_block.failure_message = Some(code.to_owned());
+                } else {
+                    publish_screen_block(
+                        writer,
+                        context,
+                        &translated_block,
+                        published,
+                        is_current,
+                    )?;
+                }
                 translated.push(translated_block);
             }
             Routed::UseLocalEngine { .. } => return Ok(None),
             Routed::Cancelled => return Err(TranslationCancelled.into()),
-            Routed::Exhausted { failure } => return Err(TranslationRequestFailure(failure).into()),
+            Routed::Exhausted { failure } => {
+                let provider = failure
+                    .provider_id
+                    .as_deref()
+                    .filter(|id| rust_cloud_translation::ProviderId::KNOWN.contains(id))
+                    .unwrap_or("unknown");
+                eprintln!(
+                    "screen_translation request={} stage=provider ordinal={} block_id={:?} result=failed kind={:?} provider={provider:?}",
+                    context.request_id,
+                    index + 1,
+                    screen_diagnostics::safe_block_id(&block.block_id),
+                    failure.kind,
+                );
+                // Each row has its own provider deadline. A slow row can be
+                // retried without discarding validated rows or skipping the tail.
+                if failure.kind != TranslationFailureKind::Timeout {
+                    return Err(TranslationRequestFailure(failure).into());
+                }
+                translated.push(TranslatedScreenBlock {
+                    block_id: block.block_id.clone(),
+                    translated_text: String::new(),
+                    completion: BlockCompletion::Failed,
+                    failure_message: Some("operation_deadline".into()),
+                });
+            }
         }
     }
     Ok(Some(translated))
@@ -1999,8 +2433,7 @@ fn translate_provider_blocks(
 struct ScreenBlockPublicationContext {
     request_id: RequestId,
     base_revision: u64,
-    source_language: TranslationLanguage,
-    target_language: TranslationLanguage,
+    direction: Option<ScreenTranslationDirection>,
     started: Instant,
 }
 
@@ -2012,6 +2445,9 @@ fn publish_screen_blocks(
     published: &mut HashMap<ScreenBlockId, String>,
     is_current: &impl Fn() -> bool,
 ) -> Result<()> {
+    let direction = context
+        .direction
+        .ok_or_else(|| anyhow!("screen translation completion has no language pair"))?;
     if !is_current() {
         return Err(TranslationCancelled.into());
     }
@@ -2021,8 +2457,14 @@ fn publish_screen_blocks(
     if !is_current() {
         return Err(TranslationCancelled.into());
     }
+    let outcome = match published.len() {
+        0 => "empty",
+        ready if ready == blocks.len() => "complete",
+        _ => "partial",
+    };
+    screen_diagnostics::log_terminal_failures(context.request_id, &blocks);
     eprintln!(
-        "screen_translation_completed request_id={} partial_count={} total_count={} elapsed_ms={}",
+        "screen_translation_completed request_id={} outcome={outcome} partial_count={} total_count={} elapsed_ms={}",
         context.request_id,
         published.len(),
         blocks.len(),
@@ -2032,8 +2474,8 @@ fn publish_screen_blocks(
         request_id: context.request_id,
         base_revision: context.base_revision,
         blocks,
-        source_language: context.source_language,
-        target_language: context.target_language,
+        source_language: direction.source_language,
+        target_language: direction.target_language,
         capabilities,
         processing_duration_ms: elapsed_ms(context.started),
     })
@@ -2063,6 +2505,7 @@ fn publish_screen_block(
         base_revision: context.base_revision,
         block_id: block.block_id.clone(),
         translated_text: block.translated_text.clone(),
+        direction: context.direction,
     })?;
     published.insert(block.block_id.clone(), block.translated_text.clone());
     if published.len() == 1 {
@@ -2078,6 +2521,266 @@ fn publish_screen_block(
 #[cfg(test)]
 mod screen_progress_tests {
     use super::*;
+
+    mod approved_provider;
+
+    fn write_stub_compact_pack(worker: &mut WorkerState, id: &str) {
+        // Verified one-byte artifacts exercise routing without real model weights.
+        let pack = worker
+            .catalog
+            .packs
+            .iter_mut()
+            .find(|pack| pack.id == id)
+            .unwrap();
+        let path = worker.installer.bundle_path(&pack.as_bundle());
+        for artifact in &mut pack.artifacts {
+            artifact.bytes = 1;
+            artifact.sha256 =
+                "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb".into();
+            artifact.compression = None;
+            artifact.expanded_bytes = None;
+            artifact.expanded_sha256 = None;
+            let file = path.join(&artifact.relative_path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"a").unwrap();
+        }
+    }
+
+    #[test]
+    fn compact_pivot_requires_verified_bundles_and_preserves_the_selected_model() {
+        let root = tempfile::tempdir().unwrap();
+        let (history, history_thread) =
+            TranslationHistoryActor::start(root.path().join("history.json")).unwrap();
+        let mut worker = WorkerState::new(history.clone()).unwrap();
+        worker.installer = BundleInstaller::new(root.path().join("models"));
+        worker.runtime = LlamaRuntimeManager::new(root.path().join("runtimes"));
+        worker.selected_tier = Some(TranslationTier::Compact);
+        worker.selected_catalog_id = Some("firefox-de-en-v3".into());
+        let spanish = TranslationLanguage::Spanish;
+        let russian = TranslationLanguage::Russian;
+        let (events, received) = mpsc::channel();
+        let writer = EventWriter { events };
+        let deadline = Instant::now() + TRANSLATION_OPERATION_TIMEOUT;
+
+        for id in ["firefox-es-en-v3", "firefox-ru-en-v3.1"] {
+            let error = worker
+                .request_engine(&writer, spanish, russian, deadline, &|| true)
+                .err()
+                .expect("the next leg has no installed package yet");
+            let failure = local_engine_failure(error, TranslationFailureKind::Internal, Vec::new());
+            let failure = &failure
+                .downcast_ref::<TranslationRequestFailure>()
+                .unwrap()
+                .0;
+            assert_eq!(failure.kind, TranslationFailureKind::LocalModelMissing);
+            assert_eq!(failure.required_catalog_id.as_deref(), Some(id));
+
+            write_stub_compact_pack(&mut worker, id);
+        }
+        let RequestEngine::ViaEnglish(mut pivot) = worker
+            .request_engine(&writer, spanish, russian, deadline, &|| true)
+            .unwrap()
+        else {
+            panic!("the Spanish and Russian packages must supply two legs")
+        };
+        // Acronyms exercise the real engine entry points without requiring valid model weights.
+        let result = pivot.translate("USB", deadline, &|| true).unwrap();
+        assert_eq!(result.text, "USB");
+        assert_eq!(
+            (result.source_language, result.target_language),
+            (spanish, russian)
+        );
+        assert_eq!(
+            worker.selected_catalog_id.as_deref(),
+            Some("firefox-de-en-v3")
+        );
+        assert_eq!(worker.selected_tier, Some(TranslationTier::Compact));
+        assert!(worker.engine.is_none());
+        assert!(received.try_iter().next().is_none());
+        history.shutdown();
+        history_thread.join().unwrap();
+    }
+
+    #[test]
+    fn compact_pivot_emits_only_one_assembled_partial_for_a_glossary_sentence() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("glossary.json");
+        let context = SourceContext {
+            document_name: Some("GGBEE keyboard".into()),
+            ..Default::default()
+        };
+        let (source, target) = (TranslationLanguage::Spanish, TranslationLanguage::Russian);
+        let phrase = "Aunque el soft algo limitado.";
+        let approved = "Хотя возможности ПО ограничены.";
+        let mut store = glossary::GlossaryStore::empty(path.clone());
+        store
+            .save(
+                rust_protocol::GlossaryEntryDraft {
+                    source_phrase: phrase.into(),
+                    approved_translation: approved.into(),
+                    source_language: source,
+                    target_language: target,
+                    context: context.clone(),
+                    example: phrase.into(),
+                    origin: GlossaryOrigin::Confirmed,
+                },
+                1,
+            )
+            .unwrap();
+        let (glossary, glossary_thread) = GlossaryActor::start(path).unwrap();
+        let (history, history_thread) =
+            TranslationHistoryActor::start(root.path().join("history.json")).unwrap();
+        let mut worker = WorkerState::new(history.clone()).unwrap();
+        worker.selected_tier = Some(TranslationTier::Compact);
+        worker.selected_catalog_id = Some("firefox-ru-en-v3.1".into());
+        worker.installer = BundleInstaller::new(root.path().join("models"));
+        worker.runtime = LlamaRuntimeManager::new(root.path().join("runtimes"));
+        for id in ["firefox-es-en-v3", "firefox-ru-en-v3.1"] {
+            write_stub_compact_pack(&mut worker, id);
+        }
+        let mut block = provider_plan().blocks.remove(0);
+        block.source_text = format!("{phrase}  USB");
+        let block_id = block.block_id.clone();
+        let (events, received) = mpsc::channel();
+        let state = Arc::new(Mutex::new(worker));
+        let result = translate_blocks_request(
+            &state,
+            None,
+            &EventWriter { events },
+            RequestId::new(),
+            17,
+            vec![block],
+            context,
+            Some(source),
+            Some(target),
+            TranslationLanguagePolicy::default(),
+            &glossary,
+            || true,
+        );
+        glossary.shutdown();
+        glossary_thread.join().unwrap();
+        history.shutdown();
+        history_thread.join().unwrap();
+        result.unwrap();
+        let events = received.try_iter().collect::<Vec<_>>();
+        let [
+            TranslationWorkerEvent::ScreenBlockPartial {
+                block_id: id,
+                translated_text,
+                base_revision: 17,
+                ..
+            },
+            TranslationWorkerEvent::ScreenBlocksCompleted {
+                blocks,
+                base_revision: 17,
+                ..
+            },
+        ] = events.as_slice()
+        else {
+            panic!("expected only the assembled block, then completion");
+        };
+        assert_eq!(id, &block_id);
+        assert_eq!(translated_text, &format!("{approved}  USB"));
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].block_id, block_id);
+        assert_eq!(blocks[0].translated_text, *translated_text);
+    }
+
+    #[test]
+    fn approved_compact_blocks_publish_only_verified_rows_without_a_model() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("glossary.json");
+        let context = SourceContext {
+            document_name: Some("GGBEE keyboard".into()),
+            ..Default::default()
+        };
+        let mut store = glossary::GlossaryStore::empty(path.clone());
+        let mut blocks = provider_plan().blocks;
+        let (source, target) = (TranslationLanguage::Spanish, TranslationLanguage::Russian);
+        for (block, (text, translation)) in blocks
+            .iter_mut()
+            .zip([("Precio 25%", "Цена 52%"), ("El teclado", "Клавиатура")])
+        {
+            block.source_text = text.into();
+            store
+                .save(
+                    rust_protocol::GlossaryEntryDraft {
+                        source_phrase: text.into(),
+                        approved_translation: translation.into(),
+                        source_language: source,
+                        target_language: target,
+                        context: context.clone(),
+                        example: text.into(),
+                        origin: rust_protocol::GlossaryOrigin::Confirmed,
+                    },
+                    1,
+                )
+                .unwrap();
+        }
+        let (glossary, glossary_thread) = GlossaryActor::start(path).unwrap();
+        let (history, history_thread) =
+            TranslationHistoryActor::start(root.path().join("history.json")).unwrap();
+        let mut worker = WorkerState::new(history.clone()).unwrap();
+        worker.selected_tier = Some(TranslationTier::Compact);
+        worker.selected_catalog_id = Some("firefox-ru-en-v3.1".into());
+        worker.installer = BundleInstaller::new(root.path().join("missing-models"));
+        worker.runtime = LlamaRuntimeManager::new(root.path().join("missing-runtime"));
+        let state = Arc::new(Mutex::new(worker));
+        let (events, received) = mpsc::channel();
+        let request = RequestId::new();
+        let result = translate_blocks_request(
+            &state,
+            None,
+            &EventWriter { events },
+            request,
+            7,
+            blocks,
+            context,
+            Some(source),
+            Some(target),
+            TranslationLanguagePolicy::default(),
+            &glossary,
+            || true,
+        );
+        glossary.shutdown();
+        glossary_thread.join().unwrap();
+        history.shutdown();
+        history_thread.join().unwrap();
+        result.unwrap();
+        let events = received.try_iter().collect::<Vec<_>>();
+        let [
+            TranslationWorkerEvent::ScreenBlockPartial {
+                request_id,
+                base_revision: 7,
+                block_id,
+                translated_text,
+                direction: Some(direction),
+            },
+            TranslationWorkerEvent::ScreenBlocksCompleted {
+                blocks,
+                base_revision: 7,
+                ..
+            },
+        ] = events.as_slice()
+        else {
+            panic!("expected one verified partial followed by completion");
+        };
+        assert_eq!(*request_id, request);
+        assert_eq!(
+            (direction.source_language, direction.target_language),
+            (source, target)
+        );
+        assert_eq!(block_id.as_str(), "b");
+        assert_eq!(translated_text, "Клавиатура");
+        assert_eq!(blocks[0].completion, BlockCompletion::Failed);
+        assert_eq!(
+            blocks[0].failure_message.as_deref(),
+            Some("protected_values_changed")
+        );
+        assert!(blocks[0].translated_text.is_empty());
+        assert_eq!(blocks[1].translated_text, *translated_text);
+        assert!(recover_lock(&state).engine.is_none());
+    }
 
     #[test]
     fn numeric_passthrough_finishes_without_model_and_cancellation_publishes_nothing() {
@@ -2132,6 +2835,10 @@ mod screen_progress_tests {
         result.unwrap();
         assert!(recover_lock(&state).engine.is_none());
         assert_eq!(emitted.len(), 3, "two partials and final completion only");
+        assert!(emitted[..2].iter().all(|event| matches!(
+            event,
+            TranslationWorkerEvent::ScreenBlockPartial { direction: None, .. }
+        )));
         let TranslationWorkerEvent::ScreenBlocksCompleted { blocks, .. } = emitted.last().unwrap()
         else {
             panic!("numeric request must complete without any backend");
@@ -2167,7 +2874,7 @@ mod screen_progress_tests {
                 context(),
                 &mut published,
                 &|| true,
-                |block| {
+                |block, _| {
                     routed.push(block.block_id.clone());
                     Routed::Translated {
                         provider: "fixture".into(),
@@ -2181,13 +2888,20 @@ mod screen_progress_tests {
                 published.get(&ScreenBlockId::from("a")).map(String::as_str),
                 Some("198-5130")
             );
+            let output = validate_completed_blocks(&plan, result.unwrap().unwrap()).unwrap();
+            assert_eq!(output[0].completion, BlockCompletion::Completed);
+            assert_eq!(output[0].translated_text, "198-5130");
             if mixed_result == "Урон 25" {
-                let output = result.unwrap().unwrap();
-                assert_eq!(output[0].translated_text, "198-5130");
+                assert_eq!(output[1].completion, BlockCompletion::Completed);
                 assert_eq!(output[1].translated_text, mixed_result);
                 assert_eq!(received.try_iter().count(), 2);
             } else {
-                assert!(result.is_err());
+                assert_eq!(output[1].completion, BlockCompletion::Failed);
+                assert!(output[1].translated_text.is_empty());
+                assert_eq!(
+                    output[1].failure_message.as_deref(),
+                    Some("protected_values_changed")
+                );
                 assert_eq!(received.try_iter().count(), 1);
             }
         }
@@ -2210,6 +2924,7 @@ mod screen_progress_tests {
                     fragment_quads: Vec::new(),
                     fragments: Vec::new(),
                     confidence_milli: 900,
+                    ocr_readings_disagree: false,
                 })
                 .collect(),
             SourceContext::default(),
@@ -2220,8 +2935,197 @@ mod screen_progress_tests {
     }
 
     #[test]
+    fn screen_provider_preserves_already_translated_chrome_with_its_original_block_ids() {
+        let mut plan = provider_plan();
+        let template = plan.blocks[0].clone();
+        let source_rows = [
+            ("author", "Анонимный пользователь"),
+            ("date", "25 февраля 2025"),
+            ("review", "Me gustó la compra."),
+            ("more", "Читать ещё"),
+            ("update", "Дополнен 12 марта 2025"),
+            ("other", "Натисніть, щоб відкрити"),
+            ("mixed", "Читать ещё: Leer más"),
+        ];
+        plan.blocks = source_rows
+            .iter()
+            .map(|(id, text)| ScreenTextBlock {
+                block_id: ScreenBlockId::from(*id),
+                source_text: (*text).to_owned(),
+                ..template.clone()
+            })
+            .collect();
+        let (events, received) = mpsc::channel();
+        let writer = EventWriter { events };
+        let context = ScreenBlockPublicationContext {
+            direction: Some(ScreenTranslationDirection {
+                source_language: TranslationLanguage::Spanish,
+                target_language: TranslationLanguage::Russian,
+            }),
+            ..context()
+        };
+        let mut published = HashMap::new();
+        let mut routed = Vec::new();
+        let result = translate_provider_blocks(
+            &plan,
+            &writer,
+            context,
+            &mut published,
+            &|| true,
+            |block, _| {
+                routed.push(block.block_id.as_str().to_owned());
+                Routed::Translated {
+                    provider: "fixture".into(),
+                    text: "Текст отзыва".into(),
+                    attempts: Vec::new(),
+                }
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(routed, ["review", "other", "mixed"]);
+        let rows = validate_completed_blocks(&plan, result).unwrap();
+        publish_screen_blocks(
+            &writer,
+            context,
+            rows,
+            TranslationBackendCapabilities::limited(),
+            &mut published,
+            &|| true,
+        )
+        .unwrap();
+
+        let messages = received.try_iter().collect::<Vec<_>>();
+        assert_eq!(messages.len(), source_rows.len() + 1);
+        let TranslationWorkerEvent::ScreenBlocksCompleted { blocks, .. } = messages.last().unwrap()
+        else {
+            panic!("expected the complete screen document");
+        };
+        for (row, (id, source)) in blocks.iter().zip(source_rows) {
+            assert_eq!(row.block_id.as_str(), id);
+            let text = if matches!(id, "review" | "other" | "mixed") {
+                "Текст отзыва"
+            } else {
+                source
+            };
+            assert_eq!(row.translated_text, text);
+            assert_eq!(row.completion, BlockCompletion::Completed);
+        }
+    }
+
+    #[test]
+    fn mixed_screen_provider_rows_retain_each_failure_and_translate_the_tail() {
+        let mut plan = provider_plan();
+        for id in ["c", "d"] {
+            let mut block = plan.blocks[0].clone();
+            block.block_id = id.into();
+            plan.blocks.push(block);
+        }
+        let (events, received) = mpsc::channel();
+        let writer = EventWriter { events };
+        let mut published = HashMap::new();
+        let mut routed = Vec::new();
+        let context = context();
+        let translated = translate_provider_blocks(
+            &plan,
+            &writer,
+            context,
+            &mut published,
+            &|| true,
+            |block, _| {
+                routed.push(block.block_id.clone());
+                if block.block_id.as_str() == "c" {
+                    return Routed::Exhausted {
+                        failure: TranslationFailureReport {
+                            kind: TranslationFailureKind::Timeout,
+                            provider_id: Some("deepl".into()),
+                            retry_after_ms: None,
+                            required_catalog_id: None,
+                            detail: "private provider response".into(),
+                            attempts: Vec::new(),
+                        },
+                    };
+                }
+                Routed::Translated {
+                    provider: "deepl".into(),
+                    text: if block.block_id.as_str() == "b" {
+                        "Урон 26"
+                    } else {
+                        "Урон 25"
+                    }
+                    .into(),
+                    attempts: Vec::new(),
+                }
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let translated = validate_completed_blocks(&plan, translated).unwrap();
+        publish_screen_blocks(
+            &writer,
+            context,
+            translated,
+            TranslationBackendCapabilities::limited(),
+            &mut published,
+            &|| true,
+        )
+        .unwrap();
+        assert_eq!(
+            routed.iter().map(ScreenBlockId::as_str).collect::<Vec<_>>(),
+            ["a", "b", "c", "d"]
+        );
+        for id in ["a", "d"] {
+            assert!(matches!(
+                received.try_recv(),
+                Ok(TranslationWorkerEvent::ScreenBlockPartial { request_id, block_id, .. })
+                    if request_id == context.request_id && block_id.as_str() == id
+            ));
+        }
+        let TranslationWorkerEvent::ScreenBlocksCompleted {
+            request_id, blocks, ..
+        } = received.try_recv().unwrap()
+        else {
+            panic!("expected a terminal screen document");
+        };
+        assert_eq!(request_id, context.request_id);
+        let rows: Vec<_> = blocks
+            .iter()
+            .map(|row| {
+                (
+                    row.block_id.as_str(),
+                    row.completion,
+                    row.failure_message.as_deref(),
+                    row.translated_text.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("a", BlockCompletion::Completed, None, "Урон 25"),
+                (
+                    "b",
+                    BlockCompletion::Failed,
+                    Some("protected_values_changed"),
+                    ""
+                ),
+                ("c", BlockCompletion::Failed, Some("operation_deadline"), ""),
+                ("d", BlockCompletion::Completed, None, "Урон 25"),
+            ]
+        );
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
     fn cloud_success_is_published_before_the_next_route_and_survives_later_failure() {
-        for cancelled in [false, true] {
+        for global_failure in [
+            None,
+            Some(TranslationFailureKind::Internal),
+            Some(TranslationFailureKind::Credential),
+            Some(TranslationFailureKind::QuotaExhausted),
+            Some(TranslationFailureKind::RateLimited),
+            Some(TranslationFailureKind::Unavailable),
+        ] {
             let (events, received) = mpsc::channel();
             let writer = EventWriter { events };
             let mut published = HashMap::new();
@@ -2231,7 +3135,7 @@ mod screen_progress_tests {
                 context(),
                 &mut published,
                 &|| true,
-                |block| {
+                |block, _| {
                     if block.block_id.as_str() == "a" {
                         Routed::Translated {
                             provider: "fixture".into(),
@@ -2242,12 +3146,10 @@ mod screen_progress_tests {
                         assert!(
                             matches!(received.try_recv(), Ok(TranslationWorkerEvent::ScreenBlockPartial { block_id, .. }) if block_id.as_str() == "a")
                         );
-                        if cancelled {
-                            Routed::Cancelled
-                        } else {
+                        if let Some(kind) = &global_failure {
                             Routed::Exhausted {
                                 failure: TranslationFailureReport {
-                                    kind: TranslationFailureKind::Internal,
+                                    kind: kind.clone(),
                                     provider_id: Some("fixture".into()),
                                     retry_after_ms: None,
                                     required_catalog_id: None,
@@ -2255,16 +3157,200 @@ mod screen_progress_tests {
                                     attempts: Vec::new(),
                                 },
                             }
+                        } else {
+                            Routed::Cancelled
                         }
                     }
                 },
             );
-            assert!(result.is_err());
+            let error = result.unwrap_err();
+            if let Some(kind) = global_failure {
+                assert_eq!(
+                    error
+                        .downcast_ref::<TranslationRequestFailure>()
+                        .unwrap()
+                        .0
+                        .kind,
+                    kind
+                );
+            } else {
+                assert!(error.is::<TranslationCancelled>());
+            }
             assert_eq!(
                 published.get(&ScreenBlockId::from("a")).map(String::as_str),
                 Some("Урон 25")
             );
         }
+    }
+
+    #[test]
+    fn slow_screen_provider_gets_per_block_time_and_resumes_after_timeout_or_cancel() {
+        use rust_cloud_translation::{
+            Chain, ProviderEntry, ProviderFailure, ProviderId, RequestExecutor, RequestPlan,
+            RouteOutcome, Router, TOTAL_DEADLINE, Translation,
+        };
+        use std::cell::Cell;
+
+        struct SlowProvider<'a> {
+            calls: Cell<usize>,
+            cancelled: &'a Cell<bool>,
+        }
+
+        impl RequestExecutor for SlowProvider<'_> {
+            fn execute(
+                &self,
+                _plan: &RequestPlan,
+                budget: Duration,
+            ) -> Result<String, ProviderFailure> {
+                assert!(!budget.is_zero());
+                std::thread::sleep(Duration::from_millis(5));
+                let call = self.calls.get();
+                self.calls.set(call + 1);
+                if call == 1 {
+                    return Err(ProviderFailure::Timeout("fixture timed out".into()));
+                }
+                if call == 4 {
+                    self.cancelled.set(true);
+                }
+                Ok("Урон 25".into())
+            }
+        }
+
+        let mut plan = provider_plan();
+        for name in ["c", "d"] {
+            let mut block = plan.blocks[0].clone();
+            block.block_id = name.into();
+            plan.blocks.push(block);
+        }
+        let mut context = context();
+        // Simulate a document already older than the original cloud deadline
+        // without spending twelve seconds wall-clock waiting in a unit test.
+        context.started -= TOTAL_DEADLINE + Duration::from_secs(1);
+        let (events, received) = mpsc::channel();
+        let writer = EventWriter { events };
+        let mut published = HashMap::new();
+        let cancelled = Cell::new(false);
+        let executor = SlowProvider {
+            calls: Cell::new(0),
+            cancelled: &cancelled,
+        };
+        let mut router = Router::new(Chain::new(vec![
+            ProviderEntry {
+                id: ProviderId::new(ProviderId::DEEPL),
+                enabled: true,
+                region: None,
+            },
+            ProviderEntry {
+                id: ProviderId::new(ProviderId::LOCAL),
+                enabled: false,
+                region: None,
+            },
+        ]));
+        let mut routed = Vec::new();
+        let mut route = |block: &ScreenTextBlock, started| {
+            routed.push(block.block_id.clone());
+            match router.translate(
+                Translation {
+                    text: &block.source_text,
+                    source: Some("en"),
+                    target: "ru",
+                },
+                started,
+                &|_: &ProviderId| Some("fixture-key:fx".into()),
+                &executor,
+                &|| cancelled.get(),
+            ) {
+                RouteOutcome::Translated { provider, text, .. } => Routed::Translated {
+                    provider: provider.as_str().to_owned(),
+                    text,
+                    attempts: Vec::new(),
+                },
+                RouteOutcome::Cancelled { .. } => Routed::Cancelled,
+                RouteOutcome::Exhausted { attempts } => {
+                    assert!(matches!(
+                        attempts.last().map(|attempt| &attempt.outcome),
+                        Some(rust_cloud_translation::AttemptOutcome::Failed(
+                            ProviderFailure::Timeout(_)
+                        ))
+                    ));
+                    Routed::Exhausted {
+                        failure: TranslationFailureReport {
+                            kind: TranslationFailureKind::Timeout,
+                            provider_id: Some(ProviderId::DEEPL.into()),
+                            retry_after_ms: None,
+                            required_catalog_id: None,
+                            detail: "fixture timed out".into(),
+                            attempts: Vec::new(),
+                        },
+                    }
+                }
+                other => panic!("unexpected fixture route: {other:?}"),
+            }
+        };
+        let is_current = || !cancelled.get();
+        let first = translate_provider_blocks(
+            &plan,
+            &writer,
+            context,
+            &mut published,
+            &is_current,
+            &mut route,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            first[1].failure_message.as_deref(),
+            Some("operation_deadline")
+        );
+        for id in ["a", "c", "d"] {
+            assert!(
+                matches!(received.try_recv(), Ok(TranslationWorkerEvent::ScreenBlockPartial { block_id, .. }) if block_id.as_str() == id)
+            );
+        }
+        assert!(received.try_recv().is_err());
+
+        let stopped = translate_provider_blocks(
+            &plan,
+            &writer,
+            context,
+            &mut published,
+            &is_current,
+            &mut route,
+        );
+        assert!(
+            stopped
+                .unwrap_err()
+                .downcast_ref::<TranslationCancelled>()
+                .is_some()
+        );
+        assert!(!published.contains_key(&ScreenBlockId::from("b")));
+        assert!(received.try_recv().is_err());
+
+        cancelled.set(false);
+        let completed = translate_provider_blocks(
+            &plan,
+            &writer,
+            context,
+            &mut published,
+            &is_current,
+            &mut route,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(completed.len(), plan.blocks.len());
+        assert!(
+            completed
+                .iter()
+                .all(|row| row.completion == BlockCompletion::Completed)
+        );
+        assert!(
+            matches!(received.try_recv(), Ok(TranslationWorkerEvent::ScreenBlockPartial { block_id, .. }) if block_id.as_str() == "b")
+        );
+        assert!(received.try_recv().is_err());
+        assert_eq!(
+            routed.iter().map(ScreenBlockId::as_str).collect::<Vec<_>>(),
+            ["a", "b", "c", "d", "b", "b"]
+        );
     }
 
     #[test]
@@ -2279,7 +3365,7 @@ mod screen_progress_tests {
                 context(),
                 &mut published,
                 &|| true,
-                |block| {
+                |block, _| {
                     if block.block_id.as_str() == "a" {
                         Routed::Translated {
                             provider: "fixture".into(),
@@ -2302,7 +3388,13 @@ mod screen_progress_tests {
             if last_route == "local" {
                 assert!(matches!(result, Ok(None)));
             } else {
-                assert!(result.is_err());
+                let completed = result.unwrap().unwrap();
+                assert_eq!(completed[0].completion, BlockCompletion::Completed);
+                assert_eq!(completed[1].completion, BlockCompletion::Failed);
+                assert_eq!(
+                    completed[1].failure_message.as_deref(),
+                    Some("protected_values_changed")
+                );
             }
             assert_eq!(
                 published.get(&ScreenBlockId::from("a")).map(String::as_str),
@@ -2352,8 +3444,10 @@ mod screen_progress_tests {
         ScreenBlockPublicationContext {
             request_id: RequestId::new(),
             base_revision: 3,
-            source_language: TranslationLanguage::English,
-            target_language: TranslationLanguage::Russian,
+            direction: Some(ScreenTranslationDirection {
+                source_language: TranslationLanguage::English,
+                target_language: TranslationLanguage::Russian,
+            }),
             started: Instant::now(),
         }
     }
@@ -2383,7 +3477,8 @@ mod screen_progress_tests {
         publish_screen_block(&writer, context, &accepted, &mut published, &|| true).unwrap();
         assert!(matches!(
             received.try_recv().unwrap(),
-            TranslationWorkerEvent::ScreenBlockPartial { .. }
+            TranslationWorkerEvent::ScreenBlockPartial { direction, .. }
+                if direction == context.direction
         ));
         publish_screen_blocks(
             &writer,
@@ -2575,10 +3670,15 @@ mod selection_tests {
 
 #[cfg(test)]
 mod direction_tests {
-    use rust_protocol::{TranslationLanguage, TranslationLanguagePolicy};
+    use rust_protocol::{
+        TranslationFailureKind, TranslationLanguage, TranslationLanguagePolicy, TranslationTier,
+    };
     use rust_translation_engine::TranslationCatalog;
 
-    use super::{LocalPackSelectionError, resolve_direction, select_local_catalog_id};
+    use super::{
+        LocalPackSelectionError, TranslationRequestFailure, local_direction_fallback,
+        local_engine_failure, resolve_direction, select_local_catalog_id,
+    };
 
     #[test]
     fn a_request_that_names_nothing_is_read_from_the_text() {
@@ -2775,7 +3875,7 @@ mod direction_tests {
     }
 
     #[test]
-    fn a_detected_language_without_a_pack_falls_back_to_an_installed_one_of_the_same_script() {
+    fn compact_does_not_relabel_a_detected_language_when_a_pivot_leg_is_missing() {
         let catalog = TranslationCatalog::load().unwrap();
         let policy = TranslationLanguagePolicy {
             primary: TranslationLanguage::Russian,
@@ -2792,9 +3892,9 @@ mod direction_tests {
                 policy,
                 only_ru_en,
             ),
-            (TranslationLanguage::English, TranslationLanguage::Russian)
+            (TranslationLanguage::German, TranslationLanguage::Russian)
         );
-        // An installed German pack keeps the detected German.
+        // An installed German pack still handles a direct German request.
         assert_eq!(
             super::local_direction_fallback(
                 &catalog,
@@ -2807,7 +3907,7 @@ mod direction_tests {
             ),
             (TranslationLanguage::German, TranslationLanguage::English)
         );
-        // No script match: the detected direction stays and fails as before.
+        // An unrelated script also keeps the original pair.
         assert_eq!(
             super::local_direction_fallback(
                 &catalog,
@@ -2882,6 +3982,80 @@ mod direction_tests {
             .unwrap(),
             (TranslationLanguage::French, TranslationLanguage::German),
         );
+    }
+
+    #[test]
+    fn a_fixed_russian_target_never_relabels_spanish_to_fit_an_installed_pack() {
+        let catalog = TranslationCatalog::load().unwrap();
+        let russian = TranslationLanguage::Russian;
+        let policy = TranslationLanguagePolicy::default();
+        let direction = resolve_direction(
+            "Recomiendo este teclado porque funciona bien y se puede configurar.",
+            None,
+            Some(russian),
+            policy,
+        )
+        .unwrap();
+        assert_eq!(direction, (TranslationLanguage::Spanish, russian));
+        let installed = |id: &str| id == "firefox-ru-en-v3.1";
+        assert_eq!(
+            local_direction_fallback(
+                &catalog,
+                Some(TranslationTier::Compact),
+                Some("firefox-ru-en-v3.1"),
+                direction,
+                Some(russian),
+                policy,
+                installed,
+            ),
+            direction
+        );
+        let legs = super::compact_pivot_packs(&catalog, direction.0, direction.1).unwrap();
+        let missing_direction = super::require_installed_pivot(legs, installed).unwrap_err();
+        let failure = local_engine_failure(
+            missing_direction.into(),
+            TranslationFailureKind::Internal,
+            Vec::new(),
+        );
+        let failure = failure.downcast_ref::<TranslationRequestFailure>().unwrap();
+        assert_eq!(failure.0.kind, TranslationFailureKind::LocalModelMissing);
+        assert_eq!(
+            failure.0.required_catalog_id.as_deref(),
+            Some("firefox-es-en-v3")
+        );
+    }
+
+    #[test]
+    fn compact_pivot_prefers_direct_and_preflights_both_named_packs_before_inference() {
+        use TranslationLanguage::{English, French, Russian, Spanish};
+        let catalog = TranslationCatalog::load().unwrap();
+        for (source, target) in [(English, Russian), (Spanish, English), (Spanish, Spanish)] {
+            assert!(super::compact_pivot_packs(&catalog, source, target).is_none());
+        }
+        for (source, target, first, second) in [
+            (Spanish, Russian, "firefox-es-en-v3", "firefox-ru-en-v3.1"),
+            (Russian, Spanish, "firefox-ru-en-v3.1", "firefox-es-en-v3"),
+            (French, Russian, "firefox-fr-en-v3", "firefox-ru-en-v3.1"),
+        ] {
+            let legs = super::compact_pivot_packs(&catalog, source, target).unwrap();
+            assert_eq!((legs.0.id.as_str(), legs.1.id.as_str()), (first, second));
+            for (present, missing) in [(None, first), (Some(first), second), (Some(second), first)]
+            {
+                assert_eq!(
+                    super::require_installed_pivot(legs, |id| Some(id) == present),
+                    Err(LocalPackSelectionError::Missing {
+                        catalog_id: missing.to_owned()
+                    })
+                );
+            }
+            let mut checked = Vec::new();
+            super::require_installed_pivot(legs, |id| {
+                checked.push(id.to_owned());
+                true
+            })
+            .unwrap();
+            assert_eq!(checked, [first, second]);
+        }
     }
 
     #[test]

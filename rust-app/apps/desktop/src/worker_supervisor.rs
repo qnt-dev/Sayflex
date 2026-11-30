@@ -27,8 +27,7 @@ use std::{
 
 use rust_app_core::worker_stream::JsonWriter;
 use rust_protocol::{
-    CompanionRendererCommand, InputHostCommand, SpeechWorkerCommand, SpeechWorkerEvent,
-    TranslationWorkerCommand,
+    InputHostCommand, SpeechWorkerCommand, SpeechWorkerEvent, TranslationWorkerCommand,
 };
 #[cfg(feature = "screen-translation")]
 use rust_protocol::{OcrWorkerCommand, OcrWorkerEvent};
@@ -48,8 +47,6 @@ pub(crate) const TRANSLATION_WORKER_EXE: &str = "SayFlex.Translation.exe";
 #[cfg(feature = "screen-translation")]
 pub(crate) const OCR_WORKER_EXE: &str = "SayFlex.Ocr.exe";
 
-pub(crate) const COMPANION_RENDERER_EXE: &str = "SayFlex.Companion.exe";
-
 pub(crate) const SPEECH_CPU_EXE: &str = "SayFlex.Speech.Cpu.exe";
 
 /// The CPU speech worker built for processors without AVX2 (SSE4.2 level).
@@ -67,8 +64,6 @@ pub(crate) const DEV_TRANSLATION_WORKER_EXE: &str = "sayflex-translation-worker.
 
 #[cfg(feature = "screen-translation")]
 pub(crate) const DEV_OCR_WORKER_EXE: &str = "sayflex-ocr-worker.exe";
-
-pub(crate) const DEV_COMPANION_RENDERER_EXE: &str = "sayflex-companion-renderer.exe";
 
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -335,8 +330,6 @@ pub(crate) struct Workers {
     pub(crate) ocr_child: RefCell<Option<WorkerProcess>>,
     #[cfg(feature = "screen-translation")]
     pub(crate) ocr_request: RefCell<OcrRequestOwner>,
-    pub(crate) companion: RefCell<Option<JsonWriter>>,
-    pub(crate) companion_child: RefCell<Option<WorkerProcess>>,
     pub(crate) lifecycle: Cell<WorkerLifecycle>,
     pub(crate) restart_attempts: RefCell<HashMap<WorkerKind, Vec<RestartAttempt>>>,
     pub(crate) deferred_exits: RefCell<HashMap<WorkerKind, DeferredWorkerExit>>,
@@ -435,9 +428,6 @@ impl Workers {
         if let Some(ocr) = self.ocr.borrow().as_ref() {
             let _ = ocr.send(&OcrWorkerCommand::Shutdown);
         }
-        if let Some(companion) = self.companion.borrow().as_ref() {
-            let _ = companion.send(&CompanionRendererCommand::Shutdown);
-        }
     }
 
     pub(crate) fn begin_session_end(&self) {
@@ -473,11 +463,6 @@ impl Workers {
             #[cfg(feature = "screen-translation")]
             WorkerKind::Ocr => self
                 .ocr_child
-                .borrow()
-                .as_ref()
-                .is_some_and(|process| process.instance_id == instance_id),
-            WorkerKind::Companion => self
-                .companion_child
                 .borrow()
                 .as_ref()
                 .is_some_and(|process| process.instance_id == instance_id),
@@ -574,49 +559,6 @@ impl Workers {
                 }
             }
         }
-    }
-
-    pub(crate) fn ensure_companion(&self) -> Result<(), String> {
-        if self.companion.borrow().is_some() {
-            return Ok(());
-        }
-        if self.lifecycle.get() != WorkerLifecycle::Running
-            || rust_platform_windows::session_is_ending()
-        {
-            return Err("the Companion Orb cannot start while the session is ending".to_owned());
-        }
-        let (child, writer) = spawn_worker(
-            &self._job,
-            WorkerKind::Companion,
-            COMPANION_RENDERER_EXE,
-            RuntimeEvent::companion,
-        )
-        .map_err(|error| error.to_string())?;
-        *self.companion_child.borrow_mut() = Some(child);
-        *self.companion.borrow_mut() = Some(writer);
-        rust_app_core::diagnostics::log_line("companion_renderer lifecycle=spawned_lazily");
-        Ok(())
-    }
-
-    pub(crate) fn send_companion(&self, command: &CompanionRendererCommand) -> Result<(), String> {
-        self.ensure_companion()?;
-        self.companion
-            .borrow()
-            .as_ref()
-            .ok_or_else(|| "the Companion Orb renderer is unavailable".to_owned())?
-            .send(command)
-            .map_err(|error| error.to_string())
-    }
-
-    pub(crate) fn send_companion_if_running(
-        &self,
-        command: &CompanionRendererCommand,
-    ) -> Result<(), String> {
-        let companion = self.companion.borrow();
-        let Some(companion) = companion.as_ref() else {
-            return Ok(());
-        };
-        companion.send(command).map_err(|error| error.to_string())
     }
 
     #[cfg(feature = "screen-translation")]
@@ -851,17 +793,6 @@ impl Workers {
                 *self.ocr.borrow_mut() = Some(writer);
                 replace_optional_process(&self.ocr_child, child);
             }
-            WorkerKind::Companion => {
-                let (child, writer) = spawn_worker(
-                    &self._job,
-                    WorkerKind::Companion,
-                    COMPANION_RENDERER_EXE,
-                    RuntimeEvent::companion,
-                )
-                .map_err(|error| error.to_string())?;
-                *self.companion_child.borrow_mut() = Some(child);
-                *self.companion.borrow_mut() = Some(writer);
-            }
         }
         Ok(WorkerRecovery::Restarted)
     }
@@ -964,9 +895,6 @@ impl Drop for Workers {
         ];
         #[cfg(feature = "screen-translation")]
         if let Some(process) = self.ocr_child.get_mut().as_mut() {
-            children.push(&mut process.child);
-        }
-        if let Some(process) = self.companion_child.get_mut().as_mut() {
             children.push(&mut process.child);
         }
         finish_worker_children(&mut children, Duration::from_secs(3));
@@ -1392,7 +1320,6 @@ pub(crate) fn development_worker_name(executable: &str) -> Option<&'static str> 
     match executable {
         INPUT_WORKER_EXE => Some(DEV_INPUT_WORKER_EXE),
         TRANSLATION_WORKER_EXE => Some(DEV_TRANSLATION_WORKER_EXE),
-        COMPANION_RENDERER_EXE => Some(DEV_COMPANION_RENDERER_EXE),
         #[cfg(feature = "screen-translation")]
         OCR_WORKER_EXE => Some(DEV_OCR_WORKER_EXE),
         _ => None,

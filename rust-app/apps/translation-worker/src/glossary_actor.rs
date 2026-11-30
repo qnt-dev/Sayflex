@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::mpsc::{self, Sender},
     thread::{self, JoinHandle},
@@ -52,6 +53,20 @@ enum GlossaryCommand {
         context: SourceContext,
         limit: usize,
         response: Sender<Vec<GlossaryEntry>>,
+    },
+    CompactRow {
+        block: rust_protocol::ScreenTextBlock,
+        source: TranslationLanguage,
+        target: TranslationLanguage,
+        context: SourceContext,
+        response: Sender<crate::compact_glossary::CompactRow>,
+    },
+    ApprovedWholeBlocks {
+        sources: Vec<String>,
+        source: TranslationLanguage,
+        target: TranslationLanguage,
+        context: SourceContext,
+        response: Sender<HashMap<String, String>>,
     },
     Shutdown,
 }
@@ -131,6 +146,30 @@ impl GlossaryActor {
                                 &context,
                                 limit,
                             ));
+                        }
+                        GlossaryCommand::CompactRow {
+                            block,
+                            source,
+                            target,
+                            context,
+                            response,
+                        } => {
+                            let matches =
+                                store.ranked_matches(&block.source_text, source, target, &context);
+                            let _ = response.send(crate::compact_glossary::prepare_row_for_pair(
+                                &block, matches, source, target,
+                            ));
+                        }
+                        GlossaryCommand::ApprovedWholeBlocks {
+                            sources,
+                            source,
+                            target,
+                            context,
+                            response,
+                        } => {
+                            let _ = response.send(
+                                store.approved_whole_blocks(sources, source, target, &context),
+                            );
                         }
                         GlossaryCommand::Shutdown => break,
                     }
@@ -251,8 +290,52 @@ impl GlossaryActor {
             .map_err(|_| anyhow!("personal glossary lookup timed out"))
     }
 
+    pub(super) fn compact_row(
+        &self,
+        block: &rust_protocol::ScreenTextBlock,
+        source: TranslationLanguage,
+        target: TranslationLanguage,
+        context: &SourceContext,
+    ) -> Result<crate::compact_glossary::CompactRow> {
+        let (response, received) = mpsc::channel();
+        self.commands
+            .send(GlossaryCommand::CompactRow {
+                block: block.clone(),
+                source,
+                target,
+                context: context.clone(),
+                response,
+            })
+            .map_err(|_| anyhow!("personal glossary actor stopped"))?;
+        received
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| anyhow!("personal glossary lookup timed out"))
+    }
+
     pub(crate) fn shutdown(&self) {
         let _ = self.commands.send(GlossaryCommand::Shutdown);
+    }
+
+    pub(super) fn approved_whole_blocks(
+        &self,
+        sources: Vec<String>,
+        source: TranslationLanguage,
+        target: TranslationLanguage,
+        context: &SourceContext,
+    ) -> Result<HashMap<String, String>> {
+        let (response, received) = mpsc::channel();
+        self.commands
+            .send(GlossaryCommand::ApprovedWholeBlocks {
+                sources,
+                source,
+                target,
+                context: context.clone(),
+                response,
+            })
+            .map_err(|_| anyhow!("personal glossary actor stopped"))?;
+        received
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| anyhow!("personal glossary lookup timed out"))
     }
 }
 

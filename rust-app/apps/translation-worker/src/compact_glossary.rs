@@ -1,0 +1,746 @@
+use rust_protocol::{
+    BlockCompletion, GlossaryEntry, ScreenTextBlock, TranslatedScreenBlock, TranslationLanguage,
+};
+use rust_translation_engine::protected_values_match;
+
+use super::glossary::phrase_ranges;
+use std::ops::Range;
+
+mod command_label;
+mod key_press;
+
+#[cfg(test)]
+#[path = "compact_glossary/sentence_tests.rs"]
+mod sentence_tests;
+
+#[cfg(test)]
+#[path = "compact_glossary/key_press_tests.rs"]
+mod key_press_tests;
+
+pub(super) enum CompactRow {
+    Plain,
+    Fixed(TranslatedScreenBlock),
+    Masked(MaskedTerm),
+    Sentences(SentencePlan),
+}
+
+pub(super) struct MaskedTerm {
+    pub(super) input: String,
+    source: String,
+    replacements: Vec<(String, String)>,
+    localized_command: Option<ProgramCommand>,
+    key_press: Option<key_press::KeyPress>,
+}
+
+struct ProgramCommand {
+    filename: String,
+    label: String,
+    keyboard_transfer: bool,
+}
+
+fn reject(mut row: TranslatedScreenBlock) -> TranslatedScreenBlock {
+    row.translated_text.clear();
+    row.completion = BlockCompletion::Failed;
+    row.failure_message = Some("protected_values_changed".into());
+    row
+}
+
+impl MaskedTerm {
+    pub(super) fn restore(&self, mut row: TranslatedScreenBlock) -> TranslatedScreenBlock {
+        if row.completion != BlockCompletion::Completed {
+            row.translated_text.clear();
+            return row;
+        }
+        // Braced placeholders are exact protected values. Both Compact legs already
+        // validate them before passing text to the next leg, including multiplicity.
+        if !protected_values_match(&self.input, &row.translated_text) {
+            return reject(row);
+        }
+        for (marker, target) in &self.replacements {
+            let mut hits = row.translated_text.match_indices(marker.as_str());
+            let Some((start, _)) = hits.next() else {
+                return reject(row);
+            };
+            let end = start + marker.len();
+            let word_neighbor = |c: char| c.is_alphanumeric() || c == '_';
+            if hits.next().is_some()
+                || row.translated_text[..start].ends_with(word_neighbor)
+                || row.translated_text[end..].starts_with(word_neighbor)
+            {
+                return reject(row);
+            }
+            row.translated_text.replace_range(start..end, target);
+        }
+        if !protected_values_match(&self.source, &row.translated_text) {
+            return reject(row);
+        }
+        if let Some(press) = &self.key_press
+            && let Some(candidate) = press.restore(&row.translated_text)
+            && protected_values_match(&self.source, &candidate)
+        {
+            row.translated_text = candidate;
+        }
+        if let Some(command) = &self.localized_command
+            && let Some(span) = command_label::localized_label_range(
+                &row.translated_text,
+                &command.filename,
+                &command.label,
+            )
+        {
+            let mut candidate = row.translated_text.clone();
+            const DEVICE_GLOSS: &str = " (скачать на клавиатуру)";
+            if command.keyboard_transfer && candidate[span.end..].starts_with(DEVICE_GLOSS) {
+                candidate.replace_range(
+                    span.end..span.end + DEVICE_GLOSS.len(),
+                    " (передать на клавиатуру)",
+                );
+            }
+            candidate.replace_range(span, &command.label);
+            if protected_values_match(&self.source, &candidate) {
+                row.translated_text = candidate;
+            }
+        }
+        row
+    }
+}
+
+fn checked(block: &ScreenTextBlock, text: String) -> TranslatedScreenBlock {
+    if protected_values_match(&block.source_text, &text) {
+        TranslatedScreenBlock {
+            block_id: block.block_id.clone(),
+            translated_text: text,
+            completion: BlockCompletion::Completed,
+            failure_message: None,
+        }
+    } else {
+        failed_values(block)
+    }
+}
+
+fn failed_values(block: &ScreenTextBlock) -> TranslatedScreenBlock {
+    TranslatedScreenBlock {
+        block_id: block.block_id.clone(),
+        translated_text: String::new(),
+        completion: BlockCompletion::Failed,
+        failure_message: Some("protected_values_changed".into()),
+    }
+}
+
+enum SentencePiece {
+    Approved(String),
+    Translate(Option<MaskedTerm>),
+}
+
+pub(super) struct SentencePlan {
+    pieces: Vec<(Range<usize>, SentencePiece)>,
+}
+
+impl SentencePlan {
+    pub(super) fn translate(
+        &self,
+        block: &ScreenTextBlock,
+        mut translate: impl FnMut(&str) -> anyhow::Result<TranslatedScreenBlock>,
+    ) -> anyhow::Result<TranslatedScreenBlock> {
+        let source = &block.source_text;
+        let mut assembled = String::new();
+        let mut cursor = 0;
+        for (span, piece) in &self.pieces {
+            assembled.push_str(&source[cursor..span.start]);
+            match piece {
+                SentencePiece::Approved(target) => assembled.push_str(target),
+                SentencePiece::Translate(mask) => {
+                    let original = &source[span.clone()];
+                    let mut row = if let Some(mask) = mask {
+                        mask.restore(translate(&mask.input)?)
+                    } else {
+                        translate(original)?
+                    };
+                    anyhow::ensure!(
+                        row.block_id == block.block_id,
+                        "translation returned an unknown screen block id"
+                    );
+                    if row.completion != BlockCompletion::Completed {
+                        row.translated_text.clear();
+                        return Ok(row);
+                    }
+                    if row.translated_text.trim().is_empty() {
+                        row.completion = BlockCompletion::Failed;
+                        row.failure_message = Some("empty_response".into());
+                        row.translated_text.clear();
+                        return Ok(row);
+                    }
+                    if !protected_values_match(original, &row.translated_text) {
+                        return Ok(reject(row));
+                    }
+                    assembled.push_str(row.translated_text.trim());
+                }
+            }
+            cursor = span.end;
+        }
+        assembled.push_str(&source[cursor..]);
+        Ok(checked(block, assembled))
+    }
+}
+
+fn has_terminator(text: &str) -> bool {
+    let content = text.trim_end_matches(['"', '\'', '»', '”', '’', ')', ']', '」', '』']);
+    !content.ends_with("...") && content.ends_with(['.', '?', '!', '。', '！', '？'])
+}
+
+fn sentence_plan(
+    block: &ScreenTextBlock,
+    entries: &[&GlossaryEntry],
+    label_source: Option<TranslationLanguage>,
+) -> Option<CompactRow> {
+    let lookup: std::collections::HashMap<_, _> = entries
+        .iter()
+        .copied()
+        .filter(|entry| {
+            has_terminator(&entry.source_phrase) && has_terminator(&entry.approved_translation)
+        })
+        .map(|entry| (entry.source_phrase.as_str(), entry))
+        .collect();
+    if lookup.is_empty() {
+        return None;
+    }
+    let source = block.source_text.as_str();
+    let mut pieces = Vec::new();
+    let mut cursor = 0;
+    let mut has_pending = false;
+    let mut approved_text = String::new();
+    let push_gap = |range: Range<usize>, pieces: &mut Vec<_>| {
+        let gap = &source[range.clone()];
+        let body = gap.trim();
+        if body.is_empty() {
+            return false;
+        }
+        let start = range.start + gap.len() - gap.trim_start().len();
+        pieces.push((
+            start..start + body.len(),
+            SentencePiece::Translate(mask_for(body, entries, label_source)),
+        ));
+        true
+    };
+    for span in rust_translation_engine::compact_sentence_ranges(source) {
+        let sentence = &source[span.clone()];
+        let Some(entry) = lookup.get(sentence) else {
+            continue;
+        };
+        // A bare initial or short title such as "Dr." is not an independent
+        // clause even if the language-invariant segmenter finds a break.
+        if sentence.ends_with('.')
+            && !sentence.contains(char::is_whitespace)
+            && sentence.trim_end_matches('.').chars().count() <= 3
+        {
+            continue;
+        }
+        if !protected_values_match(sentence, &entry.approved_translation) {
+            return Some(CompactRow::Fixed(failed_values(block)));
+        }
+        has_pending |= push_gap(cursor..span.start, &mut pieces);
+        if !has_pending {
+            approved_text.push_str(&source[cursor..span.start]);
+            approved_text.push_str(&entry.approved_translation);
+        }
+        cursor = span.end;
+        pieces.push((
+            span,
+            SentencePiece::Approved(entry.approved_translation.clone()),
+        ));
+    }
+    if pieces.is_empty() {
+        return None;
+    }
+    has_pending |= push_gap(cursor..source.len(), &mut pieces);
+    if has_pending {
+        Some(CompactRow::Sentences(SentencePlan { pieces }))
+    } else {
+        approved_text.push_str(&source[cursor..]);
+        Some(CompactRow::Fixed(checked(block, approved_text)))
+    }
+}
+
+/// Candidates come from this block's lookup for the final language pair and scope,
+/// most specific first. Exact replacement uses original bytes, including case.
+pub(super) fn prepare_row_for_pair<'a>(
+    block: &ScreenTextBlock,
+    candidates: impl IntoIterator<Item = &'a GlossaryEntry>,
+    from: TranslationLanguage,
+    to: TranslationLanguage,
+) -> CompactRow {
+    let source = block.source_text.as_str();
+    let mut seen = std::collections::HashSet::new();
+    let mut entries = Vec::new();
+    for entry in candidates {
+        // Different scopes may define the same source phrase. Its first entry wins,
+        // even when the winning translation is unsuitable for verbatim insertion.
+        if !seen.insert(entry.source_phrase.to_lowercase()) {
+            continue;
+        }
+        if source.trim() == entry.source_phrase.as_str() {
+            return CompactRow::Fixed(checked(block, entry.approved_translation.clone()));
+        }
+        entries.push(entry);
+    }
+    let label_source = (to == TranslationLanguage::Russian).then_some(from);
+    sentence_plan(block, &entries, label_source).unwrap_or_else(|| {
+        mask_for(source, &entries, label_source).map_or(CompactRow::Plain, CompactRow::Masked)
+    })
+}
+
+fn glossary_term<'a>(
+    source: &str,
+    entries: &[&'a GlossaryEntry],
+) -> Option<(Range<usize>, &'a str)> {
+    let mut term = None;
+    for &entry in entries {
+        let mut spans = phrase_ranges(source, &entry.source_phrase);
+        let Some(span) = spans.next() else {
+            continue;
+        };
+        if term.is_some() || spans.next().is_some() {
+            return None;
+        }
+        term = Some((span, entry));
+    }
+    let (span, entry) = term?;
+    // Confirmed entries can be inflected words. Only established indeclinable
+    // technical abbreviations can be inserted inside arbitrary Russian text.
+    if entry.target_language != TranslationLanguage::Russian
+        || !matches!(
+            entry.approved_translation.as_str(),
+            "ПО" | "ОЗУ" | "ПЗУ" | "МФУ" | "ЧПУ" | "ЭБУ"
+        )
+        || !entry
+            .source_phrase
+            .chars()
+            .all(|c| c.is_alphabetic() || c == ' ')
+        || rust_app_core::text_values::technical_literal_spans(source)
+            .iter()
+            .any(|&(start, end)| span.start < end && start < span.end)
+    {
+        return None;
+    }
+    let mut probe = source.to_owned();
+    probe.replace_range(span.clone(), &entry.approved_translation);
+    if !protected_values_match(source, &probe) {
+        return None;
+    }
+    Some((span, entry.approved_translation.as_str()))
+}
+
+fn mask_for(
+    source: &str,
+    entries: &[&GlossaryEntry],
+    label_source: Option<TranslationLanguage>,
+) -> Option<MaskedTerm> {
+    let mut spans: Vec<_> = glossary_term(source, entries).into_iter().collect();
+    let key_press = label_source
+        .and_then(|lang| key_press::KeyPress::recognize(source, lang))
+        .filter(|press| {
+            !entries.iter().any(|entry| {
+                phrase_ranges(source, &entry.source_phrase).any(|span| {
+                    span.start < press.source_sentence.end && press.source_sentence.start < span.end
+                })
+            })
+        });
+    let mut localized_command = None;
+    if label_source == Some(TranslationLanguage::Spanish)
+        && let Some(command) = command_label::command_label(source)
+    {
+        let span = command.word;
+        let label = &source[span.clone()];
+        let claimed = entries.iter().any(|entry| {
+            entry.source_phrase.eq_ignore_ascii_case(label)
+                || phrase_ranges(source, &entry.source_phrase)
+                    .any(|matched| matched.start < span.end && span.start < matched.end)
+        });
+        if !claimed {
+            // Do not insert a marker in an existing filename, URL or braced placeholder.
+            let mut probe = source.to_owned();
+            probe.replace_range(span.clone(), "");
+            if protected_values_match(source, &probe) {
+                if let Some(filename) = command.executable {
+                    if phrase_ranges(source, label).count() == 1 {
+                        let keyboard_transfer = command_label::keyboard_transfer_range(
+                            source, &span,
+                        )
+                        .is_some_and(|phrase| {
+                            !entries.iter().any(|entry| {
+                                phrase_ranges(source, &entry.source_phrase).any(|matched| {
+                                    matched.start < phrase.end && phrase.start < matched.end
+                                })
+                            })
+                        });
+                        localized_command = Some(ProgramCommand {
+                            filename,
+                            label: label.to_owned(),
+                            keyboard_transfer,
+                        });
+                    }
+                } else {
+                    spans.push((span, label));
+                }
+            }
+        }
+    }
+    if spans.is_empty() && localized_command.is_none() && key_press.is_none() {
+        return None;
+    }
+    spans.sort_unstable_by_key(|(span, _)| span.start);
+    // Skip every numbered marker already present in the user's source.
+    let mut markers = (0..)
+        .map(|i: usize| format!("{{{i}}}"))
+        .filter(|m| !source.contains(m.as_str()));
+    let mut input = String::with_capacity(source.len());
+    let mut cursor = 0;
+    let mut replacements = Vec::with_capacity(spans.len());
+    for (span, target) in spans {
+        let marker = markers
+            .next()
+            .expect("finite source cannot occupy all markers");
+        input.push_str(&source[cursor..span.start]);
+        input.push_str(&marker);
+        replacements.push((marker, target.to_owned()));
+        cursor = span.end;
+    }
+    input.push_str(&source[cursor..]);
+    Some(MaskedTerm {
+        input,
+        source: source.to_owned(),
+        replacements,
+        localized_command,
+        key_press,
+    })
+}
+
+#[cfg(test)]
+fn prepare_row<'a>(
+    block: &ScreenTextBlock,
+    candidates: impl IntoIterator<Item = &'a GlossaryEntry>,
+) -> CompactRow {
+    prepare_row_for_pair(
+        block,
+        candidates,
+        TranslationLanguage::Spanish,
+        TranslationLanguage::Russian,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::glossary::GlossaryStore;
+    use rust_protocol::{
+        GlossaryEntryDraft, GlossaryOrigin, PhysicalRect, SourceContext, TranslationLanguage,
+    };
+
+    pub(super) fn row(text: &str) -> ScreenTextBlock {
+        ScreenTextBlock {
+            block_id: "review".into(),
+            source_text: text.into(),
+            bounds: PhysicalRect {
+                x: 1,
+                y: 1,
+                width: 90,
+                height: 20,
+            },
+            quad: None,
+            fragments: vec![],
+            fragment_quads: vec![],
+            confidence_milli: 990,
+            ocr_readings_disagree: false,
+        }
+    }
+
+    pub(super) fn draft(phrase: &str, approved: &str, document: &str) -> GlossaryEntryDraft {
+        GlossaryEntryDraft {
+            source_phrase: phrase.into(),
+            approved_translation: approved.into(),
+            source_language: TranslationLanguage::Spanish,
+            target_language: TranslationLanguage::Russian,
+            context: SourceContext {
+                document_name: Some(document.into()),
+                ..Default::default()
+            },
+            example: "Aunque el soft algo limitado.".into(),
+            origin: GlossaryOrigin::Corrected,
+        }
+    }
+
+    pub(super) fn completed(text: &str) -> TranslatedScreenBlock {
+        TranslatedScreenBlock {
+            block_id: "review".into(),
+            translated_text: text.into(),
+            completion: BlockCompletion::Completed,
+            failure_message: None,
+        }
+    }
+
+    #[test]
+    fn scoped_review_term_survives_two_legs_and_only_the_final_russian_is_restored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = GlossaryStore::empty(tmp.path().join("glossary.json"));
+        let entry = store
+            .save(draft("el soft", "ПО", "GGBEE keyboard"), 1)
+            .unwrap();
+        let source = row(r#"Aunque el soft algo limitado. 25% en \Release."#);
+        let lookup = |language, context: &SourceContext| {
+            store.lookup(
+                &source.source_text,
+                TranslationLanguage::Spanish,
+                language,
+                context,
+                9,
+            )
+        };
+        let candidates = lookup(TranslationLanguage::Russian, &entry.context);
+        let CompactRow::Masked(mask) = prepare_row(&source, &candidates) else {
+            panic!("expected term")
+        };
+        let marker = mask.replacements[0].0.as_str();
+        let english = format!(
+            r#"Although {} is somewhat limited. 25% in \Release."#,
+            marker
+        );
+        let russian = format!(r#"Хотя возможности {} ограничены. 25% в \Release."#, marker);
+        assert!(protected_values_match(&mask.input, &english));
+        assert!(protected_values_match(&english, &russian));
+        assert_eq!(
+            mask.restore(completed(&russian)).translated_text,
+            r#"Хотя возможности ПО ограничены. 25% в \Release."#
+        );
+        for damaged in [
+            russian.replace(marker, ""),
+            russian.replace("25%", "52%"),
+            russian.replace(marker, &format!("{marker}то")),
+            russian.replace(marker, &format!("{marker} {marker}")),
+        ] {
+            let bad = mask.restore(completed(&damaged));
+            assert_eq!(bad.completion, BlockCompletion::Failed);
+            assert!(bad.translated_text.is_empty());
+        }
+        for candidates in [
+            lookup(TranslationLanguage::English, &entry.context),
+            lookup(TranslationLanguage::Russian, &SourceContext::default()),
+        ] {
+            assert!(matches!(
+                prepare_row(&source, &candidates),
+                CompactRow::Plain
+            ));
+        }
+    }
+
+    #[test]
+    fn compact_command_label_coexists_with_scoped_glossary_numbers_and_braces() {
+        use TranslationLanguage::{English, Russian, Spanish};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = GlossaryStore::empty(tmp.path().join("glossary.json"));
+        let entry = store.save(draft("el soft", "ПО", "keyboard"), 1).unwrap();
+        let original = r#"Usar el soft {0} al 25%. Ejecutar "config.exe", asignar tecla y Download (bajar al teclado)."#;
+        let block = row(original);
+        let CompactRow::Masked(mask) = prepare_row_for_pair(&block, [&entry], Spanish, Russian)
+        else {
+            panic!()
+        };
+        assert_eq!(
+            mask.input,
+            r#"Usar {1} {0} al 25%. Ejecutar "config.exe", asignar tecla y Download (bajar al teclado)."#
+        );
+        let translated = r#"Используйте {1} {0} на 25%. Запустите "config.exe", назначьте клавишу и Скачать (скачать на клавиатуру)."#;
+        assert_eq!(
+            mask.restore(completed(translated)).translated_text,
+            translated
+                .replace("{1}", "ПО")
+                .replace("Скачать", "Download")
+        );
+        for invalid in [
+            translated.replace("{1}", ""),
+            translated.replace("{1}", "{1} {1}"),
+            translated.replace("{0}", "{9}"),
+            translated.replace("25%", "52%"),
+        ] {
+            let row = mask.restore(completed(&invalid));
+            assert_eq!(row.completion, BlockCompletion::Failed);
+            assert!(row.translated_text.is_empty());
+        }
+        let ambiguous = translated.replace("скачать на клавиатуру", "вниз к клавиатуре");
+        assert_eq!(
+            mask.restore(completed(&ambiguous)).translated_text,
+            ambiguous.replace("{1}", "ПО")
+        );
+        let plain = row(r#"Ejecutar "config.exe", asignar tecla y Download (bajar al teclado)."#);
+        let CompactRow::Masked(unmarked) = prepare_row_for_pair(&plain, [], Spanish, Russian)
+        else {
+            panic!()
+        };
+        assert_eq!(unmarked.input, plain.source_text);
+        assert!(matches!(
+            prepare_row_for_pair(&block, [], Spanish, English),
+            CompactRow::Plain
+        ));
+        assert!(matches!(
+            prepare_row_for_pair(&block, [], English, Russian),
+            CompactRow::Plain
+        ));
+        // An overlapping user entry takes priority even if its target cannot be
+        // inserted by the limited model without knowing its grammatical form.
+        let override_entry = store
+            .save(draft("Download", "Скачать", "keyboard"), 2)
+            .unwrap();
+        assert!(matches!(
+            prepare_row_for_pair(&block, [&override_entry], Spanish, Russian),
+            CompactRow::Plain
+        ));
+    }
+
+    #[test]
+    fn keyboard_transfer_gloss_preserves_the_command_and_approved_wording() {
+        let source = r#"25%. Ejecutar "layout.exe" en \Release, asignar tecla por tecla y Download (bajar al teclado)."#;
+        let block = row(source);
+        let CompactRow::Masked(mask) = prepare_row(&block, []) else {
+            panic!("expected an unquoted program command")
+        };
+        let raw = r#"25%. Запустить "layout.exe" в \Release, назначить каждую клавишу и Скачать (скачать на клавиатуру)."#;
+        let expected = raw.replace("Скачать (скачать", "Download (передать");
+        for output in [raw.to_owned(), raw.replace("Скачать", "Download")] {
+            assert_eq!(mask.restore(completed(&output)).translated_text, expected);
+        }
+        for output in [
+            raw.replace("Скачать", "Backup"),
+            raw.replace("скачать на", "загрузить с"),
+            raw.replace(", назначить", ". Назначить"),
+            raw.replace("25%.", "Download 25%."),
+        ] {
+            let result = mask.restore(completed(&output));
+            assert!(!result.translated_text.contains("передать"), "{output}");
+        }
+        let changed = mask.restore(completed(&raw.replace("25%", "52%")));
+        assert_eq!(changed.completion, BlockCompletion::Failed);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = GlossaryStore::empty(tmp.path().join("glossary.json"));
+        let entry = store
+            .save(
+                draft("bajar al teclado", "выгрузить на устройство", "keyboard"),
+                1,
+            )
+            .unwrap();
+        let CompactRow::Masked(mask) = prepare_row(&block, [&entry]) else {
+            panic!("the separately recognized command still needs restoration")
+        };
+        assert_eq!(
+            mask.restore(completed(raw)).translated_text,
+            raw.replace("Скачать", "Download")
+        );
+    }
+
+    #[test]
+    fn keyboard_transfer_gloss_requires_assignment_and_the_device_destination() {
+        let raw = r#"Запустить "layout.exe", назначить каждую клавишу и Скачать (скачать на клавиатуру)."#;
+        for source in [
+            r#"Ejecutar "layout.exe", revisar el enlace y Download (bajar al teclado)."#,
+            r#"Ejecutar "layout.exe", asignar tecla por tecla y Download (bajar al servidor)."#,
+            r#"Ejecutar "layout.exe", asignar tecla por tecla y Download (bajar del teclado)."#,
+            r#"Ejecutar "layout.exe". Asignar tecla por tecla y Download (bajar al teclado)."#,
+        ] {
+            if let CompactRow::Masked(mask) = prepare_row(&row(source), []) {
+                assert!(
+                    !mask
+                        .restore(completed(raw))
+                        .translated_text
+                        .contains("передать"),
+                    "{source}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn approved_review_sentence_takes_precedence_over_the_enclosed_term() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = GlossaryStore::empty(tmp.path().join("glossary.json"));
+        let phrase = "Aunque el soft algo limitado.";
+        let target = "Хотя возможности ПО несколько ограничены.";
+        let term = store.save(draft("el soft", "ПО", "keyboard"), 1).unwrap();
+        store.save(draft(phrase, target, "keyboard"), 2).unwrap();
+        let block = row("Y más por este precio. Aunque el soft algo limitado. USB");
+        let matches = store.ranked_matches(
+            &block.source_text,
+            TranslationLanguage::Spanish,
+            TranslationLanguage::Russian,
+            &term.context,
+        );
+        let CompactRow::Sentences(plan) = prepare_row(&block, matches) else {
+            panic!()
+        };
+        let result = plan
+            .translate(&block, |fragment| match fragment {
+                "Y más por este precio." => Ok(completed("Особенно за такую цену.")),
+                "USB" => Ok(completed("USB")),
+                _ => panic!("unexpected model input {fragment}"),
+            })
+            .unwrap();
+        assert_eq!(
+            result.translated_text,
+            format!("Особенно за такую цену. {target} USB")
+        );
+    }
+
+    #[test]
+    fn whole_block_checks_its_numbers_and_term_matching_skips_ambiguous_or_protected_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = GlossaryStore::empty(tmp.path().join("glossary.json"));
+        let term = store.save(draft("soft", "ПО", "keyboard"), 1).unwrap();
+        let CompactRow::Masked(mask) =
+            prepare_row(&row("Use soft on {0}"), std::slice::from_ref(&term))
+        else {
+            panic!()
+        };
+        assert_eq!(mask.input, "Use {1} on {0}");
+        assert_eq!(
+            mask.restore(completed("Используйте {1} на {0}"))
+                .translated_text,
+            "Используйте ПО на {0}"
+        );
+        for text in [
+            "Microsoft",
+            "soft.exe",
+            "Read /soft/setup",
+            "soft and soft",
+            "Use {soft}",
+        ] {
+            assert!(
+                matches!(
+                    prepare_row(&row(text), std::slice::from_ref(&term)),
+                    CompactRow::Plain
+                ),
+                "{text}"
+            );
+        }
+        let variable = store
+            .save(draft("soft", "программа", "keyboard"), 2)
+            .unwrap();
+        assert!(matches!(
+            prepare_row(&row("el soft limitado"), &[variable]),
+            CompactRow::Plain
+        ));
+        let approved = store
+            .save(draft("25% disponible", "Доступно 25%", "keyboard"), 3)
+            .unwrap();
+        let CompactRow::Fixed(complete) = prepare_row(&row("25% disponible"), &[approved]) else {
+            panic!()
+        };
+        assert_eq!(complete.translated_text, "Доступно 25%");
+        let bad = store
+            .save(draft("25% disponible", "Доступно 50%", "keyboard"), 4)
+            .unwrap();
+        let CompactRow::Fixed(rejected) = prepare_row(&row("25% disponible"), &[bad]) else {
+            panic!()
+        };
+        assert_eq!(rejected.completion, BlockCompletion::Failed);
+        assert_eq!(
+            rejected.failure_message.as_deref(),
+            Some("protected_values_changed")
+        );
+    }
+}

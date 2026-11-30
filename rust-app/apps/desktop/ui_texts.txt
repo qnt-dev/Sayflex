@@ -125,7 +125,6 @@ Circular|Circular
 FlowSphere|Flow sphere
 PulseMatrix|Pulse matrix
 WritingSlate|Writing slate
-CompanionOrb|Companion orb
 Dictation|Dictation
 InsertLatestDictation|Insert latest dictation
 CorrectLayout|Correct keyboard layout
@@ -252,16 +251,11 @@ KeyRequiredToRemove|A key is needed. To remove the one already stored, use Remov
 KeyNotStored|The key was not stored: {error}
 TranscriptionOrderFailed|The transcription order could not be applied: {error}
 HoldShortcut|Hold {shortcut} to dictate.
-CompanionProtocolMismatch|Companion Orb protocol mismatch. Reinstall the complete application.
 TranslationProtocolMismatch|Translation worker protocol mismatch. Reinstall the complete application.
 BackendFailureFallback|{code} on the selected backend; checking {backend} automatically.
 NoTranslationModelInstalled|No model installed. Choose a language package or contextual model in Settings.
 SpeechTranslationDisabled|Speech translation was turned off because no enabled provider supports it.
 NoTranscriptionProviderReady|No transcription provider is ready. Enable a local model or configure a speech service in Settings.
-CompanionOrbStatus|Companion Orb: {message}
-CompanionOrbRestarted|Companion Orb restarted. Dictation continued normally.
-CompanionOrbUnavailable|Companion Orb is unavailable: {error}
-ListeningCompanionUnavailable|Listening; Companion Orb unavailable: {error}
 LatestTranscriptCopied|Latest transcript copied. Shift+Insert is ready.
 ChooseTranslationRoute|Choose a local translation model or configure a text service in Settings first.
 LatestDictationCancelled|The latest dictation was cancelled and cannot be inserted.
@@ -270,8 +264,6 @@ VisualMicrophoneDetail|Level bars beside a studio microphone
 VisualRingDetail|The spectrum wrapped into a ring
 VisualPulseMatrixDetail|Dots surface in waves with your voice
 VisualWordsDetail|The words as they are recognised
-VisualCompanionDetail|Stays where you put it, between dictations
-VisualCompanionHelp|Between dictations, point to the companion, hold Ctrl + Alt, and drag with the left mouse button. Its position is saved.
 VisualNoneDetail|No overlay is drawn while recording
 VisualDisabledDetail|The microphone and transcription keep working; only the overlay is disabled.
 VisualExternalDetail|Drawn on its own native surface, so it can be transparent per pixel.
@@ -279,8 +271,6 @@ VisualInternalDetail|Drawn by the application itself, over whatever you are typi
 CouldNotConfigureTranslationModel|Could not configure translation model: {error}
 LoadingSelectedTranslationModel|Loading the selected translation model…
 DownloadingTranslationModel|Downloading and verifying the translation model…
-CouldNotStartCompanion|Could not start Companion Orb: {error}
-CompanionActive|Companion Orb is active on the desktop.
 VisualizerUpdated|Visualizer updated. The next dictation uses the selected style.
 BroadcastColourUpdated|Broadcast microphone colour updated for the next dictation.
 CircularPaletteUpdated|Circular spectrum palette updated for the next dictation.
@@ -341,13 +331,25 @@ TranslateCtrlEnter|Translate (Ctrl+Enter)
 ScreenCaptureUnavailable|Screen capture is unavailable. Try again.
 ScreenCaptureProtected|This content is protected and cannot be captured.
 ScreenSelectionEmpty|Select an area that contains text.
-ScreenOcrNoText|No readable text was found in the selected area.
+ScreenOcrNoText|No readable text. Zoom in on the original text and select the area again.
 ScreenOcrModelUnavailable|The local screen-reading model is not installed. Install it in Models.
-ScreenOcrLanguageUnavailable|This language is not available for local screen reading.
+ScreenOcrLanguageUnavailable|This language isn’t available for screen reading. Select the text’s language in Settings → Translation.
 ScreenOcrWorkerFailed|Screen text recognition stopped unexpectedly. Try again.
 ScreenTranslationRestoreFailed|The saved screen translation could not be restored.
 ScreenTranslationBusy|Another screen translation is running. Wait for it to finish.
 ScreenTranslationCancelled|Screen translation was cancelled.
+ScreenEditorNeedsLanguage|Retry translation to determine the languages before editing.
+ScreenEditorBlockUnavailable|This block is unavailable for editing.
+ScreenOcrEditUnavailable|This block cannot be changed with the selected action.
+ScreenImageUnavailable|The original capture is unavailable.
+ScreenImageSaving|Saving the original PNG…
+ScreenImageSaved|Original PNG saved.
+ScreenTranslatedImageSaving|Saving the translated PNG…
+ScreenTranslatedImagePreparing|Preparing the translated PNG…
+ScreenTranslatedImageNoLabels|No translated text fits on the image.
+ScreenTranslatedImageSaved|Translated PNG saved. Text applied to {applied} of {total} blocks.
+ScreenImageSaveFailed|Could not save the PNG. Check the destination and try again.
+ScreenImageDeleteFailed|Could not delete the screenshot. It may be open in another app.
 CompactModelDownloadOffer|Download {model} ({size}) to translate this language pair.
 DownloadModel|Download model
 CudaCheckingInstallation|Checking NVIDIA components…

@@ -117,7 +117,11 @@ fn check_operation(deadline: Instant, should_continue: &dyn Fn() -> bool) -> Res
 
 #[derive(Debug, thiserror::Error)]
 #[error("local translation was not completed before the output token limit")]
-struct TranslationIncomplete;
+pub struct TranslationIncomplete;
+
+#[derive(Debug, thiserror::Error)]
+#[error("text exceeds the {MAX_INPUT_CHARACTERS}-character local translation limit")]
+pub struct TranslationInputTooLong;
 
 fn is_recoverable_llama_transport(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
@@ -229,7 +233,7 @@ impl TranslationEngine {
             bail!("text is empty");
         }
         if text.chars().count() > MAX_INPUT_CHARACTERS {
-            bail!("text exceeds the {MAX_INPUT_CHARACTERS}-character local translation limit");
+            return Err(TranslationInputTooLong.into());
         }
         let source = source_language.unwrap_or_else(|| detect_language(text));
         let target = target_language
@@ -240,9 +244,8 @@ impl TranslationEngine {
         if !self.pack.supports(source, target) {
             bail!("installed pack does not support this translation direction");
         }
+        check_operation(deadline, &should_continue)?;
         if is_untranslatable_acronym(text) {
-            // "OK" became "ООК": a model has nothing to translate in a lone
-            // acronym or code, and every language reads it unchanged.
             return Ok(TranslationOutput {
                 text: text.trim().to_owned(),
                 source_language: source,
@@ -259,7 +262,6 @@ impl TranslationEngine {
         // instruction operates on one unambiguous representation.
         let model_input = normalize_line_endings(text);
 
-        check_operation(deadline, &should_continue)?;
         let operation_active = || should_continue() && Instant::now() < deadline;
         let translated = self.translate_planned_text(
             &model_input,
@@ -614,22 +616,29 @@ impl TranslationEngine {
             if !should_continue() {
                 return Err(TranslationCancelled.into());
             }
-            if rust_app_core::text_values::is_numeric_only_text(&block.source_text) {
+            let ready_text = if rust_app_core::text_values::is_numeric_only_text(&block.source_text)
+            {
+                Some(block.source_text.as_str())
+            } else {
+                compact_screen_action(&block.source_text, source, target)
+            };
+            if let Some(text) = ready_text {
                 check_operation(deadline, should_continue)?;
-                let preserved = TranslatedScreenBlock {
+                let completed = TranslatedScreenBlock {
                     block_id: block.block_id.clone(),
-                    translated_text: block.source_text.clone(),
+                    translated_text: text.to_owned(),
                     completion: BlockCompletion::Completed,
                     failure_message: None,
                 };
-                if !should_continue() || !on_block(&preserved) {
+                if !should_continue() || !on_block(&completed) {
                     return Err(TranslationCancelled.into());
                 }
-                translated.push(preserved);
+                translated.push(completed);
                 continue;
             }
+            let model_input = compact_screen_model_input(&block.source_text, source, target);
             let result = self.translate_streaming_until(
-                &block.source_text,
+                &model_input,
                 Some(source),
                 Some(target),
                 deadline,
@@ -637,7 +646,11 @@ impl TranslationEngine {
                 |_, _| should_continue(),
             );
             let (translated_text, completion, failure_message) = match result {
-                Ok(output) => (output.text, BlockCompletion::Completed, None),
+                Ok(output) => (
+                    compact_screen_russian_forms(&block.source_text, output.text, source, target),
+                    BlockCompletion::Completed,
+                    None,
+                ),
                 Err(error) if error.downcast_ref::<TranslationCancelled>().is_some() => {
                     return Err(error);
                 }
@@ -732,8 +745,9 @@ impl TranslationEngine {
         let ResidentRuntime::Firefox(runtime) = runtime else {
             bail!("translation runtime kind does not match its catalog backend");
         };
+        let model_input = compact_model_input(text, source);
         let translated = runtime.translate_streaming(
-            text,
+            &model_input,
             source,
             target,
             should_continue,
@@ -915,22 +929,186 @@ pub fn detect_language_with_policy(
                 TranslationLanguage::English
             });
     }
-    match detected.map(|info| info.lang()) {
-        Some(Lang::Eng) => TranslationLanguage::English,
-        Some(Lang::Rus) => TranslationLanguage::Russian,
-        Some(Lang::Ukr) => TranslationLanguage::Ukrainian,
-        Some(Lang::Spa) => TranslationLanguage::Spanish,
-        Some(Lang::Por) => TranslationLanguage::PortugueseBrazil,
-        Some(Lang::Deu) => TranslationLanguage::German,
-        Some(Lang::Fra) => TranslationLanguage::French,
-        Some(Lang::Ita) => TranslationLanguage::Italian,
-        Some(Lang::Cmn) => TranslationLanguage::ChineseSimplified,
-        Some(Lang::Jpn) => TranslationLanguage::Japanese,
-        Some(Lang::Kor) => TranslationLanguage::Korean,
-        Some(Lang::Hin) => TranslationLanguage::Hindi,
-        Some(Lang::Ara) => TranslationLanguage::Arabic,
-        _ => TranslationLanguage::English,
+    detected
+        .and_then(|info| supported_language(info.lang()))
+        .unwrap_or(TranslationLanguage::English)
+}
+
+fn supported_language(language: whatlang::Lang) -> Option<TranslationLanguage> {
+    use TranslationLanguage::*;
+    use whatlang::Lang;
+    Some(match language {
+        Lang::Eng => English,
+        Lang::Rus => Russian,
+        Lang::Ukr => Ukrainian,
+        Lang::Spa => Spanish,
+        Lang::Por => PortugueseBrazil,
+        Lang::Deu => German,
+        Lang::Fra => French,
+        Lang::Ita => Italian,
+        Lang::Cmn => ChineseSimplified,
+        Lang::Jpn => Japanese,
+        Lang::Kor => Korean,
+        Lang::Hin => Hindi,
+        Lang::Ara => Arabic,
+        _ => return None,
+    })
+}
+
+/// A block in a script distinct from the request's source can be kept when
+/// its language is independently confirmed. A dominant script alone is
+/// insufficient when a block mixes the review with page chrome.
+#[must_use]
+pub fn screen_text_already_in_target(
+    text: &str,
+    source: TranslationLanguage,
+    target: TranslationLanguage,
+) -> bool {
+    use TranslationLanguage::{ChineseSimplified, ChineseTraditional, Japanese};
+    use whatlang::{Script, detect, detect_script};
+
+    let script = language_script(target);
+    if same_script(source, target)
+        || matches!(target, ChineseSimplified | ChineseTraditional | Japanese)
+    {
+        // Whatlang does not distinguish the Chinese writing variants. A
+        // Japanese block may use several scripts in ordinary prose.
+        return false;
     }
+    if script != Script::Latin && text.bytes().any(|byte| byte.is_ascii_alphabetic()) {
+        return false;
+    }
+    if localized_cyrillic_date(text, target) {
+        return true;
+    }
+    detect(text).is_some_and(|info| {
+        info.is_reliable()
+            && supported_language(info.lang()) == Some(target)
+            && text
+                .split(|ch: char| !ch.is_alphabetic())
+                .filter(|word| !word.is_empty())
+                .all(|word| detect_script(word) == Some(script))
+    })
+}
+
+fn localized_cyrillic_date(text: &str, target: TranslationLanguage) -> bool {
+    use TranslationLanguage::{Russian, Ukrainian};
+
+    let (months, labels, year_suffixes): (&[&str], &[&str], &[&str]) = match target {
+        Russian => (
+            &[
+                "января",
+                "февраля",
+                "марта",
+                "апреля",
+                "мая",
+                "июня",
+                "июля",
+                "августа",
+                "сентября",
+                "октября",
+                "ноября",
+                "декабря",
+            ],
+            &["дополнен", "дополнено", "обновлено", "опубликовано"],
+            &["г.", "года"],
+        ),
+        Ukrainian => (
+            &[
+                "січня",
+                "лютого",
+                "березня",
+                "квітня",
+                "травня",
+                "червня",
+                "липня",
+                "серпня",
+                "вересня",
+                "жовтня",
+                "листопада",
+                "грудня",
+            ],
+            &["доповнено", "оновлено", "опубліковано"],
+            &["р.", "року"],
+        ),
+        _ => return false,
+    };
+    let normalized = text.to_lowercase();
+    let mut words = normalized.split_whitespace();
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let day = if labels.contains(&first.trim_end_matches(':')) {
+        words.next().unwrap_or_default()
+    } else {
+        first
+    };
+    day.len() <= 2
+        && day.bytes().all(|byte| byte.is_ascii_digit())
+        && day.parse::<u8>().is_ok_and(|day| (1..=31).contains(&day))
+        && words.next().is_some_and(|month| months.contains(&month))
+        && words.next().is_some_and(|year| {
+            let year = year.trim_end_matches('.');
+            year.len() == 4 && year.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        && words
+            .next()
+            .is_none_or(|suffix| year_suffixes.contains(&suffix))
+        && words.next().is_none()
+}
+
+#[cfg(test)]
+#[test]
+fn screen_passthrough_requires_confirmed_text_in_the_actual_target_language() {
+    use TranslationLanguage::{ChineseSimplified, English, Russian, Spanish, Ukrainian};
+    for text in [
+        "Анонимный пользователь",
+        "Читать ещё",
+        "25 февраля 2025",
+        "12 марта 2025",
+        "Дополнен 12 марта 2025",
+        "Опубликовано: 5 апреля 2025 года",
+    ] {
+        assert!(
+            screen_text_already_in_target(text, English, Russian),
+            "{text}"
+        );
+        assert!(
+            screen_text_already_in_target(text, Spanish, Russian),
+            "{text}"
+        );
+        assert!(
+            !screen_text_already_in_target(text, Ukrainian, Russian),
+            "{text}"
+        );
+    }
+    for text in [
+        "Leer más",
+        "12 березня 2025",
+        "Читати ще",
+        "Натисніть, щоб відкрити",
+        "Читать ещё or jump",
+        "30 марта 2025 Review",
+        "Натисни 12 марта 2025",
+        "55 февраля 2025",
+        "25 февраля 2025 27",
+        "25",
+    ] {
+        assert!(
+            !screen_text_already_in_target(text, Spanish, Russian),
+            "{text}"
+        );
+    }
+    assert!(screen_text_already_in_target(
+        "Оновлено: 12 березня 2025 року",
+        English,
+        Ukrainian
+    ));
+    assert!(!screen_text_already_in_target(
+        "請按按鈕",
+        English,
+        ChineseSimplified
+    ));
 }
 
 /// Both languages are written in the same script (Latin, Cyrillic, ...).
@@ -2684,14 +2862,482 @@ fn mask_protected_values(text: &str) -> Option<MaskedText> {
     })
 }
 
-/// A lone acronym or code such as "OK", "ID" or "USB3": nothing to translate.
+/// Keep only established standalone abbreviations and short model identifiers.
 fn is_untranslatable_acronym(text: &str) -> bool {
     let token = text.trim();
-    (1..=5).contains(&token.chars().count())
+    if matches!(
+        token,
+        "OK" | "ID"
+            | "API"
+            | "CPU"
+            | "GPU"
+            | "USB"
+            | "RGB"
+            | "LED"
+            | "LCD"
+            | "OLED"
+            | "RAM"
+            | "ROM"
+            | "SSD"
+            | "HDD"
+            | "PDF"
+            | "PNG"
+            | "JPG"
+            | "JPEG"
+            | "GIF"
+            | "SVG"
+            | "HTTP"
+            | "HTTPS"
+            | "HTML"
+            | "URL"
+            | "IP"
+            | "TCP"
+            | "UDP"
+            | "DNS"
+            | "2D"
+            | "3D"
+            | "4K"
+            | "5G"
+            | "8K"
+    ) {
+        return true;
+    }
+    (2..=5).contains(&token.len())
+        && token.starts_with(|c: char| c.is_ascii_uppercase())
         && token
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-        && token.chars().any(|c| c.is_ascii_uppercase())
+        && token.chars().any(|c| c.is_ascii_digit())
+}
+
+fn compact_screen_model_input(
+    text: &str,
+    source: TranslationLanguage,
+    target: TranslationLanguage,
+) -> Cow<'_, str> {
+    if (source, target) != (TranslationLanguage::English, TranslationLanguage::Russian) {
+        return Cow::Borrowed(text);
+    }
+    // In a short noun label the count modifies "layer". An explicit compound
+    // keeps Firefox from reading the number as the count of the following noun.
+    if let Some((count, head)) = text.split_once(" layer ")
+        && (1..=2).contains(&count.len())
+        && !count.starts_with('0')
+        && count.bytes().all(|b| b.is_ascii_digit())
+        && matches!(head, "function" | "design" | "filter")
+    {
+        return Cow::Owned(format!("{count}-layer {head}"));
+    }
+    if let Some(instruction) = compact_rotary_control_input(text) {
+        return Cow::Owned(instruction);
+    }
+    compact_keyboard_compound_input(text)
+}
+
+fn compact_rotary_control_input(text: &str) -> Option<String> {
+    let (label, field) = text.split_once(": ")?;
+    let (plural, singular) = match label {
+        "Knobs" => ("knobs", "knob"),
+        "Dials" => ("dials", "dial"),
+        _ => return None,
+    };
+    let (count, field) = field.split_once(' ')?;
+    let (item, clause) = field.split_once(" (The ")?;
+    let (subject, actions) = clause.strip_suffix(')')?.split_once(" can be turned ")?;
+    if !matches!(count.as_bytes(), [b'2'..=b'9'] | [b'1'..=b'9', b'0'..=b'9'])
+        || item != plural
+        || subject != singular
+    {
+        return None;
+    }
+    let (direction, purpose) = actions.split_once(" and pressed to ")?;
+    let direction = match direction {
+        "clockwise, counterclockwise," => "clockwise or counterclockwise",
+        "in either direction" => direction,
+        _ => return None,
+    };
+    // Keep the comparison with a button only when the source supplies it.
+    // Restrict the purpose to a manual control action, so an agent, a model
+    // identifier or a comparison describing a physical object cannot move.
+    let (purpose, button) = match purpose.strip_suffix(" like a button") {
+        Some(purpose) => (purpose, " like a button"),
+        None => (purpose, ""),
+    };
+    if !matches!(
+        purpose,
+        "confirm" | "confirm selection" | "confirm settings" | "customize functions" | "customize settings"
+    ) {
+        return None;
+    }
+    Some(format!(
+        "Number of {plural}: {count} (You can turn the {singular} {direction} and press the {singular}{button} to {purpose})"
+    ))
+}
+
+fn compact_keyboard_compound_input(text: &str) -> Cow<'_, str> {
+    // Coordinate two adjectives while keeping the device noun "macro keyboard"
+    // together. Product names and literal OCR strings can look just like prose.
+    const COMPOUND: &str = "programmed macro custom keyboard";
+    let mut occurrences = text.match_indices(COMPOUND);
+    let Some((start, _)) = occurrences.next() else {
+        return Cow::Borrowed(text);
+    };
+    if occurrences.next().is_some()
+        || text.contains([
+            '"', '\'', '`', '“', '”', '„', '‘', '’', '«', '»', '「', '」', '\\', '/', '[', ']',
+        ])
+    {
+        return Cow::Borrowed(text);
+    }
+    let prefix = text[..start].strip_suffix(' ').unwrap_or_default();
+    let determiner = prefix.rsplit(char::is_whitespace).next().unwrap_or_default();
+    if !matches!(determiner, "a" | "the" | "our" | "your" | "my" | "their") {
+        return Cow::Borrowed(text);
+    }
+    let end = start + COMPOUND.len();
+    let suffix = &text[end..];
+    let relative_clause = suffix
+        .strip_prefix(", ")
+        .and_then(|clause| clause.split_whitespace().next())
+        .is_some_and(|word| {
+            word == "which"
+                || (word.len() > 4
+                    && word.ends_with("ing")
+                    && word.bytes().all(|b| b.is_ascii_lowercase()))
+        });
+    if !(matches!(suffix, "" | "." | "!" | "?") || suffix.starts_with(" for ") || relative_clause)
+        || compact_literal_spans(text)
+            .iter()
+            .any(|&(left, right)| start < right && left < end)
+    {
+        return Cow::Borrowed(text);
+    }
+    let mut input = text.to_owned();
+    input.replace_range(start..end, "custom, programmed macro keyboard");
+    Cow::Owned(input)
+}
+
+fn compact_screen_russian_forms(
+    original: &str,
+    mut decoded: String,
+    source: TranslationLanguage,
+    target: TranslationLanguage,
+) -> String {
+    use fxtranslate::segment::{IcuSegmenter, Segmenter};
+
+    if (source, target) != (TranslationLanguage::English, TranslationLanguage::Russian)
+        || !(decoded.contains("погружьтесь")
+            || decoded.contains("Погружьтесь")
+            || decoded.contains("и многому друзья"))
+    {
+        return decoded;
+    }
+    // A quotation or technical literal can span sentence boundaries. A literal
+    // spelling, even an unusual one, must be kept intact.
+    if [original, &decoded].iter().any(|s| {
+        s.contains([
+            '"', '\'', '`', '“', '”', '„', '‘', '’', '«', '»', '「', '」', '/', '\\', '[', ']',
+            '{', '}',
+        ])
+    }) {
+        return decoded;
+    }
+    let segmenter = IcuSegmenter::new();
+    let source_sentences = segmenter.sentences(original);
+    let target_sentences = segmenter.sentences(&decoded);
+    if source_sentences.len() != target_sentences.len() {
+        return decoded;
+    }
+    // Reverse order keeps the original byte ranges valid after replacement.
+    for (src, dst) in source_sentences.into_iter().zip(target_sentences).rev() {
+        if let Some((range, replacement)) =
+            compact_russian_sentence_edit(src.of(original), dst.of(&decoded))
+        {
+            decoded.replace_range(dst.start + range.start..dst.start + range.end, replacement);
+        }
+    }
+    decoded
+}
+
+fn compact_russian_sentence_edit(
+    source: &str,
+    target: &str,
+) -> Option<(Range<usize>, &'static str)> {
+    // Check the imperative at the same position: start of sentence or after
+    // the field label. Other imperatives, negation and literal names stay as read.
+    let (src, dst) = match (source.rsplit_once(": "), target.rsplit_once(": ")) {
+        (Some((_, src)), Some((_, dst))) => (src, dst),
+        (None, None) => (source, target),
+        _ => return None,
+    };
+    if src.starts_with("Immerse yourself in ") || src.starts_with("immerse yourself in ") {
+        for (invalid, corrected) in [
+            ("Погружьтесь", "Погрузитесь"),
+            ("погружьтесь", "погрузитесь"),
+        ] {
+            if dst
+                .strip_prefix(invalid)
+                .is_some_and(|rest| rest.starts_with(" в "))
+            {
+                let start = target.len() - dst.len();
+                return Some((start..start + invalid.len(), corrected));
+            }
+        }
+    }
+
+    // Dative "многому другому" closes an open list. "More" followed by a noun,
+    // quantity or comparison has a different meaning.
+    let (items, tail) = src.split_once(", and more")?;
+    if !items.contains(',')
+        || !(matches!(tail, "" | "." | "!" | "?")
+            || tail.starts_with(" while ") && !tail.contains(", and more"))
+        || src
+            .unicode_words()
+            .any(|word| word.eq_ignore_ascii_case("friends") || word.eq_ignore_ascii_case("friend"))
+    {
+        return None;
+    }
+    let mut matches = dst.match_indices("и многому друзья");
+    let (at, phrase) = matches.next()?;
+    let rest = &dst[at + phrase.len()..];
+    if matches.next().is_some()
+        || !dst[..at].ends_with(char::is_whitespace)
+        || !(matches!(rest, "" | "." | "!" | "?") || rest.starts_with(", "))
+    {
+        return None;
+    }
+    let end = target.len() - dst.len() + at + phrase.len();
+    Some((end - "друзья".len()..end, "другому"))
+}
+
+fn compact_model_input(text: &str, source: TranslationLanguage) -> Cow<'_, str> {
+    if source != TranslationLanguage::English {
+        return Cow::Borrowed(text);
+    }
+    // Feed standalone English actions to Firefox in their ordinary spelling.
+    // Screen layout reapplies the source casing when drawing the result.
+    if matches!(
+        text.trim(),
+        "PLAY"
+            | "EXIT"
+            | "SAVE"
+            | "START"
+            | "STOP"
+            | "PAUSE"
+            | "BACK"
+            | "NEXT"
+            | "OPEN"
+            | "CLOSE"
+            | "COPY"
+            | "PASTE"
+            | "CUT"
+            | "EDIT"
+            | "LOAD"
+            | "PRINT"
+            | "RESET"
+            | "HELP"
+            | "YES"
+            | "NO"
+    ) {
+        return Cow::Owned(text.to_ascii_lowercase());
+    }
+    if !text
+        .as_bytes()
+        .windows(2)
+        .any(|pair| pair.iter().all(u8::is_ascii_uppercase))
+    {
+        return Cow::Borrowed(text);
+    }
+
+    // Use ordinary spelling for emphatic English modifiers in prose. OCR can read
+    // one capital as a lowercase letter. Test the context as well as the word so
+    // an acronym, product name or filename does not acquire a different spelling.
+    let words: Vec<_> = text.unicode_word_indices().collect();
+    let mut protected = None;
+    let mut normalized = Cow::Borrowed(text);
+    for index in 1..words.len() {
+        let (start, word) = words[index];
+        let end = start + word.len();
+        if !word.bytes().all(|b| b.is_ascii_alphabetic())
+            || word.bytes().filter(u8::is_ascii_uppercase).count()
+                < word.len().saturating_sub(1).max(3)
+        {
+            continue;
+        }
+        let (previous_start, previous) = words[index - 1];
+        let separator = &text[previous_start + previous.len()..start];
+        let suffix = text[end..]
+            .split(char::is_whitespace)
+            .next()
+            .unwrap_or_default();
+        if !separator.chars().all(char::is_whitespace)
+            || !suffix
+                .bytes()
+                .all(|b| matches!(b, b'.' | b',' | b'!' | b'?' | b';' | b':'))
+            || (suffix.is_empty()
+                && words
+                    .get(index + 1)
+                    .is_some_and(|(_, next)| next.starts_with(char::is_uppercase)))
+        {
+            continue;
+        }
+        let subject = index.checked_sub(2).map(|i| words[i].1).unwrap_or_default();
+        if !is_english_modifier_in_context(
+            &word.to_ascii_lowercase(),
+            &previous.to_ascii_lowercase(),
+            &subject.to_ascii_lowercase(),
+        ) {
+            continue;
+        }
+        let literals = protected.get_or_insert_with(|| compact_literal_spans(text));
+        if !literals
+            .iter()
+            .any(|&(left, right)| start < right && left < end)
+        {
+            normalized.to_mut()[start..end].make_ascii_lowercase();
+        }
+    }
+    normalized
+}
+
+fn compact_literal_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = crate::protected_values::protected_value_spans(text);
+    // Titles, labels and quoted filenames can contain spaces or an unlisted extension.
+    let mut opening = None;
+    for (index, character) in text.char_indices() {
+        if let Some((start, closing)) = opening {
+            if character == closing {
+                spans.push((start, index));
+                opening = None;
+            }
+        } else {
+            let closing = match character {
+                '"' | '`' => character,
+                '“' | '„' => {
+                    if character == '“' {
+                        '”'
+                    } else {
+                        '“'
+                    }
+                }
+                '‘' => '’',
+                '«' => '»',
+                '\'' if text[..index]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_alphanumeric()) =>
+                {
+                    '\''
+                }
+                _ => continue,
+            };
+            opening = Some((index, closing));
+        }
+    }
+    spans
+}
+
+fn is_english_modifier_in_context(word: &str, previous: &str, subject: &str) -> bool {
+    let adverb = matches!(
+        word,
+        "absolutely"
+            | "completely"
+            | "extremely"
+            | "perfectly"
+            | "really"
+            | "simply"
+            | "totally"
+            | "truly"
+            | "very"
+    ) || word.len() >= 7
+        && ["ably", "ibly", "ingly", "ously", "ively", "fully", "lessly"]
+            .iter()
+            .any(|ending| word.ends_with(ending));
+    let predicate = matches!(
+        previous,
+        "it's"
+            | "it’s"
+            | "that's"
+            | "that’s"
+            | "looks"
+            | "looked"
+            | "seems"
+            | "seemed"
+            | "feels"
+            | "felt"
+            | "sounds"
+            | "really"
+            | "very"
+            | "so"
+            | "quite"
+            | "rather"
+            | "simply"
+            | "absolutely"
+    ) || matches!(previous, "am" | "is" | "are" | "was" | "were")
+        && matches!(
+            subject,
+            "i" | "we"
+                | "they"
+                | "it"
+                | "this"
+                | "that"
+                | "these"
+                | "those"
+                | "thing"
+                | "device"
+                | "keyboard"
+                | "product"
+                | "software"
+                | "experience"
+                | "result"
+                | "results"
+        );
+    if adverb {
+        return predicate || matches!(previous, "i" | "we" | "they" | "it" | "works" | "worked");
+    }
+    predicate
+        && (matches!(
+            word,
+            "amazing"
+                | "awesome"
+                | "awful"
+                | "bad"
+                | "boring"
+                | "brilliant"
+                | "broken"
+                | "disappointing"
+                | "excellent"
+                | "fantastic"
+                | "good"
+                | "great"
+                | "horrible"
+                | "impressive"
+                | "incredible"
+                | "outstanding"
+                | "perfect"
+                | "terrible"
+        ) || word.len() >= 7
+            && ["able", "ible", "less", "ful"]
+                .iter()
+                .any(|ending| word.ends_with(ending)))
+}
+
+fn compact_screen_action(
+    text: &str,
+    source: TranslationLanguage,
+    target: TranslationLanguage,
+) -> Option<&'static str> {
+    if (source, target) != (TranslationLanguage::English, TranslationLanguage::Russian) {
+        return None;
+    }
+    // These standalone controls need an action, which the compact model can
+    // misread as a noun or as the unrelated sense of the same English word.
+    match text.trim() {
+        "SAVE" => Some("Сохранить"),
+        "START" => Some("Начать"),
+        "COPY" => Some("Копировать"),
+        _ => None,
+    }
 }
 
 fn validate_protected_values(
@@ -3369,11 +4015,412 @@ mod tests {
 
     #[test]
     fn lone_acronyms_are_not_sent_to_the_model() {
-        for text in ["OK", " ID ", "USB3", "API"] {
+        for text in [
+            "OK", " ID ", "USB3", "H264", "API", "HTTPS", "JPEG", "RGB", "4K",
+        ] {
             assert!(super::is_untranslatable_acronym(text), "{text}");
         }
-        for text in ["Ok", "OKAY!", "Hello", "123", "Не OK", "TOOLONG"] {
+        for text in [
+            "Ok", "OKAY!", "Hello", "123", "Не OK", "TOOLONG", "PLAY", "EXIT", "SAVE", "START",
+            "BACK", "OPEN", "CLOSE", "NEXT", "STOP", "COPY", "YES", "NO", "A", "I", "1ST", "2ND",
+        ] {
             assert!(!super::is_untranslatable_acronym(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn compact_screen_corrects_attested_russian_forms_in_the_matching_sentence() {
+        use TranslationLanguage::{English, Russian};
+
+        for (source, decoded, expected) in [
+            (
+                "Immerse yourself in the exhibition.",
+                "Погружьтесь в атмосферу выставки.",
+                "Погрузитесь в атмосферу выставки.",
+            ),
+            (
+                "3. RGB lighting: Immerse yourself in a spectrum of colors.",
+                "3. RGB-освещение: погружьтесь в спектр цветов.",
+                "3. RGB-освещение: погрузитесь в спектр цветов.",
+            ),
+            (
+                "Access 12 notes, calendars, and more while offline.",
+                "Получите доступ к 12 заметкам, календарям и многому друзья, пока вы офлайн.",
+                "Получите доступ к 12 заметкам, календарям и многому другому, пока вы офлайн.",
+            ),
+            (
+                "Keep your files. Get access to photos, maps, and more.",
+                "Сохраните файлы. Получите доступ к фото, картам и многому друзья.",
+                "Сохраните файлы. Получите доступ к фото, картам и многому другому.",
+            ),
+        ] {
+            let corrected =
+                super::compact_screen_russian_forms(source, decoded.into(), English, Russian);
+            assert_eq!(corrected, expected);
+            assert!(super::protected_values_match(source, &corrected));
+        }
+    }
+
+    #[test]
+    fn compact_screen_russian_forms_keep_other_meanings_and_literals() {
+        use TranslationLanguage::{English, Russian, Spanish};
+
+        for (source, decoded) in [
+            ("Do not immerse yourself in water.", "Погружьтесь в воду."),
+            ("Immerse the probe in water.", "Погружьтесь в воду."),
+            ("Immerse yourself in music.", "Погружайтесь в музыку."),
+            (
+                "Immerse yourself in music.",
+                "Откройте файл погружьтесь.exe.",
+            ),
+            (
+                "Open the settings. Immerse yourself in music.",
+                "Погружьтесь в настройки. Слушайте музыку.",
+            ),
+            (
+                "Immerse yourself in music. Open the settings.",
+                "Погружьтесь в музыку и откройте настройки.",
+            ),
+            (
+                "Preset: \"Immerse yourself in music.\"",
+                "Профиль: погружьтесь в музыку.",
+            ),
+            (
+                "Immerse yourself in music.",
+                "Профиль: «погружьтесь в музыку».",
+            ),
+            (
+                "Get access to notes, music, and more friends.",
+                "Доступ к заметкам, музыке и многому друзья.",
+            ),
+            (
+                "Get access to notes, music, and more than 5 files.",
+                "Доступ к 5 файлам и многому друзья.",
+            ),
+            (
+                "Get access to notes, music, and more.",
+                "Доступ к заметкам, музыке и многому другому.",
+            ),
+            (
+                "Get access to notes, music, and more.",
+                "Строка «и многому друзья».",
+            ),
+        ] {
+            assert_eq!(
+                super::compact_screen_russian_forms(source, decoded.into(), English, Russian),
+                decoded
+            );
+        }
+        let decoded = "Погружьтесь в музыку.";
+        for (source, target) in [(English, Spanish), (Spanish, Russian)] {
+            assert_eq!(
+                super::compact_screen_russian_forms(
+                    "Immerse yourself in music.",
+                    decoded.into(),
+                    source,
+                    target
+                ),
+                decoded
+            );
+        }
+    }
+
+    #[test]
+    fn compact_screen_rotary_controls_preserve_the_count_directions_and_press_purpose() {
+        use TranslationLanguage::{English, Russian};
+
+        for (source, expected) in [
+            (
+                "Knobs: 4 knobs (The knob can be turned clockwise, counterclockwise, and pressed to customize functions like a button)",
+                "Number of knobs: 4 (You can turn the knob clockwise or counterclockwise and press the knob like a button to customize functions)",
+            ),
+            (
+                "Dials: 3 dials (The dial can be turned in either direction and pressed to confirm)",
+                "Number of dials: 3 (You can turn the dial in either direction and press the dial to confirm)",
+            ),
+            (
+                "Dials: 12 dials (The dial can be turned in either direction and pressed to confirm settings like a button)",
+                "Number of dials: 12 (You can turn the dial in either direction and press the dial like a button to confirm settings)",
+            ),
+        ] {
+            let model_input = super::compact_screen_model_input(source, English, Russian);
+            assert_eq!(model_input, expected);
+            assert!(super::protected_values_match(source, &model_input));
+        }
+    }
+
+    #[test]
+    fn compact_screen_rotary_controls_skip_other_fields_agents_and_literals() {
+        use TranslationLanguage::{English, Russian, Spanish};
+
+        let source = "Knobs: 4 knobs (The knob can be turned in either direction and pressed to confirm)";
+        for (from, to) in [
+            ("Knobs:", "Volume:"), ("Knobs:", "KNOBS:"), ("Knobs:", "Ports:"),
+            ("4 knobs", "4 dials"), ("4 knobs", "04 knobs"), ("4 knobs", "1 knobs"),
+            ("4 knobs", "4 KN-4 knobs"), ("The knob", "The dial"),
+            ("can be turned", "may be turned"), ("in either direction", "clockwise by the motor"),
+            ("pressed to confirm", "pressed by a motor"),
+            ("pressed to confirm", "pressed to confirm automatically"),
+            ("confirm", "confirm USB3"), ("confirm", "confirm {mode}"),
+            ("confirm", r"confirm C:\settings"), ("confirm", "select objects like a button"),
+        ] {
+            let other = source.replace(from, to);
+            assert!(matches!(
+                super::compact_screen_model_input(&other, English, Russian),
+                std::borrow::Cow::Borrowed(_)
+            ), "{other}");
+        }
+        for original in [
+            "Ports: 2 ports (Both ports support USB 3.0)",
+            "Switches: 5 switches (Each switch controls one lamp)",
+            "Switches: 5 switches (The switch can be turned in either direction and pressed to confirm)",
+            "Knobs: Model 4 (KN-4)",
+            "The shaft may be turned by the motor.",
+        ] {
+            assert_eq!(super::compact_screen_model_input(original, English, Russian), original);
+        }
+        assert_eq!(super::compact_screen_model_input(source, English, Spanish), source);
+    }
+
+    #[test]
+    fn compact_screen_layer_headings_join_only_the_count_and_modifier() {
+        use TranslationLanguage::{English, Russian};
+
+        for (original, expected) in [
+            ("3 layer function", "3-layer function"),
+            ("2 layer design", "2-layer design"),
+            ("12 layer filter", "12-layer filter"),
+        ] {
+            let model_input = super::compact_screen_model_input(original, English, Russian);
+            assert_eq!(model_input, expected);
+            assert!(super::protected_values_match(original, &model_input));
+        }
+        assert!(super::protected_values_match(
+            "3 layer function",
+            "3-слойная функция"
+        ));
+        assert!(!super::protected_values_match(
+            "3 layer function",
+            "4-слойная функция"
+        ));
+    }
+
+    #[test]
+    fn compact_screen_layer_headings_leave_prose_units_codes_and_other_directions_alone() {
+        use TranslationLanguage::{English, Russian, Spanish};
+
+        for original in [
+            "3-layer function",
+            "3 layers",
+            "3 layers function",
+            "3 layer functions",
+            "3 layer Function",
+            "3 LAYER FUNCTION",
+            "Model: 3-LAYER-X",
+            "3 layer X2",
+            "3 mm cable",
+            "4 channel mixer",
+            "3 layer mm",
+            "3 layer in",
+            "3 layer mice",
+            "Apply the 3 layer filter",
+            "3 layer function.",
+            "3 layer filter design",
+            "3\nlayer filter",
+            "3.5 layer filter",
+            "2–3 layer filter",
+            "3% layer filter",
+            "03 layer filter",
+            "0 layer filter",
+            "2026 layer filter",
+        ] {
+            assert!(
+                matches!(
+                    super::compact_screen_model_input(original, English, Russian),
+                    std::borrow::Cow::Borrowed(_)
+                ),
+                "{original}"
+            );
+        }
+        for (source, target) in [(Spanish, Russian), (English, Spanish), (Russian, English)] {
+            let original = "3 layer function";
+            assert_eq!(
+                super::compact_screen_model_input(original, source, target),
+                original
+            );
+        }
+    }
+
+    #[test]
+    fn compact_screen_keyboard_compound_coordinates_both_modifiers() {
+        use TranslationLanguage::{English, Russian};
+
+        for (source, expected) in [
+            (
+                "Use our programmed macro custom keyboard for 12 functions.",
+                "Use our custom, programmed macro keyboard for 12 functions.",
+            ),
+            (
+                "Start with the programmed macro custom keyboard, featuring knobs that rotate 360 degrees.",
+                "Start with the custom, programmed macro keyboard, featuring knobs that rotate 360 degrees.",
+            ),
+        ] {
+            let input = super::compact_screen_model_input(source, English, Russian);
+            assert_eq!(input, expected);
+            assert!(super::protected_values_match(source, &input));
+        }
+    }
+
+    #[test]
+    fn compact_screen_keyboard_compound_skips_ambiguous_literals_and_other_directions() {
+        use TranslationLanguage::{English, Russian, Spanish};
+
+        for source in [
+            "Pair the programmable macro custom keyboard.",
+            "Pair the programmed macro custom keypad.",
+            "Use our programmed macro custom keyboards for 2 tasks.",
+            "Read the programmed macro custom keyboard cover label.",
+            "Pair the programmed macro custom keyboard MK-2.",
+            "Pair the Programmed Macro Custom Keyboard.",
+            "Use our programmed custom macro keyboard.",
+            "Use the macro custom layout for 8 keys.",
+            "Open the programmed macro custom keyboard.exe.",
+            "Open the programmed macro custom keyboard-X1.",
+            "Open the programmed macro custom keyboard, MK-2.",
+            "The reference is {use our programmed macro custom keyboard for 3 functions}.",
+            "Select \"use our programmed macro custom keyboard for 8 functions\".",
+            "Read the preset “use our programmed macro custom keyboard for 8 functions",
+            r"Open C:\old folder\use our programmed macro custom keyboard for archive.",
+            "Use the programmed macro custom keyboard for the programmed macro custom keyboard.",
+            "They named it programmed macro custom keyboard.",
+        ] {
+            assert!(
+                matches!(
+                    super::compact_screen_model_input(source, English, Russian),
+                    std::borrow::Cow::Borrowed(_)
+                ),
+                "{source}"
+            );
+        }
+        let source = "Use our programmed macro custom keyboard for 12 functions.";
+        assert_eq!(super::compact_screen_model_input(source, English, Spanish), source);
+        assert_eq!(super::compact_screen_model_input(source, Spanish, Russian), source);
+    }
+
+    #[test]
+    fn compact_normalizes_only_standalone_english_actions() {
+        let english = TranslationLanguage::English;
+        for (source, expected) in [("PLAY", "play"), ("EXIT", "exit"), (" SAVE ", " save ")] {
+            assert_eq!(super::compact_model_input(source, english), expected);
+        }
+        for source in ["PLAY USB3", "USB3", "PDF", "SAYFLEX"] {
+            assert_eq!(super::compact_model_input(source, english), source);
+        }
+        assert_eq!(
+            super::compact_model_input("NO", TranslationLanguage::Spanish),
+            "NO"
+        );
+    }
+
+    #[test]
+    fn compact_english_emphasis_uses_ordinary_spelling_inside_a_sentence() {
+        let english = TranslationLanguage::English;
+        let source = "the device will help. This thing is AMAZiNG! I copied the .exe file";
+        assert_eq!(
+            super::compact_model_input(source, english),
+            "the device will help. This thing is amazing! I copied the .exe file"
+        );
+        assert_eq!(
+            super::compact_model_input(
+                "It looks INCREDIBLE and feels REALLY good. This is AMAZING!",
+                english
+            ),
+            "It looks incredible and feels really good. This is amazing!"
+        );
+        assert_eq!(
+            super::compact_model_input(
+                "The USB3 keyboard is EXCELLENT. Read REVIEW.pdf for 25% off.",
+                english
+            ),
+            "The USB3 keyboard is excellent. Read REVIEW.pdf for 25% off."
+        );
+        assert_eq!(
+            super::compact_model_input(
+                "This product is CUSTOMIZABLE. I ABSOLUTELY love it! It works PERFECTLY.",
+                english
+            ),
+            "This product is customizable. I absolutely love it! It works perfectly."
+        );
+    }
+
+    #[test]
+    fn compact_english_emphasis_keeps_names_identifiers_and_other_source_languages() {
+        let english = TranslationLanguage::English;
+        for source in [
+            "This is NASA! It is USB3. This is SayFlex. This is NVIDIA! This is BOEING and that is SALLY.",
+            "His name is AMAZING! The company is AWESOME. This is AMAZING Grace.",
+            "The series is SHAMELESS. The band is PERFECT.",
+            r#"It is AMAZING.exe, AWESOME_1, or C:\AMAZING\file. Open "this is AMAZING data.pdf"."#,
+            r#"Open "this is AMAZING footage.mov" and the page titled “This is AMAZING! and more”."#,
+            "It is AMAZING-brand. See https://test.example/AMAZING or amazing@example.test.",
+            "Use the {this is AMAZING option} variable. It is `AMAZING`.",
+            "It already looks amazing. The file still opens.",
+        ] {
+            assert!(
+                matches!(
+                    super::compact_model_input(source, english),
+                    std::borrow::Cow::Borrowed(_)
+                ),
+                "{source}"
+            );
+        }
+        for source_language in [TranslationLanguage::Spanish, TranslationLanguage::Russian] {
+            let source = "This thing is AMAZiNG!";
+            assert_eq!(super::compact_model_input(source, source_language), source);
+        }
+    }
+
+    #[test]
+    fn compact_sends_uppercase_actions_to_the_model_and_keeps_technical_codes() {
+        let root = tempfile::tempdir().unwrap();
+        let pack = crate::TranslationCatalog::load()
+            .unwrap()
+            .by_id("firefox-ru-en-v3.1")
+            .unwrap()
+            .clone();
+        let mut engine = super::TranslationEngine::new(
+            pack,
+            root.path().join("missing-model"),
+            root.path().join("unused-runtime"),
+        );
+        let blocks = ["PLAY", "USB3", "EXIT", "SAVE", "START", "COPY", "COPY FILE"].map(|text| {
+            let mut block = recovery_test_blocks().remove(0);
+            block.block_id = text.to_owned().into();
+            block.source_text = text.to_owned();
+            block
+        });
+        let output = engine
+            .translate_blocks(
+                &blocks,
+                &SourceContext::default(),
+                &[],
+                Some(TranslationLanguage::English),
+                Some(TranslationLanguage::Russian),
+                &|| true,
+            )
+            .unwrap();
+        for index in [0, 2, 6] {
+            let block = &output.blocks[index];
+            assert_eq!(block.completion, BlockCompletion::Failed, "{block:?}");
+            assert!(block.translated_text.is_empty());
+        }
+        assert_eq!(output.blocks[1].completion, BlockCompletion::Completed);
+        assert_eq!(output.blocks[1].translated_text, "USB3");
+        for (index, expected) in [(3, "Сохранить"), (4, "Начать"), (5, "Копировать")]
+        {
+            let block = &output.blocks[index];
+            assert_eq!(block.completion, BlockCompletion::Completed);
+            assert_eq!(block.translated_text, expected);
         }
     }
 
@@ -3439,6 +4486,7 @@ mod tests {
                     fragment_quads: Vec::new(),
                     fragments: Vec::new(),
                     confidence_milli: 900,
+                    ocr_readings_disagree: false,
                 }],
                 &rust_protocol::SourceContext::default(),
                 &[],
@@ -4145,6 +5193,7 @@ mod tests {
                 fragment_quads: Vec::new(),
                 fragments: Vec::new(),
                 confidence_milli: 900,
+                ocr_readings_disagree: false,
             })
             .collect()
     }
@@ -4855,6 +5904,7 @@ mod tests {
             fragment_quads: Vec::new(),
             fragments: Vec::new(),
             confidence_milli: 900,
+            ocr_readings_disagree: false,
         }];
         let context = SourceContext {
             nearby_text: Some(injection.to_owned()),
@@ -4917,6 +5967,7 @@ mod tests {
                 },
             ],
             confidence_milli: 985,
+            ocr_readings_disagree: false,
         }];
         let context = SourceContext {
             nearby_text: Some(
@@ -4985,6 +6036,7 @@ mod tests {
             fragment_quads: Vec::new(),
             fragments: Vec::new(),
             confidence_milli: 900,
+            ocr_readings_disagree: false,
         }];
         let malformed =
             r#"{"translations":[{"block_id":"a","translated_text":"СCEPTER даёт силу"}]}"#;
@@ -5030,6 +6082,7 @@ mod tests {
             fragment_quads: Vec::new(),
             fragments: Vec::new(),
             confidence_milli: 900,
+            ocr_readings_disagree: false,
         }];
         let cases = [
             (
@@ -5109,6 +6162,7 @@ mod tests {
             fragment_quads: Vec::new(),
             fragments: Vec::new(),
             confidence_milli: 900,
+            ocr_readings_disagree: false,
         }];
         let error = recover_structured_response(
             r#"{"translations":[{"block_id":"a","translated_text":"PRIVATE_RESPONSE 26"}]}"#,
@@ -5151,6 +6205,7 @@ mod tests {
                 fragment_quads: Vec::new(),
                 fragments: Vec::new(),
                 confidence_milli: 900,
+                ocr_readings_disagree: false,
             }];
             let response = format!(
                 r#"{{"translations":[{{"block_id":"numbers","translated_text":"{value}"}}]}}"#
@@ -5255,6 +6310,7 @@ mod tests {
                 fragment_quads: Vec::new(),
                 fragments: Vec::new(),
                 confidence_milli: 900,
+                ocr_readings_disagree: false,
             })
             .collect::<Vec<_>>();
 
@@ -5280,6 +6336,7 @@ mod tests {
                 fragment_quads: Vec::new(),
                 fragments: Vec::new(),
                 confidence_milli: 900,
+                ocr_readings_disagree: false,
             })
             .collect::<Vec<_>>();
         let probes = std::cell::Cell::new(0);
@@ -5320,6 +6377,7 @@ mod tests {
                 fragment_quads: Vec::new(),
                 fragments: Vec::new(),
                 confidence_milli: 900,
+                ocr_readings_disagree: false,
             },
             ScreenTextBlock {
                 block_id: ScreenBlockId::from("b"),
@@ -5334,6 +6392,7 @@ mod tests {
                 fragment_quads: Vec::new(),
                 fragments: Vec::new(),
                 confidence_milli: 900,
+                ocr_readings_disagree: false,
             },
         ];
         let reordered = r#"{"translations":[{"block_id":"b","translated_text":"Перезарядка"},{"block_id":"a","translated_text":"Урон 25: https://example.com {count} ™"}]}"#;
@@ -5369,6 +6428,7 @@ mod tests {
             fragment_quads: Vec::new(),
             fragments: Vec::new(),
             confidence_milli: 900,
+            ocr_readings_disagree: false,
         }];
 
         for translated in ["Урон -125, затем 25 и 25", "Урон -25, затем только 25"]

@@ -22,6 +22,9 @@ use crate::weights::{Config, Weights};
 /// Layer-norm epsilon (layers/generic.h:463).
 const EPS: f32 = 1e-6;
 
+#[path = "russian_title.rs"]
+mod russian_title;
+
 /// The translation engine: model weights + source/target vocabularies.
 pub struct Engine {
     weights: Weights,
@@ -450,9 +453,21 @@ impl Engine {
     }
 
     fn greedy_checked(&self, src_ids: &[u32]) -> (Vec<u32>, DecodeTermination) {
-        let d = self.config.dim_emb;
-        let seq = src_ids.len();
         let context = self.encode(src_ids);
+        let candidates = self
+            .shortlist
+            .as_ref()
+            .map(|s| s.candidates(src_ids, self.shared_vocab));
+        self.greedy_from_context(&context, src_ids.len(), candidates.as_deref())
+    }
+
+    fn greedy_from_context(
+        &self,
+        context: &[f32],
+        seq: usize,
+        candidates: Option<&[u32]>,
+    ) -> (Vec<u32>, DecodeTermination) {
+        let d = self.config.dim_emb;
         let eos = self.trg_vocab.eos_id();
 
         // One SSRU cell-state vector per decoder layer (1-based index; slot 0 unused).
@@ -461,20 +476,12 @@ impl Engine {
         // max output length = ceil(factor * src_len), capped (config max-length-factor 2.0).
         let max_len = ((2.0 * seq as f32).ceil() as usize + 4).min(256);
 
-        // The shortlist candidate set is per-sentence — computed once. Split
-        // vocabs (CJK) pass `shared = false`, so source token ids are not copied
-        // into the target candidate set; the lexical translations still are.
-        let candidates = self
-            .shortlist
-            .as_ref()
-            .map(|s| s.candidates(src_ids, self.shared_vocab));
-
         let mut out = Vec::new();
         let mut prev = eos; // placeholder: target position zero ignores the token embedding
         let mut eos_seen = false;
         for step in 0..max_len {
-            let top = self.decode_step(prev, step, &context, seq, &mut cells);
-            let next = self.project_argmax(&top, candidates.as_deref());
+            let top = self.decode_step(prev, step, context, seq, &mut cells);
+            let next = self.project_argmax(&top, candidates);
             if next == eos {
                 eos_seen = true;
                 break;

@@ -2,11 +2,27 @@
 //! OCR and translation pipeline. The native selection hook is not bypassed in
 //! ordinary builds or requests.
 
-use std::{fs::File, io::BufReader, path::PathBuf, time::Instant};
+use std::{collections::HashMap, fs::File, io::BufReader, path::PathBuf, time::Instant};
 
 use rust_platform_windows::screen_capture::{CapturedOutput, DesktopCapture, Rotation};
-use rust_protocol::{PhysicalRect, RequestId, TranslationFailureKind};
+use rust_protocol::{
+    PhysicalRect, RequestId, ScreenBlockId, ScreenTextBlock, TranslationFailureKind,
+    TranslationWorkerEvent,
+};
 use serde::Deserialize;
+use slint::Model;
+
+#[cfg(windows)]
+use crate::screen_result_window::ScreenResultWindowSlot;
+
+mod crash;
+mod export;
+mod failure;
+mod presentation;
+#[cfg(windows)]
+mod retry_view;
+pub(crate) use export::{ExportReplay, ExportReplayAction};
+pub(crate) use failure::FailureReplay;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReplayStep {
@@ -14,6 +30,7 @@ pub(crate) enum ReplayStep {
     SelectionTimeout,
     WorkerFailure,
     CancelAfterDispatch,
+    PartialResume,
 }
 
 pub(crate) const STEPS: [ReplayStep; 9] = [
@@ -29,6 +46,322 @@ pub(crate) const STEPS: [ReplayStep; 9] = [
 ];
 const NORMAL_REPEAT_STEPS: [ReplayStep; 2] = [ReplayStep::Normal, ReplayStep::Normal];
 
+#[derive(Default)]
+pub(crate) struct PartialResume {
+    crash: Option<crash::CrashStage>,
+    original: Option<RequestId>,
+    input: Vec<ScreenBlockId>,
+    source_text: HashMap<ScreenBlockId, String>,
+    first: Option<(ScreenBlockId, String)>,
+    before_close: Option<crate::screen_result::ScreenResultSnapshot>,
+    restoring: bool,
+    retry_started: bool,
+    retry: Option<RequestId>,
+    worker_tail: Option<String>,
+    pub(crate) deferred: Vec<TranslationWorkerEvent>,
+    #[cfg(windows)]
+    retry_view_configured: bool,
+    #[cfg(windows)]
+    retry_view: Option<retry_view::RetryView>,
+}
+
+pub(crate) enum ResumeAction {
+    AwaitExternalStop,
+    CloseAndOpen(u64),
+    Retry(u64),
+    #[cfg(windows)]
+    RetryRevealVerified,
+    Finished,
+}
+
+impl PartialResume {
+    #[cfg(windows)]
+    pub(crate) fn confirm_retry_waiting(&self, runtime: &crate::RuntimeUi) -> Result<bool, String> {
+        if let Some(view) = self.retry_view.as_ref() {
+            view.confirm_waiting(runtime)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn take_stale_events(&mut self) -> Result<Vec<TranslationWorkerEvent>, String> {
+        self.retry
+            .ok_or("Retry did not dispatch a new worker request")?;
+        Ok(std::mem::take(&mut self.deferred))
+    }
+
+    pub(crate) fn dispatched(
+        &mut self,
+        id: RequestId,
+        blocks: &[ScreenTextBlock],
+    ) -> Result<String, String> {
+        let ids = blocks
+            .iter()
+            .map(|b| b.block_id.clone())
+            .collect::<Vec<_>>();
+        if self.original.is_none() && ids.len() >= 2 {
+            self.original = Some(id);
+            self.input = ids;
+            self.source_text = blocks
+                .iter()
+                .map(|block| (block.block_id.clone(), block.source_text.clone()))
+                .collect();
+            return Ok(format!("original={id} dispatched_ids={:?}", self.input));
+        }
+        let (accepted, _) = self
+            .first
+            .as_ref()
+            .ok_or("expected at least two original input blocks")?;
+        if !self.retry_started
+            || self.original == Some(id)
+            || self.retry.is_some()
+            || !self
+                .input
+                .iter()
+                .filter(|row| *row != accepted)
+                .eq(ids.iter())
+        {
+            return Err(format!(
+                "unexpected retry dispatch request={id} ids={ids:?}"
+            ));
+        }
+        self.retry = Some(id);
+        Ok(format!(
+            "retry={id} dispatched_ids={ids:?} accepted_id_excluded=true"
+        ))
+    }
+
+    // Delay delivery at the desktop boundary. Keep the real worker events and
+    // send them through the ordinary handler after the old document is closed.
+    pub(crate) fn should_defer(&mut self, event: &TranslationWorkerEvent) -> bool {
+        match event {
+            TranslationWorkerEvent::ScreenBlockPartial {
+                request_id,
+                block_id,
+                translated_text,
+                ..
+            } if self.original == Some(*request_id) && !self.retry_started => {
+                // A copied heading or a change in spacing is not evidence
+                // that a translated line survived closing and reopening.
+                if self.first.is_some()
+                    || self.source_text.get(block_id).is_none_or(|source| {
+                        source
+                            .split_whitespace()
+                            .eq(translated_text.split_whitespace())
+                    })
+                {
+                    return true;
+                }
+                self.first = Some((block_id.clone(), translated_text.clone()));
+            }
+            TranslationWorkerEvent::ScreenBlocksCompleted { request_id, .. }
+                if self.original == Some(*request_id) && !self.retry_started =>
+            {
+                return true;
+            }
+            TranslationWorkerEvent::ScreenBlocksCompleted {
+                request_id, blocks, ..
+            } if self.retry == Some(*request_id) => {
+                self.worker_tail = blocks
+                    .iter()
+                    .find(|row| {
+                        self.input.last() == Some(&row.block_id)
+                            && row.completion == rust_protocol::BlockCompletion::Completed
+                    })
+                    .map(|row| row.translated_text.clone());
+            }
+            _ => {}
+        }
+        false
+    }
+
+    pub(crate) fn poll(
+        &mut self,
+        runtime: &crate::RuntimeUi,
+    ) -> Result<Option<(ResumeAction, String)>, String> {
+        let Some(original) = self.original else {
+            return Ok(None);
+        };
+        if matches!(self.crash, Some(crash::CrashStage::Held)) {
+            return Ok(None);
+        }
+        if self.first.is_none() && self.reopening_capture().is_none() {
+            if matches!(
+                self.deferred.last(),
+                Some(TranslationWorkerEvent::ScreenBlocksCompleted { .. })
+            ) {
+                return Err("original worker finished without a changed translated row".into());
+            }
+            return Ok(None);
+        }
+        let id = self.retry.unwrap_or(original);
+        let Some(slot) = runtime.screen_result_windows.borrow().slot_for_request(id) else {
+            return Ok(None);
+        };
+        if !slot.window.get_prepared() || slot.handle() == 0 {
+            return Ok(None);
+        }
+        #[cfg(windows)]
+        if rust_platform_windows::visible_overlay_bounds(slot.handle())?.is_none() {
+            return Ok(None);
+        }
+        let done = self.retry.is_some();
+        #[cfg(windows)]
+        if done && let Some(view) = self.retry_view.take() {
+            return Ok(Some((ResumeAction::RetryRevealVerified, view.confirm_revealed(&slot)?)));
+        }
+        if done && slot.window.get_screen_translating() {
+            return Ok(None);
+        }
+        if !self.restoring && self.deferred.is_empty() {
+            return Ok(None);
+        }
+        let snapshot = runtime
+            .screen_translation
+            .borrow()
+            .display_snapshot(id)
+            .map_err(|error| format!("cannot inspect request={id}: {error:?}"))?;
+        if self.first.is_none()
+            && let Some(crash::CrashStage::Reopen(witness)) = &self.crash
+        {
+            self.first = Some(witness.verify_restored(&snapshot)?);
+        }
+        let (accepted_id, text) = self
+            .first
+            .as_ref()
+            .ok_or("no original partial to preserve")?;
+        if snapshot.capture_id != original
+            || snapshot.request_id != id
+            || !snapshot
+                .blocks
+                .iter()
+                .map(|b| &b.block_id)
+                .eq(self.input.iter())
+            || self.input.last() == Some(accepted_id)
+        {
+            return Err(format!(
+                "capture, block order, or unfinished tail mismatch for request={id}"
+            ));
+        }
+        let accepted = snapshot
+            .blocks
+            .iter()
+            .find(|b| &b.block_id == accepted_id)
+            .and_then(|b| b.copyable_translation());
+        let count = snapshot
+            .blocks
+            .iter()
+            .filter(|b| b.copyable_translation().is_some())
+            .count();
+        let overlay = slot.window.get_screen_blocks();
+        let ui_matches = overlay.row_count() == snapshot.blocks.len()
+            && snapshot.blocks.iter().enumerate().all(|(index, block)| {
+                overlay.row_data(index).is_some_and(|ui| {
+                    ui.block_id.as_str() == block.block_id.as_str()
+                        && ui.copy_ready == block.copyable_translation().is_some()
+                })
+            });
+        let expected_ready = if done { self.input.len() } else { 1 };
+        if accepted != Some(text.as_str())
+            || !ui_matches
+            || count != expected_ready
+            || slot.window.get_screen_copy_ready_blocks() != count as i32
+        {
+            return Err(format!(
+                "request={id} did not preserve the accepted row or ready count={count}"
+            ));
+        }
+        if let Some(saved) = &self.before_close {
+            if saved.crop_rect != snapshot.crop_rect
+                || saved.created_unix_ms != snapshot.created_unix_ms
+                || !saved
+                    .crop
+                    .as_ref()
+                    .zip(snapshot.crop.as_ref())
+                    .is_some_and(|(a, b)| a.pixels == b.pixels)
+                || !saved.blocks.iter().zip(&snapshot.blocks).all(|(a, b)| {
+                    a.source == b.source
+                        && a.bounds == b.bounds
+                        && a.fragments == b.fragments
+                        && a.quad == b.quad
+                        && a.fragment_quads == b.fragment_quads
+                        && a.confidence_milli == b.confidence_milli
+                        && a.ocr_readings_disagree == b.ocr_readings_disagree
+                })
+            {
+                return Err(format!(
+                    "request={id} restored different pixels or OCR rows"
+                ));
+            }
+        }
+        if !self.restoring {
+            if !slot.window.get_screen_translating() {
+                return Err("result became terminal before dismissal".into());
+            }
+            if let Some(crash::CrashStage::Produce(path)) = &self.crash {
+                crash::Witness::write(path, &snapshot, accepted_id, text)?;
+                self.crash = Some(crash::CrashStage::Held);
+                return Ok(Some((ResumeAction::AwaitExternalStop, format!(
+                    "crash_partial_visible request={original} hwnd={} ready=1 source_changed=true translating=true",
+                    slot.handle()
+                ))));
+            }
+            self.before_close = Some(snapshot);
+            self.restoring = true;
+            return Ok(Some((
+                ResumeAction::CloseAndOpen(slot.handle()),
+                format!(
+                    "partial_visible request={original} hwnd={} accepted_id={accepted_id:?} ready=1 source_changed=true deferred_events={}",
+                    slot.handle(),
+                    self.deferred.len()
+                ),
+            )));
+        }
+        if !self.retry_started {
+            if slot.window.get_screen_translating()
+                || !slot.window.get_screen_translation_retry_enabled()
+            {
+                return Err("restored partial result did not offer Retry".into());
+            }
+            #[cfg(windows)]
+            if std::env::var_os("SAYFLEX_SCREEN_REPLAY_RETRY_VIEW").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                if !self.retry_view_configured {
+                    retry_view::RetryView::configure(&slot, runtime)?;
+                    self.retry_view_configured = true;
+                    return Ok(None);
+                }
+                self.retry_view = Some(retry_view::RetryView::observe(&slot)?);
+            }
+            self.retry_started = true;
+            return Ok(Some((
+                ResumeAction::Retry(slot.handle()),
+                format!(
+                    "restored request={original} accepted_text_equal=true pixels_equal=true ocr_equal=true retry_enabled=true"
+                ),
+            )));
+        }
+        if done {
+            let tail = snapshot
+                .blocks
+                .last()
+                .and_then(|b| b.copyable_translation());
+            if tail.is_none() || tail != self.worker_tail.as_deref() {
+                return Err(format!("retry={id} did not display the real worker tail"));
+            }
+            return Ok(Some((
+                ResumeAction::Finished,
+                format!(
+                    "retry={id} completed_blocks={count} accepted_text_equal=true tail_id={:?} worker_tail_equal=true",
+                    self.input.last().unwrap()
+                ),
+            )));
+        }
+        Ok(None)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ReplayPhase {
     Ready,
@@ -39,7 +372,19 @@ pub(crate) enum ReplayPhase {
     CancelClosing(Instant),
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PresentedResult {
+    handle: u64,
+    bounds: [i32; 4],
+    crop_size: [f32; 2],
+}
+
 pub(crate) struct ScreenReplayProbe {
+    #[cfg(windows)]
+    presented_result: Option<PresentedResult>,
+    #[cfg(windows)]
+    last_result_state: Option<(bool, i32)>,
     pub(crate) capture: DesktopCapture,
     pub(crate) rect: PhysicalRect,
     pub(crate) restored_request_id: Option<RequestId>,
@@ -47,6 +392,10 @@ pub(crate) struct ScreenReplayProbe {
     pub(crate) started: Instant,
     pub(crate) index: usize,
     pub(crate) normal_repeat_only: bool,
+    pub(crate) partial_resume: Option<PartialResume>,
+    pub(crate) export: Option<ExportReplay>,
+    pub(crate) failure_replay: Option<FailureReplay>,
+    presentation: Option<presentation::PresentationReplay>,
     pub(crate) request_id: Option<RequestId>,
     pub(crate) phase: ReplayPhase,
     pub(crate) completed: bool,
@@ -115,7 +464,13 @@ impl ScreenReplayProbe {
             .map_err(|error| error.to_string())?;
         let capture =
             DesktopCapture::try_new(1, vec![output_frame]).map_err(|error| error.to_string())?;
+        let partial_resume = PartialResume::from_environment(&output)?;
+        let failure_replay = FailureReplay::from_environment(metadata.request_id)?;
         Ok(Self {
+            #[cfg(windows)]
+            presented_result: None,
+            #[cfg(windows)]
+            last_result_state: None,
             capture,
             rect,
             restored_request_id: None,
@@ -124,6 +479,14 @@ impl ScreenReplayProbe {
             index: 0,
             normal_repeat_only: std::env::var_os("SAYFLEX_SCREEN_REPLAY_NORMAL_ONLY").as_deref()
                 == Some(std::ffi::OsStr::new("1")),
+            partial_resume,
+            failure_replay,
+            presentation: (std::env::var_os("SAYFLEX_SCREEN_REPLAY_VALIDATE_PARTIAL").as_deref()
+                == Some(std::ffi::OsStr::new("1")))
+                .then(presentation::PresentationReplay::default),
+            export: (std::env::var_os("SAYFLEX_SCREEN_REPLAY_EXPORT").as_deref()
+                == Some(std::ffi::OsStr::new("1")))
+            .then(ExportReplay::default),
             request_id: None,
             phase: ReplayPhase::Ready,
             completed: false,
@@ -142,7 +505,11 @@ impl ScreenReplayProbe {
     }
 
     pub(crate) fn step(&self) -> Option<ReplayStep> {
-        if self.normal_repeat_only {
+        if self.partial_resume.is_some() {
+            (self.index == 0).then_some(ReplayStep::PartialResume)
+        } else if self.export.is_some() {
+            (self.index == 0).then_some(ReplayStep::Normal)
+        } else if self.normal_repeat_only {
             NORMAL_REPEAT_STEPS.get(self.index).copied()
         } else {
             STEPS.get(self.index).copied()
@@ -153,6 +520,111 @@ impl ScreenReplayProbe {
         let message = message.into();
         rust_app_core::diagnostics::log_line(&format!("screen_replay {message}"));
         self.lines.push(message);
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn reset_result_observations(&mut self) {
+        self.presented_result = None;
+        self.last_result_state = None;
+        if let Some(presentation) = self.presentation.as_mut() {
+            *presentation = presentation::PresentationReplay::default();
+        }
+    }
+
+    pub(crate) fn defer_presentation_event(&mut self, event: &TranslationWorkerEvent) -> bool {
+        let request = match event {
+            TranslationWorkerEvent::ScreenBlockPartial { request_id, .. }
+            | TranslationWorkerEvent::ScreenBlocksCompleted { request_id, .. } => request_id,
+            _ => return false,
+        };
+        self.request_id == Some(*request)
+            && self.step() == Some(ReplayStep::Normal)
+            && self.presentation.as_mut().is_some_and(|probe| probe.hold(event))
+    }
+
+    pub(crate) fn release_after_partial_frame(
+        &mut self,
+    ) -> Result<Option<Vec<TranslationWorkerEvent>>, String> {
+        #[cfg(windows)]
+        if matches!(self.last_result_state, Some((true, ready)) if ready > 0)
+            && let Some(replay) = self.presentation.as_mut()
+        {
+            let events = replay.release(self.index == 1)?;
+            if let Some(events) = events.as_ref() {
+                self.record(format!(
+                    "partial_frame_observed=true terminal_delivery=true controlled_row_failure={} deferred_events={}",
+                    self.index == 1,
+                    events.len(),
+                ));
+            }
+            return Ok(events);
+        }
+        Ok(None)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn visible_result_seen(&self) -> bool {
+        self.presented_result.is_some()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn observe_result_window(&mut self, slot: &ScreenResultWindowSlot) {
+        if self.final_result.is_some()
+            || self.request_id != Some(slot.request_id())
+            || self.step() != Some(ReplayStep::Normal)
+            || !matches!(
+                self.phase,
+                ReplayPhase::Awaiting(_) | ReplayPhase::HoldingResult { .. }
+            )
+        {
+            return;
+        }
+        if self.presented_result.is_none() && !slot.window.get_prepared() {
+            // Winit can report a shown HWND while its first frame is still off-screen.
+            return;
+        }
+
+        let request_id = slot.request_id();
+        let handle = slot.handle();
+        let bounds = match rust_platform_windows::visible_overlay_bounds(handle) {
+            Ok(bounds) => bounds,
+            Err(error) => {
+                self.finish(Err(format!(
+                    "request={request_id} could not observe result window: {error}"
+                )));
+                return;
+            }
+        };
+        let visible = bounds.is_some();
+        if !visible && self.presented_result.is_none() {
+            // The first frame has not been handed to the compositor yet.
+            return;
+        }
+        let observation = PresentedResult {
+            handle,
+            bounds: bounds.unwrap_or_default(),
+            crop_size: [
+                slot.window.get_screen_image_content_width(),
+                slot.window.get_screen_image_content_height(),
+            ],
+        };
+        if let Some(previous) = self.presented_result
+            && (!visible || observation != previous)
+        {
+            self.finish(Err(format!(
+                "request={request_id} visible result changed: visible={visible} before={previous:?} after={observation:?}"
+            )));
+            return;
+        }
+        self.presented_result = Some(observation);
+        let translating = slot.window.get_screen_translating();
+        let ready = slot.window.get_screen_copy_ready_blocks();
+        if self.last_result_state.replace((translating, ready)) != Some((translating, ready)) {
+            let elapsed = self.started.elapsed().as_millis();
+            self.record(format!(
+                "request={request_id} elapsed_ms={elapsed} visible_result={observation:?} translating={translating} copy_ready={ready}"
+            ));
+        }
     }
 
     pub(crate) fn begin_cancel(&mut self, request_id: RequestId) {
@@ -189,6 +661,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn partial_resume_defers_only_followup_rows_of_the_original_attempt() {
+        let original = RequestId::new();
+        let retry = RequestId::new();
+        let mut check = PartialResume {
+            original: Some(original),
+            source_text: [
+                (ScreenBlockId::from("title"), "Описание".to_owned()),
+                (ScreenBlockId::from("a"), "Features".to_owned()),
+                (ScreenBlockId::from("b"), "Color".to_owned()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let row = |request_id, id: &str, text: &str| TranslationWorkerEvent::ScreenBlockPartial {
+            request_id,
+            base_revision: 0,
+            block_id: ScreenBlockId::from(id),
+            translated_text: text.to_owned(),
+            direction: None,
+        };
+        assert!(check.should_defer(&row(original, "title", " Описание ")));
+        assert!(check.first.is_none());
+        assert!(!check.should_defer(&row(original, "a", "Особенности")));
+        assert!(check.should_defer(&row(original, "b", "Цвет")));
+        assert!(!check.should_defer(&row(retry, "b", "Цвет")));
+        assert!(check.take_stale_events().is_err());
+        check.retry_started = true;
+        assert!(!check.should_defer(&row(original, "b", "Цвет")));
+        assert_eq!(check.first.unwrap().0.as_str(), "a");
+    }
+
+    #[test]
     fn raw_completion_between_cancel_dispatch_and_ack_fails_probe() {
         let request_id = RequestId::new();
         let bounds = PhysicalRect {
@@ -208,6 +712,10 @@ mod tests {
         let output = std::env::temp_dir().join(format!("sayflex-cancel-race-{request_id}"));
         std::fs::create_dir(&output).unwrap();
         let mut probe = ScreenReplayProbe {
+            #[cfg(windows)]
+            presented_result: None,
+            #[cfg(windows)]
+            last_result_state: None,
             capture,
             rect: bounds,
             restored_request_id: None,
@@ -215,6 +723,10 @@ mod tests {
             started: Instant::now(),
             index: 7,
             normal_repeat_only: false,
+            partial_resume: None,
+            export: None,
+            failure_replay: None,
+            presentation: None,
             request_id: Some(request_id),
             phase: ReplayPhase::CancelClosing(Instant::now()),
             completed: false,

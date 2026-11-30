@@ -6,22 +6,35 @@ rust-version = "1.95"
 license.workspace = true
 publish = false
 
+[features]
+default = ["comparators"]
+comparators = [
+    "rust-ocr-engine/ppocr",
+    "dep:oar-ocr",
+    "dep:ort",
+    "dep:ureq",
+    "dep:unicode-bidi",
+    "dep:windows",
+    "dep:windows-sys",
+]
+
 [dependencies]
 anyhow = "1.0.100"
 base64 = "0.22.1"
 clap = { version = "4.5.42", features = ["derive"] }
 image = "0.25.6"
-oar-ocr = { version = "=0.9.2", default-features = false, features = ["download-binaries"] }
-ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std"] }
-rust-ocr-engine = { version = "0.8.0", path = "../../crates/ocr-engine" }
+oar-ocr = { version = "=0.9.2", optional = true, default-features = false, features = ["download-binaries"] }
+ort = { version = "=2.0.0-rc.13", optional = true, default-features = false, features = ["std"] }
+rust-ocr-engine = { version = "0.8.0", path = "../../crates/ocr-engine", default-features = false }
+rust-model-manager = { version = "0.8.0", path = "../../crates/model-manager" }
 rust-protocol = { version = "0.8.0", path = "../../crates/protocol" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-ureq = { version = "3.4.2", default-features = false, features = ["rustls", "platform-verifier"] }
-unicode-bidi = "0.3.18"
-windows-sys.workspace = true
-windows = { workspace = true, features = [
+ureq = { version = "3.4.2", optional = true, default-features = false, features = ["rustls", "platform-verifier"] }
+unicode-bidi = { version = "0.3.18", optional = true }
+windows-sys = { workspace = true, optional = true }
+windows = { workspace = true, optional = true, features = [
     "Foundation",
     "Globalization",
     "Graphics_Imaging",

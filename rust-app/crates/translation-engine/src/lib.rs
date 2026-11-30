@@ -9,7 +9,8 @@ pub use catalog::{
 };
 pub use engine::{
     BlockTranslationOutput, TRANSLATION_OPERATION_TIMEOUT, TranslationCancelled, TranslationEngine,
-    TranslationOutput, detect_language, detect_language_with_policy, same_script,
+    TranslationIncomplete, TranslationInputTooLong, TranslationOutput, detect_language,
+    detect_language_with_policy, same_script, screen_text_already_in_target,
 };
-pub use firefox::FragmentCompletion;
+pub use firefox::{FragmentCompletion, compact_sentence_ranges};
 pub use protected_values::protected_values_match;

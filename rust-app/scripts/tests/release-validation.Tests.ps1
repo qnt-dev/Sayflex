@@ -410,6 +410,31 @@ Describe 'SayFlex witnessed smoke evidence validation' {
         ($failures -join "`n") | Should Match 'installer SHA-256'
     }
 
+    It 'requires two distinct witnessed scale percentages for a DPI pass' {
+        foreach ($case in @(
+            @{ Status = 'PASS'; Scales = '[100,125]'; Valid = $true }
+            @{ Status = 'PASS'; Scales = '[100,112.5,150]'; Valid = $true }
+            @{ Status = 'PASS'; Valid = $false }
+            @{ Status = 'PASS'; Scales = '[]'; Valid = $false }
+            @{ Status = 'PASS'; Scales = '[100]'; Valid = $false }
+            @{ Status = 'PASS'; Scales = '[100,100.0]'; Valid = $false }
+            @{ Status = 'PASS'; Scales = '[100,"125"]'; Valid = $false }
+            @{ Status = 'PASS'; Scales = '[100,true]'; Valid = $false }
+            @{ Status = 'PASS'; Scales = '[100,0]'; Valid = $false }
+            @{ Status = 'PASS'; Scales = '125'; Valid = $false }
+            @{ Status = 'BLOCKED'; Scales = '[100]'; Valid = $true }
+            @{ Status = 'NOT_RUN'; Valid = $true }
+        )) {
+            $fields = if ($case.ContainsKey('Scales')) { ', "scale_percentages": ' + $case.Scales } else { '' }
+            $script:evidence.checks = ('{"screen_translation_monitor_dpi":{"status":"' + $case.Status +
+                '","detail":"witnessed capture"' + $fields + '}}') | ConvertFrom-Json
+            $failures = @(Get-SmokeEvidenceFailures -Evidence $script:evidence -ExpectedVersion '0.7.0' `
+                -ExpectedCommit ('a' * 40) -ExpectedInstallerSha256 ('b' * 64) -AllowedChecks @('screen_translation_monitor_dpi'))
+            if ($case.Valid) { $failures | Should BeNullOrEmpty }
+            else { ($failures -join "`n") | Should Match 'scale_percentages' }
+        }
+    }
+
     It 'rejects unknown checks and attempts to override artifact identity' {
         $script:evidence.checks = [pscustomobject]@{
             artifact_identity = [pscustomobject]@{ status = 'PASS'; detail = 'trust me' }
@@ -425,6 +450,39 @@ Describe 'SayFlex witnessed smoke evidence validation' {
 
         ($failures -join "`n") | Should Match 'artifact_identity'
         ($failures -join "`n") | Should Match 'invented_check'
+    }
+
+    It 'retains witnessed scale percentages in the installed smoke receipt' {
+        $runner = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PSScriptRoot '..\smoke-installed.ps1'), [ref]$null, [ref]$null)
+        $setResult = $runner.Find({ param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Set-SmokeResult'
+        }, $true)
+        $copyChecks = $runner.Find({ param($node)
+            $node -is [System.Management.Automation.Language.ForEachStatementAst] -and
+            $node.Condition.Extent.Text -eq '$evidence.checks.PSObject.Properties'
+        }, $true)
+        $script:checks = [ordered]@{}
+        $evidence = '{"checks":{"screen_translation_monitor_dpi":{"status":"PASS","detail":"aligned","scale_percentages":[100,125]},"dictation_editor":{"status":"PASS","detail":"witnessed"}}}' |
+            ConvertFrom-Json
+        & ([scriptblock]::Create($setResult.Extent.Text + "`n" + $copyChecks.Extent.Text))
+        ($script:checks.screen_translation_monitor_dpi.scale_percentages -join ',') | Should Be '100,125'
+        $script:checks.dictation_editor.Contains('scale_percentages') | Should Be $false
+    }
+
+    It 'requires distinct numeric scale measurements for PASS in the evidence schema' {
+        $schema = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\smoke-evidence.schema.json') -Raw | ConvertFrom-Json
+        $ref = $schema.properties.checks.properties.screen_translation_monitor_dpi.'$ref'
+        $rule = $schema.'$defs'.($ref.Split('/')[-1])
+        $scales = $rule.properties.scale_percentages
+        $scales.type | Should Be 'array'
+        $scales.uniqueItems | Should Be $true
+        $scales.items.type | Should Be 'number'
+        $scales.items.exclusiveMinimum | Should Be 0
+        $rule.if.properties.status.const | Should Be 'PASS'
+        $rule.then.required -contains 'scale_percentages' | Should Be $true
+        $rule.then.properties.scale_percentages.minItems | Should Be 2
+        $rule.required -contains 'scale_percentages' | Should Be $false
     }
 }
 
@@ -530,6 +588,93 @@ Describe 'SayFlex delayed clipboard image evidence validation' {
     }
 }
 
+Describe 'SayFlex installed smoke channel selection' {
+    BeforeEach {
+        $originalLocalAppData = $env:LOCALAPPDATA
+        $fixture = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $scripts = Join-Path $fixture 'scripts'
+        $distribution = Join-Path $fixture 'dist'
+        $env:LOCALAPPDATA = Join-Path $fixture 'local'
+        $runner = Join-Path $scripts 'smoke-installed.ps1'
+        New-Item -ItemType Directory -Path $scripts | Out-Null
+        foreach ($name in @('smoke-installed.ps1', 'release-validation.psm1')) {
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot "..\$name") -Destination $scripts
+        }
+        # Capture the subprocess boundary. No real release probes or registry reads run.
+        @'
+param([string]$AppDirectory, [switch]$Installed, [switch]$TestNvidia, [string]$InstallerPath)
+[pscustomobject]@{
+    staged = $AppDirectory
+    installed = [bool]$Installed
+    test_channel = [bool]$TestNvidia
+    installer = $InstallerPath
+} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'call.json')
+if ([bool]$TestNvidia -ne (Test-Path -LiteralPath (Join-Path $AppDirectory 'sayflex-test-channel'))) { exit 1 }
+if ($InstallerPath) {
+    Import-Module (Join-Path $PSScriptRoot 'release-validation.psm1')
+    $version = (Get-Content -LiteralPath (Join-Path $AppDirectory 'build-manifest.json') -Raw | ConvertFrom-Json).version
+    if (@(Get-InstallerArtifactFailures -InstallerPath $InstallerPath -ExpectedVersion $version).Count) { exit 1 }
+}
+'@ | Set-Content -LiteralPath (Join-Path $scripts 'validate-release.ps1')
+        foreach ($dist in @($distribution, (Join-Path $distribution 'test-nvidia'))) {
+            $stage = Join-Path $dist 'app'
+            New-Item -ItemType Directory -Path $stage -Force | Out-Null
+            @{version='0.8.12'; git_commit=('a' * 40)} | ConvertTo-Json |
+                Set-Content -LiteralPath (Join-Path $stage 'build-manifest.json')
+        }
+        Set-Content -LiteralPath (Join-Path $distribution 'test-nvidia\app\sayflex-test-channel') -Value 'test-nvidia'
+        $productionInstall = Join-Path $env:LOCALAPPDATA 'Programs\SayFlex'
+        $testInstall = Join-Path $env:LOCALAPPDATA 'Programs\SayFlex-Test-Nvidia'
+        New-Item -ItemType Directory -Path $productionInstall, $testInstall -Force | Out-Null
+    }
+    AfterEach { $env:LOCALAPPDATA = $originalLocalAppData }
+
+    It 'validates each default install and records its canonical profile in a separate receipt' {
+        foreach ($testChannel in @($false, $true)) {
+            $options = if ($testChannel) { @{TestNvidia=$true} } else { @{} }
+            & $runner @options
+            $dist = if ($testChannel) { Join-Path $distribution 'test-nvidia' } else { $distribution }
+            $name = if ($testChannel) { 'SayFlex-Test-Nvidia' } else { 'SayFlex' }
+            $channel = if ($testChannel) { 'test-nvidia' } else { 'production' }
+            $receipt = Get-Content -LiteralPath (Join-Path $dist 'smoke-receipt.json') -Raw | ConvertFrom-Json
+            $call = Get-Content -LiteralPath (Join-Path $scripts 'call.json') -Raw | ConvertFrom-Json
+            $call.installed | Should Be $true
+            $call.test_channel | Should Be $testChannel
+            $call.staged | Should Be (Join-Path $dist 'app')
+            $receipt.channel | Should Be $channel
+            $receipt.staged_directory | Should Be $call.staged
+            $receipt.installed_directory | Should Be (Join-Path $env:LOCALAPPDATA "Programs\$name")
+            $receipt.canonical_profile_directory | Should Be (Join-Path $env:LOCALAPPDATA $name)
+            $receipt.canonical_profile_directory | Should Not Exist
+            $receipt.checks.artifact_identity.status | Should Be 'PASS'
+        }
+        $production = Get-Content -LiteralPath (Join-Path $distribution 'smoke-receipt.json') -Raw | ConvertFrom-Json
+        $production.channel | Should Be 'production'
+    }
+
+    It 'rejects either opposite-channel installed directory before recording an artifact pass' {
+        { & $runner -AppDirectory $testInstall } | Should Throw 'installed directory'
+        { & $runner -TestNvidia -AppDirectory $productionInstall } | Should Throw 'installed directory'
+        (Join-Path $scripts 'call.json') | Should Not Exist
+        (Join-Path $distribution 'smoke-receipt.json') | Should Not Exist
+        (Join-Path $distribution 'test-nvidia\smoke-receipt.json') | Should Not Exist
+    }
+
+    It 'passes the exact installer path and records its digest even under a different filename' {
+        $installerName = 'backup-0.8.12-local-copy.exe'
+        $installerPath = Join-Path $fixture $installerName
+        Set-Content -LiteralPath $installerPath -Value 'test-nvidia installer fixture'
+        $sha = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash
+        Set-Content -LiteralPath "$installerPath.sha256" -Value "$sha  $installerName"
+        & $runner -TestNvidia -AppDirectory "$testInstall\..\SayFlex-Test-Nvidia\" -InstallerPath $installerPath
+        $call = Get-Content -LiteralPath (Join-Path $scripts 'call.json') -Raw | ConvertFrom-Json
+        $call.installer | Should Be $installerPath
+        $receipt = Get-Content -LiteralPath (Join-Path $distribution 'test-nvidia\smoke-receipt.json') -Raw | ConvertFrom-Json
+        $receipt.installer_sha256 | Should Be $sha
+        $receipt.checks.artifact_identity.status | Should Be 'PASS'
+    }
+}
+
 Describe 'SayFlex installed smoke runner wiring' {
     It 'imports the evidence validator it invokes' {
         $runner = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\smoke-installed.ps1') -Raw
@@ -624,6 +769,55 @@ Describe 'SayFlex MSIX layout validation' {
         ($failures -join "`n") | Should Match 'unexpected file'
     }
 
+    It 'rejects retired companion payload even when the manifest lists its exact bytes' {
+        $manifestPath = Join-Path $script:staged 'build-manifest.json'
+        $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+        $retired = @(
+            'SayFlex.Companion.exe', 'SayFlex.Pet.exe', 'sayflex-companion-renderer.exe', 'pet-assets/orb.png',
+            'workers/legacy/SayFlex.Companion.exe', 'Assets/legacy/pet-assets/sprites/orb.png'
+        )
+        foreach ($name in $retired) {
+            $path = Join-Path $script:layout $name
+            New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
+            [IO.File]::WriteAllText($path, 'retired')
+            $manifest.files += [ordered]@{
+                path = $name
+                bytes = (Get-Item -LiteralPath $path).Length
+                sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+            }
+        }
+        $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifestPath -Encoding utf8
+        Copy-Item -LiteralPath $manifestPath -Destination $script:layout -Force
+        $identity = @{ ExpectedIdentityName = 'qnt-dev.SayFlex'; ExpectedPublisher = 'CN=SayFlex Development' }
+        $layoutFailures = @(Get-MsixLayoutFailures -LayoutPath $script:layout -BuildManifestPath $manifestPath @identity)
+
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $msix = Join-Path $TestDrive 'retired.msix'
+        [IO.Compression.ZipFile]::CreateFromDirectory($script:layout, $msix)
+        $hash = (Get-FileHash -LiteralPath $msix -Algorithm SHA256).Hash
+        Set-Content -LiteralPath "$msix.sha256" -Encoding ascii -Value "$hash  retired.msix"
+        $packageFailures = @(Get-MsixArtifactFailures -MsixPath $msix -BuildManifestPath $manifestPath -ExpectedVersion '0.8.0' @identity)
+
+        foreach ($name in $retired) {
+            ($layoutFailures -join "`n") | Should Match ([regex]::Escape($name))
+            ($packageFailures -join "`n") | Should Match ([regex]::Escape($name))
+        }
+    }
+
+    It 'rejects retired staged files and empty asset directories before probing executables' {
+        $validator = Join-Path $PSScriptRoot '..\validate-release.ps1'
+        foreach ($name in @('SayFlex.Companion.exe', 'SayFlex.Pet.exe', 'sayflex-companion-renderer.exe', 'pet-assets',
+                'workers\legacy\sayflex-companion-renderer.exe', 'assets\legacy\pet-assets')) {
+            $fixture = Join-Path $TestDrive ([Guid]::NewGuid().ToString('N'))
+            $path = Join-Path $fixture $name
+            New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
+            $type = if ($name -like '*pet-assets') { 'Directory' } else { 'File' }
+            New-Item -ItemType $type -Path $path | Out-Null
+            $message = try { & $validator -AppDirectory $fixture } catch { $_.Exception.Message }
+            $message | Should Match ("retired.*" + [regex]::Escape($name.Replace('\', '/')))
+        }
+    }
+
     It 'validates the identity and payload inside the final package' {
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $msix = Join-Path $TestDrive 'SayFlex-0.8.0-win-x64-store-unsigned.msix'
@@ -635,10 +829,34 @@ Describe 'SayFlex MSIX layout validation' {
 
         $failures = @(Get-MsixArtifactFailures `
             -MsixPath $msix `
+            -BuildManifestPath (Join-Path $script:staged 'build-manifest.json') `
             -ExpectedVersion '0.8.0' `
             -ExpectedIdentityName 'qnt-dev.SayFlex' `
             -ExpectedPublisher 'CN=SayFlex Development')
 
         $failures | Should BeNullOrEmpty
+    }
+
+    It 'rejects a different same-version package with a matching internal build manifest' {
+        $expected = Join-Path $script:staged 'build-manifest.json'
+        $embedded = Join-Path $script:layout 'build-manifest.json'
+        $desktop = Join-Path $script:layout 'SayFlex.exe'
+        [IO.File]::WriteAllText($desktop, 'second build')
+        $manifest = Get-Content -LiteralPath $embedded -Raw | ConvertFrom-Json
+        $manifest.files[0].bytes = (Get-Item -LiteralPath $desktop).Length
+        $manifest.files[0].sha256 = (Get-FileHash -LiteralPath $desktop -Algorithm SHA256).Hash.ToLowerInvariant()
+        $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $embedded -Encoding utf8
+        $identity = @{ ExpectedIdentityName = 'qnt-dev.SayFlex'; ExpectedPublisher = 'CN=SayFlex Development' }
+        $layoutFailures = @(Get-MsixLayoutFailures -LayoutPath $script:layout -BuildManifestPath $expected @identity)
+
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $msix = Join-Path $TestDrive 'SayFlex-0.8.0-win-x64-other-unsigned.msix'
+        [IO.Compression.ZipFile]::CreateFromDirectory($script:layout, $msix)
+        $hash = (Get-FileHash -LiteralPath $msix -Algorithm SHA256).Hash
+        Set-Content -LiteralPath "$msix.sha256" -Encoding ascii -Value "$hash  $([IO.Path]::GetFileName($msix))"
+        $packageFailures = @(Get-MsixArtifactFailures -MsixPath $msix -BuildManifestPath $expected -ExpectedVersion '0.8.0' @identity)
+
+        ($layoutFailures -join "`n") | Should Match 'build-manifest.json differs from the staged build manifest'
+        ($packageFailures -join "`n") | Should Match 'build-manifest.json differs from the staged build manifest'
     }
 }

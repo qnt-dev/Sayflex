@@ -17,7 +17,8 @@ use rust_protocol::{
     DictationLanguage, HotkeyBindings, SpeechOutputMode, TranscriptionProviderEntry,
     TranslationLanguage, TranslationProviderEntry, TranslationTier,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Map, Value};
 
 use crate::{
     AppState, BroadcastMicPalette, CircularSpectrumPalette, DEFAULT_TRANSLATION_BLUR_RADIUS,
@@ -108,7 +109,22 @@ impl SettingsStorage {
         let mut valid = Vec::new();
         for (path, bytes, modified) in candidates {
             match parse_settings_checked(&bytes) {
-                Ok(settings) => valid.push((path, bytes, modified, settings)),
+                Ok((settings, migrated)) => {
+                    let bytes = if let Some(migrated) = migrated {
+                        if let Err(error) =
+                            Self::replace_migrated_candidate(&path, &migrated, modified)
+                        {
+                            rust_app_core::diagnostics::log_line(&format!(
+                                "settings migration=visualizer source={} retry=pending error={error}",
+                                path.display()
+                            ));
+                        }
+                        migrated
+                    } else {
+                        bytes
+                    };
+                    valid.push((path, bytes, modified, settings));
+                }
                 Err(error) => invalid.push((path, error)),
             }
         }
@@ -172,16 +188,56 @@ impl SettingsStorage {
     }
 
     pub(crate) fn replace_atomically(&self, settings: &SavedSettings) -> io::Result<()> {
-        let bytes = serde_json::to_vec_pretty(settings).map_err(io::Error::other)?;
+        let bytes = self.bytes_for_save(settings)?;
         self.replace_bytes_atomically(&bytes)
+    }
+
+    /// Keep preferences from newer builds when an automatic or user-initiated
+    /// save writes this build's known fields back to the current profile.
+    fn bytes_for_save(&self, settings: &SavedSettings) -> io::Result<Vec<u8>> {
+        let Value::Object(mut document) =
+            serde_json::to_value(settings).map_err(io::Error::other)?
+        else {
+            return Err(io::Error::other("settings must serialize as an object"));
+        };
+        match fs::read(&self.primary) {
+            Ok(bytes) => {
+                if let Ok(previous) = serde_json::from_slice::<Map<String, Value>>(&bytes) {
+                    for (key, value) in previous {
+                        if key != RETIRED_COMPANION_POSITION {
+                            document.entry(key).or_insert(value);
+                        }
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        serde_json::to_vec_pretty(&document).map_err(io::Error::other)
     }
 
     fn replace_bytes_atomically(&self, bytes: &[u8]) -> io::Result<()> {
         self.replace_bytes_using_temporary(bytes, &self.temporary())
     }
 
+    /// Update each candidate in place, preserving its priority on the next
+    /// startup. A normal settings save would rotate the primary over a backup.
+    fn replace_migrated_candidate(
+        path: &Path,
+        bytes: &[u8],
+        modified: SystemTime,
+    ) -> io::Result<()> {
+        let replacement = path.with_extension("visualizer-migration.tmp");
+        let mut file = File::create(&replacement)?;
+        file.write_all(bytes)?;
+        file.set_modified(modified)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(replacement, path)
+    }
+
     fn replace_installer_language_atomically(&self, settings: &SavedSettings) -> io::Result<()> {
-        let bytes = serde_json::to_vec_pretty(settings).map_err(io::Error::other)?;
+        let bytes = self.bytes_for_save(settings)?;
         // A failed request must not look consumed when ordinary startup
         // recovery inspects .tmp. Retain its separate temporary for diagnosis;
         // only the atomic primary replacement consumes locale and ID together.
@@ -240,6 +296,8 @@ impl SettingsStorage {
 /// fields are ignored on read and missing fields fall back to their default,
 /// so pure additions stay compatible in both directions.
 pub(crate) const SETTINGS_SCHEMA_VERSION: u32 = 1;
+const DEFAULT_VISUALIZER_STYLE: VisualizerStyle = VisualizerStyle::FlowSphere;
+const RETIRED_COMPANION_POSITION: &str = "companion_home_position";
 pub(crate) const DEFAULT_SCREENSHOT_RETENTION_HOURS: u32 = 24;
 pub(crate) const DEFAULT_SCREENSHOT_RETENTION_BYTES: u64 = 500 * 1024 * 1024;
 
@@ -260,7 +318,6 @@ pub(crate) struct SavedSettings {
     pub(crate) flow_sphere_palette: flow_sphere::FlowSpherePalette,
     pub(crate) pulse_matrix_palette: pulse_matrix::PulseMatrixPalette,
     pub(crate) writing_slate_surface: WritingSlateSurface,
-    pub(crate) companion_home_position: Option<(i32, i32)>,
     pub(crate) selected_translation_tier: Option<TranslationTier>,
     pub(crate) selected_translation_model_id: Option<String>,
     pub(crate) translation_enabled: bool,
@@ -269,6 +326,7 @@ pub(crate) struct SavedSettings {
     pub(crate) translation_blur_radius: u32,
     pub(crate) translation_primary_language: TranslationLanguage,
     pub(crate) translation_secondary_language: TranslationLanguage,
+    pub(crate) screen_translation_target_language: Option<TranslationLanguage>,
     pub(crate) text_action_mode: TextActionMode,
     pub(crate) translation_delivery: TranslationDelivery,
     pub(crate) history_enabled: bool,
@@ -294,13 +352,12 @@ impl Default for SavedSettings {
             dictation_language: DictationLanguage::default(),
             fast_release_previews: true,
             avoid_clipboard_insertion: false,
-            visualizer_style: VisualizerStyle::FlowSphere,
+            visualizer_style: DEFAULT_VISUALIZER_STYLE,
             circular_spectrum_palette: CircularSpectrumPalette::default(),
             broadcast_mic_palette: BroadcastMicPalette::default(),
             flow_sphere_palette: flow_sphere::FlowSpherePalette::BlackYellow,
             pulse_matrix_palette: pulse_matrix::PulseMatrixPalette::default(),
             writing_slate_surface: WritingSlateSurface::default(),
-            companion_home_position: None,
             selected_translation_tier: None,
             selected_translation_model_id: None,
             translation_enabled: false,
@@ -309,6 +366,7 @@ impl Default for SavedSettings {
             translation_blur_radius: DEFAULT_TRANSLATION_BLUR_RADIUS,
             translation_primary_language: TranslationLanguage::English,
             translation_secondary_language: TranslationLanguage::Russian,
+            screen_translation_target_language: None,
             text_action_mode: TextActionMode::default(),
             translation_delivery: TranslationDelivery::default(),
             history_enabled: true,
@@ -328,8 +386,8 @@ impl Default for SavedSettings {
 /// renamed enum variant or hand-edited value, silently resetting every other
 /// preference. Unknown fields are ignored, which is what makes a document
 /// written by a newer build readable by an older one.
-impl<'de> Deserialize<'de> for SavedSettings {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+impl SavedSettings {
+    fn from_document(document: Map<String, Value>) -> Self {
         fn read<T: DeserializeOwned>(
             document: &serde_json::Map<String, serde_json::Value>,
             key: &str,
@@ -342,7 +400,6 @@ impl<'de> Deserialize<'de> for SavedSettings {
             }
         }
 
-        let document = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
         let mut settings = Self::default();
         read(&document, "schema_version", &mut settings.schema_version);
         read(&document, "ui_locale", &mut settings.ui_locale);
@@ -410,11 +467,6 @@ impl<'de> Deserialize<'de> for SavedSettings {
         );
         read(
             &document,
-            "companion_home_position",
-            &mut settings.companion_home_position,
-        );
-        read(
-            &document,
             "selected_translation_tier",
             &mut settings.selected_translation_tier,
         );
@@ -448,6 +500,11 @@ impl<'de> Deserialize<'de> for SavedSettings {
             &document,
             "translation_secondary_language",
             &mut settings.translation_secondary_language,
+        );
+        read(
+            &document,
+            "screen_translation_target_language",
+            &mut settings.screen_translation_target_language,
         );
         read(
             &document,
@@ -491,7 +548,7 @@ impl<'de> Deserialize<'de> for SavedSettings {
             "translation_providers",
             &mut settings.translation_providers,
         );
-        Ok(settings)
+        settings
     }
 }
 
@@ -513,7 +570,6 @@ impl SavedSettings {
             flow_sphere_palette: state.flow_sphere_palette,
             pulse_matrix_palette: state.pulse_matrix_palette,
             writing_slate_surface: state.writing_slate_surface,
-            companion_home_position: state.companion_home_position,
             selected_translation_tier: state.selected_translation_tier,
             selected_translation_model_id: state.selected_translation_model_id.clone(),
             translation_enabled: state.translation_enabled,
@@ -522,6 +578,7 @@ impl SavedSettings {
             translation_blur_radius: state.translation_blur_radius,
             translation_primary_language: state.translation_primary_language,
             translation_secondary_language: state.translation_secondary_language,
+            screen_translation_target_language: state.screen_translation_target_language,
             text_action_mode: state.text_action_mode,
             translation_delivery: state.translation_delivery,
             history_enabled: state.history_enabled,
@@ -570,7 +627,7 @@ impl SavedSettings {
 #[cfg(test)]
 pub(crate) fn parse_settings(bytes: &[u8]) -> SavedSettings {
     match parse_settings_checked(bytes) {
-        Ok(settings) => settings,
+        Ok((settings, _)) => settings,
         Err(error) => {
             rust_app_core::diagnostics::log_line(&format!(
                 "settings result=unreadable error={error} recovery=defaults"
@@ -580,8 +637,27 @@ pub(crate) fn parse_settings(bytes: &[u8]) -> SavedSettings {
     }
 }
 
-fn parse_settings_checked(bytes: &[u8]) -> Result<SavedSettings, serde_json::Error> {
-    serde_json::from_slice::<SavedSettings>(bytes).map(SavedSettings::sanitized)
+fn parse_settings_checked(
+    bytes: &[u8],
+) -> Result<(SavedSettings, Option<Vec<u8>>), serde_json::Error> {
+    let mut document: Map<String, Value> = serde_json::from_slice(bytes)?;
+    let retired_position = document.remove(RETIRED_COMPANION_POSITION).is_some();
+    let retired_style =
+        document.get("visualizer_style").and_then(Value::as_str) == Some("companion_orb");
+    if retired_style {
+        document.insert(
+            "visualizer_style".into(),
+            serde_json::to_value(DEFAULT_VISUALIZER_STYLE)?,
+        );
+    }
+    // Patch only the retired fields. A typed round trip would also change
+    // unrelated values and discard preferences introduced by a newer build.
+    let migrated = if retired_style || retired_position {
+        Some(serde_json::to_vec_pretty(&document)?)
+    } else {
+        None
+    };
+    Ok((SavedSettings::from_document(document).sanitized(), migrated))
 }
 
 pub(crate) fn load_settings() -> LoadedSettings {
@@ -703,7 +779,6 @@ mod settings_document_tests {
             settings.selected_model_id.as_deref(),
             Some("whisper-large-v3-turbo")
         );
-        assert_eq!(settings.companion_home_position, Some((120, 240)));
         assert_eq!(
             settings.selected_translation_tier,
             Some(TranslationTier::Tiny)
@@ -821,6 +896,21 @@ mod settings_document_tests {
     }
 
     #[test]
+    fn fixed_screen_target_round_trips_and_older_documents_keep_automatic() {
+        assert_eq!(parse_settings(b"{}").screen_translation_target_language, None);
+        let settings = parse_settings(br#"{"screen_translation_target_language":"russian"}"#);
+        assert_eq!(settings.screen_translation_target_language, Some(TranslationLanguage::Russian));
+        let state = AppState::new(
+            "whisper-large-v3-turbo".to_owned(),
+            SpeechOutputMode::OriginalLanguage,
+            SpeechBackend::Cpu,
+            &settings,
+        );
+        let saved = serde_json::to_vec(&SavedSettings::from_state(&state)).unwrap();
+        assert_eq!(parse_settings(&saved).screen_translation_target_language, settings.screen_translation_target_language);
+    }
+
+    #[test]
     fn one_unusable_value_does_not_reset_the_other_settings() {
         // "orb" was never a variant name; a renamed enum or a hand edit looks
         // exactly like this.
@@ -864,7 +954,6 @@ mod settings_document_tests {
             translation_enabled: true,
             dictation_language: DictationLanguage::Russian,
             translation_secondary_language: TranslationLanguage::Ukrainian,
-            companion_home_position: Some((-640, 320)),
             visualizer_style: VisualizerStyle::default(),
             broadcast_mic_palette: BroadcastMicPalette::Red,
             pulse_matrix_palette: PulseMatrixPalette::RedAmber,
@@ -968,6 +1057,92 @@ mod settings_document_tests {
         SavedSettings {
             history_enabled: enabled,
             ..SavedSettings::default()
+        }
+    }
+
+    #[test]
+    fn automatic_saves_keep_unknown_fields_after_profile_migration() {
+        let directory = tempdir().unwrap();
+        let primary = directory.path().join("settings.json");
+        let storage = SettingsStorage::new(primary.clone());
+        let extension = serde_json::json!({"enabled": true, "terms": ["example", null]});
+        let original = serde_json::json!({
+            "visualizer_style": "companion_orb",
+            "companion_home_position": [30, 40],
+            "history_enabled": true,
+            "future_field": extension
+        });
+        fs::write(&primary, serde_json::to_vec(&original).unwrap()).unwrap();
+        let mut settings = storage.load_recovering();
+        settings.history_enabled = false;
+        storage.replace_atomically(&settings).unwrap();
+        let verify = || {
+            let document: serde_json::Value =
+                serde_json::from_slice(&fs::read(&primary).unwrap()).unwrap();
+            assert_eq!(document["future_field"], extension);
+            assert_eq!(document["history_enabled"], false);
+            assert_eq!(document["visualizer_style"], "flow_sphere");
+            assert!(document.get("companion_home_position").is_none());
+        };
+        verify();
+        storage
+            .load_recovering_with_installer_language(Some(&russian_installation(INSTALLATION_ONE)));
+        verify();
+    }
+
+    #[test]
+    fn startup_migrates_retired_companion_settings_in_all_recovery_candidates() {
+        let directory = tempdir().unwrap();
+        let primary = directory.path().join("settings.json");
+        let storage = SettingsStorage::new(primary.clone());
+        let candidates = [
+            (storage.previous(), "off", "backup-model"),
+            (storage.temporary(), "pulse_matrix", "interrupted-model"),
+            (primary.clone(), "companion_orb", "primary-model"),
+        ];
+        let mut before = Vec::new();
+        for (index, (path, style, model)) in candidates.iter().enumerate() {
+            let document = serde_json::json!({
+                "selected_model_id": model, "visualizer_style": style,
+                "companion_home_position": [-20, 40], "history_enabled": false,
+                "future_preference": {"keep": true}
+            });
+            fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
+            let timestamp =
+                std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + index as u64);
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(timestamp)
+                .unwrap();
+            before.push(document);
+        }
+        for _ in 0..2 {
+            let loaded = storage.load_recovering_with_origin();
+            assert!(!loaded.needs_first_run_choice);
+            assert_eq!(
+                loaded.settings.visualizer_style,
+                VisualizerStyle::FlowSphere
+            );
+            assert_eq!(
+                loaded.settings.selected_model_id.as_deref(),
+                Some("primary-model")
+            );
+            assert!(!loaded.settings.history_enabled);
+            for ((path, style, _), original) in candidates.iter().zip(&before) {
+                let mut expected = original.clone();
+                expected
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("companion_home_position");
+                if *style == "companion_orb" {
+                    expected["visualizer_style"] = serde_json::json!("flow_sphere");
+                }
+                let persisted: serde_json::Value =
+                    serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                assert_eq!(persisted, expected, "{}", path.display());
+            }
         }
     }
 

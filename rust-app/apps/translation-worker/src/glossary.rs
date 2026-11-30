@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -189,6 +189,60 @@ impl GlossaryStore {
         context: &SourceContext,
         limit: usize,
     ) -> Vec<GlossaryEntry> {
+        self.ranked_matches(source_phrase, source_language, target_language, context)
+            .into_iter()
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
+    /// One scan for a whole screen. As in Compact, the most specific spelling
+    /// wins even when its case prevents verbatim use in this particular block.
+    pub(super) fn approved_whole_blocks(
+        &self,
+        sources: Vec<String>,
+        source: TranslationLanguage,
+        target: TranslationLanguage,
+        context: &SourceContext,
+    ) -> HashMap<String, String> {
+        let mut best: HashMap<_, Option<(u8, &GlossaryEntry)>> = sources
+            .into_iter()
+            .map(|text| (text.trim().to_lowercase(), None))
+            .collect();
+        for entry in &self.entries {
+            if entry.source_language != source || entry.target_language != target {
+                continue;
+            }
+            let Some(winner) = best.get_mut(&entry.source_phrase.to_lowercase()) else {
+                continue;
+            };
+            let Some(rank) = context_rank(&entry.context, context) else {
+                continue;
+            };
+            if winner.is_none_or(|(old_rank, old)| {
+                rank < old_rank || (rank == old_rank && entry.updated_unix_ms > old.updated_unix_ms)
+            }) {
+                *winner = Some((rank, entry));
+            }
+        }
+        best.into_values()
+            .flatten()
+            .map(|(_, entry)| {
+                (
+                    entry.source_phrase.clone(),
+                    entry.approved_translation.clone(),
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn ranked_matches(
+        &self,
+        source_phrase: &str,
+        source_language: TranslationLanguage,
+        target_language: TranslationLanguage,
+        context: &SourceContext,
+    ) -> Vec<&GlossaryEntry> {
         let normalized_source = normalize(source_phrase);
         let mut ranked = self
             .entries
@@ -214,11 +268,7 @@ impl GlossaryStore {
                 })
                 .then_with(|| right.updated_unix_ms.cmp(&left.updated_unix_ms))
         });
-        ranked
-            .into_iter()
-            .take(limit)
-            .map(|(_, entry)| entry.clone())
-            .collect()
+        ranked.into_iter().map(|(_, entry)| entry).collect()
     }
 }
 
@@ -491,28 +541,34 @@ fn normalize(value: &str) -> String {
 }
 
 fn phrase_occurs_at_word_boundaries(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
+    phrase_ranges(haystack, needle).next().is_some()
+}
+
+pub(super) fn phrase_ranges<'a>(
+    haystack: &'a str,
+    needle: &'a str,
+) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
     let begins_with_word = needle.chars().next().is_some_and(requires_word_boundary);
     let ends_with_word = needle
         .chars()
         .next_back()
         .is_some_and(requires_word_boundary);
-    haystack.match_indices(needle).any(|(start, matched)| {
-        let end = start + matched.len();
-        let left_is_clear = !begins_with_word
-            || haystack[..start]
-                .chars()
-                .next_back()
-                .is_none_or(|character| !is_term_character(character));
-        let right_is_clear = !ends_with_word
-            || haystack[end..]
-                .chars()
-                .next()
-                .is_none_or(|character| !is_term_character(character));
-        left_is_clear && right_is_clear
-    })
+    haystack
+        .match_indices(needle)
+        .filter_map(move |(start, matched)| {
+            let end = start + matched.len();
+            let left_is_clear = !begins_with_word
+                || haystack[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|character| !is_term_character(character));
+            let right_is_clear = !ends_with_word
+                || haystack[end..]
+                    .chars()
+                    .next()
+                    .is_none_or(|character| !is_term_character(character));
+            (!needle.is_empty() && left_is_clear && right_is_clear).then_some(start..end)
+        })
 }
 
 fn is_term_character(character: char) -> bool {

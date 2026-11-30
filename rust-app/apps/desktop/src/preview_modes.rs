@@ -823,7 +823,9 @@ pub(crate) fn run_translation_preview(long_text: bool) -> Result<(), Box<dyn Err
         preview.window(),
         "translation_preview_probe",
         OverlayContract::Interactive,
-        Some(Arc::new(rust_platform_windows::activate_popup_dismiss)),
+        Some(Arc::new(|ticket| {
+            rust_platform_windows::activate_popup_dismiss(ticket.window_handle)
+        })),
     )?;
     let translated = if long_text {
         "Длинный перевод должен оставаться удобным для чтения. Карточка сохраняет компактную форму, а результат прокручивается внутри неё. Это позволяет быстро проверить смысл, не терять выбранное место в исходном приложении и не открывать отдельное большое рабочее окно. Прокрутка появляется только тогда, когда текст действительно не помещается. ".repeat(12)

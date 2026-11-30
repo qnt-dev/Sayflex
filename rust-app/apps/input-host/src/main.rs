@@ -434,6 +434,7 @@ fn read_commands(
             Err(error) => {
                 let _ = events.send(InputHostEvent::Failed {
                     session_id: None,
+                    request_id: None,
                     code: "invalid_command".to_owned(),
                     message: error.to_string(),
                 });
@@ -478,6 +479,7 @@ fn read_commands(
                     None => {
                         let _ = events.send(InputHostEvent::Failed {
                             session_id: Some(transcript.session_id),
+                            request_id: None,
                             code: "insert_protected_field".to_owned(),
                             message: "the active field does not accept dictated text".to_owned(),
                         });
@@ -485,7 +487,14 @@ fn read_commands(
                 }
             }
             InputHostCommand::CopyText { request_id, text } => {
-                insertion.copy_text(request_id, text);
+                if let Err(error) = insertion.copy_text(request_id, text) {
+                    let _ = events.send(InputHostEvent::Failed {
+                        session_id: None,
+                        request_id: Some(request_id),
+                        code: "copy_text".to_owned(),
+                        message: error.to_string(),
+                    });
+                }
             }
             InputHostCommand::ReplaceSelection {
                 request_id,
@@ -509,6 +518,7 @@ fn read_commands(
         if PostThreadMessageW(hook_thread_id, WM_QUIT, 0, 0) == 0 {
             let _ = events.send(InputHostEvent::Failed {
                 session_id: None,
+                request_id: None,
                 code: "input_host_shutdown".to_owned(),
                 message: io::Error::last_os_error().to_string(),
             });

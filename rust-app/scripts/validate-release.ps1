@@ -34,6 +34,10 @@ $rustRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 if (-not $TestNvidia -and (Test-Path -LiteralPath (Join-Path $appRoot 'sayflex-test-channel'))) {
     throw 'An isolated test payload must be validated explicitly with -TestNvidia.'
 }
+if (Test-Path -LiteralPath $appRoot -PathType Container) {
+    $retired = @(Get-RetiredCompanionPayloadFailures (Get-ChildItem -LiteralPath $appRoot -Name -Force -Recurse))
+    if ($retired.Count) { throw ($retired -join "`n") }
+}
 $required = @(
     'SayFlex.exe',
     'SayFlex.InputHost.exe',
@@ -43,7 +47,6 @@ $required = @(
     'SayFlex.Speech.Vulkan.exe',
     'SayFlex.Translation.exe',
     'SayFlex.Ocr.exe',
-    'SayFlex.Companion.exe',
     'ocr-models\screen-ocr-ppocrv5-mobile-v3.9.2\bundle.verified.json',
     'build-manifest.json',
     'speech-backends.json',
@@ -318,6 +321,8 @@ if ($Installed) {
         # the small `$required` bootability subset. Otherwise a stale model
         # runtime DLL or asset could survive installation while this check
         # still called the installed product identical to staging.
+        Get-RetiredCompanionPayloadFailures (Get-ChildItem -LiteralPath $installedRoot -Name -Force -Recurse) |
+            ForEach-Object { $failures.Add($_) }
         $installedPayload = @($manifestFiles) + [pscustomobject]@{
             path = 'build-manifest.json'
             bytes = (Get-Item -LiteralPath $buildManifestPath).Length
@@ -380,8 +385,7 @@ foreach ($worker in @(
     'SayFlex.Speech.Vulkan.exe',
     'SayFlex.Translation.exe',
     'SayFlex.Ocr.exe',
-    'SayFlex.InputHost.exe',
-    'SayFlex.Companion.exe'
+    'SayFlex.InputHost.exe'
 )) {
     $path = Join-Path $appRoot $worker
     try {
@@ -425,6 +429,7 @@ if (-not [string]::IsNullOrWhiteSpace($MsixPath)) {
         $msixChecked = $true
         Get-MsixArtifactFailures `
             -MsixPath $MsixPath `
+            -BuildManifestPath $buildManifestPath `
             -ExpectedVersion $expectedVersion `
             -ExpectedIdentityName $MsixIdentityName `
             -ExpectedPublisher $MsixPublisher |
