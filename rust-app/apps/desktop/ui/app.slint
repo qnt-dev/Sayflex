@@ -1398,6 +1398,7 @@ export component TranslatorWindow inherits Window {
     callback submit-shortcut();
     callback copy-result();
     callback swap-text();
+    callback source-edited();
     callback download-model();
     callback close-requested();
     submit-shortcut => {
@@ -1493,6 +1494,7 @@ export component TranslatorWindow inherits Window {
                         font-size: Sheet.body-size;
                         wrap: word-wrap;
                         accessible-label: @tr("Source text");
+                        edited => { root.source-edited(); }
                         cursor-position-changed(position) => {
                             if (position.y + input-scroll.viewport-y < 0px) {
                                 input-scroll.viewport-y = -position.y;

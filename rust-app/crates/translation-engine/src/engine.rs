@@ -932,10 +932,38 @@ pub fn detect_language_with_policy(
     let language = detected
         .and_then(|info| supported_language(info.lang()))
         .unwrap_or(TranslationLanguage::English);
+    if language == TranslationLanguage::Ukrainian
+        && script == Some(Script::Cyrillic)
+        && has_russian_adjective_and_verb(text)
+    {
+        return TranslationLanguage::Russian;
+    }
     if language == TranslationLanguage::French && english_specification_table(text) {
         return TranslationLanguage::English;
     }
     language
+}
+
+// Short sentences can have similar trigrams in both Cyrillic languages.
+// Check for two independent Russian inflections in the main sentence.
+fn has_russian_adjective_and_verb(text: &str) -> bool {
+    let prose = unquoted_language_evidence(text).to_lowercase();
+    if prose.contains(['і', 'ї', 'є', 'ґ']) {
+        return false;
+    }
+    let letter_count = prose.chars().filter(|ch| ch.is_alphabetic()).count();
+    prose.split(['\n', '\r', '.', '!', '?']).any(|segment| {
+        if segment.chars().filter(|ch| ch.is_alphabetic()).count() * 2 <= letter_count {
+            return false;
+        }
+        let mut words = segment
+            .split(|ch: char| !ch.is_alphabetic())
+            .filter(|word| word.chars().count() >= 5);
+        words
+            .clone()
+            .any(|word| word.ends_with("ая") || word.ends_with("яя"))
+            && words.any(|word| word.ends_with("ает") || word.ends_with("яет"))
+    })
 }
 
 // Shared headings such as "Interface" and "Dimensions" can dominate the

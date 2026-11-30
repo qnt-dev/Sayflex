@@ -4181,6 +4181,31 @@ mod direction_tests {
     }
 
     #[test]
+    fn short_russian_and_ukrainian_sentences_keep_their_source_language() {
+        use TranslationLanguage::{English, Russian, Ukrainian};
+
+        for (text, expected) in [
+            ("Синяя кнопка запускает таймер.", Russian),
+            ("Красная кнопка выключает экран.", Russian),
+            ("Синя кнопка запускає таймер.", Ukrainian),
+            ("Червона кнопка вимикає екран.", Ukrainian),
+            ("Команда завершила роботу.", Ukrainian),
+        ] {
+            assert_eq!(
+                resolve_direction(
+                    text,
+                    None,
+                    Some(English),
+                    TranslationLanguagePolicy::default(),
+                )
+                .unwrap(),
+                (expected, English),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn the_request_that_would_leave_the_machine_carries_the_right_direction() {
         // Not a unit test of the arithmetic: this builds the request a service
         // would actually receive, from exactly what the desktop sends for every
@@ -4194,6 +4219,8 @@ mod direction_tests {
         for (text, source, target) in [
             ("The quick brown fox", "EN", "RU"),
             ("Проверка связи, это тестовая диктовка", "RU", "EN-GB"),
+            ("Синяя кнопка запускает таймер.", "RU", "EN-GB"),
+            ("Синя кнопка запускає таймер.", "UK", "EN-GB"),
         ] {
             let (from, to) =
                 resolve_direction(text, None, None, TranslationLanguagePolicy::default()).unwrap();

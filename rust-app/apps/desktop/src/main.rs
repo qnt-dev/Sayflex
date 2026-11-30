@@ -165,6 +165,7 @@ mod support_action;
 #[cfg(feature = "screen-translation")]
 mod translation_editor;
 mod translation_view;
+mod translator_direction;
 mod translator_status;
 mod visualizer;
 mod wheel_scroll;
@@ -996,6 +997,7 @@ struct AppState {
     pending_selection_captures: HashMap<RequestId, u64>,
     selection_release_gates: HashMap<RequestId, SelectionReleaseGate>,
     pending_translations: HashMap<RequestId, PendingTranslation>,
+    translator_direction: translator_direction::TranslatorDirection,
     /// A "Clear history" request waiting for both workers to answer.
     history_clear: Option<HistoryClear>,
     #[cfg(feature = "screen-translation")]
@@ -1125,6 +1127,7 @@ impl AppState {
             pending_selection_captures: HashMap::new(),
             selection_release_gates: HashMap::new(),
             pending_translations: HashMap::new(),
+            translator_direction: translator_direction::TranslatorDirection::default(),
             history_clear: None,
             #[cfg(feature = "screen-translation")]
             screen_copy_requests: HashMap::new(),
@@ -9934,6 +9937,13 @@ fn route_translation_result(
     let completion_status = match pending.origin {
         TranslationOrigin::Translator => {
             if let Some(translator) = translator.upgrade() {
+                state.borrow_mut().translator_direction.complete(
+                    result.request_id,
+                    translator.get_source_text().as_str(),
+                    &pending.source_text,
+                    &result.translated_text,
+                    (result.source_language, result.target_language),
+                );
                 translator.set_result_text(result.translated_text.into());
                 let status = fallback_notice.as_ref().map_or_else(
                     || {

@@ -3265,6 +3265,20 @@ pub(crate) fn wire_translator(
     {
         let translator_weak = translator.as_weak();
         let state = Rc::clone(state);
+        translator.on_source_edited(move || {
+            let was_fixed = state.borrow_mut().translator_direction.source_edited();
+            if was_fixed
+                && let Some(translator) = translator_weak.upgrade()
+                && translator.get_presentation_state() == 0
+            {
+                let locale = active_locale(state.borrow().ui_locale);
+                translator.set_status_text(text(locale, UiText::DirectionDetectAgain).into());
+            }
+        });
+    }
+    {
+        let translator_weak = translator.as_weak();
+        let state = Rc::clone(state);
         translator.on_close_requested(move || {
             discard_matching_queued_model_translation(&state, QueuedModelMatch::Translator);
             if let Some(translator) = translator_weak.upgrade() {
@@ -3294,7 +3308,8 @@ pub(crate) fn wire_translator(
             }
             translator.set_model_offer_visible(false);
             translator.set_model_offer_action("".into());
-            let source_text = translator.get_source_text().trim().to_owned();
+            let visible_source = translator.get_source_text();
+            let source_text = visible_source.trim().to_owned();
             let locale = active_locale(state.borrow().ui_locale);
             if source_text.is_empty() {
                 let message = text(locale, UiText::EnterTextToTranslate);
@@ -3322,7 +3337,9 @@ pub(crate) fn wire_translator(
                     state.translation_keep_warm,
                 )
             };
-            if !(path_ready || selected_tier.is_some() && waits_for_local) {
+            if !(path_ready
+                || selected_tier.is_some() && waits_for_local && selected_catalog_id.is_some())
+            {
                 let message = text(locale, UiText::NoTranslationProviderReady);
                 translator.set_presentation_state(4);
                 translator.set_notice_headline(message.into());
@@ -3330,34 +3347,32 @@ pub(crate) fn wire_translator(
                 translator.set_status_text(message.into());
                 return;
             }
-            if !path_ready {
-                let Some(catalog_id) = selected_catalog_id else {
-                    let message = text(locale, UiText::NoTranslationProviderReady);
-                    translator.set_presentation_state(4);
-                    translator.set_notice_headline(message.into());
-                    translator.set_notice_detail("".into());
-                    translator.set_status_text(message.into());
-                    return;
-                };
-                let request_id = RequestId::new();
-                let language_policy = TranslationLanguagePolicy {
-                    primary: state.borrow().translation_primary_language,
-                    secondary: state.borrow().translation_secondary_language,
-                };
+            let request_id = RequestId::new();
+            let (source_language, target_language) = state
+                .borrow_mut()
+                .translator_direction
+                .submit(request_id, visible_source.as_str())
+                .unzip();
+            let language_policy = TranslationLanguagePolicy {
+                primary: state.borrow().translation_primary_language,
+                secondary: state.borrow().translation_secondary_language,
+            };
+            let pending = PendingTranslation {
+                origin: TranslationOrigin::Translator,
+                source_text,
+                source_language,
+                target_language,
+                language_policy,
+                started: Instant::now(),
+                request_started_unix_ms: unix_ms(),
+                first_partial_shown: false,
+                stable_paragraphs: None,
+            };
+            if let Some(catalog_id) = selected_catalog_id.filter(|_| !path_ready) {
                 state.borrow_mut().queued_model_translation = Some(QueuedModelTranslation {
                     catalog_id: catalog_id.clone(),
                     request_id,
-                    pending: PendingTranslation {
-                        origin: TranslationOrigin::Translator,
-                        source_text,
-                        source_language: None,
-                        target_language: None,
-                        language_policy,
-                        started: Instant::now(),
-                        request_started_unix_ms: unix_ms(),
-                        first_partial_shown: false,
-                        stable_paragraphs: None,
-                    },
+                    pending,
                 });
                 if reload_on_next_use
                     && let Err(error) =
@@ -3388,41 +3403,18 @@ pub(crate) fn wire_translator(
                 translator.set_status_text(message.into());
                 return;
             }
-            let request_id = RequestId::new();
-            let language_policy = TranslationLanguagePolicy {
-                primary: state.borrow().translation_primary_language,
-                secondary: state.borrow().translation_secondary_language,
-            };
-            state.borrow_mut().pending_translations.insert(
-                request_id,
-                PendingTranslation {
-                    origin: TranslationOrigin::Translator,
-                    source_text: source_text.clone(),
-                    source_language: None,
-                    target_language: None,
-                    language_policy,
-                    started: Instant::now(),
-                    request_started_unix_ms: unix_ms(),
-                    first_partial_shown: false,
-                    stable_paragraphs: None,
-                },
-            );
+            let command = crate::pending_translation_command(request_id, &pending);
+            state
+                .borrow_mut()
+                .pending_translations
+                .insert(request_id, pending);
             translator.set_processing(true);
             translator.set_presentation_state(1);
             translator.set_result_text("".into());
             translator.set_notice_headline("".into());
             translator.set_notice_detail("".into());
             translator.set_status_text(text(locale, UiText::TranslatingNow).into());
-            if let Err(error) = workers
-                .translation
-                .send(&TranslationWorkerCommand::Translate {
-                    request_id,
-                    text: source_text,
-                    source_language: None,
-                    target_language: None,
-                    language_policy,
-                })
-            {
+            if let Err(error) = workers.translation.send(&command) {
                 state.borrow_mut().pending_translations.remove(&request_id);
                 translator.set_processing(false);
                 let message = render(
@@ -3466,13 +3458,25 @@ pub(crate) fn wire_translator(
             if let Some(translator) = translator_weak.upgrade() {
                 let source = translator.get_source_text();
                 let result = translator.get_result_text();
+                let direction = state
+                    .borrow_mut()
+                    .translator_direction
+                    .swap(source.as_str(), result.as_str());
                 translator.set_source_text(result);
                 translator.set_result_text(source);
                 let locale = active_locale(state.borrow().ui_locale);
                 translator.set_presentation_state(0);
                 translator.set_notice_headline("".into());
                 translator.set_notice_detail("".into());
-                translator.set_status_text(text(locale, UiText::DirectionDetectAgain).into());
+                let status = match direction {
+                    Some((from, to)) => format!(
+                        "{} → {}",
+                        from.code().to_ascii_uppercase(),
+                        to.code().to_ascii_uppercase()
+                    ),
+                    None => text(locale, UiText::DirectionDetectAgain).to_owned(),
+                };
+                translator.set_status_text(status.into());
             }
         });
     }

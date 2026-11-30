@@ -261,6 +261,15 @@ Describe 'SayFlex installed smoke contract' {
             Should Be 'clipboard_delayed_image_fixture'
     }
 
+    It 'documents every interactive check in release checklist order' {
+        $checklist = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\..\..\docs\release-checklist.md') -Raw
+        $ids = @([regex]::Matches($checklist, '(?m)^\| `([a-z0-9_]+)` \|') | ForEach-Object {
+            $_.Groups[1].Value
+        })
+
+        ($ids -join ',') | Should Be (@(Get-SayFlexInteractiveSmokeCheckIds) -join ',')
+    }
+
     It 'keeps witnessed evidence schema aligned with the interactive catalog' {
         $schema = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\smoke-evidence.schema.json') -Raw |
             ConvertFrom-Json

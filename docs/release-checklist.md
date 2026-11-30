@@ -46,7 +46,18 @@ into a pass.
 | `provider_fallback` | Provider order and fallback match the configured rows. |
 | `settings_wheel_touchpad_rail` | Wheel, touchpad, and scroll rail remain responsive on every long settings page. |
 | `recording_visuals` | Every shipped visualizer has a live preview and recording state. |
+| `screen_translation_capture` | Capture the selected screen region and observe OCR and translation in the result window. |
+| `screen_translation_orig_dual` | ORIG shows the saved image. DUAL shows the source and its matching translated lines in reading order. |
+| `screen_translation_on_image` | A dense capture keeps its translated labels readable. A failed block keeps the visible original and does not cover adjacent translations. |
+| `screen_translation_edit_save_retry` | Save a correction to a chosen block, reopen the capture, and retry failed blocks. The correction and completed neighbors remain available. |
+| `screen_translation_glossary_rules` | The applicable glossary entry changes its intended block. Unrelated or conflicting entries do not replace the text. |
+| `screen_translation_context_fallback` | Translate a region whose surrounding context is unavailable. The supported route completes the request and reports context availability. |
+| `screen_translation_retention` | Reopen a retained capture and verify expiration or deletion removes its temporary image. Text history and glossary entries remain available. |
 | `screen_translation_monitor_dpi` | Capture text with the installed app at two different Windows display scales. At each scale, verify the selected region matches the capture and the translated text aligns with its source. Record each observed percentage once in `scale_percentages`, for example `[100, 125]`. If the first capture passes and a second scale is unavailable, record `BLOCKED` and the observed percentage. |
+| `screen_translation_ocr_restart` | After the OCR worker stops, a subsequent capture starts its replacement and obtains a result. An old request cannot change the new result. |
+| `resource_release_reload` | Release idle worker resources and complete the next request after the required worker or model reloads. Active work is preserved. |
+| `resource_game_budget` | While a game is active, observe SayFlex applying the configured game resource limits. |
+| `gpu_counters_localized` | On a localized Windows installation, observe available GPU counters and verify an unavailable counter is identified as unavailable. |
 | `fresh_install` | First run waits for explicit Continue and respects the model-download choice. |
 | `upgrade_install` | Existing settings, models, provider order, and shortcuts survive upgrade. |
 

@@ -17,6 +17,12 @@
 - Copy a block, the original text, the translation, or both. Save the original
   or translated image independently of temporary capture history.
 
+## Quick translator
+
+- Reverse the last translation's language pair when swapping its fields.
+  Editing the source returns to automatic language detection.
+- Improve Russian and Ukrainian detection in short sentences.
+
 ## Windows and dictation
 
 - Remove the bundled Companion Orb visualizer and clean up its obsolete files
