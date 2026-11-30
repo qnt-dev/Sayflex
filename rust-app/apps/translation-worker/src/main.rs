@@ -3033,6 +3033,43 @@ mod screen_progress_tests {
     }
 
     #[test]
+    fn isolated_numeric_counter_keeps_mixed_menu_direction_and_unchanged_partial() {
+        use TranslationLanguage::{English, Russian};
+        let policy = TranslationLanguagePolicy::default();
+        let mut plan = provider_plan();
+        let template = plan.blocks[0].clone();
+        plan.blocks = ["New Game", "Save Changes", "Damage", "Анонимный пользователь",
+            "25 февраля 2025", "Читать ещё", "2"].into_iter().enumerate()
+            .map(|(index, text)| ScreenTextBlock {
+                block_id: format!("screen-block-{index:04}").into(),
+                source_text: text.into(),
+                ..template.clone()
+            }).collect();
+        for target in [Some(Russian), None] {
+            assert_eq!(resolve_screen_direction(&plan.blocks, None, target, policy).unwrap(),
+                (English, Russian));
+        }
+        assert_eq!(resolve_screen_direction(&plan.blocks, Some(Russian), Some(English), policy).unwrap(),
+            (Russian, English));
+        let (events, received) = mpsc::channel();
+        let mut published = HashMap::new();
+        publish_numeric_screen_blocks(&plan, &EventWriter { events }, context(), &mut published, &|| true).unwrap();
+        let counter_id = &plan.blocks[6].block_id;
+        assert_eq!(published.get(counter_id).map(String::as_str), Some("2"));
+        let emitted = received.try_iter().collect::<Vec<_>>();
+        assert!(matches!(emitted.as_slice(),
+            [TranslationWorkerEvent::ScreenBlockPartial { block_id, translated_text, direction: None, .. }]
+                if block_id == counter_id && translated_text == "2"));
+
+        plan.blocks[0].source_text = "Я сохранил игру и начал проходить следующий уровень.".into();
+        assert_eq!(resolve_screen_direction(&plan.blocks, None, Some(English), policy).unwrap(),
+            (Russian, English));
+        assert!(matches!(resolve_screen_direction(&plan.blocks, None, Some(Russian), policy),
+            Err(DirectionError::SourceAndTargetSame)));
+        assert!(!screen_has_english_interface_labels(&plan.blocks[6..]));
+    }
+
+    #[test]
     fn automatic_game_labels_choose_english_before_provider_routing_with_or_without_russian_chrome() {
         use TranslationLanguage::{English, Russian, Spanish};
 

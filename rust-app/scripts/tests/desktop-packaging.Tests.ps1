@@ -44,9 +44,11 @@ Describe 'Screen translation release tests' {
         'screen_image_export::saved_fixture::saved_png_replaces_the_middle_label_and_preserves_both_overlapping_neighbours'
         'screen_image_export::tests::translated_export_checks_actual_placement_before_requesting_a_path'
         'screen_result_view::tests::long_label_cannot_cross_a_neighbour_or_move_to_the_other_column'
+        'screen_result_view::tests::a_dense_numbered_item_keeps_its_indent_when_two_lines_fit'
         'screen_translation::tests::provider_failure_keeps_unpaired_numeric_rows_through_archive_and_retry'
         'screen_result_view::capitalized_overlay_preserves_case_sensitive_literals'
         'screenshot_store::tests::interrupted_checkpoint_reopens_ready_rows_and_respects_save_order'
+        'screen_translation::tests::retry_of_reopened_ocr_only_capture_keeps_its_explicit_target'
         'screenshot_store::tests::locked_capture_stays_in_history_until_delete_can_remove_every_copy'
         'translation_failure_transition_tests::copy_uses_displayed_rows_until_queued_partial_refresh'
         'translation_failure_transition_tests::screen_copy_worker_receipts_preserve_retry_and_window_ownership'
@@ -65,6 +67,7 @@ Describe 'Screen translation release tests' {
         'direction_tests::english_specification_table_routes_to_installed_compact_without_french_pivot'
         'compact_pivot::tests::each_leg_rejects_changed_numbers_and_paths_before_their_output_can_escape'
         'screen_progress_tests::automatic_game_labels_choose_english_before_provider_routing_with_or_without_russian_chrome'
+        'screen_progress_tests::isolated_numeric_counter_keeps_mixed_menu_direction_and_unchanged_partial'
     )
     $literal = $publish.Find({ param($node)
         $node -is [System.Management.Automation.Language.StringConstantExpressionAst] -and

@@ -116,30 +116,9 @@ pub fn technical_literal_spans(text: &str) -> Vec<(usize, usize)> {
     };
     let mut protected = quoted_file_spans(text);
     protected.extend(text.split_whitespace().filter_map(|token| {
-        let token = token.trim_matches(|character: char| {
-            matches!(
-                character,
-                '(' | ')'
-                    | '['
-                    | ']'
-                    | '<'
-                    | '>'
-                    | '"'
-                    | '“'
-                    | '”'
-                    | '«'
-                    | '»'
-                    | ','
-                    | ';'
-                    | '!'
-                    | '?'
-            )
-        });
-        if !is_url(token) {
-            return None;
-        }
-        let start = token.as_ptr() as usize - text.as_ptr() as usize;
-        Some((start, start + token.len()))
+        let url = url_in_prose(token)?;
+        let start = url.as_ptr() as usize - text.as_ptr() as usize;
+        Some((start, start + url.len()))
     }));
     // An HTTP method and its immediate request target are one exact unit.
     // Keeping them together also detects methods swapped between endpoints.
@@ -231,6 +210,38 @@ pub fn technical_literal_spans(text: &str) -> Vec<(usize, usize)> {
 
 fn is_url(text: &str) -> bool {
     text.starts_with("https://") || text.starts_with("http://")
+}
+
+fn url_in_prose(token: &str) -> Option<&str> {
+    const EDGE: &[char] = &['(', ')', '[', ']', '<', '>', '"', '“', '”', '«', '»', ',', ';', '!', '?'];
+    let url = token.trim_start_matches(EDGE);
+    if !is_url(url) {
+        return None;
+    }
+    let ordinary = url.trim_end_matches(EDGE);
+    if !url[ordinary.len()..].contains([')', ']']) {
+        return Some(ordinary);
+    }
+    // Only an opening delimiter inside the address can own a trailing closer.
+    // Track both kinds so an outer citation wrapper remains outside the URL.
+    let (mut round, mut square) = (0_usize, 0_usize);
+    let mut end = ordinary.len();
+    for (offset, byte) in url.bytes().enumerate() {
+        match byte {
+            b'(' => round += 1,
+            b'[' => square += 1,
+            b')' if round > 0 => {
+                round -= 1;
+                end = end.max(offset + 1);
+            }
+            b']' if square > 0 => {
+                square -= 1;
+                end = end.max(offset + 1);
+            }
+            _ => {}
+        }
+    }
+    Some(&url[..end])
 }
 
 /// A single leading slash followed by a path component. Keep URL-template
@@ -441,6 +452,21 @@ mod tests {
                 "GET /v1/openFile"
             ]
         );
+    }
+
+    #[test]
+    fn balanced_url_delimiters_keep_the_address_and_exclude_outer_prose() {
+        for (source, expected) in [
+            ("Open https://example.test/wiki/Thing_(game)", "https://example.test/wiki/Thing_(game)"),
+            ("See (https://example.test/wiki/Thing_(game))!", "https://example.test/wiki/Thing_(game)"),
+            ("See (https://example.test/wiki/Thing_(one_(two)))", "https://example.test/wiki/Thing_(one_(two))"),
+            ("See [http://[2001:db8::1]]", "http://[2001:db8::1]"),
+            ("See (https://example.test/plain)", "https://example.test/plain"),
+        ] {
+            let spans = super::technical_literal_spans(source);
+            let start = source.find(expected).unwrap();
+            assert_eq!(spans, [(start, start + expected.len())], "{source}");
+        }
     }
 
     #[test]

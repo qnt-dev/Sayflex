@@ -713,6 +713,21 @@ mod tests {
     }
 
     #[test]
+    fn balanced_url_delimiters_are_required_in_translations_and_request_targets() {
+        for (source, translated, damaged) in [
+            ("Open https://example.test/wiki/Thing_(game)", "Откройте (https://example.test/wiki/Thing_(game))",
+             "Откройте https://example.test/wiki/Thing_(game"),
+            ("GET https://example.test/wiki/Thing_(game)", "Запрос: GET https://example.test/wiki/Thing_(game)",
+             "Запрос: GET https://example.test/wiki/Thing_(game"),
+            ("Open http://[2001:db8::1]", "Откройте http://[2001:db8::1]",
+             "Откройте http://[2001:db8::1"),
+        ] {
+            assert!(!protected_values_match(source, damaged), "accepted damaged URL: {damaged}");
+            assert!(protected_values_match(source, translated), "{translated}");
+        }
+    }
+
+    #[test]
     fn http_methods_are_exact_and_remain_bound_to_their_own_targets() {
         let source = "GET /v1/openFile";
         assert_eq!(protected_value_spans(source), [(0, source.len())]);

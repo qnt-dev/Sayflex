@@ -1026,6 +1026,9 @@ pub fn screen_has_english_interface_labels(blocks: &[ScreenTextBlock]) -> bool {
     let mut has_mana_cost = false;
     let mut has_other_stat = false;
     for block in blocks {
+        if rust_app_core::text_values::is_numeric_only_text(&block.source_text) {
+            continue;
+        }
         let row = block.source_text.trim().to_lowercase();
         match row.as_str() {
             "анонимный пользователь" | "читать ещё" | "читать еще" => continue,

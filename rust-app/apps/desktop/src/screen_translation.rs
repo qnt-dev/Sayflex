@@ -14,7 +14,7 @@ use rust_protocol::{InputHostCommand, PhysicalRect, RequestId};
 #[cfg(feature = "screen-translation")]
 use rust_protocol::{
     ScreenBlockId, ScreenTextBlock, ScreenTranslationDirection, SourceContext, TranslatedScreenBlock,
-    TranslationBackendCapabilities,
+    TranslationBackendCapabilities, TranslationLanguage,
 };
 use slint::winit_030::WinitWindowAccessor;
 use slint::{
@@ -119,6 +119,7 @@ pub(crate) type ScreenCheckpoint = (
     ScreenResultSnapshot,
     Option<ScreenTranslationDirection>,
     usize,
+    Option<TranslationLanguage>,
 );
 
 #[cfg(feature = "screen-translation")]
@@ -170,6 +171,7 @@ impl ScreenSnapshotIo {
         store: Arc<ScreenshotStore>,
         document: &ScreenTranslationDocument,
         crop: Arc<RgbaFrame>,
+        requested_target: Option<TranslationLanguage>,
     ) {
         let request_id = document.request_id();
         let rect = document.crop_rect();
@@ -186,7 +188,7 @@ impl ScreenSnapshotIo {
             translations: Vec::new(),
             context: document.context.clone(),
             source_language: None,
-            target_language: None,
+            target_language: requested_target,
             created_unix_ms: document.created_unix_ms,
             expires_unix_ms: document.expires_unix_ms,
             crop_filename: String::new(),
@@ -215,11 +217,16 @@ impl ScreenSnapshotIo {
     pub(crate) fn persist_checkpoint(
         &self,
         store: Arc<ScreenshotStore>,
-        (snapshot, direction, blocks): ScreenCheckpoint,
+        (snapshot, direction, blocks, requested_target): ScreenCheckpoint,
     ) {
         let request_id = snapshot.request_id;
         if let Err(error) = self.submit(move || {
-            if let Err(error) = store.persist_checkpoint(&snapshot, direction, blocks) {
+            if let Err(error) = store.persist_snapshot_version(
+                &snapshot,
+                direction,
+                requested_target,
+                Some(blocks),
+            ) {
                 rust_app_core::diagnostics::log_line(&format!(
                     "screen_snapshot request={request_id} result=checkpoint_failed error={error}"
                 ));
@@ -236,13 +243,11 @@ impl ScreenSnapshotIo {
         store: Arc<ScreenshotStore>,
         snapshot: ScreenResultSnapshot,
         direction: Option<ScreenTranslationDirection>,
+        requested_target: Option<TranslationLanguage>,
     ) {
         let request_id = snapshot.request_id;
         if let Err(error) = self.submit(move || {
-            let languages = direction.map(|direction| {
-                (direction.source_language, direction.target_language)
-            });
-            match store.persist_snapshot(&snapshot, languages) {
+            match store.persist_snapshot_version(&snapshot, direction, requested_target, None) {
                 Ok(_) => rust_app_core::diagnostics::log_line(&format!(
                     "screen_snapshot request={request_id} result=translations_updated"
                 )),
@@ -438,6 +443,28 @@ impl ScreenTranslationCoordinator {
         document: ScreenTranslationDocument,
         direction: Option<ScreenTranslationDirection>,
     ) -> RequestId {
+        self.restore_document_with_target(document, direction, None)
+    }
+
+    #[cfg(feature = "screen-translation")]
+    pub(crate) fn restore_archived_document(
+        &mut self,
+        archived: RestoredScreenTranslation,
+    ) -> RequestId {
+        self.restore_document_with_target(
+            archived.document,
+            archived.direction,
+            archived.requested_target,
+        )
+    }
+
+    #[cfg(feature = "screen-translation")]
+    fn restore_document_with_target(
+        &mut self,
+        document: ScreenTranslationDocument,
+        direction: Option<ScreenTranslationDirection>,
+        requested_target: Option<TranslationLanguage>,
+    ) -> RequestId {
         if let Some(current) = self.request_for_capture(document.capture_id()) {
             // Saving runs in the background. The live document can already
             // contain newer translations or user edits than the stored copy.
@@ -448,6 +475,7 @@ impl ScreenTranslationCoordinator {
         if let Some(direction) = direction {
             self.languages.insert(request_id, direction);
         }
+        self.set_requested_target(request_id, requested_target);
         request_id
     }
 
@@ -909,7 +937,7 @@ impl ScreenTranslationCoordinator {
         }
         let snapshot = document.partial_snapshot(&partials).ok()?;
         self.checkpoint.as_mut()?.submitted_blocks = blocks;
-        Some((snapshot, direction, blocks))
+        Some((snapshot, direction, blocks, self.requested_target(request_id)))
     }
 
     #[cfg(feature = "screen-translation")]
@@ -3259,7 +3287,7 @@ mod tests {
             .unwrap();
         assert_eq!(coordinator.schedule_checkpoint(id), Some(Duration::ZERO));
         assert_eq!(coordinator.schedule_checkpoint(id), None);
-        let (first, pair, progress) = coordinator.take_checkpoint(id, 150).unwrap();
+        let (first, pair, progress, _) = coordinator.take_checkpoint(id, 150).unwrap();
         assert_eq!(first.blocks[0].translation, "Урон 25");
         assert_eq!(pair, Some(direction));
         assert_eq!(progress, 1);
@@ -3313,20 +3341,29 @@ mod tests {
                 .unwrap()
         };
 
-        let id = RequestId::new();
+        let original_id = RequestId::new();
         let numeric = "+25 35% 002-03";
         let now = crate::unix_ms();
-        let mut doc = document_with_source(id, numeric);
+        let mut doc = document_with_source(original_id, numeric);
         doc.created_unix_ms = now;
         doc.expires_unix_ms = now + 60_000;
         let anchor = doc.crop_rect();
         let crop = doc.partial_snapshot(&Default::default()).unwrap().crop.unwrap();
-        io.persist_initial(Arc::clone(&store), &doc, crop);
+        io.persist_initial(Arc::clone(&store), &doc, crop, None);
         let mut coordinator = ScreenTranslationCoordinator::default();
-        coordinator.begin(id);
-        assert!(coordinator.selected(id, anchor));
-        assert_eq!(coordinator.recognized(id), Some(anchor));
+        coordinator.begin(original_id);
+        assert!(coordinator.selected(original_id, anchor));
+        assert_eq!(coordinator.recognized(original_id), Some(anchor));
         coordinator.insert_document(doc);
+        assert_eq!(coordinator.complete(original_id), Some(anchor));
+        let original_revision = coordinator.finished_snapshot(original_id).unwrap().revision;
+        let target = Some(TranslationLanguage::Russian);
+        let (id, _) = coordinator
+            .begin_language_change(original_id, original_revision, target, now + 1)
+            .unwrap();
+        assert_ne!(id, original_id);
+        store.register_capture(id);
+        assert!(store.load_result(id).unwrap().is_none(), "the changed target has no initial archive");
         coordinator
             .apply_partial(id, 0, "b".into(), "Перезарядка".into(), None)
             .unwrap();
@@ -3335,8 +3372,8 @@ mod tests {
             .apply_partial(id, 0, "a".into(), numeric.into(), None)
             .unwrap();
         assert_eq!(coordinator.schedule_checkpoint(id), Some(Duration::ZERO));
-        let checkpoint = coordinator.take_checkpoint(id, now).unwrap();
-        assert_eq!((checkpoint.1, checkpoint.2), (None, 1));
+        let checkpoint = coordinator.take_checkpoint(id, now + 1).unwrap();
+        assert_eq!((checkpoint.1, checkpoint.2, checkpoint.3), (None, 1, target));
         io.persist_checkpoint(Arc::clone(&store), checkpoint);
 
         let assert_numeric = |snapshot: &crate::screen_result::ScreenResultSnapshot| {
@@ -3344,24 +3381,33 @@ mod tests {
             assert_eq!(snapshot.blocks[1].copyable_translation(), None);
         };
         let recovered_checkpoint = read_latest();
+        assert_eq!(recovered_checkpoint.document.capture_id(), id);
         assert!(recovered_checkpoint.direction.is_none());
+        assert_eq!(recovered_checkpoint.requested_target, target);
         assert_numeric(&recovered_checkpoint.document.result_snapshot().unwrap());
 
         assert_eq!(coordinator.complete(id), Some(anchor));
         assert!(coordinator.can_retry(id));
         let terminal = coordinator.finished_snapshot(id).unwrap();
         assert_numeric(&terminal);
-        io.persist_completed(Arc::clone(&store), terminal, coordinator.language_direction(id));
+        io.persist_completed(
+            Arc::clone(&store),
+            terminal,
+            coordinator.language_direction(id),
+            coordinator.requested_target(id),
+        );
 
         let saved = read_latest();
         assert!(saved.direction.is_none());
+        assert_eq!(saved.requested_target, target);
         let snapshot = saved.document.result_snapshot().unwrap();
         assert_numeric(&snapshot);
         let mut restored = ScreenTranslationCoordinator::default();
-        restored.restore_document(saved.document, saved.direction);
+        restored.restore_archived_document(saved);
         assert!(restored.can_retry(id));
         let (retry, _) = restored.begin_retry(id, snapshot.revision).unwrap();
         assert!(restored.language_direction(retry).is_none());
+        assert_eq!(restored.requested_target(retry), target);
         let (base, blocks, _) = restored.translation_input(retry).unwrap();
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].source_text, "Cooldown");
@@ -3427,7 +3473,7 @@ mod tests {
             .unwrap()
             .crop
             .unwrap();
-        io.persist_initial(Arc::clone(&store), &doc, crop);
+        io.persist_initial(Arc::clone(&store), &doc, crop, None);
         open_latest();
         let direction = ScreenTranslationDirection {
             source_language: TranslationLanguage::English,
@@ -3435,7 +3481,7 @@ mod tests {
         };
         doc.apply_machine_blocks(id, 0, vec![translated("a", "Урон 25"), failed("b")])
             .unwrap();
-        io.persist_completed(Arc::clone(&store), doc.result_snapshot().unwrap(), Some(direction));
+        io.persist_completed(Arc::clone(&store), doc.result_snapshot().unwrap(), Some(direction), None);
         open_latest();
         doc.save_user_edit(
             &ScreenBlockId::from("b"),
@@ -3443,7 +3489,7 @@ mod tests {
             UserTranslationEdit::new("Перезарядка"),
         )
         .unwrap();
-        io.persist_completed(Arc::clone(&store), doc.result_snapshot().unwrap(), Some(direction));
+        io.persist_completed(Arc::clone(&store), doc.result_snapshot().unwrap(), Some(direction), None);
         open_latest();
 
         assert!(store.load_result(id).unwrap().is_none());
@@ -3473,6 +3519,60 @@ mod tests {
         let edited = next_result().document.result_snapshot().unwrap();
         assert_eq!(edited.revision, 2);
         assert_eq!(edited.blocks[1].translation, "Перезарядка");
+    }
+
+    #[cfg(feature = "screen-translation")]
+    #[test]
+    fn retry_of_reopened_ocr_only_capture_keeps_its_explicit_target() {
+        use crate::screenshot_store::{ScreenshotRetention, ScreenshotStore};
+
+        for target in [None, Some(TranslationLanguage::French)] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(
+                ScreenshotStore::open(dir.path(), ScreenshotRetention::default()).unwrap(),
+            );
+            let io = super::ScreenSnapshotIo::default();
+            let capture = RequestId::new();
+            let mut document = document(capture);
+            document.created_unix_ms = crate::unix_ms();
+            document.expires_unix_ms = document.created_unix_ms + 60_000;
+            let mut started = ScreenTranslationCoordinator::default();
+            started.insert_document(document);
+            started.set_requested_target(capture, target);
+            let document = &started.documents[&capture];
+            let crop = document.partial_snapshot(&Default::default()).unwrap().crop.unwrap();
+            io.persist_initial(Arc::clone(&store), document, crop, started.requested_target(capture));
+
+            let read_latest = || {
+                let (deliver, reads) = std::sync::mpsc::channel();
+                io.open_latest(Arc::clone(&store), move |result| {
+                    deliver.send(result).unwrap();
+                }).unwrap();
+                reads.recv_timeout(Duration::from_secs(10)).unwrap().unwrap().unwrap()
+            };
+            let assert_restored_retry = |stored: crate::screenshot_store::RestoredScreenTranslation| {
+                assert!(stored.direction.is_none(), "OCR alone cannot establish the source language");
+                let mut reopened = ScreenTranslationCoordinator::default();
+                let restored = reopened.restore_archived_document(stored);
+                assert_eq!(restored, capture);
+                assert!(reopened.can_retry(restored));
+                let revision = reopened.finished_snapshot(restored).unwrap().revision;
+                let (retry, _) = reopened.begin_retry(restored, revision).unwrap();
+                assert_ne!(retry, capture);
+                assert!(reopened.language_direction(retry).is_none());
+                let (_, blocks, _) = reopened.translation_input(retry).unwrap();
+                assert_eq!(blocks, document.source_blocks());
+                assert_eq!(reopened.requested_target(retry), target, "retry must keep the captured target");
+            };
+            assert_restored_retry(read_latest());
+            if target.is_none() {
+                let path = dir.path().join(format!("{capture}.json"));
+                let mut legacy: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                assert_eq!(legacy.as_object_mut().unwrap().remove("target_language"), Some(serde_json::Value::Null));
+                std::fs::write(path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+                assert_restored_retry(read_latest());
+            }
+        }
     }
 
     #[cfg(feature = "screen-translation")]
@@ -3533,8 +3633,8 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(coordinator.schedule_checkpoint(id), Some(Duration::ZERO));
-            let (first, _, count) = coordinator.take_checkpoint(id, now).unwrap();
-            io.persist_checkpoint(Arc::clone(&store), (first.clone(), Some(direction), count));
+            let (first, _, count, _) = coordinator.take_checkpoint(id, now).unwrap();
+            io.persist_checkpoint(Arc::clone(&store), (first.clone(), Some(direction), count, None));
             let release = hold_snapshot_io(&io);
             let timeout = Duration::from_secs(10);
 
@@ -3581,7 +3681,7 @@ mod tests {
                 assert_eq!(result.blocks[1].completion, BlockCompletion::Failed);
             }
             // A duplicate older write cannot override the closing checkpoint.
-            io.persist_checkpoint(Arc::clone(&store), (first, Some(direction), count));
+            io.persist_checkpoint(Arc::clone(&store), (first, Some(direction), count, None));
             let (deliver, load) = std::sync::mpsc::channel();
             io.open_latest(Arc::clone(&store), move |result| {
                 let _ = deliver.send(result);

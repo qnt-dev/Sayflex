@@ -852,6 +852,22 @@ pub(crate) fn plan_screen_result_layout_with_frame(
         for index in tilted_captions {
             attach_tilted_caption(&mut plan, index, frame, (scale_x, scale_y), measurer);
         }
+        // A margin label can let a neighbouring retry finish. Reconsider its
+        // own source width once the other labels have their final positions.
+        for (index, placement, fringe) in pending_rows {
+            if plan.blocks[index].placed_in_margin {
+                retry_between_fixed_rows(
+                    &mut plan,
+                    index,
+                    placement,
+                    fringe,
+                    frame,
+                    (scale_x, scale_y),
+                    measurer,
+                    true,
+                );
+            }
+        }
     }
     if projection == ResultViewMode::Dual {
         let mut pair_height = 0.0;
@@ -1226,20 +1242,8 @@ fn retry_between_fixed_rows(
         )
     };
     let single = plan.source_fragments[index].len() == 1;
-    let margin = (!single)
-        .then(|| {
-            single_line_in_margins(
-                text,
-                &placement,
-                viewport,
-                row.bold,
-                measurer,
-                &|rect| clear(rect, None),
-                &|rect| is_plain_background(frame, to_pixels(rect), background),
-            )
-        })
-        .flatten();
-    let rect = margin.or_else(|| {
+    let revisiting_margin = row.placed_in_margin;
+    let anchored = (|| {
         let fixed = |row: &BlockLayout| {
             row.placed && row.replace_source && !row.overflow && row.angle == 0.0
         };
@@ -1358,8 +1362,22 @@ fn retry_between_fixed_rows(
             &[to_pixels(last_line), to_pixels(next_line)],
         )
         .then_some(rect)
-    });
-    let Some((x, y, width, height)) = rect else {
+    })();
+    // Keep the source's left edge when the wrapped label fits between its neighbours.
+    let margin = if anchored.is_none() && !single && !revisiting_margin {
+        single_line_in_margins(
+            text,
+            &placement,
+            viewport,
+            row.bold,
+            measurer,
+            &|rect| clear(rect, None),
+            &|rect| is_plain_background(frame, to_pixels(rect), background),
+        )
+    } else {
+        None
+    };
+    let Some((x, y, width, height)) = anchored.or(margin) else {
         return;
     };
     let row = &mut plan.blocks[index];
@@ -1370,6 +1388,9 @@ fn retry_between_fixed_rows(
     row.not_placeable = false;
     row.overflow = false;
     row.placed_in_margin = margin.is_some();
+    if revisiting_margin {
+        return;
+    }
     plan.unplaceable_rows.retain(|id| id != &row.block_id);
     plan.masks.extend(
         plan.source_fragments[index]
@@ -2250,18 +2271,23 @@ fn label_obstacles<'a>(
         .enumerate()
         .filter(move |(other, _)| *other != index && Some(*other) != skipped_source)
         .flat_map(|(_, fragments)| fragments.iter().copied());
-    source_bounds.chain(placed.iter().filter(|row| row.placed).map(|row| {
-        if row.angle == 0.0 {
-            (row.x, row.y, row.width, row.height)
-        } else {
-            (
-                row.source_x,
-                row.source_y,
-                row.source_width,
-                row.source_height,
-            )
-        }
-    }))
+    let placed_bounds = placed
+        .iter()
+        .enumerate()
+        .filter(move |(other, row)| *other != index && row.placed)
+        .map(|(_, row)| {
+            if row.angle == 0.0 {
+                (row.x, row.y, row.width, row.height)
+            } else {
+                (
+                    row.source_x,
+                    row.source_y,
+                    row.source_width,
+                    row.source_height,
+                )
+            }
+        });
+    source_bounds.chain(placed_bounds)
 }
 
 fn allowed_vertical_overlap(height: f32, other_height: f32, leading: f32) -> f32 {
@@ -5417,6 +5443,164 @@ mod tests {
             }
             assert_eq!(plan.blocks[0].y, 10.0);
             assert_eq!(plan.blocks[2].y, 66.0);
+        }
+    }
+
+    #[test]
+    fn a_dense_numbered_item_keeps_its_indent_when_two_lines_fit() {
+        struct KeyboardItem;
+        impl ScreenTextMeasurer for KeyboardItem {
+            fn measure(&self, text: &str, width: f32, _: f32, _: bool) -> LogicalTextSize {
+                let natural: f32 = if text == "Ag" { 16.0 } else { 1140.0 };
+                LogicalTextSize {
+                    width: natural,
+                    height: (natural / width).ceil() * 16.0,
+                }
+            }
+        }
+        const TRANSLATED: &str = concat!(
+            "3. Яркое RGB-освещение: погрузитесь в спектр цветов с запрограммированной ",
+            "макроклавиатурой, которая предлагает настраиваемую подсветку RGB ",
+            "для привлекательной и атмосферной настройки.",
+        );
+        let block = |id: &str, source: &str, translation: &str, bounds, fragments| {
+            BlockLayoutInput {
+                block_id: ScreenBlockId::from(id.to_owned()),
+                source: source.into(),
+                translation: translation.into(),
+                bounds,
+                fragments,
+                quad: None,
+                fragment_quads: vec![],
+                complete: true,
+                confidence_milli: 999,
+            }
+        };
+        let blocks = [
+            block(
+                "item-2",
+                "2. Three layers with LED indicators",
+                "2. Три уровня со светодиодными индикаторами",
+                local_rect(32, 105, 1024, 53),
+                vec![
+                    local_rect(32, 105, 1024, 23),
+                    local_rect(33, 122, 985, 21),
+                    local_rect(34, 139, 166, 18),
+                ],
+            ),
+            block(
+                "item-3",
+                "3. Vibrant RGB lighting: Immerse yourself in a spectrum of colors with a programmed macro keyboard that offers customizable RGB backlighting for an engaging and atmospheric setting.",
+                TRANSLATED,
+                local_rect(32, 152, 999, 43),
+                vec![local_rect(32, 152, 999, 24), local_rect(32, 168, 415, 26)],
+            ),
+            block(
+                "item-4",
+                "4. Bluetooth compatible connection",
+                "4. Совместимое подключение Bluetooth",
+                local_rect(33, 186, 1017, 36),
+                vec![local_rect(33, 186, 1017, 21), local_rect(33, 202, 831, 20)],
+            ),
+        ];
+        let mut base = plan_screen_result_layout(
+            crop_size(1169, 240),
+            &blocks,
+            ResultViewMode::Original,
+            LogicalWorkArea {
+                width: 1800.0,
+                height: 1100.0,
+            },
+            &KeyboardItem,
+        );
+        let fixed = [
+            (0, (34.0, 106.402, 1135.0, 37.0)),
+            (2, (34.0, 187.5, 1135.0, 34.0)),
+        ];
+        for (index, rect) in fixed {
+            let row = &mut base.blocks[index];
+            (row.x, row.y, row.width, row.height) = rect;
+            row.placed = true;
+            row.replace_source = true;
+        }
+        base.blocks[1].source_background = Some([255; 3]);
+
+        let mut pixels = vec![255; 1169 * 240 * 4];
+        for (x, y) in [(40, 161), (40, 178), (45, 187)] {
+            let offset = (y * 1169 + x) * 4;
+            pixels[offset..offset + 3].fill(30);
+        }
+        let frame = RgbaFrame::try_new(
+            PhysicalRect {
+                x: 0,
+                y: 0,
+                width: 1169,
+                height: 240,
+            },
+            1169 * 4,
+            pixels,
+        )
+        .unwrap();
+
+        for (right, next_finishes_later, expected_x, expected_height, in_margin) in [
+            (500.0, true, 21.0, 18.0, true),
+            (1041.0, false, 34.0, 34.0, false),
+            (1041.0, true, 34.0, 34.0, false),
+        ] {
+            let mut plan = base.clone();
+            let placement = super::Placement {
+                x: 34.0,
+                top: 152.0,
+                band_top: 150.0,
+                band_height: 48.0,
+                baseline: Some(170.0),
+                right,
+                growth_right: right,
+                bottom: 186.0,
+                source_height: 43.0,
+                stacked: false,
+            };
+            let retry = |plan: &mut super::ScreenResultLayoutPlan, adjust| {
+                super::retry_between_fixed_rows(
+                    plan,
+                    1,
+                    placement,
+                    None,
+                    &frame,
+                    (1.0, 1.0),
+                    &KeyboardItem,
+                    adjust,
+                );
+            };
+            if next_finishes_later {
+                plan.blocks[2].placed = false;
+                plan.blocks[2].replace_source = false;
+            }
+            retry(&mut plan, false);
+            if next_finishes_later {
+                assert!(plan.blocks[1].placed_in_margin);
+                plan.blocks[2].placed = true;
+                plan.blocks[2].replace_source = true;
+                retry(&mut plan, true);
+            }
+            for (index, rect) in fixed {
+                let row = &plan.blocks[index];
+                assert_eq!((row.x, row.y, row.width, row.height), rect);
+                assert_eq!(row.display_translation, base.blocks[index].display_translation);
+                assert!(row.placed && row.replace_source);
+            }
+            let item = &plan.blocks[1];
+            assert!(item.placed && item.replace_source && !item.overflow);
+            assert_eq!(item.display_translation, TRANSLATED);
+            let masks: Vec<_> = plan
+                .masks
+                .iter()
+                .filter(|mask| mask.block_id == item.block_id)
+                .map(|mask| (mask.x, mask.y, mask.width, mask.height))
+                .collect();
+            assert_eq!(masks, plan.source_fragments[1]);
+            assert_eq!((item.x, item.height), (expected_x, expected_height));
+            assert_eq!(item.placed_in_margin, in_margin);
         }
     }
 

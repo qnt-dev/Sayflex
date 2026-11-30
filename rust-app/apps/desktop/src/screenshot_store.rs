@@ -10,7 +10,7 @@ use std::{
 use rust_platform_windows::screen_capture::{CaptureError, RgbaFrame};
 use rust_protocol::{
     PhysicalRect, RequestId, ScreenTextBlock, ScreenTranslationDirection, SourceContext,
-    TranslatedScreenBlock, TranslationBackendCapabilities,
+    TranslatedScreenBlock, TranslationBackendCapabilities, TranslationLanguage,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -58,13 +58,18 @@ pub(crate) struct ScreenshotMetadata {
     #[serde(default)]
     pub(crate) source_language: Option<rust_protocol::TranslationLanguage>,
     #[serde(default)]
-    pub(crate) target_language: Option<rust_protocol::TranslationLanguage>,
+    /// When the source is still unknown, this stores the explicitly requested target.
+    pub(crate) target_language: Option<TranslationLanguage>,
     pub(crate) created_unix_ms: u64,
     pub(crate) expires_unix_ms: u64,
     pub(crate) crop_filename: String,
 }
 
 impl ScreenshotMetadata {
+    fn requested_target(&self) -> Option<TranslationLanguage> {
+        self.target_language.filter(|_| self.source_language.is_none())
+    }
+
     fn matches_document_path(&self, path: &Path) -> bool {
         let stem = request_stem(self.request_id);
         path.file_stem().and_then(|name| name.to_str()) == Some(stem.as_str())
@@ -91,6 +96,7 @@ pub(crate) struct StoredScreenshot {
 pub(crate) struct RestoredScreenTranslation {
     pub(crate) document: ScreenTranslationDocument,
     pub(crate) direction: Option<ScreenTranslationDirection>,
+    pub(crate) requested_target: Option<TranslationLanguage>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -262,37 +268,34 @@ impl ScreenshotStore {
         Ok(Some(document))
     }
 
+    #[cfg(test)]
     pub(crate) fn persist_snapshot(
         &self,
         snapshot: &ScreenResultSnapshot,
-        languages: Option<(
-            rust_protocol::TranslationLanguage,
-            rust_protocol::TranslationLanguage,
-        )>,
+        languages: Option<(TranslationLanguage, TranslationLanguage)>,
     ) -> Result<Option<PathBuf>, ScreenshotStoreError> {
-        self.persist_snapshot_version(snapshot, languages, None)
+        let direction = languages.map(|(source_language, target_language)| ScreenTranslationDirection {
+            source_language,
+            target_language,
+        });
+        self.persist_snapshot_version(snapshot, direction, None, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn persist_checkpoint(
         &self,
         snapshot: &ScreenResultSnapshot,
         direction: Option<ScreenTranslationDirection>,
         blocks: usize,
     ) -> Result<Option<PathBuf>, ScreenshotStoreError> {
-        self.persist_snapshot_version(
-            snapshot,
-            direction.map(|direction| (direction.source_language, direction.target_language)),
-            Some(blocks),
-        )
+        self.persist_snapshot_version(snapshot, direction, None, Some(blocks))
     }
 
-    fn persist_snapshot_version(
+    pub(crate) fn persist_snapshot_version(
         &self,
         snapshot: &ScreenResultSnapshot,
-        languages: Option<(
-            rust_protocol::TranslationLanguage,
-            rust_protocol::TranslationLanguage,
-        )>,
+        direction: Option<ScreenTranslationDirection>,
+        requested_target: Option<TranslationLanguage>,
         checkpoint_blocks: Option<usize>,
     ) -> Result<Option<PathBuf>, ScreenshotStoreError> {
         let Some(crop) = snapshot.crop.as_deref() else {
@@ -333,8 +336,8 @@ impl ScreenshotStore {
                     })
                     .collect(),
                 context: snapshot.context.clone(),
-                source_language: languages.map(|(source, _)| source),
-                target_language: languages.map(|(_, target)| target),
+                source_language: direction.map(|pair| pair.source_language),
+                target_language: direction.map(|pair| pair.target_language).or(requested_target),
                 created_unix_ms: snapshot.created_unix_ms,
                 expires_unix_ms: snapshot.expires_unix_ms,
                 crop_filename: String::new(),
@@ -407,6 +410,7 @@ impl ScreenshotStore {
     fn restore_result(
         stored: StoredScreenshot,
     ) -> Result<RestoredScreenTranslation, ScreenshotStoreError> {
+        let requested_target = stored.metadata.requested_target();
         let direction = stored
             .metadata
             .source_language
@@ -429,7 +433,7 @@ impl ScreenshotStore {
             expires_unix_ms: stored.metadata.expires_unix_ms,
         })
         .map_err(ScreenshotStoreError::Document)?;
-        Ok(RestoredScreenTranslation { document, direction })
+        Ok(RestoredScreenTranslation { document, direction, requested_target })
     }
 
     pub(crate) fn load_latest_result(

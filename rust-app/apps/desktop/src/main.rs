@@ -3794,7 +3794,7 @@ fn edit_screen_translation_document(action: ScreenEditorAction, runtime: &Runtim
         {
             runtime
                 .screen_snapshot_io
-                .persist_checkpoint(Arc::clone(store), (snapshot, Some(direction), 0));
+                .persist_checkpoint(Arc::clone(store), (snapshot, Some(direction), 0, None));
         }
         close_screen_translation_editor(runtime);
         start_screen_result_replacement(
@@ -4353,7 +4353,7 @@ fn finish_open_latest_screen_translation(
                 runtime
                     .screen_translation
                     .borrow_mut()
-                    .restore_document(stored.document, stored.direction),
+                    .restore_archived_document(stored),
             )
         }
         (Ok(Some(_)), _) => {
@@ -5479,17 +5479,6 @@ fn handle_ocr_event(instance_id: u64, event: OcrWorkerEvent, runtime: &RuntimeUi
                         document.context.partial,
                         document.created_unix_ms,
                     ));
-                    if let Some(store) = runtime.screenshot_store.as_ref() {
-                        runtime.screen_snapshot_io.persist_initial(
-                            Arc::clone(store),
-                            &document,
-                            retained_crop,
-                        );
-                    }
-                    runtime
-                        .screen_translation
-                        .borrow_mut()
-                        .insert_document(document);
                     let (source_language, target_language) = {
                         #[cfg(all(feature = "inspect", feature = "screen-translation"))]
                         {
@@ -5513,6 +5502,18 @@ fn handle_ocr_event(instance_id: u64, event: OcrWorkerEvent, runtime: &RuntimeUi
                             (None, runtime.state.borrow().screen_translation_target_language)
                         }
                     };
+                    if let Some(store) = runtime.screenshot_store.as_ref() {
+                        runtime.screen_snapshot_io.persist_initial(
+                            Arc::clone(store),
+                            &document,
+                            retained_crop,
+                            target_language,
+                        );
+                    }
+                    runtime
+                        .screen_translation
+                        .borrow_mut()
+                        .insert_document(document);
                     begin_screen_translation(
                         ScreenTranslationRequest {
                             request_id,
@@ -7483,7 +7484,13 @@ fn persist_completed_screen_snapshot(
     runtime: &RuntimeUi,
 ) {
     if let Some(store) = &runtime.screenshot_store {
-        runtime.screen_snapshot_io.persist_completed(Arc::clone(store), snapshot.clone(), direction);
+        let requested_target = runtime.screen_translation.borrow().requested_target(snapshot.request_id);
+        runtime.screen_snapshot_io.persist_completed(
+            Arc::clone(store),
+            snapshot.clone(),
+            direction,
+            requested_target,
+        );
     }
 }
 
