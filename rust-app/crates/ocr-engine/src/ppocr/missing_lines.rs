@@ -4,12 +4,14 @@ use rust_protocol::{OcrLanguagePolicy, OcrLine, PhysicalRect};
 use super::{CancellationToken, DETECTION_SIDE_LIMIT, OcrDocument, OcrError, PpOcrAdapter};
 
 mod clipped_end;
+mod native_clipped;
 
 const CELL_W: u32 = 12;
 const CELL_H: u32 = 6;
 const MAX_ACTIVE_CELLS: usize = 1536;
-const MAX_WINDOWS: usize = 6;
-const MAX_REGIONS: usize = 4;
+const MAX_NATIVE_REGIONS: usize = 16;
+const MAX_FAINT_REGIONS: usize = 4;
+const FAINT_PEAK_MAX: u8 = 32;
 
 // Half-open original-pixel coordinates.
 #[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
@@ -124,21 +126,23 @@ impl PpOcrAdapter {
         let mut recovered_language: Option<Option<String>> = None;
         let mut candidates = proposals(rgb, &claimed, cancellation, mode)?;
         if mode == Recovery::Faint {
-            candidates.retain(|p| (8..=32).contains(&p.peak));
+            candidates.retain(|p| (8..=FAINT_PEAK_MAX).contains(&p.peak));
         }
-        candidates.truncate(MAX_REGIONS);
+        let (region_limit, window_limit, single_read_min) = match mode {
+            Recovery::Native => (MAX_NATIVE_REGIONS, MAX_NATIVE_REGIONS * 2, 960),
+            Recovery::Faint => (MAX_FAINT_REGIONS, 4, 980),
+        };
+        candidates.truncate(region_limit);
         if mode == Recovery::Faint {
             candidates.sort_by_key(|p| (p.ink.t, p.ink.l));
         }
-        let margins: &[(u32, u32, i16)] = match mode {
-            Recovery::Native => &[(36, 20, 1), (48, 24, 1)],
-            Recovery::Faint => &[(48, 24, 7), (36, 20, 5)],
-        };
-        let (window_limit, single_read_min) = match mode {
-            Recovery::Native => (MAX_WINDOWS, 960),
-            Recovery::Faint => (MAX_WINDOWS - 2, 980),
-        };
         for proposal in candidates {
+            let native_low_contrast = mode == Recovery::Native && proposal.peak <= FAINT_PEAK_MAX;
+            let margins: &[(u32, u32, i16)] = if mode == Recovery::Faint || native_low_contrast {
+                &[(48, 24, 7), (36, 20, 5)]
+            } else {
+                &[(36, 20, 1), (48, 24, 1)]
+            };
             let mut pending = None;
             for &(pad_x, pad_y, gain) in margins {
                 if cancellation.is_cancelled() {
@@ -161,9 +165,8 @@ impl PpOcrAdapter {
                     .into_iter()
                     .filter_map(|line| match_line(line, area, proposal.ink));
                 let Some(line) = owned.next() else { continue };
-                if mode == Recovery::Faint
-                    && (line.confidence_milli < 950
-                        || !covers_original_strokes(rgb, proposal, &line, 95))
+                if (mode == Recovery::Faint && line.confidence_milli < 950)
+                    || (gain > 1 && !covers_original_strokes(rgb, proposal, &line, 95))
                 {
                     continue;
                 }
@@ -182,10 +185,11 @@ impl PpOcrAdapter {
                 {
                     break;
                 }
-                // Lower-confidence proposals need the same text in a second
-                // native window. One strong local reading already has separate
-                // detector and ink-position evidence.
-                if line.confidence_milli >= single_read_min || pending.is_some() {
+                // On a large frame, two differently enhanced windows must
+                // agree before adding a line whose original contrast is low.
+                if (!native_low_contrast && line.confidence_milli >= single_read_min)
+                    || pending.is_some()
+                {
                     recovered_language = Some(match &recovered_language {
                         Some(previous) if previous != &local.language => None,
                         _ => local.language,
@@ -204,15 +208,25 @@ impl PpOcrAdapter {
         {
             document.language = language;
         }
-        if mode == Recovery::Faint && previous_len > 0 {
-            self.check_one_clipped_end(
-                image,
-                rgb,
-                policy,
-                &mut document.lines,
-                previous_len,
-                cancellation,
-            )?;
+        if previous_len > 0 {
+            match mode {
+                Recovery::Native => self.check_native_clipped_lines(
+                    image,
+                    rgb,
+                    policy,
+                    &mut document.lines,
+                    previous_len,
+                    cancellation,
+                )?,
+                Recovery::Faint => self.check_one_clipped_end(
+                    image,
+                    rgb,
+                    policy,
+                    &mut document.lines,
+                    previous_len,
+                    cancellation,
+                )?,
+            }
         }
         Ok(())
     }
@@ -364,11 +378,11 @@ fn proposals(
     let raw = image.as_raw();
     let stride = w as usize * 3;
     let mut active = 0;
-    // With barely visible strokes a sample can miss a narrow letter or
-    // an entire space between glyphs. Keep the denser search on small frames.
-    let (step, horizontal_reach) = match mode {
-        Recovery::Native => (3, 1),
-        Recovery::Faint => (2, 2),
+    // Sampling every third pixel can drop narrow strokes of very small type.
+    let step = 2;
+    let horizontal_reach = match mode {
+        Recovery::Native => 1,
+        Recovery::Faint => 2,
     };
     for y in (0..h as usize).step_by(step) {
         if y % 48 == 0 && cancellation.is_cancelled() {

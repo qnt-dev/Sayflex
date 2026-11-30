@@ -11,7 +11,9 @@ pub(super) fn repair_screen_translation(
     if source != TranslationLanguage::Spanish || target != TranslationLanguage::Russian {
         return None;
     }
-    let cursor = repair_cursor_translation(original, translated);
+    let price = repair_price_emphasis(original, translated);
+    let cursor =
+        repair_cursor_translation(original, price.as_deref().unwrap_or(translated)).or(price);
     let assignment =
         keyboard_assignment_translation(original, cursor.as_deref().unwrap_or(translated))
             .or(cursor);
@@ -24,6 +26,45 @@ pub(super) fn repair_screen_translation(
         target,
     )
     .or(launch)
+}
+
+fn repair_price_emphasis(spanish: &str, russian: &str) -> Option<String> {
+    const SOURCE: &str = "Y más por este precio.";
+    const CALQUE: &str = "И больше по этой цене.";
+    if spanish.matches(SOURCE).count() != 1 || russian.matches(CALQUE).count() != 1 {
+        return None;
+    }
+    let originals = rust_translation_engine::compact_sentence_ranges(spanish);
+    let translations = rust_translation_engine::compact_sentence_ranges(russian);
+    if originals.len() != translations.len() {
+        return None;
+    }
+    let index = originals
+        .iter()
+        .position(|span| &spanish[span.clone()] == SOURCE)?;
+    let target = &translations[index];
+    if &russian[target.clone()] != CALQUE
+        || inside_quote(&spanish[..originals[index].start])
+        || inside_quote(&russian[..target.start])
+    {
+        return None;
+    }
+    if originals.len() > 1 {
+        // After a quantity, “más” can refer to additional items. Require a short
+        // appraisal when the surrounding sentences are available.
+        let previous = originals.get(index.checked_sub(1)?)?;
+        let appraisal = spanish[previous.clone()].strip_suffix('.')?.to_lowercase();
+        let appraisal = appraisal.strip_suffix(", parece").unwrap_or(&appraisal);
+        if !matches!(
+            appraisal,
+            "bien" | "está bien" | "muy bien" | "excelente" | "me gusta" | "vale la pena"
+        ) {
+            return None;
+        }
+    }
+    let mut corrected = russian.to_owned();
+    corrected.replace_range(target.clone(), "Особенно за такую цену.");
+    protected_values_match(russian, &corrected).then_some(corrected)
 }
 
 // The local pivot can render a command to run an executable as the noun
@@ -404,6 +445,68 @@ fn starts_with_action(text: &str, actions: &[&str]) -> bool {
 mod tests {
     use super::*;
     use TranslationLanguage::{English, Russian, Spanish};
+
+    #[test]
+    fn spanish_price_emphasis_repairs_the_attested_sentence_without_changing_its_neighbors() {
+        let repair = |source, result| repair_screen_translation(source, result, Spanish, Russian);
+        assert_eq!(
+            repair("Y más por este precio.", "И больше по этой цене.").as_deref(),
+            Some("Особенно за такую цену.")
+        );
+        let source = r#"bien, parece. Y más por este precio. Aunque el soft algo limitado. Las instrucciones, tal como explican en la descripción. Descargar del enlace del Drive, ejecutar "MINI KeyBoard.exe" en \Release, asignar tecla por tecla y Download (bajar al teclado). Recomiendo algo qi"#;
+        let observed = r#"Ладно, похоже. И больше по этой цене. Хотя программное обеспечение несколько ограничено. Инструкции, как объяснено в описании. Загрузите с ссылки на диск, запустить "MINI KeyBoard.exe" в \Release, назначить каждую клавишу отдельно и Download (передать на клавиатуру). Я рекомендую что-то qi"#;
+        assert_eq!(
+            repair(source, observed),
+            Some(observed.replacen("И больше по этой цене.", "Особенно за такую цену.", 1))
+        );
+        assert_eq!(
+            repair(
+                "Me gusta. Y más por este precio. Son 25 euros.",
+                "Мне нравится.\nИ больше по этой цене.\nЭто 25 евро."
+            )
+            .as_deref(),
+            Some("Мне нравится.\nОсобенно за такую цену.\nЭто 25 евро.")
+        );
+    }
+
+    #[test]
+    fn spanish_price_emphasis_keeps_literal_quantities_quotes_and_other_language_pairs() {
+        let phrase = "Y más por este precio.";
+        let literal = "И больше по этой цене.";
+        for (source, result) in [
+            ("Dos unidades y más por este precio.", literal),
+            (
+                "Recibes cuatro. Y más por este precio.",
+                "Вы получите четыре. И больше по этой цене.",
+            ),
+            (
+                "Cuesta 25 euros. Y más por este precio.",
+                "Цена 25 евро. И больше по этой цене.",
+            ),
+            ("Y más por este precio si compras diez.", literal),
+            ("¿Y más por este precio?", literal),
+            ("«Y más por este precio.»", literal),
+            (phrase, "«И больше по этой цене.»"),
+            ("Bien. Y más por este precio.", literal),
+            (
+                "Bien. Y más por este precio.",
+                "И больше по этой цене. Хорошо.",
+            ),
+            (
+                "Y más por este precio. Y más por este precio.",
+                "И больше по этой цене. И больше по этой цене.",
+            ),
+            (phrase, "И больше по этой цене за штуку."),
+            (phrase, "Особенно за такую цену."),
+        ] {
+            assert!(
+                repair_screen_translation(source, result, Spanish, Russian).is_none(),
+                "{source} / {result}"
+            );
+        }
+        assert!(repair_screen_translation(phrase, literal, English, Russian).is_none());
+        assert!(repair_screen_translation(phrase, literal, Spanish, English).is_none());
+    }
 
     #[test]
     fn screen_cursor_navigation_distinguishes_movement_scrolling_and_transfer() {
