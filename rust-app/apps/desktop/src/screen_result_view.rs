@@ -721,18 +721,18 @@ pub(crate) fn plan_screen_result_layout_with_frame(
                     row.bold,
                     measurer,
                     metrics.continues.1,
-                    &accepts,
-                    &|(x, y, width, height)| {
-                        is_plain_background(
-                            frame,
-                            PixelRect {
-                                left: (x / scale_x).floor() as i64,
-                                top: (y / scale_y).floor() as i64,
-                                right: ((x + width) / scale_x).ceil() as i64,
-                                bottom: ((y + height) / scale_y).ceil() as i64,
-                            },
-                            metrics.background,
-                        )
+                    &|rect, (x, y, width, height)| {
+                        accepts(rect)
+                            && is_plain_background(
+                                frame,
+                                PixelRect {
+                                    left: (x / scale_x).floor() as i64,
+                                    top: (y / scale_y).floor() as i64,
+                                    right: ((x + width) / scale_x).ceil() as i64,
+                                    bottom: ((y + height) / scale_y).ceil() as i64,
+                                },
+                                metrics.background,
+                            )
                     },
                 )
                 .map_or(primary, |rect| (Some(rect), MIN_FONT_SIZE, true))
@@ -880,9 +880,7 @@ pub(crate) fn plan_screen_result_layout_with_frame(
                 }
                 retry_between_fixed_rows(
                     &mut plan,
-                    index,
-                    placement,
-                    fringe,
+                    (index, placement, fringe),
                     frame,
                     (scale_x, scale_y),
                     measurer,
@@ -911,9 +909,7 @@ pub(crate) fn plan_screen_result_layout_with_frame(
             if plan.blocks[index].placed_in_margin {
                 retry_between_fixed_rows(
                     &mut plan,
-                    index,
-                    placement,
-                    fringe,
+                    (index, placement, fringe),
                     frame,
                     (scale_x, scale_y),
                     measurer,
@@ -1331,14 +1327,13 @@ fn attach_preserving_caption(
 /// An accepted retry never moves an existing label.
 fn retry_between_fixed_rows(
     plan: &mut ScreenResultLayoutPlan,
-    index: usize,
-    placement: Placement,
-    fringe: Option<LayoutRect>,
+    pending_row: (usize, Placement, Option<LayoutRect>),
     frame: &RgbaFrame,
     scale: (f32, f32),
     measurer: &dyn ScreenTextMeasurer,
     adjust: bool,
 ) {
+    let (index, placement, fringe) = pending_row;
     let row = &plan.blocks[index];
     let Some(background) = row.source_background else {
         return;
@@ -2461,8 +2456,7 @@ fn placement_in_plain_space(
     bold: bool,
     measurer: &dyn ScreenTextMeasurer,
     limited_by_continuation: bool,
-    accepts: &impl Fn(LayoutRect) -> bool,
-    plain: &impl Fn(LayoutRect) -> bool,
+    accepts_extension: &impl Fn(LayoutRect, LayoutRect) -> bool,
 ) -> Option<LayoutRect> {
     if limited_by_continuation && !text.contains(['\r', '\n']) {
         let wider = Placement {
@@ -2478,7 +2472,7 @@ fn placement_in_plain_space(
             measurer,
             &|rect @ (x, y, width, height)| {
                 let extra = x + width - placement.right;
-                extra > 0.0 && accepts(rect) && plain((placement.right, y, extra, height))
+                extra > 0.0 && accepts_extension(rect, (placement.right, y, extra, height))
             },
         ) {
             return Some(rect);
@@ -2495,7 +2489,7 @@ fn placement_in_plain_space(
     wrapped(text, &taller, viewport, MIN_FONT_SIZE, bold, measurer).filter(
         |&rect @ (x, y, width, height)| {
             let extra = y + height - placement.bottom;
-            extra > 0.0 && accepts(rect) && plain((x, placement.bottom, width, extra))
+            extra > 0.0 && accepts_extension(rect, (x, placement.bottom, width, extra))
         },
     )
 }
@@ -2822,10 +2816,15 @@ fn rectangles_overlap(left: LayoutRect, right: LayoutRect) -> bool {
 // Saved rows may contain backend diagnostics. Only these known outcomes go
 // into the display model, which resolves their strings in the current locale.
 fn screen_block_failure_code(message: Option<&str>) -> &'static str {
-    match message.and_then(rust_protocol::screen_translation_failure_code) {
-        Some(code @ ("protected_values_changed" | "operation_deadline" | "empty_response")) => code,
-        _ => "",
-    }
+    message
+        .and_then(rust_protocol::screen_translation_failure_code)
+        .filter(|code| {
+            matches!(
+                *code,
+                "protected_values_changed" | "operation_deadline" | "empty_response"
+            )
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn apply_route_capabilities(
@@ -6482,8 +6481,7 @@ mod tests {
                 false,
                 &measure,
                 true,
-                &|_| true,
-                &|(x, y, w, h)| {
+                &|_, (x, y, w, h)| {
                     super::is_plain_background(
                         &frame,
                         super::PixelRect {
@@ -6590,13 +6588,15 @@ mod tests {
             .unwrap();
             super::retry_between_fixed_rows(
                 &mut plan,
-                1,
-                super::Placement {
-                    baseline: Some(baseline),
-                    right,
-                    ..placement
-                },
-                None,
+                (
+                    1,
+                    super::Placement {
+                        baseline: Some(baseline),
+                        right,
+                        ..placement
+                    },
+                    None,
+                ),
                 &frame,
                 (1.0, 1.0),
                 &TwoLines,
@@ -6952,9 +6952,7 @@ mod tests {
             let retry = |plan: &mut super::ScreenResultLayoutPlan, adjust| {
                 super::retry_between_fixed_rows(
                     plan,
-                    1,
-                    placement,
-                    None,
+                    (1, placement, None),
                     &frame,
                     (1.0, 1.0),
                     &KeyboardItem,
@@ -7376,9 +7374,7 @@ mod tests {
             .unwrap();
             super::retry_between_fixed_rows(
                 &mut plan,
-                1,
-                super::Placement { right, ..placement },
-                None,
+                (1, super::Placement { right, ..placement }, None),
                 &frame,
                 (1.0, 1.0),
                 &normal_measurer(),
@@ -7459,8 +7455,7 @@ mod tests {
                 false,
                 &measure,
                 false,
-                &|_| true,
-                &|strip| clear && strip.1 == placement.bottom && strip.3 > 0.0 && strip.3 < 4.0,
+                &|_, strip| clear && strip.1 == placement.bottom && strip.3 > 0.0 && strip.3 < 4.0,
             )
         };
         assert!(retry(true).is_some());

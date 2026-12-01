@@ -182,10 +182,10 @@ pub(super) fn localized_label_range(
     let label_is_original = label == original_label;
     if crate::glossary::phrase_ranges(text, original_label).count()
         != usize::from(label_is_original)
-        || (!label_is_original
-            && !(label.starts_with(|c: char| matches!(c, 'А'..='Я' | 'Ё'))
+        || !(label_is_original
+            || label.starts_with(|c: char| matches!(c, 'А'..='Я' | 'Ё'))
                 && label.chars().skip(1).all(|c| c.is_lowercase())
-                && russian_infinitive(&label.to_lowercase())))
+                && russian_infinitive(&label.to_lowercase()))
     {
         return None;
     }

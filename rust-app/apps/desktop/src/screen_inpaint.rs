@@ -534,7 +534,7 @@ pub(crate) fn anchored_overlap_ink(
                 }
             }
         }
-        if !touches_border && right - left + 1 <= glyph_height as usize {
+        if !touches_border && right - left < glyph_height as usize {
             owned.extend(component.iter().map(|&pixel| {
                 let x = strip.left + (pixel % width) as i64;
                 let y = capture_y(pixel / width);
@@ -1103,9 +1103,8 @@ fn restore_straight_dividers(
             continue;
         };
         if distance(first, last) > COLOR_TOLERANCE
-            || !sample(across - 1, before)
-                .is_some_and(|left| distance(left, first) >= EDGE_CONTRAST)
-            || !sample(across - 1, after).is_some_and(|left| distance(left, last) >= EDGE_CONTRAST)
+            || sample(across - 1, before).is_none_or(|left| distance(left, first) < EDGE_CONTRAST)
+            || sample(across - 1, after).is_none_or(|left| distance(left, last) < EDGE_CONTRAST)
         {
             continue;
         }

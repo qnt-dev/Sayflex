@@ -4432,7 +4432,7 @@ fn finish_open_latest_screen_translation(
     let live = runtime
         .screen_translation
         .borrow()
-        .latest_live_capture(now, &was_deleted);
+        .latest_live_capture(now, was_deleted);
     let newest = match (result, live) {
         (Ok(stored), Some((request_id, key)))
             if stored
