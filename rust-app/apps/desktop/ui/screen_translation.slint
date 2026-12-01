@@ -879,8 +879,13 @@ export component ScreenImageResult inherits Rectangle {
     }
     property <int> pair-request: 0;
     property <int> requested-pair: -1;
-    property <bool> pairs-beside: result-scroll.width >= root.image-content-width * 1px + 320px;
-    property <length> full-content-height: root.view-mode == 2
+    property <bool> show-pairs: root.view-mode == 2 || root.view-mode == 3;
+    property <bool> pairs-beside: root.view-mode == 2 && result-scroll.width >= root.image-content-width * 1px + 320px;
+    function reveal-pair(index: int) {
+        root.requested-pair = index;
+        root.pair-request += 1;
+    }
+    property <length> full-content-height: root.show-pairs
         ? max(root.total-content-height * 1px, dual-pairs.y + dual-pairs.height)
         : root.total-content-height * 1px;
     property <length> retained-scroll-height: 0px;
@@ -1195,19 +1200,20 @@ export component ScreenImageResult inherits Rectangle {
             // Original blocks can be selected for copying in ORIG.
             // Unchanged words also remain editable in the translated views.
             for block[index] in root.blocks: Rectangle {
-                visible: !root.use-fixture-blocks && (root.view-mode == 1 || block.editable-source);
+                visible: !root.use-fixture-blocks && (root.view-mode == 1 || block.editable-source
+                    || (root.view-mode == 3 && block.dual-pair));
                 x: block.source-x * 1px; y: block.source-y * 1px;
                 width: block.source-width * 1px; height: block.source-height * 1px;
                 background: transparent;
-                border-width: root.selected-block == index || source-touch.has-hover ? 1px : 0px;
+                border-width: !(root.view-mode == 3 && block.dual-pair)
+                    && (root.selected-block == index || source-touch.has-hover) ? 1px : 0px;
                 border-color: #f3e9cf80;
                 source-touch := TouchArea {
                     mouse-cursor: pointer;
                     clicked => {
                         root.block-selected(index);
-                        if root.view-mode == 2 && block.dual-pair {
-                            root.requested-pair = index;
-                            root.pair-request += 1;
+                        if root.show-pairs && block.dual-pair {
+                            root.reveal-pair(index);
                         }
                     }
                     double-clicked => {
@@ -1255,7 +1261,9 @@ export component ScreenImageResult inherits Rectangle {
                     mouse-cursor: pointer;
                     clicked => {
                         root.block-selected(index);
-                        if block.overflow && !root.editor-visible {
+                        if root.view-mode == 3 && block.dual-pair {
+                            root.reveal-pair(index);
+                        } else if block.overflow && !root.editor-visible {
                             root.block-edit-requested(index);
                         }
                     }
@@ -1289,10 +1297,10 @@ export component ScreenImageResult inherits Rectangle {
             // itself needs horizontal scrolling after a resize.
             dual-pairs := VerticalLayout {
                 x: root.pairs-beside ? root.image-content-width * 1px : -result-scroll.viewport-x;
-                y: root.pairs-beside ? 0px : root.image-content-height * 1px;
+                y: root.pairs-beside ? 0px : (root.view-mode == 3 ? root.total-content-height : root.image-content-height) * 1px;
                 width: root.pairs-beside ? result-scroll.width - self.x : result-scroll.width;
                 height: self.preferred-height;
-                for block[index] in (root.view-mode == 2 ? root.blocks : []): Rectangle {
+                for block[index] in (root.show-pairs ? root.blocks : []): Rectangle {
                     property <bool> show-pair: block.dual-pair;
                     property <int> request: root.pair-request;
                     changed request => {

@@ -15,6 +15,7 @@
   translation.
 - Fit adjacent translated lines on dense screenshots when the original pixels
   provide enough space. Keep failure markers clear of nearby translations.
+- Read the complete translation below the image when a block does not fit.
 - Recover connector names and quantity punctuation from the captured pixels.
 - Translate standalone English SAVE, START, and COPY labels into Spanish with
   the Compact model.

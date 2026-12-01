@@ -758,6 +758,18 @@ pub(crate) fn plan_screen_result_layout_with_frame(
                     || m.extent.bottom > measure_bounds.bottom)
                     .then_some(glyphs)
             });
+            if !fitted
+                && projection == ResultViewMode::OnImage
+                && (1..=4).contains(&line_boxes.len())
+                && value_rect.is_none()
+                && metrics.is_some()
+                && (horizontal_band.is_some()
+                    || !block.fragment_quads.iter().copied().any(|quad| {
+                        OrientedBox::new(quad).is_some_and(|oriented| oriented.angle.abs() >= 2.0)
+                    }))
+            {
+                pending_rows.push((index, placement, fringe));
+            }
             // DUAL needs both complete texts. A clipped preview would hide
             // the original under a label that cannot show the whole pair.
             let Some(rect) = rect.filter(|_| projection != ResultViewMode::Dual || fitted) else {
@@ -777,18 +789,6 @@ pub(crate) fn plan_screen_result_layout_with_frame(
                     && is_russian_read_more_label(&link.source)
                 {
                     review_paragraphs.push((index, placement));
-                }
-                if projection == ResultViewMode::OnImage
-                    && (1..=2).contains(&line_boxes.len())
-                    && value_rect.is_none()
-                    && metrics.is_some()
-                    && (horizontal_band.is_some()
-                        || !block.fragment_quads.iter().copied().any(|quad| {
-                            OrientedBox::new(quad)
-                                .is_some_and(|oriented| oriented.angle.abs() >= 2.0)
-                        }))
-                {
-                    pending_rows.push((index, placement, fringe));
                 }
                 row.replace_source = false;
                 row.not_placeable = true;
@@ -857,7 +857,9 @@ pub(crate) fn plan_screen_result_layout_with_frame(
         // may then use those final label rectangles on both sides.
         for adjust in [false, true] {
             for &(index, placement, fringe) in &pending_rows {
-                if plan.blocks[index].placed || (!adjust && plan.source_fragments[index].len() == 1)
+                if plan.blocks[index].placed
+                    || plan.source_fragments[index].len() > 2
+                    || (!adjust && plan.source_fragments[index].len() == 1)
                 {
                     continue;
                 }
@@ -904,40 +906,53 @@ pub(crate) fn plan_screen_result_layout_with_frame(
                 );
             }
         }
-        for rows in pending_rows.windows(2) {
-            retry_adjacent_rows(
-                &mut plan,
-                [rows[0], rows[1]],
-                frame,
-                (scale_x, scale_y),
-                measurer,
-            );
+        for preserved_neighbours in [false, true] {
+            for count in (2..=4).rev() {
+                for rows in pending_rows.windows(count) {
+                    retry_adjacent_rows(
+                        &mut plan,
+                        rows,
+                        frame,
+                        (scale_x, scale_y),
+                        measurer,
+                        preserved_neighbours,
+                    );
+                }
+            }
         }
     }
-    if projection == ResultViewMode::Dual {
+    if matches!(projection, ResultViewMode::Dual | ResultViewMode::OnImage) {
         let mut pair_height = 0.0;
         let available_width = (work_area.width - 32.0).max(1.0);
-        let beside = available_width >= image_width as f32 + 320.0;
+        let beside =
+            projection == ResultViewMode::Dual && available_width >= image_width as f32 + 320.0;
         let column_width = if beside {
             (available_width - image_width as f32).min(480.0)
         } else {
             (image_width as f32).max(380.0).min(available_width)
         };
         for (row, block) in plan.blocks.iter_mut().zip(blocks) {
-            if row.not_placeable && block.complete && !block.translation.trim().is_empty() {
+            let short_preview =
+                projection == ResultViewMode::OnImage && row.overflow && row.angle == 0.0;
+            if (row.not_placeable || short_preview)
+                && block.complete
+                && !block.translation.trim().is_empty()
+            {
                 row.dual_pair = true;
-                row.not_placeable = false;
-                row.overflow = false;
                 row.editable_source = true;
-                row.display_translation = mark_source_continuation(
-                    block.translation.clone(),
-                    row.cut_source_line.is_some(),
-                );
-                let text = projected_text(row, projection);
-                pair_height += measurer
-                    .measure(&text, (column_width - 32.0).max(1.0), 14.0, false)
-                    .height
-                    + 24.0;
+                if projection == ResultViewMode::Dual {
+                    row.not_placeable = false;
+                    row.overflow = false;
+                    row.display_translation = mark_source_continuation(
+                        block.translation.clone(),
+                        row.cut_source_line.is_some(),
+                    );
+                    let text = projected_text(row, projection);
+                    pair_height += measurer
+                        .measure(&text, (column_width - 32.0).max(1.0), 14.0, false)
+                        .height
+                        + 24.0;
+                }
             }
         }
         if pair_height > 0.0 {
@@ -1338,9 +1353,8 @@ fn retry_between_fixed_rows(
             let after_previous = previous.y + previous.height
                 - allowed_vertical_overlap(rect.3, previous.height, placement.leading_overlap());
             let shifted = (rect.0, rect.1.max(after_previous), rect.2, rect.3);
-            [rect, shifted].into_iter().find(|&candidate| {
-                candidate.1 >= placement.top
-                    && candidate.1 + candidate.3 <= placement.top + placement.source_height + 0.5
+            let accepts = |candidate: LayoutRect| {
+                candidate.1 + candidate.3 <= placement.top + placement.source_height + 0.5
                     && clear(candidate, Some(index + 1))
                     && (candidate.0 + candidate.2 <= placement.right + 0.5
                         || is_plain_outside_text(
@@ -1354,7 +1368,52 @@ fn retry_between_fixed_rows(
                             background,
                             &[to_pixels(last_line), to_pixels(next_line)],
                         ))
-            })?
+            };
+            [rect, shifted]
+                .into_iter()
+                .find(|&candidate| candidate.1 >= placement.top && accepts(candidate))
+                .or_else(|| {
+                    if !adjust
+                        || rect.3 <= placement.source_height
+                        || rect.3 - placement.source_height > 2.0 * scale.1
+                    {
+                        return None;
+                    }
+                    let next = &plan.blocks[index + 1];
+                    let low = (placement.top - 2.0 * scale.1).max(after_previous).max(0.0);
+                    let high = (next.y
+                        + allowed_vertical_overlap(
+                            rect.3,
+                            next.height,
+                            placement.leading_overlap(),
+                        )
+                        - rect.3)
+                        .min(placement.top + placement.source_height + 0.5 - rect.3);
+                    if low > high {
+                        return None;
+                    }
+                    let top = (low + high) / 2.0;
+                    let candidate = (rect.0, top, rect.2, rect.3);
+                    if top >= placement.top || !accepts(candidate) {
+                        return None;
+                    }
+                    let mut owned = vec![to_pixels(last_line)];
+                    for &(x, y, w, h) in &plan.source_fragments[index - 1] {
+                        if plan.masks.iter().any(|mask| {
+                            mask.block_id == previous.block_id
+                                && (mask.x, mask.y, mask.width, mask.height) == (x, y, w, h)
+                        }) {
+                            owned.push(to_pixels((x, y, w, h)));
+                        }
+                    }
+                    group_background_is_verified(
+                        frame,
+                        to_pixels((rect.0, top, rect.2, placement.top - top)),
+                        background,
+                        &owned,
+                    )
+                    .then_some(candidate)
+                })?
         } else {
             let measure = |right| {
                 wrapped(
@@ -1462,33 +1521,48 @@ fn retry_between_fixed_rows(
 
 fn retry_adjacent_rows(
     plan: &mut ScreenResultLayoutPlan,
-    rows: [(usize, Placement, Option<LayoutRect>); 2],
+    rows: &[(usize, Placement, Option<LayoutRect>)],
     frame: &RgbaFrame,
     scale: (f32, f32),
     measurer: &dyn ScreenTextMeasurer,
+    preserved_neighbours: bool,
 ) {
-    let [(first, above, above_fringe), (second, below, below_fringe)] = rows;
+    if !(2..=4).contains(&rows.len()) {
+        return;
+    }
+    let (first, group_top, _) = rows[0];
+    let (last, group_tail, _) = rows[rows.len() - 1];
+    let group = first..=last;
+    let group_bottom = group_tail.top + group_tail.source_height;
     let fixed = |index| {
         plan.blocks.get(index).is_some_and(|row: &BlockLayout| {
             row.placed && row.replace_source && !row.overflow && row.angle == 0.0
         })
     };
-    if first == 0
-        || second != first + 1
-        || !fixed(first - 1)
-        || !fixed(second + 1)
-        || plan.blocks[first].placed
-        || plan.blocks[second].placed
-        || (above.x - below.x).abs() > TEXT_HORIZONTAL_PADDING
-        || below.top <= above.top
-        || below.top > above.top + above.source_height
-    {
-        return;
-    }
-    let Some(background) = plan.blocks[first].source_background else {
-        return;
+    let boundary = |index: usize| {
+        fixed(index)
+            || (preserved_neighbours
+                && plan
+                    .blocks
+                    .get(index)
+                    .is_some_and(|row| !row.placed && !row.translation.trim().is_empty()))
     };
-    if plan.blocks[second].source_background != Some(background) {
+    if first == 0
+        || !boundary(first - 1)
+        || !boundary(last + 1)
+        || rows.iter().any(|&(index, _, _)| {
+            let row = &plan.blocks[index];
+            row.placed && !row.overflow
+        })
+        || rows.windows(2).any(|pair| {
+            let (first, above, _) = pair[0];
+            let (second, below, _) = pair[1];
+            second != first + 1
+                || (above.x - below.x).abs() > TEXT_HORIZONTAL_PADDING
+                || below.top <= above.top
+                || below.top > above.top + above.source_height
+        })
+    {
         return;
     }
     let to_pixels = |(x, y, w, h): LayoutRect| PixelRect {
@@ -1497,15 +1571,15 @@ fn retry_adjacent_rows(
         right: ((x + w) / scale.0).ceil() as i64,
         bottom: ((y + h) / scale.1).ceil() as i64,
     };
-    // Both unresolved source rows are erased together. An existing neighbour's
+    // The unresolved source rows are erased together. An existing neighbour's
     // padding is reusable only where its original fragment already has a mask.
-    let mut owned: Vec<_> = plan.source_fragments[first..=second]
+    let mut owned: Vec<_> = plan.source_fragments[group.clone()]
         .iter()
         .flatten()
         .copied()
         .map(to_pixels)
         .collect();
-    for index in [first - 1, second + 1] {
+    for index in [first - 1, last + 1] {
         let id = &plan.blocks[index].block_id;
         for &(x, y, w, h) in &plan.source_fragments[index] {
             if plan.masks.iter().any(|mask| {
@@ -1521,18 +1595,20 @@ fn retry_adjacent_rows(
             .source_fragments
             .iter()
             .enumerate()
-            .filter(|(index, _)| *index != first && *index != second && !fixed(*index))
+            .filter(|(index, _)| !group.contains(index) && !fixed(*index))
             .flat_map(|(_, fragments)| fragments)
             .any(|&source| rectangles_overlap(rect, source));
         !overlaps_retained_source
-            && [first - 1, second + 1].into_iter().all(|index| {
+            && [first - 1, last + 1].into_iter().all(|index| {
                 let row = &plan.blocks[index];
-                !rectangles_overlap(rect, (row.x, row.y, row.width, row.height))
+                !row.placed
+                    || !rectangles_overlap(rect, (row.x, row.y, row.width, row.height))
                     || (rect.1 + rect.3).min(row.y + row.height) - rect.1.max(row.y) <= gutter
             })
     };
-    let options = |index: usize, partner, placement: Placement| {
+    let options = |index: usize, placement: Placement| {
         let row = &plan.blocks[index];
+        let background = row.source_background?;
         let text = &row.display_translation;
         if text.contains(['\r', '\n']) {
             return None;
@@ -1540,7 +1616,7 @@ fn retry_adjacent_rows(
         let line = measurer
             .measure("Ag", UNBOUNDED_WIDTH, MIN_FONT_SIZE, row.bold)
             .height;
-        let (x, y, w, h) = wrapped(
+        let same_width = wrapped(
             text,
             &Placement {
                 bottom: viewport.1,
@@ -1550,52 +1626,162 @@ fn retry_adjacent_rows(
             MIN_FONT_SIZE,
             row.bold,
             measurer,
-        )?;
-        if h > 2.0 * line + TEXT_VERTICAL_PADDING + 0.5 {
-            return None;
-        }
+        );
+        let expanded_width = if placement.right + 0.5 < viewport.0 {
+            wrapped(
+                text,
+                &Placement {
+                    right: (placement.right + 4.0 * placement.source_height).min(viewport.0),
+                    bottom: viewport.1,
+                    ..placement
+                },
+                viewport,
+                MIN_FONT_SIZE,
+                row.bold,
+                measurer,
+            )
+            .filter(|rect| same_width.is_none_or(|narrow| rect.3 < narrow.3))
+        } else {
+            None
+        };
         let gutter = line * LEADING_OVERLAP;
-        let rects = [0.0_f32, -1.0, 1.0, -2.0, 2.0, -3.0, 3.0, -4.0, 4.0]
-            .into_iter()
-            .filter(|shift| shift.abs() <= gutter)
-            .map(|shift| (x, y + shift, w, h))
-            .filter(|&rect| {
-                rect.1 >= placement.top
-                    && rect.1 + rect.3
-                        <= (placement.top + placement.source_height).min(viewport.1) + 0.5
-                    && keeps_existing_rows_clear(rect, gutter)
-                    && label_is_clear(
+        let pair = rows.len() == 2;
+        let (band_top, band_bottom, max_lines, max_shift) = if pair {
+            (
+                placement.top,
+                placement.top + placement.source_height,
+                2.0,
+                gutter,
+            )
+        } else {
+            (group_top.top, group_bottom, 4.0, line)
+        };
+        let mut rects = Vec::new();
+        for (x, y, w, h) in [same_width, expanded_width].into_iter().flatten() {
+            if h > max_lines * line + TEXT_VERTICAL_PADDING + 0.5 {
+                continue;
+            }
+            let low = band_top.max(y - max_shift);
+            let high = (band_bottom.min(viewport.1) + 0.5 - h).min(y + max_shift);
+            if low > high {
+                continue;
+            }
+            let previous = &plan.blocks[first - 1];
+            let following = &plan.blocks[last + 1];
+            let edges = [
+                previous.y + previous.height - gutter,
+                following.y + gutter - h,
+                low,
+                high,
+            ];
+            let step = if pair { 1.0 } else { 2.0 };
+            let positions = std::iter::once(y)
+                .chain(
+                    (1..=8).flat_map(|offset| [y - offset as f32 * step, y + offset as f32 * step]),
+                )
+                .chain(edges);
+            for top in positions.filter(|top| (low..=high).contains(top)) {
+                let rect = (x, top, w, h);
+                if keeps_existing_rows_clear(rect, gutter)
+                    && label_rect_is_clear(
                         rect,
-                        index,
-                        Some(partner),
-                        &plan.source_fragments,
-                        &plan.blocks,
+                        label_obstacles_excluding(
+                            index,
+                            |other| group.contains(&other),
+                            |other| group.contains(&other),
+                            &plan.source_fragments,
+                            &plan.blocks,
+                        ),
                         LEADING_OVERLAP,
                     )
-                    && is_plain_outside_text(frame, to_pixels(rect), background, &owned)
-            })
-            .collect::<Vec<_>>();
+                    && !plan.connectors.iter().any(|line| {
+                        rectangles_overlap(
+                            rect,
+                            (
+                                line.start_x.min(line.end_x),
+                                line.start_y - 1.0,
+                                (line.end_x - line.start_x).abs(),
+                                2.0,
+                            ),
+                        )
+                    })
+                    && group_background_is_verified(frame, to_pixels(rect), background, &owned)
+                {
+                    rects.push(rect);
+                }
+            }
+        }
         Some((rects, gutter))
     };
-    let Some((above_options, above_gutter)) = options(first, second, above) else {
-        return;
-    };
-    let Some((below_options, below_gutter)) = options(second, first, below) else {
-        return;
-    };
-    let pair = above_options.into_iter().find_map(|upper| {
-        below_options
-            .iter()
-            .copied()
-            .find(|lower| {
-                lower.1 > upper.1 && upper.1 + upper.3 - lower.1 <= above_gutter.min(below_gutter)
-            })
-            .map(|lower| (upper, lower))
-    });
-    if let Some((upper, lower)) = pair {
-        place_recovered_row(plan, first, upper, above_fringe, false);
-        place_recovered_row(plan, second, lower, below_fringe, false);
+    let mut candidates = Vec::new();
+    let mut gutter = f32::INFINITY;
+    for &(index, placement, _) in rows {
+        let Some((rects, row_gutter)) = options(index, placement) else {
+            return;
+        };
+        gutter = gutter.min(row_gutter);
+        candidates.push(rects);
     }
+    let fits_after = |upper: LayoutRect, lower: LayoutRect| {
+        lower.1 > upper.1 && upper.1 + upper.3 - lower.1 <= gutter
+    };
+    // Discard positions that cannot be extended to the bottom of the run.
+    // This keeps the search bounded while preserving each row's preferred pose.
+    for index in (0..rows.len() - 1).rev() {
+        let (earlier, later) = candidates.split_at_mut(index + 1);
+        earlier[index].retain(|&upper| later[0].iter().any(|&lower| fits_after(upper, lower)));
+    }
+    let mut selected = Vec::new();
+    for rects in candidates {
+        let Some(rect) = rects
+            .into_iter()
+            .find(|&rect| selected.last().is_none_or(|&above| fits_after(above, rect)))
+        else {
+            return;
+        };
+        selected.push(rect);
+    }
+    plan.masks.retain(|mask| {
+        !rows
+            .iter()
+            .any(|&(index, _, _)| plan.blocks[index].block_id == mask.block_id)
+    });
+    for (&(index, _, fringe), rect) in rows.iter().zip(selected) {
+        place_recovered_row(plan, index, rect, fringe, false);
+    }
+}
+
+fn group_background_is_verified(
+    frame: &RgbaFrame,
+    rect: PixelRect,
+    measured: [u8; 3],
+    owned: &[PixelRect],
+) -> bool {
+    if is_plain_outside_text(frame, rect, measured, owned) {
+        return true;
+    }
+    if measured != [measured[0]; 3] {
+        return false;
+    }
+    // Adjacent antialiased glyphs can darken the measured paper color. Try an
+    // observed neutral from the candidate's outside edge, then verify every
+    // unowned pixel at the original tolerance.
+    let x = rect.right - 1;
+    (rect.top..rect.bottom)
+        .filter(|&y| {
+            !owned.iter().any(|region| {
+                (region.left..region.right).contains(&x) && (region.top..region.bottom).contains(&y)
+            })
+        })
+        .find_map(|y| match frame.pixel(x as u32, y as u32) {
+            Some([color, green, blue, 255])
+                if color == green && color == blue && color.abs_diff(measured[0]) <= 16 =>
+            {
+                Some([color; 3])
+            }
+            _ => None,
+        })
+        .is_some_and(|background| is_plain_outside_text(frame, rect, background, owned))
 }
 
 fn place_recovered_row(
@@ -2497,15 +2683,31 @@ fn label_obstacles<'a>(
     sources: &'a [Vec<LayoutRect>],
     placed: &'a [BlockLayout],
 ) -> impl Iterator<Item = LayoutRect> + 'a {
+    label_obstacles_excluding(
+        index,
+        move |other| Some(other) == skipped_source,
+        |_| false,
+        sources,
+        placed,
+    )
+}
+
+fn label_obstacles_excluding<'a>(
+    index: usize,
+    skipped_source: impl Fn(usize) -> bool + 'a,
+    skipped_label: impl Fn(usize) -> bool + 'a,
+    sources: &'a [Vec<LayoutRect>],
+    placed: &'a [BlockLayout],
+) -> impl Iterator<Item = LayoutRect> + 'a {
     let source_bounds = sources
         .iter()
         .enumerate()
-        .filter(move |(other, _)| *other != index && Some(*other) != skipped_source)
+        .filter(move |(other, _)| *other != index && !skipped_source(*other))
         .flat_map(|(_, fragments)| fragments.iter().copied());
     let placed_bounds = placed
         .iter()
         .enumerate()
-        .filter(move |(other, row)| *other != index && row.placed)
+        .filter(move |(other, row)| *other != index && row.placed && !skipped_label(*other))
         .map(|(_, row)| {
             if row.angle == 0.0 {
                 (row.x, row.y, row.width, row.height)
@@ -2533,7 +2735,19 @@ fn label_is_clear(
     placed: &[BlockLayout],
     leading: f32,
 ) -> bool {
-    !label_obstacles(index, skipped_source, sources, placed).any(|obstacle| {
+    label_rect_is_clear(
+        rect,
+        label_obstacles(index, skipped_source, sources, placed),
+        leading,
+    )
+}
+
+fn label_rect_is_clear(
+    rect: LayoutRect,
+    mut obstacles: impl Iterator<Item = LayoutRect>,
+    leading: f32,
+) -> bool {
+    !obstacles.any(|obstacle| {
         if !rectangles_overlap(rect, obstacle) {
             return false;
         }
@@ -4171,8 +4385,14 @@ mod tests {
             assert!(dual.masks.is_empty() && dual.unplaceable_rows.is_empty());
             assert_eq!(dual.blocks.len(), blocks.len());
             assert!(dual.content_width >= width + 320);
+            let on_image = layout(ResultViewMode::OnImage);
+            assert!(on_image.blocks[0].dual_pair && !on_image.blocks[0].replace_source);
+            assert_eq!(on_image.blocks[0].display_translation, translation);
+            assert!(on_image.blocks[1..].iter().all(|row| !row.dual_pair));
+            assert_eq!(on_image.content_width, width);
+            assert!(on_image.masks.is_empty());
             assert!(
-                layout(ResultViewMode::OnImage)
+                layout(ResultViewMode::Original)
                     .blocks
                     .iter()
                     .all(|row| !row.dual_pair)
@@ -4277,6 +4497,30 @@ mod tests {
         assert!(pair.absolute_position().y + pair.size().height <= 246.0);
         pair.invoke_accessible_default_action();
         assert_eq!(edited.get(), 1);
+
+        edited.set(-1);
+        window.set_screen_view_mode(3);
+        window.set_screen_total_content_height(260.0);
+        window.window().set_size(LogicalSize::new(1000.0, 490.0));
+        window.invoke_screen_restore_scroll(0.0, 0.0);
+        update_timers_and_animations();
+        window.window().take_snapshot().unwrap();
+        let image_pair = find(target, AccessibleRole::Button);
+        assert!(image_pair.absolute_position().x <= 24.0);
+        assert!(image_pair.absolute_position().y >= 260.0);
+        window.window().set_size(LogicalSize::new(400.0, 245.0));
+        scroll(0.0, -10_000.0);
+        assert!(window.get_screen_scroll_offset() > 0.0);
+        find(target, AccessibleRole::Button).invoke_accessible_default_action();
+        assert_eq!(edited.get(), 1);
+
+        window.set_screen_view_mode(1);
+        update_timers_and_animations();
+        window.window().take_snapshot().unwrap();
+        assert!(
+            !ElementHandle::find_by_accessible_label(&window, target)
+                .any(|element| element.accessible_role() == Some(AccessibleRole::Button))
+        );
     }
 
     #[test]
@@ -6294,10 +6538,29 @@ mod tests {
             source_height: 40.0,
             stacked: false,
         };
-        for (foreign_ink, expected) in [(false, true), (true, false)] {
+        for (preview, foreign_ink, expected) in [
+            (false, false, true),
+            (false, true, false),
+            (true, false, true),
+            (true, true, false),
+        ] {
             let mut plan = base.clone();
             for row in &mut plan.blocks[1..3] {
                 row.source_background = Some([255; 3]);
+            }
+            if preview {
+                let row = &mut plan.blocks[2];
+                row.placed = true;
+                row.replace_source = true;
+                row.overflow = true;
+                let (x, y, width, height) = plan.source_fragments[2][0];
+                plan.masks.push(super::MaskLayout {
+                    block_id: row.block_id.clone(),
+                    x,
+                    y,
+                    width,
+                    height,
+                });
             }
             let mut ink = vec![(165, 33), (40, 35), (40, 71)];
             if foreign_ink {
@@ -6321,20 +6584,126 @@ mod tests {
             .unwrap();
             super::retry_adjacent_rows(
                 &mut plan,
-                [
+                &[
                     (1, placement(28.0, 45.0), None),
                     (2, placement(62.0, 79.0), None),
                 ],
                 &frame,
                 (1.0, 1.0),
                 &normal_measurer(),
+                false,
             );
             assert_eq!(plan.blocks[1].placed, expected);
-            assert_eq!(plan.blocks[2].placed, expected);
-            assert_eq!(plan.masks.len(), if expected { 6 } else { 2 });
+            assert_eq!(plan.blocks[2].placed, expected || preview);
+            assert_eq!(plan.blocks[2].overflow, preview && !expected);
+            assert_eq!(
+                plan.masks.len(),
+                if expected {
+                    6
+                } else {
+                    2 + usize::from(preview)
+                }
+            );
             assert_eq!(plan.blocks[0].y, 10.0);
             assert_eq!(plan.blocks[3].y, 100.0);
         }
+    }
+
+    #[test]
+    fn four_adjacent_rows_share_space_without_moving_existing_labels() {
+        let blocks: Vec<_> = [(10, 26), (28, 40), (62, 42), (94, 40), (126, 42), (166, 23)]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (y, height))| BlockLayoutInput {
+                block_id: ScreenBlockId::from(format!("run-{index}")),
+                source: "old text".into(),
+                translation: match index {
+                    1 => "word ".repeat(13),
+                    2 => "short label".into(),
+                    _ => "word ".repeat(9),
+                },
+                bounds: local_rect(10, y, 120, height),
+                fragments: if (1..=4).contains(&index) {
+                    vec![
+                        local_rect(10, y, 120, 21),
+                        local_rect(10, y + 17, 120, height - 17),
+                    ]
+                } else {
+                    vec![]
+                },
+                quad: None,
+                fragment_quads: vec![],
+                complete: true,
+                confidence_milli: 999,
+            })
+            .collect();
+        let mut plan = plan_screen_result_layout(
+            crop_size(200, 190),
+            &blocks,
+            ResultViewMode::Original,
+            LogicalWorkArea {
+                width: 500.0,
+                height: 400.0,
+            },
+            &normal_measurer(),
+        );
+        for (index, y) in [(0, 10.0), (5, 166.0)] {
+            let row = &mut plan.blocks[index];
+            (row.x, row.y, row.width, row.height) = (10.0, y, 120.0, 18.0);
+            row.placed = true;
+            row.replace_source = true;
+        }
+        for row in &mut plan.blocks[1..5] {
+            row.source_background = Some([255; 3]);
+        }
+        plan.blocks[1].source_background = Some([242; 3]);
+        let placements = [28.0, 62.0, 94.0, 126.0].map(|top| super::Placement {
+            x: 10.0,
+            top,
+            band_top: top,
+            band_height: 20.0,
+            baseline: Some(top + 16.0),
+            right: 190.0,
+            growth_right: 190.0,
+            bottom: top + 32.0,
+            source_height: 40.0,
+            stacked: false,
+        });
+        let frame = RgbaFrame::try_new(
+            PhysicalRect {
+                x: 0,
+                y: 0,
+                width: 200,
+                height: 190,
+            },
+            800,
+            vec![255; 200 * 190 * 4],
+        )
+        .unwrap();
+        let members = [
+            (1, placements[0], None),
+            (2, placements[1], None),
+            (3, placements[2], None),
+            (4, placements[3], None),
+        ];
+        super::retry_adjacent_rows(
+            &mut plan,
+            &members,
+            &frame,
+            (1.0, 1.0),
+            &normal_measurer(),
+            false,
+        );
+        assert!(
+            plan.blocks[1..5]
+                .iter()
+                .all(|row| row.placed && !row.overflow)
+        );
+        assert!(plan.blocks[1].height > 40.0);
+        assert!(plan.blocks[2].y > placements[1].top + 8.0);
+        assert_eq!(plan.blocks[0].y, 10.0);
+        assert_eq!(plan.blocks[5].y, 166.0);
+        assert_eq!(plan.masks.len(), 8);
     }
 
     #[test]
