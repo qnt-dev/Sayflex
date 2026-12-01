@@ -4402,10 +4402,11 @@ mod tests {
 
     #[test]
     fn dual_pair_reflows_beside_or_below_the_image_and_uses_the_same_editor() {
+        #[cfg(debug_assertions)]
         use i_slint_backend_testing::{AccessibleRole, ElementHandle};
         use slint::{
             ComponentHandle, LogicalPosition, LogicalSize, ModelRc, VecModel,
-            platform::{WindowEvent, update_timers_and_animations},
+            platform::{PointerEventButton, WindowEvent, update_timers_and_animations},
         };
         use std::{cell::Cell, rc::Rc};
 
@@ -4444,6 +4445,56 @@ mod tests {
         let observed = edited.clone();
         window.on_screen_block_edit_requested(move |index| observed.set(index));
         window.show().unwrap();
+        let render = || {
+            window.window().dispatch_event(WindowEvent::PointerMoved {
+                position: LogicalPosition::new(0.0, 40.0),
+            });
+            update_timers_and_animations();
+            window.window().take_snapshot().unwrap()
+        };
+        let pair_top = |frame: &slint::SharedPixelBuffer<slint::Rgba8Pixel>| {
+            // Sample the plate inside the right margin, beyond the wrapped text.
+            let width = frame.width() as usize;
+            let x = width - 18;
+            (38..frame.height() as usize - 8).find(|y| {
+                let offset = (y * width + x) * 4;
+                frame.as_bytes()[offset..offset + 3] == [29, 32, 37]
+            })
+        };
+        let click = |x, y| {
+            let position = LogicalPosition::new(x, y);
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerMoved { position });
+            window.window().dispatch_event(WindowEvent::PointerPressed {
+                position,
+                button: PointerEventButton::Left,
+            });
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerReleased {
+                    position,
+                    button: PointerEventButton::Left,
+                });
+        };
+        let open_pair_editor = |frame: &slint::SharedPixelBuffer<slint::Rgba8Pixel>| {
+            edited.set(-1);
+            window.set_screen_selected_block(-1);
+            let x = frame.width() as f32 - 40.0;
+            let y = pair_top(frame).expect("missing scrolled pair") as f32 + 8.0;
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(1));
+            click(x, y);
+            assert_eq!(window.get_screen_selected_block(), 1);
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(80));
+            click(x, y);
+            assert_eq!(
+                edited.get(),
+                1,
+                "pair editor in mode {}",
+                window.get_screen_view_mode()
+            );
+        };
+        #[cfg(debug_assertions)]
         let find = |label: &str, role: AccessibleRole| {
             ElementHandle::find_by_accessible_label(&window, label)
                 .find(|element| element.accessible_role() == Some(role))
@@ -4455,25 +4506,31 @@ mod tests {
                 })
         };
         window.window().set_size(LogicalSize::new(1000.0, 490.0));
-        update_timers_and_animations();
-        window.window().take_snapshot().unwrap();
-        let wide_pair = find(target, AccessibleRole::Button);
-        assert!(wide_pair.absolute_position().x >= 439.0);
-        let wide_height = wide_pair.size().height;
-        assert!(wide_height > 40.0);
-        let original = find(source, AccessibleRole::Text);
-        let translated = find(target, AccessibleRole::Text);
-        assert!(
-            translated.absolute_position().y
-                >= original.absolute_position().y + original.size().height + 7.5
-        );
+        assert!(pair_top(&render()).unwrap() < 100);
+        #[cfg(debug_assertions)]
+        let wide_height = {
+            let wide_pair = find(target, AccessibleRole::Button);
+            assert!(wide_pair.absolute_position().x >= 439.0);
+            let wide_height = wide_pair.size().height;
+            assert!(wide_height > 40.0);
+            let original = find(source, AccessibleRole::Text);
+            let translated = find(target, AccessibleRole::Text);
+            assert!(
+                translated.absolute_position().y
+                    >= original.absolute_position().y + original.size().height + 7.5
+            );
+            wide_height
+        };
         window.window().set_size(LogicalSize::new(400.0, 470.0));
-        update_timers_and_animations();
-        window.window().take_snapshot().unwrap();
-        let narrow = find(target, AccessibleRole::Button);
-        assert!(narrow.absolute_position().y >= 222.0);
-        assert!(narrow.size().height > wide_height);
-        let start_x = narrow.absolute_position().x;
+        let narrow_top = pair_top(&render()).unwrap();
+        assert!(narrow_top >= 38 + 222);
+        #[cfg(debug_assertions)]
+        let start_x = {
+            let narrow = find(target, AccessibleRole::Button);
+            assert!(narrow.absolute_position().y >= 222.0);
+            assert!(narrow.size().height > wide_height);
+            narrow.absolute_position().x
+        };
         let scroll = |delta_x, delta_y| {
             window
                 .window()
@@ -4482,41 +4539,53 @@ mod tests {
                     delta_x,
                     delta_y,
                 });
-            update_timers_and_animations();
-            window.window().take_snapshot().unwrap();
+            render()
         };
-        scroll(-10_000.0, 0.0);
+        assert_eq!(pair_top(&scroll(-10_000.0, 0.0)), Some(narrow_top));
         assert!(window.get_screen_scroll_x() > 0.0);
+        #[cfg(debug_assertions)]
         assert!(
             (find(target, AccessibleRole::Button).absolute_position().x - start_x).abs() <= 1.0
         );
         window.window().set_size(LogicalSize::new(400.0, 245.0));
-        scroll(0.0, -10_000.0);
-        let pair = find(target, AccessibleRole::Button);
+        let scrolled_dual = scroll(0.0, -10_000.0);
         assert!(window.get_screen_scroll_offset() > 0.0);
-        assert!(pair.absolute_position().y + pair.size().height <= 246.0);
-        pair.invoke_accessible_default_action();
-        assert_eq!(edited.get(), 1);
+        #[cfg(debug_assertions)]
+        {
+            let pair = find(target, AccessibleRole::Button);
+            assert!(pair.absolute_position().y + pair.size().height <= 246.0);
+            pair.invoke_accessible_default_action();
+            assert_eq!(edited.get(), 1);
+        }
+        open_pair_editor(&scrolled_dual);
 
-        edited.set(-1);
         window.set_screen_view_mode(3);
+        window.set_screen_selected_block(-1);
         window.set_screen_total_content_height(260.0);
         window.window().set_size(LogicalSize::new(1000.0, 490.0));
         window.invoke_screen_restore_scroll(0.0, 0.0);
-        update_timers_and_animations();
-        window.window().take_snapshot().unwrap();
-        let image_pair = find(target, AccessibleRole::Button);
-        assert!(image_pair.absolute_position().x <= 24.0);
-        assert!(image_pair.absolute_position().y >= 260.0);
+        assert!(pair_top(&render()).unwrap() >= 38 + 260);
+        #[cfg(debug_assertions)]
+        {
+            let image_pair = find(target, AccessibleRole::Button);
+            assert!(image_pair.absolute_position().x <= 24.0);
+            assert!(image_pair.absolute_position().y >= 260.0);
+        }
         window.window().set_size(LogicalSize::new(400.0, 245.0));
-        scroll(0.0, -10_000.0);
+        assert!(pair_top(&render()).is_none());
+        let revealed_pair = scroll(0.0, -10_000.0);
         assert!(window.get_screen_scroll_offset() > 0.0);
-        find(target, AccessibleRole::Button).invoke_accessible_default_action();
-        assert_eq!(edited.get(), 1);
+        #[cfg(debug_assertions)]
+        {
+            edited.set(-1);
+            find(target, AccessibleRole::Button).invoke_accessible_default_action();
+            assert_eq!(edited.get(), 1);
+        }
+        open_pair_editor(&revealed_pair);
 
         window.set_screen_view_mode(1);
-        update_timers_and_animations();
-        window.window().take_snapshot().unwrap();
+        assert!(pair_top(&render()).is_none());
+        #[cfg(debug_assertions)]
         assert!(
             !ElementHandle::find_by_accessible_label(&window, target)
                 .any(|element| element.accessible_role() == Some(AccessibleRole::Button))
