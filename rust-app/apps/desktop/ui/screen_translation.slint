@@ -11,7 +11,16 @@ export struct ScreenRouteCapabilities {
 export struct ScreenOcrRowClip { x: int, y: int, width: int, height: int }
 export struct ScreenSplitBoundary { cut-fragment: int, before: ScreenOcrRowClip, after: ScreenOcrRowClip }
 
-export struct ScreenWarningOcclusion { top: bool, bottom: bool, left: bool, right: bool }
+export struct ScreenWarningOcclusion {
+    top: bool,
+    bottom: bool,
+    left: bool,
+    right: bool,
+    fallback-x: float,
+    fallback-y: float,
+    fallback-width: float,
+    fallback-height: float,
+}
 
 export struct ScreenBlockOverlay {
     block-id: string,
@@ -42,6 +51,7 @@ export struct ScreenBlockOverlay {
     dual-pair: bool,
     not-placeable: bool,
     warning-occlusion: ScreenWarningOcclusion,
+    selection-occlusion: ScreenWarningOcclusion,
     editable-source: bool,
     overflow: bool,
     callout: bool,
@@ -170,6 +180,7 @@ component TranslatedLabel inherits Rectangle {
     in property <string> translated-text;
     in property <bool> dual: false;
     in property <bool> selected-label: false;
+    in property <ScreenWarningOcclusion> selection-occlusion;
     in property <bool> focus-on-click: true;
     in property <bool> dimmed: false;
     in property <bool> callout: false;
@@ -184,13 +195,22 @@ component TranslatedLabel inherits Rectangle {
     callback selected();
     callback edit-requested();
 
+    property <bool> outlined: root.selected-label || touch.has-hover;
+    property <length> stroke: min(1px, root.width, root.height);
+    property <bool> clipped-stroke: root.selection-occlusion.top || root.selection-occlusion.bottom
+        || root.selection-occlusion.left || root.selection-occlusion.right;
+    property <bool> has-safe-segment: root.selection-occlusion.fallback-width > 0
+        && root.selection-occlusion.fallback-height > 0;
+    property <bool> tint-selection-ink: root.selected-label && !root.has-safe-segment
+        && root.selection-occlusion.top && root.selection-occlusion.bottom
+        && root.selection-occlusion.left && root.selection-occlusion.right;
     border-radius: 3px;
     forward-focus: key-focus;
-    border-width: root.selected-label || touch.has-hover ? 1px : 0px;
+    border-width: root.outlined && !root.clipped-stroke ? 1px : 0px;
     border-color: root.selected-label ? Theme.red : root.ink.with-alpha(0.5);
     background: root.plated
-        ? (touch.has-hover ? root.plate.mix(root.ink, 0.88) : root.plate)
-        : (touch.has-hover ? root.ink.with-alpha(0.1) : transparent);
+        ? (touch.has-hover && !root.clipped-stroke ? root.plate.mix(root.ink, 0.88) : root.plate)
+        : (touch.has-hover && !root.clipped-stroke ? root.ink.with-alpha(0.1) : transparent);
     clip: true;
     // While one block is edited the others step back. Only their text fades:
     // fading the whole block let the original glyphs under its plate show
@@ -202,6 +222,23 @@ component TranslatedLabel inherits Rectangle {
     accessible-enabled: root.interactive && root.keyboard-entry;
     accessible-action-default => { if root.interactive { root.edit-requested(); } }
 
+    for side in [0, 1, 2, 3]: Rectangle {
+        visible: root.outlined && root.clipped-stroke && !(side == 0 ? root.selection-occlusion.top
+            : side == 1 ? root.selection-occlusion.bottom
+            : side == 2 ? root.selection-occlusion.left : root.selection-occlusion.right);
+        x: side == 3 ? root.width - root.stroke : 0px;
+        y: side == 1 ? root.height - root.stroke : 0px;
+        width: side < 2 ? root.width : root.stroke;
+        height: side < 2 ? root.stroke : root.height;
+        background: root.border-color;
+    }
+    if root.outlined && root.has-safe-segment: Rectangle {
+        x: root.selection-occlusion.fallback-x * 1px;
+        y: root.selection-occlusion.fallback-y * 1px;
+        width: root.selection-occlusion.fallback-width * 1px;
+        height: root.selection-occlusion.fallback-height * 1px;
+        background: root.border-color;
+    }
     if root.shadow.alpha > 0: Text {
         x: 5px;
         y: 2px;
@@ -224,7 +261,7 @@ component TranslatedLabel inherits Rectangle {
         text: root.dual
             ? root.source-text + "\n" + root.translated-text
             : root.translated-text;
-        color: root.ink;
+        color: root.tint-selection-ink ? root.ink.mix(Theme.red, 0.45) : root.ink;
         opacity: root.ink-opacity;
         font-size: max(12px, root.text-size);
         font-weight: root.text-weight;
@@ -352,6 +389,7 @@ component ScreenImageCanvas inherits Rectangle {
         dual: root.view-mode == 2;
         interactive: root.interactive;
         selected-label: root.interactive && root.selected-block == self.logical-index;
+        selection-occlusion: block.selection-occlusion;
         focus-on-click: !root.editor-visible;
         dimmed: root.interactive && root.dim-other-blocks && root.selected-block != self.logical-index;
         callout: block.callout;
@@ -1202,6 +1240,13 @@ export component ScreenImageResult inherits Rectangle {
                     width: side < 2 ? warning.width : warning.stroke;
                     height: side < 2 ? warning.stroke : warning.height;
                     background: #d7a45b;
+                }
+                if block.warning-occlusion.fallback-width > 0 && block.warning-occlusion.fallback-height > 0: Rectangle {
+                    x: block.warning-occlusion.fallback-x * 1px;
+                    y: block.warning-occlusion.fallback-y * 1px;
+                    width: block.warning-occlusion.fallback-width * 1px;
+                    height: block.warning-occlusion.fallback-height * 1px;
+                    background: warning.border-color;
                 }
                 accessible-role: button;
                 accessible-label: block.failed ? @tr("Not translated") + ": " + block.source : block.translation;

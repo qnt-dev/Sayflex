@@ -46,6 +46,7 @@ Describe 'Screen translation release tests' {
         'screen_result_view::tests::long_label_cannot_cross_a_neighbour_or_move_to_the_other_column'
         'screen_result_view::tests::a_dense_numbered_item_keeps_its_indent_when_two_lines_fit'
         'screen_result_view::tests::failed_outline_keeps_safe_edges_around_a_nearby_translation'
+        'screen_result_view::tests::selected_translation_outline_keeps_the_preceding_source_pixels'
         'screen_translation::tests::provider_failure_keeps_unpaired_numeric_rows_through_archive_and_retry'
         'screen_result_view::capitalized_overlay_preserves_case_sensitive_literals'
         'screenshot_store::tests::interrupted_checkpoint_reopens_ready_rows_and_respects_save_order'
@@ -54,6 +55,7 @@ Describe 'Screen translation release tests' {
         'translation_failure_transition_tests::copy_uses_displayed_rows_until_queued_partial_refresh'
         'translation_failure_transition_tests::screen_copy_worker_receipts_preserve_retry_and_window_ownership'
         'screen_result::tests::four_line_review_splits_only_the_selected_geometry_and_preserves_the_link'
+        'screen_result::tests::splitting_and_merging_use_the_original_fragments_and_reject_other_columns'
         'screen_inpaint::tests::a_pale_seam_reclaims_upper_ink_without_erasing_a_kept_line_or_icon'
         'settings_document::settings_document_tests::startup_scrubs_companion_in_installer_language_temporary_without_recovery'
     )

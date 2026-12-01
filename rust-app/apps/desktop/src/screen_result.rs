@@ -678,9 +678,14 @@ impl ScreenTranslationDocument {
             return None;
         }
         let bounds = fragment_bounds(&[first.bounds, next.bounds])?;
-        // A merge must not enclose a third source region between the two boxes.
+        // A merge must not newly enclose a third source region. OCR padding
+        // can already put a separate inline label inside either input box.
         if self.blocks.iter().any(|(id, block)| {
-            id != block_id && id != next_id && contains_rect_center(bounds, block.bounds)
+            id != block_id
+                && id != next_id
+                && contains_rect_center(bounds, block.bounds)
+                && !contains_rect_center(first.bounds, block.bounds)
+                && !contains_rect_center(next.bounds, block.bounds)
         }) {
             return None;
         }
@@ -1475,7 +1480,7 @@ mod tests {
             rect(14, 141, 330, 20),
         ];
         let first = "Software is downloaded through a QR code. The software UI is basic and isn't intuitive, however, the instructions that come with";
-        let second = "the device will help. This thing is AMAZiNG! I copied the .exe file to my work computer (scanned it for viruses before d";
+        let second = "the device will help. This thing is AMAZING! I copied the .exe file to my work computer (scanned it for viruses before d";
         let quads = [
             [(14, 94), (407, 94), (407, 112), (14, 112)],
             [(14, 110), (417, 110), (417, 128), (14, 128)],
@@ -1568,6 +1573,30 @@ mod tests {
         .unwrap();
         assert_eq!(next.copy_text().unwrap(), "Первая\n\nВторая\n\nЧитать ещё");
         assert_eq!(next.source_blocks()[2].bounds, rect(344, 141, 83, 19));
+
+        assert!(next.can_merge_ocr_block(&review_id));
+        let mut merged = next
+            .retry_after_ocr_edit(
+                RequestId::new(),
+                next.revision(),
+                &review_id,
+                OcrBlockEdit::MergeNext,
+            )
+            .unwrap();
+        let original = doc.source_blocks();
+        assert_eq!(merged.machine_input_blocks(), original[..1]);
+        assert_eq!(merged.source_blocks(), original);
+        merged
+            .apply_machine_blocks(
+                merged.request_id(),
+                merged.revision(),
+                vec![translated("review", "Объединённый отзыв")],
+            )
+            .unwrap();
+        assert_eq!(
+            merged.copy_text().unwrap(),
+            "Объединённый отзыв\n\nЧитать ещё"
+        );
     }
 
     #[test]
@@ -1722,6 +1751,19 @@ mod tests {
             assert!(!block.ocr_readings_disagree);
         }
         assert!(!split.can_merge_ocr_block(&input[1].block_id));
+        let mut intervening_region = split.clone();
+        let between = intervening_region
+            .blocks
+            .get_mut(&ScreenBlockId::from("col"))
+            .unwrap();
+        between.bounds = PhysicalRect {
+            x: 20,
+            y: 28,
+            width: 18,
+            height: 2,
+        };
+        between.fragments = vec![between.bounds];
+        assert!(!intervening_region.can_merge_ocr_block(&id));
         split.retain_interrupted_translation(None).unwrap();
         split
             .blocks

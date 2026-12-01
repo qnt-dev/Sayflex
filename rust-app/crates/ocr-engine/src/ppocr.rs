@@ -782,13 +782,13 @@ impl PpOcrAdapter {
             }
         }
         for (index, crop) in rotated {
-            if let Some((family, mut line)) = replacements[index].take() {
-                if let Some(quad) = line.quad.as_mut() {
-                    quad.points.rotate_left(2);
-                }
+            if apply_rotated_line(
+                &mut lines[index],
+                replacements[index].take(),
+                confirmed.contains_key(&index),
+                &mut disputed_bytes[index],
+            ) {
                 crops[index] = crop;
-                lines[index] = Some((family, line));
-                disputed_bytes[index] = None;
             }
         }
         Ok(())
@@ -812,19 +812,50 @@ fn needs_rotation_retry(line: Option<&OcrLine>) -> bool {
 }
 
 fn convincing_rotation(original: Option<&OcrLine>, candidate: &OcrLine, confirmed: bool) -> bool {
+    let text = candidate.text.trim();
+    if text.is_empty() || candidate.confidence_milli < ROTATION_ACCEPT_CONFIDENCE_MILLI {
+        return false;
+    }
+    if let Some(line) = original
+        && text == line.text.trim()
+    {
+        // A confirmed change of axes can leave the text itself unchanged.
+        return confirmed;
+    }
     let letter_count = |line: &OcrLine| line.text.chars().filter(|c| c.is_alphabetic()).count();
     let letters = letter_count(candidate);
     letters >= 2
-        && candidate.confidence_milli >= ROTATION_ACCEPT_CONFIDENCE_MILLI
         && original.is_none_or(|line| {
-            candidate.text.trim() != line.text.trim()
-                && (confirmed
-                    || (letters >= letter_count(line)
-                        && candidate
-                            .confidence_milli
-                            .saturating_sub(line.confidence_milli)
-                            >= ROTATION_CONFIDENCE_GAIN_MILLI))
+            confirmed
+                || (letters >= letter_count(line)
+                    && candidate
+                        .confidence_milli
+                        .saturating_sub(line.confidence_milli)
+                        >= ROTATION_CONFIDENCE_GAIN_MILLI)
         })
+}
+
+fn apply_rotated_line(
+    selected: &mut Option<(ModelFamily, OcrLine)>,
+    replacement: Option<(ModelFamily, OcrLine)>,
+    confirmed: bool,
+    disputed_byte: &mut Option<usize>,
+) -> bool {
+    if let Some((family, mut line)) = replacement {
+        if let Some(quad) = line.quad.as_mut() {
+            quad.points.rotate_left(2);
+        }
+        *selected = Some((family, line));
+        *disputed_byte = None;
+        return true;
+    }
+    if confirmed && let Some((_, line)) = selected {
+        line.ocr_readings_disagree = true;
+        // The entire reading needs review. Keep the warning on the body
+        // even if a later pass extracts a separately verified link.
+        *disputed_byte = Some(0);
+    }
+    false
 }
 
 fn is_tall(bounds: &BoundingBox) -> bool {
@@ -1765,10 +1796,15 @@ mod tests {
         let corrected = line("SNOW", 990).unwrap();
         assert!(!super::convincing_rotation(Some(&wrong), &corrected, false));
         assert!(super::convincing_rotation(Some(&wrong), &corrected, true));
-        assert!(!super::convincing_rotation(
+        assert!(super::convincing_rotation(
             Some(&corrected),
             &corrected,
             true
+        ));
+        assert!(!super::convincing_rotation(
+            Some(&corrected),
+            &corrected,
+            false
         ));
         assert!(!super::convincing_rotation(
             Some(&wrong),
@@ -1790,6 +1826,53 @@ mod tests {
             &line("new text", 850).unwrap(),
             false,
         ));
+    }
+
+    #[test]
+    fn confirmed_rotation_warns_without_credible_reread_and_accepts_matching_text() {
+        use rust_protocol::{PhysicalPoint, PhysicalQuad};
+
+        let original = line("MONS", 1000).unwrap();
+        let rotated = line("SNOW", 850).unwrap();
+        for confirmed in [false, true] {
+            let mut selected = Some((ModelFamily::English, original.clone()));
+            let mut disputed_byte = None;
+            let replacement = super::convincing_rotation(Some(&original), &rotated, confirmed)
+                .then(|| (ModelFamily::English, rotated.clone()));
+            assert!(!super::apply_rotated_line(
+                &mut selected,
+                replacement,
+                confirmed,
+                &mut disputed_byte,
+            ));
+            let retained = selected.unwrap().1;
+            assert_eq!(retained.text, original.text);
+            assert_eq!(retained.ocr_readings_disagree, confirmed);
+            assert_eq!(disputed_byte, confirmed.then_some(0));
+        }
+
+        let quad = PhysicalQuad {
+            points: [(0, 0), (20, 0), (20, 10), (0, 10)].map(|(x, y)| PhysicalPoint { x, y }),
+        };
+        for text in ["WOW", "22"] {
+            let original = line(text, 1000).unwrap();
+            let mut rotated = line(text, 990).unwrap();
+            rotated.quad = Some(quad);
+            assert!(super::convincing_rotation(Some(&original), &rotated, true));
+            let mut selected = Some((ModelFamily::English, original));
+            let mut disputed_byte = None;
+            assert!(super::apply_rotated_line(
+                &mut selected,
+                Some((ModelFamily::English, rotated)),
+                true,
+                &mut disputed_byte,
+            ));
+            let updated = selected.unwrap().1;
+            assert_eq!(updated.text, text);
+            assert_eq!(updated.quad.unwrap().points[0], quad.points[2]);
+            assert!(!updated.ocr_readings_disagree);
+            assert_eq!(disputed_byte, None);
+        }
     }
 
     #[test]

@@ -2366,18 +2366,102 @@ fn source_warning_occlusion(
     if stroke <= 0.0 {
         return ScreenWarningOcclusion::default();
     }
+    // Keep bounds plus one logical pixel free for raster edge coverage.
+    let protected =
+        neighbours.map(|(x, y, width, height)| (x - 1.0, y - 1.0, width + 2.0, height + 2.0));
+    let top = (x, y, width, stroke);
+    let bottom = (x, y + height - stroke, width, stroke);
+    let left = (x, y, stroke, height);
+    let right = (x + width - stroke, y, stroke, height);
     let blocked = |edge| {
-        neighbours.clone().any(|(x, y, width, height)| {
-            // Keep bounds plus one logical pixel free for raster edge coverage.
-            rectangles_overlap(edge, (x - 1.0, y - 1.0, width + 2.0, height + 2.0))
-        })
+        protected
+            .clone()
+            .any(|bounds| rectangles_overlap(edge, bounds))
     };
-    ScreenWarningOcclusion {
-        top: blocked((x, y, width, stroke)),
-        bottom: blocked((x, y + height - stroke, width, stroke)),
-        left: blocked((x, y, stroke, height)),
-        right: blocked((x + width - stroke, y, stroke, height)),
+    let mut warning = ScreenWarningOcclusion {
+        top: blocked(top),
+        bottom: blocked(bottom),
+        left: blocked(left),
+        right: blocked(right),
+        ..ScreenWarningOcclusion::default()
+    };
+    if warning.top && warning.bottom && warning.left && warning.right {
+        let fallback = [(top, true), (bottom, true), (left, false), (right, false)]
+            .into_iter()
+            .filter_map(|(edge, horizontal)| {
+                clear_warning_edge_segment(edge, horizontal, protected.clone())
+            })
+            .max_by(|a, b| a.2.max(a.3).total_cmp(&b.2.max(b.3)));
+        if let Some((left, top, width, height)) = fallback {
+            warning.fallback_x = left - x;
+            warning.fallback_y = top - y;
+            warning.fallback_width = width;
+            warning.fallback_height = height;
+        }
     }
+    warning
+}
+
+fn selection_outline_occlusion(
+    (x, y, width, height): LayoutRect,
+    angle: f32,
+    retained_source: impl Iterator<Item = LayoutRect> + Clone,
+) -> ScreenWarningOcclusion {
+    if angle == 0.0 {
+        return source_warning_occlusion((x, y, width, height), retained_source);
+    }
+
+    // The label's stroke rotates with it. Protect conservative bounds in
+    // that same coordinate system so these offsets apply to the drawn sides.
+    let (sin, cos) = (-angle).to_radians().sin_cos();
+    let in_label = retained_source.map(|(left, top, width, height)| {
+        let (dx, dy) = (left - x, top - y);
+        painted_label_bounds(
+            (dx * cos - dy * sin, dx * sin + dy * cos, width, height),
+            -angle,
+        )
+    });
+    source_warning_occlusion((0.0, 0.0, width, height), in_label)
+}
+
+fn clear_warning_edge_segment(
+    edge: LayoutRect,
+    horizontal: bool,
+    protected: impl Iterator<Item = LayoutRect>,
+) -> Option<LayoutRect> {
+    let (x, y, width, height) = edge;
+    let (start, end) = if horizontal {
+        (x, x + width)
+    } else {
+        (y, y + height)
+    };
+    let mut blocked: Vec<_> = protected
+        .filter(|&bounds| rectangles_overlap(edge, bounds))
+        .map(|(x, y, width, height)| {
+            if horizontal {
+                (x, x + width)
+            } else {
+                (y, y + height)
+            }
+        })
+        .collect();
+    blocked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut cursor = start;
+    let mut best = (start, 0.0);
+    for (blocked_start, blocked_end) in blocked.into_iter().chain([(end, end)]) {
+        let length = blocked_start - cursor;
+        if length > best.1 {
+            best = (cursor, length);
+        }
+        cursor = cursor.max(blocked_end);
+    }
+
+    (best.1 >= 1.0).then_some(if horizontal {
+        (best.0, y, best.1, height)
+    } else {
+        (x, best.0, width, best.1)
+    })
 }
 
 pub(crate) fn apply_snapshot(
@@ -2494,6 +2578,28 @@ pub(crate) fn apply_snapshot(
             }
         }
     }
+    let retained_source = if projection == ResultViewMode::OnImage {
+        layouts
+            .iter()
+            .zip(&plan.source_fragments)
+            .enumerate()
+            .filter(|(_, (row, _))| !row.placed || !row.replace_source || row.callout)
+            .flat_map(|(index, (_, fragments))| {
+                fragments.iter().copied().map(move |rect| (index, rect))
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let selection_occlusion = |index, rect, angle| {
+        if retained_source.is_empty() {
+            return ScreenWarningOcclusion::default();
+        }
+        let neighbours = retained_source
+            .iter()
+            .filter_map(|&(other, rect)| (other != index).then_some(rect));
+        selection_outline_occlusion(rect, angle, neighbours)
+    };
     let rows = layouts
         .iter()
         .zip(&snapshot.blocks)
@@ -2566,6 +2672,15 @@ pub(crate) fn apply_snapshot(
                 callout: block.callout,
                 not_placeable,
                 warning_occlusion,
+                selection_occlusion: if block.placed && block.text_lines.is_empty() {
+                    selection_occlusion(
+                        index,
+                        (block.x, block.y, block.width, block.height),
+                        block.angle,
+                    )
+                } else {
+                    ScreenWarningOcclusion::default()
+                },
                 editable_source: block.editable_source,
                 overflow: block.overflow,
                 font_size: block.font_size,
@@ -2626,6 +2741,8 @@ pub(crate) fn apply_snapshot(
                     layout.text_lines.iter().enumerate()
                 {
                     (paint.x, paint.y, paint.width, paint.height) = (x, y, width, height);
+                    paint.selection_occlusion =
+                        selection_occlusion(index, (x, y, width, height), paint.angle);
                     paint.translation = text.as_str().into();
                     paint.secondary_line = line > 0;
                     paint_blocks.push(paint.clone());
@@ -4454,6 +4571,159 @@ mod tests {
     }
 
     #[test]
+    fn fully_clipped_warning_marks_the_clear_side_between_dense_labels() {
+        let warning = super::source_warning_occlusion(
+            (33.0, 570.0, 97.0, 20.0),
+            [(34.0, 553.591, 184.0, 21.0), (34.0, 585.591, 188.0, 21.0)].into_iter(),
+        );
+        assert!(warning.top && warning.bottom && warning.left && warning.right);
+        assert_eq!(
+            warning.fallback_width, 1.0,
+            "the failed row needs a visible marker"
+        );
+        assert!(matches!(warning.fallback_x, 0.0 | 96.0));
+        assert!(warning.fallback_height >= 8.0);
+        assert!(warning.fallback_y >= 5.59);
+        assert!(warning.fallback_y + warning.fallback_height <= 14.60);
+    }
+
+    #[test]
+    fn fully_clipped_warning_can_keep_a_horizontal_segment() {
+        let warning = super::source_warning_occlusion(
+            (10.0, 20.0, 30.0, 10.0),
+            [(8.0, 20.0, 4.0, 10.0), (38.0, 20.0, 4.0, 10.0)].into_iter(),
+        );
+        assert!(warning.top && warning.bottom && warning.left && warning.right);
+        assert_eq!(warning.fallback_height, 1.0);
+        assert_eq!(warning.fallback_x, 3.0);
+        assert_eq!(warning.fallback_width, 24.0);
+        assert!(matches!(warning.fallback_y, 0.0 | 9.0));
+    }
+
+    #[test]
+    fn warning_does_not_paint_a_fallback_when_no_edge_has_room() {
+        let warning = super::source_warning_occlusion(
+            (33.0, 570.0, 97.0, 20.0),
+            [
+                (33.0, 568.0, 97.0, 2.0),
+                (33.0, 590.0, 97.0, 2.0),
+                (31.0, 570.0, 2.0, 20.0),
+                (130.0, 570.0, 2.0, 20.0),
+            ]
+            .into_iter(),
+        );
+        assert!(warning.top && warning.bottom && warning.left && warning.right);
+        assert_eq!(
+            (warning.fallback_width, warning.fallback_height),
+            (0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn selected_translation_outline_keeps_the_preceding_source_pixels() {
+        use slint::{
+            Color, ComponentHandle, Image, LogicalSize, ModelRc, Rgba8Pixel, SharedPixelBuffer,
+            VecModel,
+        };
+
+        slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+            i_slint_backend_testing::TestingBackendOptions {
+                mock_time: true,
+                threading: false,
+                renderer_name: Some("skia".into()),
+            },
+        )))
+        .unwrap();
+        let window = crate::ScreenTranslationWindow::new().unwrap();
+        window.set_screen_view_mode(3);
+        window.set_screen_selected_block(-1);
+        window.set_screen_image_content_width(520.);
+        window.set_screen_image_content_height(222.);
+        window.set_screen_total_content_height(222.);
+        window.set_screen_translation_notice("Translation result".into());
+
+        // The archived Color: white row has these 41 ink pixels on the next
+        // label's top stroke. Move both rows 500px up for the smaller canvas.
+        let ink_x = [
+            39, 40, 41, 44, 45, 46, 50, 51, 55, 56, 59, 60, 63, 64, 65, 68, 69, 72, 73, 79, 80, 89,
+            90, 91, 94, 95, 96, 100, 101, 106, 107, 110, 111, 114, 115, 116, 120, 121, 124, 125,
+            126,
+        ];
+        let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(520, 222);
+        pixels.make_mut_slice().fill([255; 4].into());
+        for x in ink_x {
+            pixels.make_mut_slice()[84 * 520 + x] = [34, 34, 34, 255].into();
+        }
+        window.set_screen_crop_image(Image::from_rgba8(pixels));
+
+        let previous = crate::ScreenBlockOverlay {
+            source: "Color: white".into(),
+            source_x: 33.,
+            source_y: 70.,
+            source_width: 97.,
+            source_height: 20.,
+            failed: true,
+            not_placeable: true,
+            ..Default::default()
+        };
+        let mut lower = crate::ScreenBlockOverlay {
+            source: "Packing included:".into(),
+            translation: "Комплектация:".into(),
+            x: 34.,
+            y: 84.,
+            width: 116.,
+            height: 23.,
+            placed: true,
+            replace_source: true,
+            copy_ready: true,
+            font_size: 13.,
+            font_weight: super::REGULAR_WEIGHT,
+            ink: Color::from_rgb_u8(34, 34, 34),
+            ..Default::default()
+        };
+        lower.selection_occlusion = super::selection_outline_occlusion(
+            (lower.x, lower.y, lower.width, lower.height),
+            lower.angle,
+            [(
+                previous.source_x,
+                previous.source_y,
+                previous.source_width,
+                previous.source_height,
+            )]
+            .into_iter(),
+        );
+        assert!(lower.selection_occlusion.top && lower.selection_occlusion.left);
+        assert!(!lower.selection_occlusion.right && !lower.selection_occlusion.bottom);
+        window.set_screen_blocks(ModelRc::new(VecModel::from(vec![previous, lower])));
+        window.show().unwrap();
+        window.window().set_size(LogicalSize::new(520., 312.));
+        let baseline = window.window().take_snapshot().unwrap();
+        window.set_screen_selected_block(1);
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
+        let selected = window.window().take_snapshot().unwrap();
+        let pixel = |image: &SharedPixelBuffer<Rgba8Pixel>, x: usize, y: usize| {
+            image.as_slice()[(y + 38) * image.width() as usize + x]
+        };
+        for x in ink_x {
+            let before = pixel(&baseline, x, 84);
+            assert_eq!([before.r, before.g, before.b, before.a], [34, 34, 34, 255]);
+            assert_eq!(
+                pixel(&selected, x, 84),
+                before,
+                "selected lower block repainted source at x={x}"
+            );
+        }
+        let visible_safe_side = (91..105).filter(|&y| {
+            let pixel = pixel(&selected, 149, y);
+            pixel.r.saturating_sub(pixel.g) > 35 && pixel.r.saturating_sub(pixel.b) > 35
+        });
+        assert!(
+            visible_safe_side.count() >= 8,
+            "selected lower block lost its red cue"
+        );
+    }
+
+    #[test]
     fn failed_outline_keeps_safe_edges_around_a_nearby_translation() {
         use slint::{
             Color, ComponentHandle, Image, LogicalSize, ModelRc, Rgba8Pixel, SharedPixelBuffer,
@@ -4541,7 +4811,7 @@ mod tests {
         );
         assert!(failed.warning_occlusion.top && failed.warning_occlusion.right);
         assert!(!failed.warning_occlusion.bottom && !failed.warning_occlusion.left);
-        set_rows(prior, failed);
+        set_rows(prior.clone(), failed.clone());
         let terminal = window.window().take_snapshot().unwrap();
         assert!(
             (38..130).all(|x| pixel(&partial, x, 78) == pixel(&terminal, x, 78)),
@@ -4565,6 +4835,52 @@ mod tests {
                 .expect("failed row must retain its accessible editor action")
                 .invoke_accessible_default_action();
             assert_eq!(edited.get(), 1);
+        }
+
+        // In the long archive the labels on both sides clip all four full
+        // strokes. A short part of a vertical stroke still fits between them.
+        let mut upper = prior;
+        upper.y = 53.591;
+        let mut lower = upper.clone();
+        lower.block_id = "next".into();
+        lower.translation = "Упаковка включает в себя:".into();
+        lower.y = 85.591;
+        lower.width = 188.;
+        failed.source_x = 33.;
+        failed.source_y = 70.;
+        failed.source_width = 97.;
+        failed.source_height = 20.;
+        failed.warning_occlusion = super::source_warning_occlusion(
+            (33., 70., 97., 20.),
+            [&upper, &lower]
+                .into_iter()
+                .map(|row| (row.x, row.y, row.width, row.height)),
+        );
+        let outline = &failed.warning_occlusion;
+        assert!(outline.top && outline.bottom && outline.left && outline.right);
+        let mark_x = (failed.source_x + outline.fallback_x) as usize;
+        assert!(matches!(mark_x, 33 | 129));
+        let dense_rows = |middle| {
+            window.set_screen_blocks(ModelRc::new(VecModel::from(vec![
+                upper.clone(),
+                middle,
+                lower.clone(),
+            ])));
+        };
+        let mut unmarked = failed.clone();
+        unmarked.not_placeable = false;
+        dense_rows(unmarked);
+        let original = window.window().take_snapshot().unwrap();
+        dense_rows(failed);
+        let marked = window.window().take_snapshot().unwrap();
+        assert_eq!(pixel(&marked, mark_x, 80), [215, 164, 91, 255]);
+        assert_ne!(pixel(&original, mark_x, 80), pixel(&marked, mark_x, 80));
+        for y in 53..107 {
+            for x in 33..222 {
+                if x != mark_x || !(75..85).contains(&y) {
+                    assert_eq!(pixel(&marked, x, y), pixel(&original, x, y), "at {x},{y}");
+                }
+            }
         }
     }
 
