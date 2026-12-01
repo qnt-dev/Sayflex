@@ -32,6 +32,7 @@ use crate::reconstruct::{is_russian_read_more_label, quad_bounds};
 use crate::{CancellationToken, InferenceAdapter, OcrDocument, OcrError};
 
 mod emphatic_case;
+mod hyphenated_case;
 mod isolated_row_reread;
 mod line_orientation;
 mod missing_lines;
@@ -1359,6 +1360,7 @@ impl InferenceAdapter for PpOcrAdapter {
         self.recover_missing_detections(image, &rgb, language_policy, &mut document, cancellation)?;
         self.reread_quantity_prefixes(image, language_policy, &mut document.lines, cancellation)?;
         self.reread_emphatic_case(&rgb, language_policy, &mut document.lines, cancellation)?;
+        self.reread_hyphenated_case(&rgb, language_policy, &mut document.lines, cancellation)?;
         Ok(document)
     }
 }

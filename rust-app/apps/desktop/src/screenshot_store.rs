@@ -18,6 +18,7 @@ use thiserror::Error;
 use crate::screen_result::{
     DocumentError, PersistedScreenResult, ScreenResultSnapshot, ScreenTranslationDocument,
 };
+use crate::translator_status::ScreenUnavailableProvider;
 
 const DEFAULT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const DEFAULT_MAX_BYTES: u64 = 500 * 1024 * 1024;
@@ -48,6 +49,12 @@ pub(crate) struct ScreenshotMetadata {
     pub(crate) checkpoint_blocks: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) route_capabilities: Option<TranslationBackendCapabilities>,
+    #[serde(
+        default,
+        deserialize_with = "ScreenUnavailableProvider::deserialize_optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) unavailable_provider: Option<ScreenUnavailableProvider>,
     pub(crate) crop_x: i32,
     pub(crate) crop_y: i32,
     pub(crate) width: u32,
@@ -313,6 +320,9 @@ impl ScreenshotStore {
                 route_capabilities: snapshot
                     .route_capabilities
                     .filter(|_| checkpoint_blocks.is_none()),
+                unavailable_provider: snapshot
+                    .unavailable_provider
+                    .filter(|_| checkpoint_blocks.is_none()),
                 crop_x: snapshot.crop_rect.x,
                 crop_y: snapshot.crop_rect.y,
                 width: snapshot.crop_rect.width,
@@ -434,6 +444,10 @@ impl ScreenshotStore {
             route_capabilities: stored
                 .metadata
                 .route_capabilities
+                .filter(|_| stored.metadata.checkpoint_blocks.is_none()),
+            unavailable_provider: stored
+                .metadata
+                .unavailable_provider
                 .filter(|_| stored.metadata.checkpoint_blocks.is_none()),
             crop: std::sync::Arc::new(stored.crop),
             blocks: stored.metadata.blocks,
@@ -976,6 +990,7 @@ mod tests {
             revision: 0,
             checkpoint_blocks: None,
             route_capabilities: None,
+            unavailable_provider: None,
             crop_x: -20,
             crop_y: 10,
             width: 2,
@@ -1060,6 +1075,79 @@ mod tests {
         value["checkpoint_blocks"] = serde_json::json!(1);
         std::fs::write(json, serde_json::to_vec(&value).unwrap()).unwrap();
         assert_eq!(restored(), None);
+    }
+
+    #[test]
+    fn restored_screen_failure_keeps_the_safe_provider_after_an_edit() {
+        let directory = tempdir().unwrap();
+        let store =
+            ScreenshotStore::open_at(directory.path(), ScreenshotRetention::default()).unwrap();
+        let capture = RequestId::new();
+        let mut initial = metadata(capture, 100, 200);
+        initial.revision = 3;
+        initial.source_language = Some(TranslationLanguage::English);
+        initial.target_language = Some(TranslationLanguage::Russian);
+        let ready = initial.blocks[0].block_id.clone();
+        let mut unresolved = initial.blocks[0].clone();
+        unresolved.block_id = ScreenBlockId::from("block-2");
+        initial.translations = vec![
+            TranslatedScreenBlock {
+                block_id: ready.clone(),
+                translated_text: "Перевод".into(),
+                completion: BlockCompletion::Completed,
+                failure_message: None,
+            },
+            TranslatedScreenBlock {
+                block_id: unresolved.block_id.clone(),
+                translated_text: String::new(),
+                completion: BlockCompletion::Failed,
+                failure_message: None,
+            },
+        ];
+        initial.blocks.push(unresolved);
+        let path = store.persist_crop(initial, &frame(4)).unwrap().unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value["unavailable_provider"] = serde_json::json!("azure");
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+
+        let archived = store.load_latest_result(110).unwrap().unwrap();
+        let mut document = archived.document;
+        document
+            .save_user_edit(&ready, 3, UserTranslationEdit::new("Моя правка"))
+            .unwrap();
+        let snapshot = document.result_snapshot().unwrap();
+        store
+            .persist_snapshot_version(&snapshot, archived.direction, None, None)
+            .unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["revision"], 4);
+        assert_eq!(saved["translations"][0]["translated_text"], "Моя правка");
+        assert_eq!(saved["unavailable_provider"], "azure");
+
+        let restore_provider = |document: &serde_json::Value| {
+            fs::write(&path, serde_json::to_vec(document).unwrap()).unwrap();
+            store
+                .load_latest_result(110)
+                .unwrap()
+                .unwrap()
+                .document
+                .result_snapshot()
+                .unwrap()
+                .unavailable_provider
+        };
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("unavailable_provider");
+        assert_eq!(restore_provider(&value), None);
+        value["unavailable_provider"] = serde_json::json!({"provider": "unexpected"});
+        assert_eq!(restore_provider(&value), None);
+        value["unavailable_provider"] = serde_json::json!("provider-not-supported-yet");
+        assert_eq!(restore_provider(&value), None);
+        value["unavailable_provider"] = serde_json::json!("azure");
+        value["checkpoint_blocks"] = serde_json::json!(1);
+        assert_eq!(restore_provider(&value), None);
     }
 
     #[test]

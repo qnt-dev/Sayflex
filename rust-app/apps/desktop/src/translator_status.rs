@@ -29,6 +29,52 @@ impl TranslatorNotice {
     }
 }
 
+#[cfg(feature = "screen-translation")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ScreenUnavailableProvider {
+    Azure,
+    Deepl,
+}
+
+#[cfg(feature = "screen-translation")]
+impl ScreenUnavailableProvider {
+    pub(crate) fn from_failure(failure: &TranslationFailureReport) -> Option<Self> {
+        if failure.kind != TranslationFailureKind::Unavailable {
+            return None;
+        }
+        failure.provider_id.as_deref().and_then(Self::from_id)
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "azure" => Some(Self::Azure),
+            "deepl" => Some(Self::Deepl),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn deserialize_optional<'de, D>(deserializer: D) -> Result<Option<Self>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+        Ok(value.as_str().and_then(Self::from_id))
+    }
+
+    pub(crate) fn message(self, locale: UiLocale) -> String {
+        let id = match self {
+            Self::Azure => "azure",
+            Self::Deepl => "deepl",
+        };
+        render(
+            locale,
+            UiText::TranslationProviderUnavailable,
+            &[("provider", provider_name(id))],
+        )
+    }
+}
+
 /// The warning shown under a translation whose numbers, dates or links still
 /// differ from the original after the masked retry.
 pub(crate) fn protected_values_notice(locale: UiLocale, result: &TranslationResult) -> String {

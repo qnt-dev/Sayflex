@@ -267,6 +267,7 @@ mod tests {
         };
         let mut snapshot = ScreenResultSnapshot {
             route_capabilities: None,
+            unavailable_provider: None,
             request_id: RequestId::new(),
             capture_id: RequestId::new(),
             revision: 1,
@@ -326,6 +327,7 @@ mod tests {
         let capture = RgbaFrame::try_new(rect, rect.width * 4, pixels.as_bytes().to_vec()).unwrap();
         let snapshot = ScreenResultSnapshot {
             route_capabilities: None,
+            unavailable_provider: None,
             request_id: RequestId::new(),
             capture_id: RequestId::new(),
             revision: 5,

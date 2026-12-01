@@ -184,12 +184,14 @@ fn upright(row: &OcrLine, image: &RgbImage) -> bool {
         })
 }
 
-struct WordCrops {
+pub(super) struct WordCrops {
     original: RgbImage,
-    clean: RgbImage,
+    pub(super) clean: RgbImage,
+    pub(super) projection: RgbImage,
+    pub(super) clean_to_projection_y: i32,
 }
 
-fn clean_word(
+pub(super) fn clean_word(
     image: &RgbImage,
     prior: &OcrLine,
     row: &OcrLine,
@@ -207,7 +209,6 @@ fn clean_word(
         return None;
     }
     let paper = *image.get_pixel(x, middle);
-    // The central band locates words without the ascenders or descenders of another row.
     let inset = h / 5;
     let core = imageops::crop_imm(image, x, y + inset, b.width, h - 2 * inset);
     let mut projection = RgbImage::from_pixel(b.width, h - 2 * inset + 4, paper);
@@ -255,6 +256,8 @@ fn clean_word(
     Some(WordCrops {
         original,
         clean: patch,
+        projection,
+        clean_to_projection_y: start as i32 - pad as i32 - (y + inset) as i32 + 2,
     })
 }
 

@@ -30,6 +30,8 @@ use crate::screen_result::{
 use crate::screenshot_store::{
     RestoredScreenTranslation, ScreenshotMetadata, ScreenshotStore, ScreenshotStoreError,
 };
+#[cfg(feature = "screen-translation")]
+use crate::translator_status::ScreenUnavailableProvider;
 use crate::{
     RuntimeEvent, ScreenRegionOverlay, dispatch_runtime_event,
     overlay_presenter::{OverlayContract, OverlayPresenter},
@@ -180,6 +182,7 @@ impl ScreenSnapshotIo {
             revision: document.revision(),
             checkpoint_blocks: None,
             route_capabilities: None,
+            unavailable_provider: None,
             crop_x: rect.x,
             crop_y: rect.y,
             width: rect.width,
@@ -343,6 +346,17 @@ impl ScreenTranslationCoordinator {
 
     pub(crate) fn anchor(&self, request_id: RequestId) -> Option<PhysicalRect> {
         self.flow.anchor(request_id)
+    }
+
+    #[cfg(feature = "screen-translation")]
+    pub(crate) fn mark_provider_unavailable(
+        &mut self,
+        request_id: RequestId,
+        provider: ScreenUnavailableProvider,
+    ) {
+        if let Some(document) = self.documents.get_mut(&request_id) {
+            document.mark_provider_unavailable(provider);
+        }
     }
 
     pub(crate) fn is_recognizing(&self, request_id: RequestId) -> bool {

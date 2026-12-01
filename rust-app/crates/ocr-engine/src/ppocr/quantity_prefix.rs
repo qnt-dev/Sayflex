@@ -94,14 +94,17 @@ fn isolate(source: &RgbaImage, line: &OcrLine) -> Option<Proposal> {
     } = line.bounds;
     let (x, y) = (u32::try_from(x).ok()?, u32::try_from(y).ok()?);
     let [tl, tr, br, bl] = line.quad?.points;
+    // A long detector edge can drift two pixels over a horizontal native row.
+    // Keep the native ink checks independent of this small detector tilt.
+    let vertical_drift = (width / 64).clamp(1, 2);
     if !(12..=44).contains(&height)
         || !(2 * height..=768).contains(&width)
         || x.checked_add(width)? > source.width()
         || y.checked_add(height)? > source.height()
         || tr.x <= tl.x
         || bl.y <= tl.y
-        || tl.y.abs_diff(tr.y) > 1
-        || bl.y.abs_diff(br.y) > 1
+        || tl.y.abs_diff(tr.y) > vertical_drift
+        || bl.y.abs_diff(br.y) > vertical_drift
         || tl.x.abs_diff(bl.x) > 1
         || tr.x.abs_diff(br.x) > 1
     {
@@ -284,6 +287,70 @@ mod tests {
         assert!(isolate(&image, &reading).is_none());
         image.put_pixel(22, 24, Rgba([245, 245, 245, 255]));
         assert!(isolate(&image, &reading).is_none());
+    }
+
+    #[test]
+    fn isolates_native_quantity_row_with_two_pixels_of_detector_drift() {
+        let paper = Rgba([255, 255, 255, 255]);
+        let ink = Rgba([30, 30, 30, 255]);
+        let mut image = RgbaImage::from_pixel(173, 25, paper);
+        // The native digit and star, reduced to their contrast mask. The
+        // adjacent rows still intersect the detector rectangle.
+        for (dy, row) in [
+            "...###.........##...",
+            ".#####.......#.##.#.",
+            "######......########",
+            "##.###........####..",
+            "...###......########",
+            "...###.......######.",
+            "...###.........##...",
+            "...###..............",
+            "...###..............",
+            "...###..............",
+            "...###..............",
+            "...###..............",
+        ]
+        .iter()
+        .enumerate()
+        {
+            for (dx, value) in row.bytes().enumerate() {
+                if value == b'#' {
+                    image.put_pixel(5 + dx as u32, 6 + dy as u32, ink);
+                }
+            }
+        }
+        for y in 6..18 {
+            image.put_pixel(30, y, ink);
+        }
+        image.put_pixel(169, 21, ink);
+        for y in [0, 1, 22, 23, 24] {
+            image.put_pixel(8, y, ink);
+        }
+
+        let reading_with_drift = |drift| {
+            let mut reading = line("1.* Type-C data cable", 0, 0, 173, 25);
+            let points = &mut reading.quad.as_mut().unwrap().points;
+            points[1].y = drift;
+            points[3].y = 25 - drift;
+            reading
+        };
+        let reading = reading_with_drift(2);
+        let proposal = isolate(&image, &reading).unwrap();
+        assert_eq!(proposal.patch.dimensions(), (221, 44));
+        assert_eq!(
+            proposal.ink,
+            PhysicalRect {
+                x: 29,
+                y: 14,
+                width: 165,
+                height: 16,
+            }
+        );
+        assert!(isolate(&image, &reading_with_drift(3)).is_none());
+        for dot in [ink, Rgba([250, 250, 250, 255])] {
+            image.put_pixel(13, 17, dot);
+            assert!(isolate(&image, &reading).is_none());
+        }
     }
 
     #[test]

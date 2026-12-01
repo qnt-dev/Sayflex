@@ -42,7 +42,7 @@ impl PpOcrAdapter {
             // same pixels, without their neighbours or the full-page batch.
             attempts += 1;
             let expected = token.to_ascii_uppercase();
-            match self.verify_capital_stem(&patch, &expected, cancellation) {
+            match self.verify_latin_token(&patch, &expected, cancellation) {
                 Ok(Some(confidence)) => {
                     line.text.replace_range(span, &expected);
                     line.confidence_milli = line.confidence_milli.min(confidence);
@@ -57,7 +57,7 @@ impl PpOcrAdapter {
         Ok(())
     }
 
-    fn verify_capital_stem(
+    pub(super) fn verify_latin_token(
         &self,
         patch: &RgbImage,
         expected: &str,
@@ -156,7 +156,7 @@ fn native_word(rgb: &RgbImage, line: &OcrLine, token: &str) -> Option<RgbImage> 
     Some(patch)
 }
 
-fn runs(span: Range<u32>, mut marked: impl FnMut(u32) -> bool) -> Vec<Range<u32>> {
+pub(super) fn runs(span: Range<u32>, mut marked: impl FnMut(u32) -> bool) -> Vec<Range<u32>> {
     let mut groups = Vec::new();
     let mut pixels = span.peekable();
     while let Some(x) = pixels.next() {

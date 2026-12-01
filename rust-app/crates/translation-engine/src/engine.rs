@@ -3686,15 +3686,20 @@ fn compact_screen_action(
     source: TranslationLanguage,
     target: TranslationLanguage,
 ) -> Option<&'static str> {
-    if (source, target) != (TranslationLanguage::English, TranslationLanguage::Russian) {
+    use TranslationLanguage::{Russian, Spanish};
+
+    if source != TranslationLanguage::English {
         return None;
     }
     // These standalone controls need an action, which the compact model can
     // misread as a noun or as the unrelated sense of the same English word.
-    match text.trim() {
-        "SAVE" => Some("Сохранить"),
-        "START" => Some("Начать"),
-        "COPY" => Some("Копировать"),
+    match (target, text.trim()) {
+        (Russian, "SAVE") => Some("Сохранить"),
+        (Russian, "START") => Some("Начать"),
+        (Russian, "COPY") => Some("Копировать"),
+        (Spanish, "SAVE") => Some("Guardar"),
+        (Spanish, "START") => Some("Iniciar"),
+        (Spanish, "COPY") => Some("Copiar"),
         _ => None,
     }
 }
@@ -4903,6 +4908,42 @@ mod tests {
             super::compact_screen_model_input(source, Spanish, Russian),
             source
         );
+    }
+
+    #[test]
+    fn compact_screen_spanish_actions_require_a_whole_uppercase_english_label() {
+        use TranslationLanguage::{English, Russian, Spanish};
+
+        for (text, expected) in [
+            (" SAVE ", "Guardar"),
+            ("START", "Iniciar"),
+            ("COPY", "Copiar"),
+        ] {
+            assert_eq!(
+                super::compact_screen_action(text, English, Spanish),
+                Some(expected)
+            );
+            assert_eq!(super::compact_screen_action(text, Spanish, English), None);
+            assert_eq!(super::compact_screen_action(text, Russian, Spanish), None);
+        }
+        for text in [
+            "The START of the race was delayed.",
+            "Please keep a COPY of the letter.",
+            "SAVE the child.",
+            "Save",
+            "copy",
+            "START!",
+            "SAVE.exe",
+            "/START",
+            "`COPY`",
+            "USB3",
+        ] {
+            assert_eq!(
+                super::compact_screen_action(text, English, Spanish),
+                None,
+                "{text}"
+            );
+        }
     }
 
     #[test]

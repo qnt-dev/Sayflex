@@ -62,6 +62,7 @@ fn saved_png_replaces_the_middle_label_and_preserves_both_overlapping_neighbours
     let request_id = RequestId::new();
     let snapshot = ScreenResultSnapshot {
         route_capabilities: None,
+        unavailable_provider: None,
         request_id,
         capture_id: request_id,
         revision: 1,

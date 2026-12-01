@@ -21,6 +21,8 @@ use rust_protocol::{
     SourceContext, TranslatedScreenBlock, TranslationBackendCapabilities,
 };
 
+use crate::translator_status::ScreenUnavailableProvider;
+
 const LOW_CONFIDENCE_MILLI: u16 = 650;
 pub(crate) const MIN_ADMITTED_OCR_CONFIDENCE_MILLI: u16 = 350;
 pub(crate) const DEFAULT_SCREENSHOT_RETENTION_MS: u64 = 24 * 60 * 60 * 1_000;
@@ -151,6 +153,7 @@ pub(crate) struct ScreenResultSnapshot {
     pub(crate) capture_id: RequestId,
     pub(crate) revision: u64,
     pub(crate) route_capabilities: Option<TranslationBackendCapabilities>,
+    pub(crate) unavailable_provider: Option<ScreenUnavailableProvider>,
     pub(crate) crop: Option<Arc<RgbaFrame>>,
     pub(crate) crop_rect: PhysicalRect,
     pub(crate) blocks: Vec<ScreenResultBlockSnapshot>,
@@ -313,6 +316,7 @@ pub(crate) struct ScreenTranslationDocument {
     machine_base_revision: u64,
     machine_applied: bool,
     route_capabilities: Option<TranslationBackendCapabilities>,
+    unavailable_provider: Option<ScreenUnavailableProvider>,
     retry_blocks: Option<HashSet<ScreenBlockId>>,
     crop: Option<Arc<RgbaFrame>>,
     crop_rect: PhysicalRect,
@@ -329,6 +333,7 @@ pub(crate) struct PersistedScreenResult {
     pub(crate) blocks: Vec<ScreenTextBlock>,
     pub(crate) translations: Vec<TranslatedScreenBlock>,
     pub(crate) route_capabilities: Option<TranslationBackendCapabilities>,
+    pub(crate) unavailable_provider: Option<ScreenUnavailableProvider>,
     pub(crate) context: SourceContext,
     pub(crate) revision: u64,
     pub(crate) created_unix_ms: u64,
@@ -405,6 +410,7 @@ impl ScreenTranslationDocument {
             machine_base_revision: 0,
             machine_applied: false,
             route_capabilities: None,
+            unavailable_provider: None,
             retry_blocks: None,
             crop: Some(crop),
             crop_rect,
@@ -428,6 +434,7 @@ impl ScreenTranslationDocument {
         if !persisted.translations.is_empty() {
             document.apply_machine_blocks(persisted.request_id, 0, persisted.translations)?;
             document.route_capabilities = persisted.route_capabilities;
+            document.unavailable_provider = persisted.unavailable_provider;
         } else {
             document.retain_interrupted_translation(None)?;
         }
@@ -483,6 +490,7 @@ impl ScreenTranslationDocument {
         retried.machine_base_revision = retried.revision;
         retried.machine_applied = false;
         retried.route_capabilities = None;
+        retried.unavailable_provider = None;
         retried.retry_blocks = Some(retry_blocks);
         Ok(retried)
     }
@@ -654,6 +662,7 @@ impl ScreenTranslationDocument {
         edited.machine_base_revision = edited.revision;
         edited.machine_applied = false;
         edited.route_capabilities = None;
+        edited.unavailable_provider = None;
         edited.retry_blocks = Some(requested);
         if edited.context.nearby_text.is_some() {
             let source = edited.source_text();
@@ -729,6 +738,12 @@ impl ScreenTranslationDocument {
                 .retry_blocks
                 .as_ref()
                 .is_none_or(|requested| requested.contains(block_id))
+    }
+
+    pub(crate) fn mark_provider_unavailable(&mut self, provider: ScreenUnavailableProvider) {
+        if self.can_retry() {
+            self.unavailable_provider = Some(provider);
+        }
     }
 
     pub(crate) fn block(&self, block_id: &ScreenBlockId) -> Option<&ScreenBlockState> {
@@ -892,6 +907,7 @@ impl ScreenTranslationDocument {
             state.refresh_warnings();
         }
         self.machine_applied = true;
+        self.unavailable_provider = None;
         self.retry_blocks = None;
         self.revision = self.revision.saturating_add(1);
         Ok(())
@@ -991,6 +1007,7 @@ impl ScreenTranslationDocument {
             capture_id: self.capture_id,
             revision: self.revision,
             route_capabilities: self.route_capabilities,
+            unavailable_provider: self.unavailable_provider.filter(|_| self.can_retry()),
             crop: self.crop.clone(),
             crop_rect: self.crop_rect,
             blocks,
@@ -1404,6 +1421,7 @@ mod tests {
         let mut old = ScreenTranslationDocument::restore(PersistedScreenResult {
             request_id: old_id,
             route_capabilities: None,
+            unavailable_provider: None,
             crop: crop(),
             blocks: vec![
                 ScreenTextBlock {
@@ -1827,6 +1845,7 @@ mod tests {
         let request_id = RequestId::new();
         let restored = ScreenTranslationDocument::restore(PersistedScreenResult {
             route_capabilities: None,
+            unavailable_provider: None,
             request_id,
             crop: crop(),
             blocks: vec![block("a", "Cooldown", 900)],
