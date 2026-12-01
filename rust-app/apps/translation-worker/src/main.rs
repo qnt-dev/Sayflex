@@ -41,8 +41,9 @@ use rust_protocol::{
 };
 use rust_translation_engine::{
     TRANSLATION_OPERATION_TIMEOUT, TranslationCancelled, TranslationCatalog, TranslationEngine,
-    TranslationPackDescriptor, detect_language_with_policy, latin_function_word_language,
-    same_script, screen_has_english_interface_labels, screen_text_already_in_target,
+    TranslationPackDescriptor, detect_language_with_policy, detect_screen_prose_language,
+    latin_function_word_language, same_script, screen_has_english_interface_labels,
+    screen_text_already_in_target,
 };
 
 use crate::providers::{Providers, Routed};
@@ -687,7 +688,7 @@ impl WorkerState {
                 .catalog
                 .compact_for_pair(detected.0, detected.1)
                 .is_some()
-            && latin_function_word_language(&screen_source_text(blocks)) == Some(detected.0)
+            && latin_function_word_language(&screen_language_evidence(blocks).0) == Some(detected.0)
         {
             return detected;
         }
@@ -1505,20 +1506,56 @@ fn resolve_screen_direction(
     {
         return Ok((English, Russian));
     }
-    resolve_direction(
-        &screen_source_text(blocks),
-        source_language,
-        target_language,
-        language_policy,
-    )
+    if source_language.is_some() {
+        return resolve_direction("", source_language, target_language, language_policy);
+    }
+    let (evidence, has_literals) = screen_language_evidence(blocks);
+    let source_language = if !has_literals {
+        None
+    } else if evidence.chars().any(char::is_alphabetic) {
+        Some(detect_screen_prose_language(&evidence, language_policy))
+    } else {
+        // A capture containing only paths or commands cannot identify a language.
+        Some(if target_language == Some(language_policy.primary) {
+            language_policy.secondary
+        } else {
+            language_policy.primary
+        })
+    };
+    resolve_direction(&evidence, source_language, target_language, language_policy)
 }
 
-fn screen_source_text(blocks: &[ScreenTextBlock]) -> String {
-    blocks
-        .iter()
-        .map(|block| block.source_text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
+fn screen_language_evidence(blocks: &[ScreenTextBlock]) -> (String, bool) {
+    use rust_app_core::text_values::technical_literal_spans;
+
+    // Only the detector sees the masked text. Provider and local requests
+    // retain the complete original blocks, including every technical literal.
+    let mut evidence = String::new();
+    let mut has_literals = false;
+    for (index, block) in blocks.iter().enumerate() {
+        let row_start = evidence.len();
+        if index != 0 {
+            evidence.push('\n');
+        }
+        let text = &block.source_text;
+        let spans = technical_literal_spans(text);
+        if spans.is_empty() {
+            evidence.push_str(text);
+            continue;
+        }
+        has_literals = true;
+        let mut cursor = 0;
+        for (start, end) in spans {
+            evidence.push_str(&text[cursor..start]);
+            evidence.push(' ');
+            cursor = end;
+        }
+        evidence.push_str(&text[cursor..]);
+        if !evidence[row_start..].chars().any(char::is_alphabetic) {
+            evidence.truncate(row_start);
+        }
+    }
+    (evidence, has_literals)
 }
 
 fn translate_request(
@@ -2741,6 +2778,39 @@ mod screen_progress_tests {
             ),
             (English, Russian)
         );
+        let path = "C:/les/leur/avec/pour/sous/sans/elles/elle/aux/ce/cette/note.txt";
+        let path_block = ScreenTextBlock {
+            source_text: path.into(),
+            ..block.clone()
+        };
+        assert_eq!(
+            latin_function_word_language(path),
+            Some(TranslationLanguage::French)
+        );
+        assert_eq!(
+            worker.local_screen_direction(
+                std::slice::from_ref(&path_block),
+                (TranslationLanguage::French, English),
+                false,
+                None,
+                policy,
+            ),
+            (English, Russian)
+        );
+        assert_ne!(
+            latin_function_word_language(&format!("{text}\n{path}")),
+            Some(Spanish)
+        );
+        assert_eq!(
+            worker.local_screen_direction(
+                &[block.clone(), path_block],
+                (Spanish, English),
+                false,
+                None,
+                policy
+            ),
+            (Spanish, English)
+        );
         assert_eq!(
             resolve_screen_direction(std::slice::from_ref(&block), None, None, policy).unwrap(),
             (Spanish, English)
@@ -3176,6 +3246,118 @@ mod screen_progress_tests {
     }
 
     #[test]
+    fn protected_screen_literals_do_not_choose_the_source_language() {
+        use TranslationLanguage::{English, French, German, Russian};
+
+        let mut plan = provider_plan();
+        plan.blocks.truncate(1);
+        let block = &mut plan.blocks[0];
+        let policy = TranslationLanguagePolicy::default();
+        for (text, expected_source, target) in [
+            (
+                r"Open C:\Program Files\app.exe and keep D:/test suite/Config.JSON.",
+                English,
+                Russian,
+            ),
+            ("GET /v1/openFile", English, Russian),
+            (
+                "HEAD https://api.example.test/v1/ping?q=a",
+                English,
+                Russian,
+            ),
+            (
+                r"Ouvrez C:\Program Files\app.exe et gardez D:/test suite/Config.JSON.",
+                French,
+                Russian,
+            ),
+            (
+                "Verwenden Sie GET /v1/openFile und PATCH /v1/updateFile.",
+                German,
+                Russian,
+            ),
+            (
+                "Use GET /v1/openFile and PATCH /v1/updateFile.",
+                English,
+                Russian,
+            ),
+            (
+                "Ouvrez les paramètres avant de lancer GET /v1/openFile.",
+                French,
+                Russian,
+            ),
+            (
+                "Öffnen Sie zuerst die Einstellungen für GET /v1/openFile.",
+                German,
+                Russian,
+            ),
+            (
+                "Проверьте настройки и запустите GET /v1/openFile.",
+                Russian,
+                English,
+            ),
+        ] {
+            block.source_text = text.into();
+            assert_eq!(
+                resolve_screen_direction(std::slice::from_ref(block), None, Some(target), policy)
+                    .unwrap(),
+                (expected_source, target),
+                "{text}"
+            );
+            assert_eq!(
+                resolve_screen_direction(std::slice::from_ref(block), None, None, policy).unwrap(),
+                (expected_source, policy.target_for(expected_source)),
+                "{text}"
+            );
+        }
+        for text in [
+            "Проверьте настройки и запустите GET /v1/openFile.",
+            "25 февраля 2025 GET /v1/openFile",
+        ] {
+            block.source_text = text.into();
+            assert!(matches!(
+                resolve_screen_direction(std::slice::from_ref(block), None, Some(Russian), policy),
+                Err(DirectionError::SourceAndTargetSame)
+            ));
+        }
+        block.source_text = "GET /v1/openFile".into();
+        assert_eq!(
+            resolve_screen_direction(
+                std::slice::from_ref(block),
+                Some(French),
+                Some(Russian),
+                policy
+            )
+            .unwrap(),
+            (French, Russian)
+        );
+        assert_eq!(
+            resolve_screen_direction(std::slice::from_ref(block), Some(French), None, policy)
+                .unwrap(),
+            (French, English)
+        );
+        assert_eq!(
+            resolve_screen_direction(std::slice::from_ref(block), None, Some(English), policy)
+                .unwrap(),
+            (Russian, English)
+        );
+        block.source_text = "Use GET /v1/openFile and PATCH /v1/updateFile.".into();
+        let german_first = TranslationLanguagePolicy {
+            primary: German,
+            secondary: English,
+        };
+        assert_eq!(
+            resolve_screen_direction(
+                std::slice::from_ref(block),
+                None,
+                Some(German),
+                german_first
+            )
+            .unwrap(),
+            (English, German)
+        );
+    }
+
+    #[test]
     fn isolated_numeric_counter_keeps_mixed_menu_direction_and_unchanged_partial() {
         use TranslationLanguage::{English, Russian};
         let policy = TranslationLanguagePolicy::default();
@@ -3354,15 +3536,33 @@ mod screen_progress_tests {
             &["Damage"][..],
             &["Damage", "Damage", "Cooldown"][..],
             &["The game will save changes automatically."][..],
-            &["New Game.exe", "25 февраля 2025"][..],
             &["5x% Debuff Duration"][..],
-            &["https://example.com/10% Debuff Duration"][..],
         ] {
             let rows = blocks(texts);
             assert!(!screen_has_english_interface_labels(&rows), "{texts:?}");
             assert_eq!(
                 resolve_screen_direction(&rows, None, None, policy).unwrap(),
                 resolve_direction(&texts.join("\n"), None, None, policy).unwrap(),
+                "{texts:?}"
+            );
+        }
+        // An unquoted name with spaces can also be prose. It must not be
+        // recognized as the exact "New Game" menu command.
+        let ambiguous_file_name = blocks(&["New Game.exe", "25 февраля 2025"]);
+        assert!(!screen_has_english_interface_labels(&ambiguous_file_name));
+        for (texts, source) in [
+            (&[r#""New Game.exe""#, "25 февраля 2025"][..], Russian),
+            (
+                &[r#""New Game.exe""#, "25 лютого 2025"][..],
+                TranslationLanguage::Ukrainian,
+            ),
+            (&["https://example.com/10% Debuff Duration"][..], English),
+        ] {
+            let rows = blocks(texts);
+            assert!(!screen_has_english_interface_labels(&rows), "{texts:?}");
+            assert_eq!(
+                resolve_screen_direction(&rows, None, None, policy).unwrap(),
+                (source, policy.target_for(source)),
                 "{texts:?}"
             );
         }

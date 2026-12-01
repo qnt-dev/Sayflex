@@ -874,6 +874,29 @@ pub fn detect_language_with_policy(
     text: &str,
     language_policy: TranslationLanguagePolicy,
 ) -> TranslationLanguage {
+    detect_language_from_evidence(text, language_policy, false)
+}
+
+/// Detect the language of screen prose after removing technical literals.
+#[must_use]
+pub fn detect_screen_prose_language(
+    prose: &str,
+    language_policy: TranslationLanguagePolicy,
+) -> TranslationLanguage {
+    if let Some(language) = [TranslationLanguage::Russian, TranslationLanguage::Ukrainian]
+        .into_iter()
+        .find(|&language| localized_cyrillic_date(prose, language))
+    {
+        return language;
+    }
+    detect_language_from_evidence(prose, language_policy, true)
+}
+
+fn detect_language_from_evidence(
+    text: &str,
+    language_policy: TranslationLanguagePolicy,
+    masked_screen_prose: bool,
+) -> TranslationLanguage {
     use std::sync::OnceLock;
     use whatlang::{Detector, Lang, Script};
 
@@ -915,19 +938,46 @@ pub fn detect_language_with_policy(
     // reliable multilingual identification. Use a script-compatible language
     // from the user's pair when confidence is weak. Phrases and distinctive
     // scripts retain multilingual detection; the pair is not an allowlist.
-    if one_word
+    let ambiguous_word = one_word
         && detected
             .as_ref()
-            .is_none_or(|info| !info.is_reliable() && info.confidence() < 0.5)
+            .is_none_or(|info| !info.is_reliable() && info.confidence() < 0.5);
+    // Masking may leave a short fragment such as "Open and keep". Only use the
+    // preferred pair for a near-tie without a stronger grammatical signal.
+    let ambiguous_screen_prose = masked_screen_prose
+        && script == Some(Script::Latin)
+        && detected
+            .as_ref()
+            .is_some_and(|info| !info.is_reliable() && info.confidence() < 0.15)
+        && text
+            .split(|ch: char| !ch.is_alphabetic())
+            .filter(|word| !word.is_empty())
+            .take(4)
+            .count()
+            < 4;
+    let pair = [language_policy.primary, language_policy.secondary];
+    if ambiguous_screen_prose
+        && !ambiguous_word
+        && let Some(language) = detected
+            .as_ref()
+            .and_then(|info| supported_language(info.lang()))
+        && pair.contains(&language)
     {
-        return [language_policy.primary, language_policy.secondary]
+        return language;
+    }
+    if (ambiguous_word || ambiguous_screen_prose)
+        && let Some(preferred) = pair
             .into_iter()
             .find(|language| script.is_none_or(|script| language_script(*language) == script))
-            .unwrap_or(if script == Some(Script::Cyrillic) {
-                TranslationLanguage::Russian
-            } else {
-                TranslationLanguage::English
-            });
+    {
+        return preferred;
+    }
+    if ambiguous_word {
+        return if script == Some(Script::Cyrillic) {
+            TranslationLanguage::Russian
+        } else {
+            TranslationLanguage::English
+        };
     }
     let language = detected
         .and_then(|info| supported_language(info.lang()))

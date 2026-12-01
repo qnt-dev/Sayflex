@@ -301,6 +301,7 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
                 'screen_progress_tests::automatic_compact_review_reports_missing_direct_pack_instead_of_changing_languages'
                 'screen_progress_tests::automatic_game_labels_choose_english_before_provider_routing_with_or_without_russian_chrome'
                 'screen_progress_tests::isolated_numeric_counter_keeps_mixed_menu_direction_and_unchanged_partial'
+                'screen_progress_tests::protected_screen_literals_do_not_choose_the_source_language'
             )
             $releaseTestsByBinary = [ordered]@{
                 'sayflex-desktop' = $desktopReleaseTests

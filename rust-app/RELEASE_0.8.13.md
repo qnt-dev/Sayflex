@@ -13,6 +13,8 @@
   which pack to install.
 - Protect numbers, percentage labels, links, paths, and file names during
   translation.
+  Use the surrounding text to detect the language when a block contains a path
+  or HTTP command.
 - Fit adjacent translated lines on dense screenshots when the original pixels
   provide enough space. Keep failure markers clear of nearby translations.
 - Read the complete translation below the image when a block does not fit.
