@@ -10,7 +10,7 @@ import { ModelRow, ProviderRow, HistoryRow, GlossaryRow, HotkeyRow, ResourceRow 
 import { Fact } from "parts.slint";
 import { MenuOption, RowAction } from "controls.slint";
 import { Sheet } from "sheet.slint";
-import { BroadcastMicMark, RecordingVisual, SlateLine } from "recording_visual.slint";
+import { RecordingVisual, SlateLine } from "recording_visual.slint";
 import { ScreenBlockOverlay, ScreenConnectorOverlay, ScreenRouteCapabilities, ScreenOcrRowClip, ScreenSplitBoundary, ScreenImageExportWindow, ScreenTranslationPreviewWindow, ScreenTranslationWindow } from "screen_translation.slint";
 
 export { Theme, SettingsWindow, SupportWindow, ModelRow, ProviderRow, HistoryRow, GlossaryRow, HotkeyRow, ResourceRow, Fact, MenuOption, SlateLine, ScreenBlockOverlay, ScreenConnectorOverlay, ScreenRouteCapabilities, ScreenOcrRowClip, ScreenSplitBoundary, ScreenImageExportWindow, ScreenTranslationPreviewWindow, ScreenTranslationWindow }
@@ -26,6 +26,10 @@ component ActionButton inherits Rectangle {
     in property <brush> accent-fill: Theme.orange;
     in property <brush> accent-hover: #eda866;
     in property <brush> accent-pressed: #c98242;
+    in property <brush> fill: Theme.panel;
+    in property <brush> hover-fill: Theme.panel-raised;
+    in property <brush> pressed-fill: #242b33;
+    in property <brush> label-color: root.accent || root.danger ? Theme.ink : Theme.text;
     in property <bool> danger: false;
     in property <bool> enabled: true;
     // The width the label needs without eliding, for a button sized to its
@@ -56,24 +60,24 @@ component ActionButton inherits Rectangle {
             ? root.accent-pressed
             : root.danger
                 ? #c6423d
-                : #242b33)
+                : root.pressed-fill)
         : touch.has-hover
             ? (root.accent
                 ? root.accent-hover
                 : root.danger
                     ? #e66b6b
-                    : Theme.panel-raised)
+                    : root.hover-fill)
             : (root.accent
                 ? root.accent-fill
                 : root.danger
                     ? Theme.red
-                    : Theme.panel);
+                    : root.fill);
 
     caption := Text {
         x: 8px;
         width: parent.width - 16px;
         text: root.label;
-        color: root.accent || root.danger ? Theme.ink : Theme.text;
+        color: root.label-color;
         font-size: 12px;
         font-weight: 600;
         overflow: elide;
@@ -496,12 +500,11 @@ export component ActionPalette inherits Window {
 
 // Shown when a dictation could not be inserted. It never takes the keyboard
 // focus: the user can click into the field they want and then press Insert.
-// Match the cool glass used by the floating translation preview.
 export component InsertionNotice inherits Window {
     title: @tr("Text was not inserted");
     icon: @image-url("../assets/tray-icon.svg");
-    width: 460px;
-    height: 236px;
+    width: 580px;
+    height: 232px;
     no-frame: true;
     always-on-top: true;
     background: transparent;
@@ -518,111 +521,114 @@ export component InsertionNotice inherits Window {
     hover := TouchArea { }
 
     Rectangle {
-        border-radius: 9px;
-        border-width: 1px;
-        border-color: #42637a;
-        clip: true;
-        background: @linear-gradient(145deg, #152735ee 0%, #111920f7 55%, #112330f2 100%);
+        x: 11px;
+        y: 9px;
+        width: parent.width - 22px;
+        height: parent.height - 30px;
+        border-radius: 12px;
+        background: #17181a;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-blur: 10px;
+        drop-shadow-color: #00000066;
         opacity: root.prepared ? 1 : 0;
 
-        Image {
-            width: parent.width;
-            height: parent.height;
-            source: @image-url("../assets/slate-blue-glass-wash.svg");
-            image-fit: fill;
-            opacity: 0.18;
-        }
-        Image {
-            width: parent.width;
-            height: parent.height;
-            source: @image-url("../assets/slate-matte-grain.svg");
-            image-fit: fill;
-            opacity: 0.06;
-        }
-
         VerticalLayout {
-            padding: 17px;
-            spacing: 9px;
+            padding: 20px;
+            spacing: 6px;
 
             HorizontalLayout {
                 height: 23px;
                 vertical-stretch: 0;
-                spacing: 9px;
-                Rectangle {
-                    width: 18px;
-                    height: 19px;
-                    BroadcastMicMark { trace: #9cdbfc; }
+                spacing: 10px;
+
+                Text {
+                    width: 14px;
+                    text: "×";
+                    color: #ee7775;
+                    font-size: 23px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
                 }
                 Text {
                     text: @tr("Text was not inserted");
                     color: Theme.text;
-                    font-size: 16px;
+                    font-size: 18px;
                     font-weight: 720;
-                    vertical-alignment: center;
-                }
-            }
-
-            Text {
-                vertical-stretch: 0;
-                text: root.reason;
-                color: Theme.text;
-                font-size: 12px;
-                wrap: word-wrap;
-                accessible-role: text;
-            }
-
-            Rectangle {
-                height: 30px;
-                vertical-stretch: 0;
-                border-radius: 4px;
-                border-width: 1px;
-                border-color: #37576c;
-                background: #0e1720b8;
-                Text {
-                    x: 10px;
-                    width: parent.width - 20px;
-                    text: root.preview;
-                    color: Theme.text-muted;
-                    font-size: 11px;
                     overflow: elide;
                     vertical-alignment: center;
                 }
             }
 
             Text {
+                min-height: 17px;
+                max-height: 38px;
                 vertical-stretch: 0;
-                text: @tr("Click the field you want, then press Insert. The text is also in History.");
+                text: root.reason;
                 color: Theme.text-muted;
-                font-size: 11px;
+                font-size: 13px;
                 wrap: word-wrap;
+                overflow: elide;
+                vertical-alignment: top;
+                accessible-role: text;
+            }
+
+            if root.preview != "": HorizontalLayout {
+                height: 44px;
+                vertical-stretch: 0;
+                spacing: 12px;
+
+                Rectangle {
+                    width: 2px;
+                    border-radius: 1px;
+                    background: #77797c;
+                }
+                Text {
+                    max-width: 420px;
+                    text: root.preview;
+                    color: Theme.text;
+                    font-size: 16px;
+                    wrap: word-wrap;
+                    overflow: elide;
+                    vertical-alignment: top;
+                    accessible-role: text;
+                }
             }
 
             Rectangle { vertical-stretch: 1; }
 
             HorizontalLayout {
-                height: 40px;
+                height: 34px;
                 vertical-stretch: 0;
-                spacing: 7px;
+                spacing: 10px;
+                alignment: start;
+
                 ActionButton {
-                    horizontal-stretch: 1;
-                    height: 40px;
-                    label: @tr("INSERT");
+                    width: max(102px, self.natural-width);
+                    label: @tr("Insert");
+                    border-width: 0px;
                     accent: true;
-                    accent-fill: #80c4ec;
-                    accent-hover: #a0d8f6;
-                    accent-pressed: #67acd8;
+                    accent-fill: #efeff0;
+                    accent-hover: #ffffff;
+                    accent-pressed: #d3d4d6;
                     clicked => { root.insert(); }
                 }
                 ActionButton {
-                    horizontal-stretch: 1;
-                    height: 40px;
-                    label: @tr("COPY");
+                    width: max(116px, self.natural-width);
+                    label: @tr("Copy");
+                    border-width: 0px;
+                    fill: #2a2b2e;
+                    hover-fill: #38393c;
+                    pressed-fill: #222325;
                     clicked => { root.copy(); }
                 }
                 ActionButton {
-                    width: max(74px, self.natural-width);
-                    height: 40px;
-                    label: @tr("CANCEL");
+                    width: max(79px, self.natural-width);
+                    label: @tr("Close");
+                    border-width: 0px;
+                    label-color: Theme.text-muted;
+                    fill: transparent;
+                    hover-fill: #28292b;
+                    pressed-fill: #222325;
                     clicked => { root.dismiss(); }
                 }
             }

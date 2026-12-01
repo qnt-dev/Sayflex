@@ -1850,17 +1850,11 @@ msgstr "{model}: пакет перевода не установлен. Уста
 msgid "Text was not inserted"
 msgstr "Текст не вставлен"
 
-msgid "Click the field you want, then press Insert. The text is also in History."
-msgstr "Щёлкните нужное поле и нажмите «Вставить». Текст также сохранён в истории."
+msgid "Insert"
+msgstr "Вставить"
 
-msgid "INSERT"
-msgstr "ВСТАВИТЬ"
-
-msgid "COPY"
-msgstr "КОПИРОВАТЬ"
-
-msgid "The window changed before the text was pasted, so SayFlex did not paste it into another place."
-msgstr "Окно сменилось до вставки, поэтому SayFlex не стал вставлять текст в другое место."
+msgid "The active window changed."
+msgstr "Активное окно сменилось."
 
 msgid "The application did not confirm the paste. Check whether the text appeared before you insert it again."
 msgstr "Приложение не подтвердило вставку. Проверьте, появился ли текст, прежде чем вставлять снова."

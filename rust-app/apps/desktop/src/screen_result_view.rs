@@ -8671,9 +8671,15 @@ mod tests {
             slint::select_bundled_translation("ru").expect("Russian notice strings");
             let notice = crate::InsertionNotice::new().expect("native notice component");
             notice.set_reason(
-                "Окно сменилось до вставки, поэтому SayFlex не стал вставлять текст в другое место.".into(),
+                crate::localization::text(
+                    crate::localization::UiLocale::Russian,
+                    crate::localization::UiText::InsertFailedTargetChanged,
+                )
+                .into(),
             );
-            notice.set_preview("Здесь будет фрагмент распознанного текста.".into());
+            notice.set_preview(
+                "Добавь проверку обновления и сообщи, когда можно повторить перевод.".into(),
+            );
             notice.set_prepared(true);
             notice.show().expect("notice should render offscreen");
             let frame = notice.window().take_snapshot().expect("notice pixels");

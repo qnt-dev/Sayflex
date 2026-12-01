@@ -370,7 +370,7 @@ CudaRetryDownload|Retry download
 CudaGpuDetected|Detected GPU: {gpu}. Compatibility is checked when you activate.
 CudaNoGpuDetected|No NVIDIA GPU was detected. A compatible NVIDIA GPU is required for activation.
 CudaGpuUnknown|GPU detection was unavailable. Activation checks NVIDIA compatibility.
-InsertFailedTargetChanged|The window changed before the text was pasted, so SayFlex did not paste it into another place.
+InsertFailedTargetChanged|The active window changed.
 InsertFailedUnconfirmed|The application did not confirm the paste. Check whether the text appeared before you insert it again.
 InsertFailedNotDelivered|The application did not accept the text.
 InsertFailedModifiersBusy|A key was still held down, so the text was not pasted.

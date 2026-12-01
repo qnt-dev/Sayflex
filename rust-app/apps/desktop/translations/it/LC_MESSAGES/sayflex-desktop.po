@@ -1850,17 +1850,11 @@ msgstr "{model}: pacchetto di traduzione non installato. Apri Modelli per instal
 msgid "Text was not inserted"
 msgstr "Il testo non è stato inserito"
 
-msgid "Click the field you want, then press Insert. The text is also in History."
-msgstr "Fai clic sul campo desiderato, poi premi Inserisci. Il testo è anche nella cronologia."
+msgid "Insert"
+msgstr "Inserisci"
 
-msgid "INSERT"
-msgstr "INSERISCI"
-
-msgid "COPY"
-msgstr "COPIA"
-
-msgid "The window changed before the text was pasted, so SayFlex did not paste it into another place."
-msgstr "La finestra è cambiata prima di incollare, quindi SayFlex non ha incollato il testo altrove."
+msgid "The active window changed."
+msgstr "La finestra attiva è cambiata."
 
 msgid "The application did not confirm the paste. Check whether the text appeared before you insert it again."
 msgstr "L'applicazione non ha confermato l'incolla. Controlla se il testo è comparso prima di inserirlo di nuovo."
