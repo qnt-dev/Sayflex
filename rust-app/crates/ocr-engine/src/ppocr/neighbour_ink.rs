@@ -1,10 +1,10 @@
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use image::{Rgb, RgbImage, imageops};
 use rust_protocol::{OcrLine, PhysicalRect};
 
 use super::{
-    CancellationToken, FamilyRecognition, ModelFamily, OcrError, PpOcrAdapter,
+    CancellationToken, FamilyRecognition, ModelFamily, OcrError, PpOcrAdapter, emphatic_case::runs,
     mixed_word_geometry::word_x_range, words_with_spans,
 };
 
@@ -53,6 +53,49 @@ impl PpOcrAdapter {
         Ok(())
     }
 
+    pub(super) fn reread_decimal_prefixes(
+        &self,
+        image: &RgbImage,
+        lines: &mut [OcrLine],
+        cancellation: &CancellationToken,
+    ) -> Result<(), OcrError> {
+        let mut attempts = 0;
+        for i in 1..lines.len() {
+            if cancellation.is_cancelled() {
+                return Err(OcrError::Cancelled);
+            }
+            let row = &lines[i];
+            if row.ocr_readings_disagree {
+                continue;
+            }
+            let Some(token) = decimal_prefix(&row.text) else {
+                continue;
+            };
+            let Some(word) = clean_word(image, &lines[i - 1], row, lines.get(i + 1), 0) else {
+                continue;
+            };
+            let Some(digits) = decimal_ink_crop(&word.clean, token) else {
+                continue;
+            };
+            attempts += 1;
+            match self.read_latin_agreement(Arc::new(digits), cancellation) {
+                Ok(Some((text, confidence)))
+                    if text.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                        && text.get(1..) == Some(token) =>
+                {
+                    lines[i].text.insert(0, text.as_bytes()[0] as char);
+                    lines[i].confidence_milli = lines[i].confidence_milli.min(confidence);
+                }
+                Err(OcrError::Cancelled) => return Err(OcrError::Cancelled),
+                _ => {}
+            }
+            if attempts == 2 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn confirm_clean_word(
         &self,
         word: &WordCrops,
@@ -95,6 +138,82 @@ impl PpOcrAdapter {
         }
         Ok(true)
     }
+}
+
+fn decimal_prefix(text: &str) -> Option<&str> {
+    let (token, rest) = text.split_once(char::is_whitespace)?;
+    let digits = token.strip_prefix('.')?;
+    ((1..=3).contains(&digits.len())
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && rest.trim_start().starts_with(char::is_alphabetic))
+    .then_some(token)
+}
+
+fn leading_decimal_range(image: &RgbImage, token: &str) -> Option<Range<u32>> {
+    let paper = *image.get_pixel(0, 0);
+    let right = image.width().min(image.height() * 5);
+    let expected_glyphs = token.len() + 1;
+    let range = |threshold| {
+        let ink = runs(0..right, |x| {
+            (0..image.height()).any(|y| contrast(*image.get_pixel(x, y), paper) >= threshold)
+        });
+        let left = ink.first()?.start;
+        let tail = ink.get(expected_glyphs - 1)?.end;
+        let after = ink.get(expected_glyphs)?.start;
+        let minimum_gap = (image.height() / 5).max(3);
+        if after - tail < minimum_gap
+            || ink[..expected_glyphs]
+                .windows(2)
+                .any(|pair| pair[1].start - pair[0].end >= minimum_gap)
+        {
+            return None;
+        }
+        Some(left.saturating_sub(2)..tail + 2)
+    };
+    let (a, b) = (range(32)?, range(64)?);
+    (a.start.abs_diff(b.start) <= 1 && a.end.abs_diff(b.end) <= 1).then_some(a)
+}
+
+fn decimal_ink_crop(image: &RgbImage, token: &str) -> Option<RgbImage> {
+    let paper = *image.get_pixel(0, 0);
+    let ink = |x, y| contrast(*image.get_pixel(x, y), paper) >= 80;
+    let columns = runs(0..image.width(), |x| (0..image.height()).any(|y| ink(x, y)));
+    if columns.len() != token.len() + 1 {
+        return None;
+    }
+    let vertical = |range: &Range<u32>| {
+        let mut rows = (0..image.height()).filter(|&y| range.clone().any(|x| ink(x, y)));
+        let first = rows.next()?;
+        Some((first, rows.next_back().unwrap_or(first) + 1))
+    };
+    let (Some((top, base)), Some((dot_top, dot_base)), Some((next_top, next_base))) = (
+        vertical(&columns[0]),
+        vertical(&columns[1]),
+        vertical(&columns[2]),
+    ) else {
+        return None;
+    };
+    let height = base - top;
+    if height < 6
+        || dot_base - dot_top > height / 3
+        || base.abs_diff(dot_base) > 2
+        || top.abs_diff(next_top) > 2
+        || base.abs_diff(next_base) > 2
+    {
+        return None;
+    }
+    let (left, right) = (columns.first()?.start, columns.last()?.end);
+    let upper = columns
+        .iter()
+        .filter_map(|column| vertical(column).map(|(top, _)| top))
+        .min()?;
+    let lower = columns
+        .iter()
+        .filter_map(|column| vertical(column).map(|(_, base)| base))
+        .max()?;
+    let (left, right) = (left.saturating_sub(2), (right + 2).min(image.width()));
+    let (upper, lower) = (upper.saturating_sub(2), (lower + 2).min(image.height()));
+    Some(imageops::crop_imm(image, left, upper, right - left, lower - upper).to_image())
 }
 
 fn one_letter_change(old: &str, new: &str) -> bool {
@@ -213,7 +332,12 @@ pub(super) fn clean_word(
     let core = imageops::crop_imm(image, x, y + inset, b.width, h - 2 * inset);
     let mut projection = RgbImage::from_pixel(b.width, h - 2 * inset + 4, paper);
     imageops::replace(&mut projection, &*core, 0, 2);
-    let word = word_x_range(&projection, row.text.split_whitespace().count(), position)?;
+    let decimal = (position == 0).then(|| decimal_prefix(&row.text)).flatten();
+    let word = if let Some(token) = decimal {
+        leading_decimal_range(&projection, token)
+    } else {
+        word_x_range(&projection, row.text.split_whitespace().count(), position)
+    }?;
     let word = x + word.start..x + word.end;
     if word.len() > 256 || word.start < a.x as u32 || word.end > a.x as u32 + a.width {
         return None;
@@ -225,7 +349,19 @@ pub(super) fn clean_word(
     }) {
         return None;
     }
-    let tip = previous_tip(image, word.clone(), a, b, paper)?;
+    let tip = if decimal.is_some() {
+        // Both rows can contain dots with no connected stem. Use a visible
+        // band of paper to separate them when the leading number is isolated.
+        let blank = |y| {
+            word.clone()
+                .all(|x| contrast(*image.get_pixel(x, y), paper) <= 12)
+        };
+        (y + 1..middle)
+            .rev()
+            .find(|&row| blank(row) && blank(row - 1))
+    } else {
+        previous_tip(image, word.clone(), a, b, paper)
+    }?;
     let mut end = y + h;
     if let Some(next) = next.filter(|n| upright(n, image)) {
         let n = next.bounds;
@@ -384,6 +520,34 @@ mod tests {
             image.put_pixel(22, y, paper);
         }
         assert_eq!(tip(&image), None);
+    }
+
+    #[test]
+    fn leading_decimal_requires_a_full_glyph_before_the_visible_dot() {
+        let paper = Rgb([255; 3]);
+        let ink = Rgb([35; 3]);
+        let mut line = RgbImage::from_pixel(94, 21, paper);
+        for (columns, rows) in [
+            (7..15, 4..16),
+            (17..19, 14..16),
+            (20..28, 4..16),
+            (34..42, 6..16),
+        ] {
+            for x in columns {
+                for y in rows.clone() {
+                    line.put_pixel(x, y, ink);
+                }
+            }
+        }
+        let candidate = decimal_prefix(".0 compatible").unwrap();
+        let range = leading_decimal_range(&line, candidate).unwrap();
+        let word =
+            imageops::crop_imm(&line, range.start, 0, range.len() as u32, line.height()).to_image();
+        assert!(decimal_ink_crop(&word, candidate).is_some());
+        let no_integer =
+            imageops::crop_imm(&word, 10, 0, word.width() - 10, word.height()).to_image();
+        assert!(decimal_ink_crop(&no_integer, candidate).is_none());
+        assert!(decimal_prefix("5.0 compatible").is_none());
     }
 
     #[test]

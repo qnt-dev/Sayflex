@@ -1987,3 +1987,6 @@ msgstr "Se l’intero blocco corrisponde esattamente a una voce del glossario, s
 
 msgid "Engine"
 msgstr "Motore"
+
+msgid "Some translations are shown below the image."
+msgstr "Parte della traduzione è visualizzata sotto l’immagine."

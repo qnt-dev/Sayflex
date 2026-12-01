@@ -63,26 +63,47 @@ impl PpOcrAdapter {
         expected: &str,
         cancellation: &CancellationToken,
     ) -> Result<Option<u16>, OcrError> {
+        Ok(self
+            .read_confirmed_latin_token(patch, cancellation)?
+            .filter(|(text, _)| text == expected)
+            .map(|(_, confidence)| confidence))
+    }
+
+    pub(super) fn read_confirmed_latin_token(
+        &self,
+        patch: &RgbImage,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<(String, u16)>, OcrError> {
         let crops = self.detect_lines(patch, cancellation)?;
         let [crop] = crops.as_slice() else {
             return Ok(None);
         };
+        self.read_latin_agreement(Arc::clone(&crop.image), cancellation)
+    }
+
+    pub(super) fn read_latin_agreement(
+        &self,
+        image: Arc<RgbImage>,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<(String, u16)>, OcrError> {
+        let mut agreed = None;
         let mut certainty = 1000;
         for family in [ModelFamily::English, ModelFamily::Latin] {
             if cancellation.is_cancelled() {
                 return Err(OcrError::Cancelled);
             }
-            let reading = self.read_images(family, vec![Arc::clone(&crop.image)], cancellation)?;
+            let reading = self.read_images(family, vec![Arc::clone(&image)], cancellation)?;
             let [(text, score)] = reading.as_slice() else {
                 return Ok(None);
             };
             let score = confidence_milli(Some(*score));
-            if text != expected || score < 980 {
+            if score < 980 || agreed.as_ref().is_some_and(|earlier| earlier != text) {
                 return Ok(None);
             }
+            agreed.get_or_insert_with(|| text.clone());
             certainty = certainty.min(score);
         }
-        Ok(Some(certainty))
+        Ok(agreed.map(|text| (text, certainty)))
     }
 }
 

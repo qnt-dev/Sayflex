@@ -1987,3 +1987,6 @@ msgstr "При точном совпадении целого блока мож�
 
 msgid "Engine"
 msgstr "Движок"
+
+msgid "Some translations are shown below the image."
+msgstr "Часть перевода показана под снимком."

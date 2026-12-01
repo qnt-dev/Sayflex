@@ -182,7 +182,8 @@ fn paragraph_continues(previous: &ReconstructedVisualRow, next: &ReconstructedVi
     (a.2 - a.0 >= height * 12.0 || wrapped_word)
         && maximum_height <= minimum_height * 1.4
         && aligned
-        && step >= minimum_step
+        // The detector rounds both ends of a dense line to capture pixels.
+        && (step >= minimum_step || (unfinished && step + 0.5 >= minimum_step))
         && step <= maximum_height * 1.8
 }
 

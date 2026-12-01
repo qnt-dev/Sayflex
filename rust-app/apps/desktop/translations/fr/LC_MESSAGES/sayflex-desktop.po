@@ -1987,3 +1987,6 @@ msgstr "Si le bloc entier correspond exactement à une entrée du glossaire, sa 
 
 msgid "Engine"
 msgstr "Moteur"
+
+msgid "Some translations are shown below the image."
+msgstr "Une partie de la traduction est affichée sous l’image."

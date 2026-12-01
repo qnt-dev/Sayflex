@@ -1987,3 +1987,6 @@ msgstr "블록 전체가 용어집 항목과 정확히 일치하면 해당 번�
 
 msgid "Engine"
 msgstr "엔진"
+
+msgid "Some translations are shown below the image."
+msgstr "번역의 일부는 이미지 아래에 표시됩니다."

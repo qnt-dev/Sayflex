@@ -852,7 +852,10 @@ export component ScreenImageResult inherits Rectangle {
     in property <bool> translation-retry-enabled: true;
     property <length> full-notice-height: 52px;
     property <bool> show-translation-status: root.failed-blocks > 0 || root.translating || root.translation-notice != "";
-    in property <length> notice-height: root.show-translation-status || root.action-notice != "" ? root.full-notice-height : 0px;
+    in property <bool> has-overflow-pairs: false;
+    property <bool> show-paired-overflow: root.view-mode == 3 && root.has-overflow-pairs;
+    property <bool> warning-status: root.failed-blocks > 0 || root.file-save-failed || root.translation-notice != "";
+    in property <length> notice-height: root.show-translation-status || root.show-paired-overflow || root.action-notice != "" ? root.full-notice-height : 0px;
     in property <bool> dim-other-blocks: false;
     in property <bool> use-fixture-blocks: true;
     in property <[ScreenBlockOverlay]> blocks;
@@ -1078,12 +1081,12 @@ export component ScreenImageResult inherits Rectangle {
     if root.notice-height > 0px: Rectangle {
         x: 0px; y: parent.height - root.notice-height;
         width: parent.width; height: root.notice-height;
-        background: #30291eff;
+        background: root.warning-status ? #30291eff : Theme.panel-raised;
         notice-text := Text {
             x: 10px; y: 4px; width: parent.width - (root.show-translation-status ? 126px : 20px); height: parent.height - 8px;
             property <string> failure-code: root.selected-block >= 0 && root.selected-block < root.blocks.length
                 && root.blocks[root.selected-block].failed ? root.blocks[root.selected-block].failure-code : "";
-            text: root.translating && (!root.file-save-failed || root.action-notice == "")
+            property <string> operation-status: root.translating && (!root.file-save-failed || root.action-notice == "")
                 ? @tr("Translating…")
                 : root.action-notice != "" ? root.action-notice
                 : root.translation-notice != "" ? root.translation-notice
@@ -1091,9 +1094,15 @@ export component ScreenImageResult inherits Rectangle {
                 : self.failure-code == "operation_deadline" ? @tr("This block could not be translated in time.")
                 : self.failure-code == "empty_response" ? @tr("The translator returned no text for this block.")
                 : @tr("Some parts could not be translated. The original text is marked.");
+            text: root.show-paired-overflow && !root.translating && root.action-notice == ""
+                && (!root.show-translation-status || root.width >= 580px)
+                ? (root.show-translation-status ? self.operation-status + "\n" : "")
+                    + @tr("Some translations are shown below the image.")
+                : self.operation-status;
             accessible-role: AccessibleRole.text;
             accessible-label: self.text;
-            color: #f2d6a1; font-size: 12px; wrap: word-wrap; vertical-alignment: center;
+            color: root.warning-status ? #f2d6a1 : Theme.text;
+            font-size: 12px; wrap: word-wrap; vertical-alignment: center;
         }
         retry-translation := OverlayButton {
             x: parent.width - 110px; y: (parent.height - self.height) / 2;
@@ -1225,7 +1234,8 @@ export component ScreenImageResult inherits Rectangle {
             // Keep the source pixels and make the full text available from
             // the same place when a translated label would cover its neighbours.
             for block[index] in root.blocks: warning := Rectangle {
-                visible: !root.use-fixture-blocks && root.view-mode != 1 && block.not-placeable;
+                visible: !root.use-fixture-blocks && root.view-mode != 1 && block.not-placeable
+                    && (block.failed || !block.dual-pair);
                 property <bool> clipped: block.warning-occlusion.top || block.warning-occlusion.bottom
                     || block.warning-occlusion.left || block.warning-occlusion.right;
                 property <length> stroke: min(1px, self.width, self.height);
@@ -1539,7 +1549,8 @@ export component ScreenTranslationWindow inherits Window {
     in-out property <bool> screen-saving-file: false;
     in-out property <bool> screen-can-save-translated: false;
     in-out property <bool> screen-translation-retry-enabled: true;
-    out property <float> screen-notice-height: screen-failed-blocks > 0 || screen-translating || screen-translation-notice != "" || screen-action-notice != "" ? 52 : 0;
+    in property <bool> screen-has-overflow-pairs: false;
+    out property <float> screen-notice-height: image-view.notice-height / 1px;
     in-out property <image> screen-crop-image;
     in-out property <image> screen-repaired-image;
     in-out property <bool> screen-use-repaired-image: false;
@@ -1653,6 +1664,7 @@ export component ScreenTranslationWindow inherits Window {
         copy-failed: root.screen-copy-failed;
         copy-ready-blocks: root.screen-copy-ready-blocks;
         failed-blocks: root.screen-failed-blocks;
+        has-overflow-pairs: root.screen-has-overflow-pairs;
         translating: root.screen-translating;
         source-language-label: root.screen-source-language-label;
         target-language-code: root.screen-target-language-code;

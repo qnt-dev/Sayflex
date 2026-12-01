@@ -473,15 +473,17 @@ pub(crate) fn plan_screen_result_layout_with_frame(
                 )
             {
                 row.placed = false;
-                let within_two_pixels = |quad: PhysicalQuad| {
+                let nearly_horizontal = |quad: PhysicalQuad| {
                     let [a, b, c, d] = quad.points;
-                    a.y.abs_diff(b.y) <= 2 && d.y.abs_diff(c.y) <= 2
+                    let width = a.x.abs_diff(b.x).min(d.x.abs_diff(c.x));
+                    let jitter = if width >= 48 { 3 } else { 2 };
+                    a.y.abs_diff(b.y) <= jitter && d.y.abs_diff(c.y) <= jitter
                 };
                 if projection == ResultViewMode::OnImage
                     && line_boxes[index].len() == 1
                     && adjacent_unchanged_value(block, blocks.get(index + 1)).is_none()
-                    && block.quad.is_some_and(within_two_pixels)
-                    && block.fragment_quads.iter().copied().all(within_two_pixels)
+                    && block.quad.is_some_and(nearly_horizontal)
+                    && block.fragment_quads.iter().copied().all(nearly_horizontal)
                 {
                     horizontal_band =
                         frame.and_then(|f| horizontal_word_band(f, line_boxes[index][0]));
@@ -491,7 +493,7 @@ pub(crate) fn plan_screen_result_layout_with_frame(
                     // another block. Look for a caption after the layout is fixed.
                     if projection == ResultViewMode::OnImage
                         && !row.overflow
-                        && !block.quad.is_some_and(within_two_pixels)
+                        && !block.quad.is_some_and(nearly_horizontal)
                         && short_caption(&row)
                     {
                         attached_captions.push(index);
@@ -636,7 +638,20 @@ pub(crate) fn plan_screen_result_layout_with_frame(
                         leading,
                     )
                 };
-                let accepts = |rect| clear_of_other_rows(rect, ignored);
+                let accepts = |rect| {
+                    clear_of_other_rows(rect, ignored)
+                        && (projection != ResultViewMode::OnImage
+                            || line_boxes.len() != 1
+                            || frame.zip(metrics.as_ref()).is_none_or(|(frame, metrics)| {
+                                vertical_extension_is_plain(
+                                    frame,
+                                    rect,
+                                    source,
+                                    (scale_x, scale_y),
+                                    metrics.background,
+                                )
+                            }))
+                };
                 let primary = in_place_candidate(
                     &text, placement, viewport, preferred, row.bold, measurer, &accepts,
                 );
@@ -1133,6 +1148,32 @@ fn shares_source_ink_band(source: LayoutRect, other: LayoutRect) -> bool {
             > allowed_vertical_overlap(source.3, other.3, LEADING_OVERLAP)
 }
 
+// A single detected line can sit on artwork. An enlarged label must leave
+// any graphics above and below that line untouched, even if OCR found no text there.
+fn vertical_extension_is_plain(
+    frame: &RgbaFrame,
+    (x, y, width, height): LayoutRect,
+    (_, source_top, _, source_height): LayoutRect,
+    (scale_x, scale_y): (f32, f32),
+    background: [u8; 3],
+) -> bool {
+    let source_bottom = source_top + source_height;
+    let clear = |top: f32, bottom: f32| {
+        is_plain_background(
+            frame,
+            PixelRect {
+                left: (x / scale_x).floor() as i64,
+                right: ((x + width) / scale_x).ceil() as i64,
+                top: (top / scale_y).floor() as i64,
+                bottom: (bottom / scale_y).ceil() as i64,
+            },
+            background,
+        )
+    };
+    (y >= source_top - 0.5 || clear(y, source_top))
+        && (y + height <= source_bottom + 0.5 || clear(source_bottom, y + height))
+}
+
 /// Keep both pieces of a graphic when its label overlaps retained text.
 /// Its adjacent caption and short leader must fit entirely on observed, solid
 /// page background. Neither the source pixels nor the canvas bounds change.
@@ -1150,18 +1191,33 @@ fn attach_preserving_caption(
         row.source_width,
         row.source_height,
     );
-    let overlaps_kept = plan.blocks.iter().enumerate().any(|(other, kept)| {
+    let mut overlaps_kept = false;
+    for (other, kept) in plan.blocks.iter().enumerate() {
         if index == other
             || kept.placed
             || kept.not_placeable
             || kept.source.trim() != kept.translation.trim()
+            || !plan.source_fragments[other]
+                .iter()
+                .any(|&rect| shares_source_ink_band(source, rect))
         {
-            return false;
+            continue;
         }
-        plan.source_fragments[other]
-            .iter()
-            .any(|&rect| shares_source_ink_band(source, rect))
-    });
+        let name = kept.source.trim();
+        let detail = row.source.trim();
+        // A lower-case word touching the acronym on the same graphic is a
+        // continuation of its name. A detached translation of just that word
+        // reads as an unrelated caption under a logo.
+        if kept.source_y <= row.source_y
+            && (2..=6).contains(&name.len())
+            && name.bytes().all(|b| b.is_ascii_uppercase())
+            && !detail.is_empty()
+            && detail.chars().all(char::is_lowercase)
+        {
+            return;
+        }
+        overlaps_kept = true;
+    }
     if !overlaps_kept {
         return;
     }
@@ -3194,6 +3250,7 @@ pub(crate) fn apply_snapshot(
         }
     }
     preview.set_screen_paint_blocks(ModelRc::new(VecModel::from(paint_blocks)));
+    preview.set_screen_has_overflow_pairs(rows.iter().any(|row| row.dual_pair));
     preview.set_screen_blocks(ModelRc::new(VecModel::from(rows)));
     preview.set_screen_connectors(ModelRc::new(VecModel::from(connectors)));
     preview.set_screen_image_content_width(plan.image_width as f32);
@@ -4456,7 +4513,8 @@ mod tests {
             // Sample the plate inside the right margin, beyond the wrapped text.
             let width = frame.width() as usize;
             let x = width - 18;
-            (38..frame.height() as usize - 8).find(|y| {
+            let footer = window.get_screen_notice_height() as usize;
+            (38..(frame.height() as usize).saturating_sub(footer + 8)).find(|y| {
                 let offset = (y * width + x) * 4;
                 frame.as_bytes()[offset..offset + 3] == [29, 32, 37]
             })
@@ -4560,11 +4618,13 @@ mod tests {
         open_pair_editor(&scrolled_dual);
 
         window.set_screen_view_mode(3);
+        window.set_screen_has_overflow_pairs(true);
         window.set_screen_selected_block(-1);
         window.set_screen_total_content_height(260.0);
         window.window().set_size(LogicalSize::new(1000.0, 490.0));
         window.invoke_screen_restore_scroll(0.0, 0.0);
         assert!(pair_top(&render()).unwrap() >= 38 + 260);
+        assert_eq!(window.get_screen_notice_height(), 52.0);
         #[cfg(debug_assertions)]
         {
             let image_pair = find(target, AccessibleRole::Button);
@@ -4585,6 +4645,7 @@ mod tests {
 
         window.set_screen_view_mode(1);
         assert!(pair_top(&render()).is_none());
+        assert_eq!(window.get_screen_notice_height(), 0.0);
         #[cfg(debug_assertions)]
         assert!(
             !ElementHandle::find_by_accessible_label(&window, target)
@@ -7090,7 +7151,13 @@ mod tests {
             width: 600.0,
             height: 500.0,
         };
-        for blocked in [false, true] {
+        for (blocked, compound) in [(false, false), (true, false), (false, true)] {
+            let mut blocks = blocks.clone();
+            if !compound {
+                blocks[0].source = "Mode".into();
+                blocks[0].translation = "Mode".into();
+            }
+            let caption = !blocked && !compound;
             let pixels = (0..145)
                 .flat_map(|y| {
                     (0..300).flat_map(move |x| {
@@ -7129,10 +7196,11 @@ mod tests {
             );
             assert!(plan.masks.is_empty() && plan.oriented_masks.is_empty());
             assert!(!plan.blocks[1].replace_source);
-            assert_eq!(plan.blocks[1].callout, !blocked);
-            assert_eq!(plan.blocks[1].placed, !blocked);
-            assert_eq!(plan.connectors.len(), usize::from(!blocked));
-            if !blocked {
+            assert_eq!(plan.blocks[1].callout, caption);
+            assert_eq!(plan.blocks[1].dual_pair, !caption);
+            assert_eq!(plan.blocks[1].placed, caption);
+            assert_eq!(plan.connectors.len(), usize::from(caption));
+            if caption {
                 assert!(plan.blocks[1].x >= 134.0);
             }
             let (repaired, _) = super::repaired_image(&frame, &plan, (1.0, 1.0));
@@ -7156,7 +7224,7 @@ mod tests {
     #[test]
     fn tilted_caption_uses_only_a_nearby_clear_margin_and_retains_its_source() {
         let blocks = [
-            ("upper", "RGB", "RGB", local_rect(30, 20, 48, 28)),
+            ("upper", "Mode", "Mode", local_rect(30, 20, 48, 28)),
             ("caption", "light", "Свет", local_rect(28, 37, 52, 33)),
         ]
         .map(|(id, source, translation, bounds)| BlockLayoutInput {
