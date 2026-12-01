@@ -5800,7 +5800,6 @@ fn begin_screen_translation(request: ScreenTranslationRequest, runtime: &Runtime
         .collect::<Vec<_>>()
         .join("\n\n");
     let (
-        enabled,
         selected_tier,
         selected_catalog_id,
         path_ready,
@@ -5810,7 +5809,6 @@ fn begin_screen_translation(request: ScreenTranslationRequest, runtime: &Runtime
     ) = {
         let state = state.borrow();
         (
-            state.translation_enabled,
             state.selected_translation_tier,
             state.selected_translation_model_id.clone(),
             state.translation_path_can_start(),
@@ -5819,16 +5817,6 @@ fn begin_screen_translation(request: ScreenTranslationRequest, runtime: &Runtime
             state.translation_keep_warm,
         )
     };
-    if !enabled {
-        screen_translation.borrow_mut().complete(request_id);
-        show_screen_translation_error(
-            request_id,
-            anchor,
-            state_text(state, UiText::TranslationDisabled),
-            runtime,
-        );
-        return false;
-    }
     if !(path_ready || selected_tier.is_some() && waits_for_local) {
         screen_translation.borrow_mut().complete(request_id);
         show_screen_translation_error(
@@ -12458,6 +12446,35 @@ mod screen_translation_privacy_tests {
         record_translation_history(&mut history, true, &result(canary), 8);
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].result.source_text, canary);
+    }
+
+    #[test]
+    fn screen_translation_dispatch_is_independent_of_the_selection_shortcut() {
+        let translation = include_str!("main.rs")
+            .split_once("fn begin_screen_translation(")
+            .expect("screen translation dispatcher exists")
+            .1
+            .split_once("fn handle_input_event(")
+            .expect("input handler follows screen translation dispatcher")
+            .0;
+
+        for selection_setting in ["translation_enabled", "HotkeyAction::Translate"] {
+            assert!(
+                !translation.contains(selection_setting),
+                "screen translation must not depend on the selected-text shortcut: {selection_setting}"
+            );
+        }
+        for route_check in [
+            "state.translation_path_can_start()",
+            "state.translation_waits_for_local()",
+            "UiText::ChooseTranslationRoute",
+            "TranslationWorkerCommand::TranslateBlocks",
+        ] {
+            assert!(
+                translation.contains(route_check),
+                "screen translation must retain its provider route: {route_check}"
+            );
+        }
     }
 
     #[test]

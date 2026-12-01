@@ -4,6 +4,7 @@ use rust_protocol::{OcrLanguagePolicy, OcrLine, PhysicalRect};
 use super::{CancellationToken, DETECTION_SIDE_LIMIT, OcrDocument, OcrError, PpOcrAdapter};
 
 mod clipped_end;
+mod compact_badge;
 mod native_clipped;
 mod tiny_one;
 
@@ -128,7 +129,7 @@ impl PpOcrAdapter {
     ) -> Result<(), OcrError> {
         let (w, h) = image.dimensions();
         let Some(mode) = Recovery::for_frame(w, h, document.lines.len()) else {
-            return Ok(());
+            return self.recover_compact_badge(rgb, policy, document, cancellation);
         };
         let previous_len = document.lines.len();
         let claimed: Vec<_> = document

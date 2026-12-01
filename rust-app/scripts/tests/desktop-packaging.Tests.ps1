@@ -51,6 +51,7 @@ Describe 'Screen translation release tests' {
         'screen_result_view::capitalized_overlay_preserves_case_sensitive_literals'
         'screenshot_store::tests::interrupted_checkpoint_reopens_ready_rows_and_respects_save_order'
         'screen_translation::tests::retry_of_reopened_ocr_only_capture_keeps_its_explicit_target'
+        'screen_translation_privacy_tests::screen_translation_dispatch_is_independent_of_the_selection_shortcut'
         'screen_translation::tests::retry_rejects_the_retention_deadline_before_cleanup'
         'screenshot_store::tests::locked_capture_stays_in_history_until_delete_can_remove_every_copy'
         'translation_failure_transition_tests::copy_uses_displayed_rows_until_queued_partial_refresh'
