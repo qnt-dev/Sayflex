@@ -270,6 +270,7 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
                 'screen_result_view::capitalized_overlay_preserves_case_sensitive_literals'
                 'screenshot_store::tests::interrupted_checkpoint_reopens_ready_rows_and_respects_save_order'
                 'screen_translation::tests::retry_of_reopened_ocr_only_capture_keeps_its_explicit_target'
+                'screen_translation::tests::retry_rejects_the_retention_deadline_before_cleanup'
                 'screenshot_store::tests::locked_capture_stays_in_history_until_delete_can_remove_every_copy'
                 'translation_failure_transition_tests::copy_uses_displayed_rows_until_queued_partial_refresh'
                 'translation_failure_transition_tests::screen_copy_worker_receipts_preserve_retry_and_window_ownership'
@@ -277,10 +278,13 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
                 'screen_result::tests::splitting_and_merging_use_the_original_fragments_and_reject_other_columns'
                 'screen_inpaint::tests::a_pale_seam_reclaims_upper_ink_without_erasing_a_kept_line_or_icon'
                 'settings_document::settings_document_tests::startup_scrubs_companion_in_installer_language_temporary_without_recovery'
+                'visualizer::indicator_animation_tests::circular_spectrum_renders_a_ring_and_extends_one_band_in_software'
             )
             $translationReleaseTests = @(
                 'screen_progress_tests::mixed_screen_provider_rows_retain_each_failure_and_translate_the_tail'
                 'screen_progress_tests::slow_screen_provider_gets_per_block_time_and_resumes_after_timeout_or_cancel'
+                'screen_progress_tests::screen_provider_preserves_already_translated_chrome_with_its_original_block_ids'
+                'screen_progress_tests::hard_screen_provider_failure_preserves_confirmed_target_language_rows'
                 'compact_glossary::tests::software_abbreviation_keeps_predicate_in_neuter_when_restored'
                 'compact_glossary::tests::compact_term_survives_an_unrelated_ineligible_glossary_entry'
                 'screen_progress_tests::compact_glossary_sentence_keeps_program_context_for_its_neighbor'

@@ -1091,6 +1091,59 @@ mod indicator_animation_tests {
     }
 
     #[test]
+    fn circular_spectrum_renders_a_ring_and_extends_one_band_in_software() {
+        use slint::{ComponentHandle, Model, ModelRc};
+
+        slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+            i_slint_backend_testing::TestingBackendOptions {
+                mock_time: true,
+                threading: false,
+                renderer_name: Some("software".into()),
+            },
+        )))
+        .unwrap();
+        let indicator = crate::RecordingIndicator::new().unwrap();
+        indicator.set_visualizer_style(VisualizerStyle::CircularSpectrum.index());
+        indicator.set_prepared(true);
+        indicator.set_signal_opacity(1.0);
+        let bands = Rc::new(VecModel::from(vec![8.0; AUDIO_SPECTRUM_BANDS]));
+        indicator.set_spectrum_heights(ModelRc::from(Rc::clone(&bands)));
+        indicator.show().unwrap();
+        let before = indicator.window().take_snapshot().unwrap();
+        assert_eq!((before.width(), before.height()), (92, 92));
+
+        let lit = |x: usize, y: usize| {
+            let pixel = before.as_slice()[y * before.width() as usize + x];
+            pixel.r != 0 || pixel.g != 0 || pixel.b != 0
+        };
+        for (center_x, center_y) in [(46, 19), (73, 46), (46, 73), (19, 46)] {
+            assert!(
+                (center_y - 4..=center_y + 4)
+                    .any(|y| (center_x - 4..=center_x + 4).any(|x| lit(x, y))),
+                "missing circular band around ({center_x}, {center_y})"
+            );
+        }
+        assert!((42..50).all(|y| (42..50).all(|x| !lit(x, y))));
+
+        bands.set_row_data(0, 20.0);
+        let after = indicator.window().take_snapshot().unwrap();
+        let affected = before
+            .as_slice()
+            .iter()
+            .zip(after.as_slice())
+            .enumerate()
+            .filter(|(_, (original, current))| original != current)
+            .map(|(index, _)| (index % 92, index / 92))
+            .collect::<Vec<_>>();
+        assert!(affected.iter().any(|&(_, y)| y <= 8));
+        assert!(
+            affected
+                .iter()
+                .all(|&(x, y)| (42..=49).contains(&x) && y < 24)
+        );
+    }
+
+    #[test]
     fn broadcast_mic_uses_the_transparent_recording_surface_contract() {
         i_slint_backend_testing::init_no_event_loop();
         let (indicator, _) = super::new_indicator().expect("recording indicator");

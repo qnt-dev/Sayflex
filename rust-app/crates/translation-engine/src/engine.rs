@@ -1116,7 +1116,9 @@ pub fn screen_text_already_in_target(
     if script != Script::Latin && text.bytes().any(|byte| byte.is_ascii_alphabetic()) {
         return false;
     }
-    if localized_cyrillic_date(text, target) {
+    if localized_cyrillic_date(text, target)
+        || target == TranslationLanguage::Russian && russian_control_instruction(text)
+    {
         return true;
     }
     detect(text).is_some_and(|info| {
@@ -1127,6 +1129,20 @@ pub fn screen_text_already_in_target(
                 .filter(|word| !word.is_empty())
                 .all(|word| detect_script(word) == Some(script))
     })
+}
+
+// A short instruction may give the detector too few trigrams to identify Russian.
+// Require a Russian imperative and direction in a complete hardware instruction.
+fn russian_control_instruction(text: &str) -> bool {
+    let lowercase = text.trim().trim_end_matches(['.', '!']).to_lowercase();
+    let mut words = lowercase.split_whitespace();
+    matches!(words.next(), Some("поворачивайте" | "поверните"))
+        && matches!(
+            words.next(),
+            Some("регулятор" | "ручку" | "колесико" | "колёсико")
+        )
+        && matches!(words.next(), Some("влево" | "вправо"))
+        && words.next().is_none()
 }
 
 fn localized_cyrillic_date(text: &str, target: TranslationLanguage) -> bool {
@@ -1247,6 +1263,43 @@ fn screen_passthrough_requires_confirmed_text_in_the_actual_target_language() {
         English,
         ChineseSimplified
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn screen_passthrough_keeps_confirmed_short_russian_control_instructions() {
+    use TranslationLanguage::{English, Russian, Ukrainian};
+
+    for text in [
+        "Поворачивайте регулятор вправо.",
+        "ПОВЕРНИТЕ ручку влево!",
+        "поверните колёсико вправо",
+    ] {
+        assert!(
+            screen_text_already_in_target(text, English, Russian),
+            "{text}"
+        );
+        assert!(
+            !screen_text_already_in_target(text, Ukrainian, Russian),
+            "{text}"
+        );
+    }
+
+    for text in [
+        "Повертайте регулятор праворуч.",
+        "Поверніть регулятор вправо.",
+        "Поворачивайте регулятор праворуч.",
+        "Павярніце рэгулятар направа.",
+        "Завъртете копчето надясно.",
+        "Окрените регулатор удесно.",
+        "Поворачивайте регулятор вправо. Read this first.",
+        "Поверните регулятор вправо и натисніть кнопку.",
+    ] {
+        assert!(
+            !screen_text_already_in_target(text, English, Russian),
+            "{text}"
+        );
+    }
 }
 
 /// Both languages are written in the same script (Latin, Cyrillic, ...).

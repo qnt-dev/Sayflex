@@ -1213,7 +1213,7 @@ mod tests {
         let before = document.result_snapshot().unwrap();
         store.persist_snapshot(&before, languages).unwrap();
 
-        let mut retried = document.retry(retry_id, document.revision()).unwrap();
+        let mut retried = document.retry(retry_id, document.revision(), 110).unwrap();
         retried
             .apply_machine_blocks(
                 retry_id,
@@ -1318,7 +1318,7 @@ mod tests {
         assert_eq!(
             restored
                 .document
-                .retry(RequestId::new(), result.revision)
+                .retry(RequestId::new(), result.revision, 150)
                 .unwrap()
                 .machine_input_blocks()[0]
                 .block_id,

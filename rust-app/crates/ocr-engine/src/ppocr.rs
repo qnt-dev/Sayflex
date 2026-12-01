@@ -707,8 +707,20 @@ impl PpOcrAdapter {
         image_size: (u32, u32),
         cancellation: &CancellationToken,
     ) -> Result<(), OcrError> {
-        let confirmed = match &self.orientation {
-            Some(model) => line_orientation::confirmed_rotations(model, crops, cancellation)?,
+        use line_orientation::RotationEvidence;
+
+        let candidates = match &self.orientation {
+            Some(model) => line_orientation::rotation_candidates(
+                model,
+                crops,
+                |index| {
+                    lines[index].as_ref().is_some_and(|(family, line)| {
+                        !line.ocr_readings_disagree
+                            && conflicting_rotation_label(*family, line).is_some()
+                    })
+                },
+                cancellation,
+            )?,
             None => HashMap::new(),
         };
         let rotated = crops
@@ -716,15 +728,16 @@ impl PpOcrAdapter {
             .zip(lines.iter())
             .enumerate()
             .filter_map(|(index, (crop, reading))| {
-                let image = match confirmed.get(&index) {
-                    Some(image) => Arc::clone(image),
-                    None if needs_rotation_retry(printed_line(reading)) => {
-                        Arc::new(image::imageops::rotate180(crop.image.as_ref()))
-                    }
+                let (image, evidence) = match candidates.get(&index) {
+                    Some(candidate) => (Arc::clone(&candidate.image), Some(candidate.evidence)),
+                    None if needs_rotation_retry(printed_line(reading)) => (
+                        Arc::new(image::imageops::rotate180(crop.image.as_ref())),
+                        None,
+                    ),
                     None => return None,
                 };
                 Some((
-                    index,
+                    (index, evidence),
                     CroppedLine {
                         bounds: crop.bounds.clone(),
                         image,
@@ -744,9 +757,15 @@ impl PpOcrAdapter {
             let preferred = primary.contains(&family);
             let (indices, samples): (Vec<_>, Vec<_>) = rotated
                 .iter()
-                .filter(|(index, _)| {
+                .filter(|((index, evidence), _)| {
+                    if *evidence == Some(RotationEvidence::ConflictingUpright) {
+                        return lines[*index]
+                            .as_ref()
+                            .is_some_and(|(selected, _)| *selected == family);
+                    }
                     preferred
-                        || (confirmed.contains_key(index) && replacements[*index].is_none())
+                        || (*evidence == Some(RotationEvidence::Confirmed)
+                            && replacements[*index].is_none())
                         || printed_line(&lines[*index]).is_none()
                 })
                 .cloned()
@@ -765,13 +784,22 @@ impl PpOcrAdapter {
                 Err(OcrError::Cancelled) => return Err(OcrError::Cancelled),
                 Err(_) => continue,
             };
-            for (index, result) in indices.into_iter().zip(reading.lines) {
+            for ((index, evidence), result) in indices.into_iter().zip(reading.lines) {
+                if evidence == Some(RotationEvidence::ConflictingUpright) {
+                    if let Some((_, original)) = lines[index].as_mut()
+                        && let Some(reread) = result
+                        && conflicting_rotation_reread(family, original, &reread)
+                    {
+                        mark_rotation_disputed(original, &mut disputed_bytes[index]);
+                    }
+                    continue;
+                }
                 if let Some(line) = result
                     && (preferred || is_recovered_script_line(family, &line))
                     && convincing_rotation(
                         printed_line(&lines[index]),
                         &line,
-                        confirmed.contains_key(&index),
+                        evidence == Some(RotationEvidence::Confirmed),
                     )
                     && replacements[index]
                         .as_ref()
@@ -781,11 +809,11 @@ impl PpOcrAdapter {
                 }
             }
         }
-        for (index, crop) in rotated {
+        for ((index, evidence), crop) in rotated {
             if apply_rotated_line(
                 &mut lines[index],
                 replacements[index].take(),
-                confirmed.contains_key(&index),
+                evidence == Some(RotationEvidence::Confirmed),
                 &mut disputed_bytes[index],
             ) {
                 crops[index] = crop;
@@ -835,6 +863,45 @@ fn convincing_rotation(original: Option<&OcrLine>, candidate: &OcrLine, confirme
         })
 }
 
+fn conflicting_rotation_label(family: ModelFamily, line: &OcrLine) -> Option<&str> {
+    let text = line.text.trim();
+    let letters = text.chars();
+    // Try the same recognizer on a short label only. Avoid extra expensive
+    // passes on paragraphs, mixed codes, or an already low-quality reading.
+    if line.confidence_milli < ROTATION_ACCEPT_CONFIDENCE_MILLI
+        || !(4..=16).contains(&letters.clone().count())
+        || !letters.clone().all(char::is_alphabetic)
+    {
+        return None;
+    }
+    let in_script = if is_latin_family(family) || family == ModelFamily::EasternSlavic {
+        uses_family_script(family, text)
+    } else {
+        is_recovered_script_line(family, line)
+    };
+    in_script.then_some(text)
+}
+
+fn conflicting_rotation_reread(family: ModelFamily, original: &OcrLine, reread: &OcrLine) -> bool {
+    let (Some(before), Some(after)) = (
+        conflicting_rotation_label(family, original),
+        conflicting_rotation_label(family, reread),
+    ) else {
+        return false;
+    };
+    before.chars().count().abs_diff(after.chars().count()) <= 1
+        && !before
+            .chars()
+            .flat_map(char::to_lowercase)
+            .eq(after.chars().flat_map(char::to_lowercase))
+}
+
+fn mark_rotation_disputed(line: &mut OcrLine, disputed_byte: &mut Option<usize>) {
+    line.ocr_readings_disagree = true;
+    // Keep the warning on the body when the later pass extracts a verified link.
+    *disputed_byte = Some(0);
+}
+
 fn apply_rotated_line(
     selected: &mut Option<(ModelFamily, OcrLine)>,
     replacement: Option<(ModelFamily, OcrLine)>,
@@ -850,10 +917,7 @@ fn apply_rotated_line(
         return true;
     }
     if confirmed && let Some((_, line)) = selected {
-        line.ocr_readings_disagree = true;
-        // The entire reading needs review. Keep the warning on the body
-        // even if a later pass extracts a separately verified link.
-        *disputed_byte = Some(0);
+        mark_rotation_disputed(line, disputed_byte);
     }
     false
 }
@@ -1826,6 +1890,34 @@ mod tests {
             &line("new text", 850).unwrap(),
             false,
         ));
+    }
+
+    #[test]
+    fn conflicting_rotation_needs_reliable_changed_text_in_the_same_script() {
+        let original = line("MONS", 1000).unwrap();
+        let reread = |text, confidence| {
+            super::conflicting_rotation_reread(
+                ModelFamily::English,
+                &original,
+                &line(text, confidence).unwrap(),
+            )
+        };
+        assert!(reread("SNOW", 1000));
+        assert!(!reread("SNOW", 899));
+        assert!(!reread("mons", 1000));
+        assert!(!reread("СНЕГ", 1000));
+        assert!(!reread("SNO2", 1000));
+        assert!(!reread("LONGERWORD", 1000));
+        assert!(!reread("NO", 1000));
+
+        let mut kept = original.clone();
+        let mut disputed = None;
+        super::mark_rotation_disputed(&mut kept, &mut disputed);
+        assert!(kept.ocr_readings_disagree);
+        assert_eq!(disputed, Some(0));
+        assert_eq!(kept.text, original.text);
+        assert_eq!(kept.quad, original.quad);
+        assert_eq!(kept.confidence_milli, original.confidence_milli);
     }
 
     #[test]

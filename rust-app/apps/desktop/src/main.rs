@@ -5894,6 +5894,14 @@ fn begin_screen_translation(request: ScreenTranslationRequest, runtime: &Runtime
         target_language,
         language_policy: policy,
     };
+    // A retry can outlive its capture while waiting for the local model.
+    let expired_capture = screen_translation
+        .borrow()
+        .expired_reused_capture(request_id, unix_ms());
+    if let Some(capture_id) = expired_capture {
+        invalidate_screen_result_pixels(capture_id, runtime);
+        return false;
+    }
     if let Err(error) = workers.translation.send(&command) {
         screen_translation.borrow_mut().complete(request_id);
         let message = state_message(
@@ -7290,7 +7298,7 @@ fn retranslate_screen_result(window_handle: u64, kind: ScreenRetranslation, runt
             runtime
                 .screen_translation
                 .borrow_mut()
-                .begin_retry(old_id, snapshot.revision),
+                .begin_retry(old_id, snapshot.revision, started),
             current_target.or(requested_target),
         ),
         ScreenRetranslation::NewTarget(target) => {
@@ -7313,6 +7321,10 @@ fn retranslate_screen_result(window_handle: u64, kind: ScreenRetranslation, runt
     };
     let (request_id, anchor) = match attempt {
         Ok(attempt) => attempt,
+        Err(DocumentError::PixelsExpired) if matches!(kind, ScreenRetranslation::Unfinished) => {
+            invalidate_screen_result_pixels(old_id, runtime);
+            return;
+        }
         Err(error) => {
             let message = if error == DocumentError::TranslationInProgress {
                 state_text(&runtime.state, UiText::ScreenTranslationBusy)
@@ -11568,7 +11580,7 @@ mod translation_failure_transition_tests {
         assert_eq!(reopened, capture);
         let (retry, _) = restored
             .borrow_mut()
-            .begin_retry(reopened, edited_revision)
+            .begin_retry(reopened, edited_revision, saved.created_unix_ms)
             .unwrap();
         assert_ne!(retry, reopened);
         let (_, input, _) = restored.borrow().translation_input(retry).unwrap();

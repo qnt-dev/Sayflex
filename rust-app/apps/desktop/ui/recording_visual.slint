@@ -12,6 +12,25 @@ export struct SlateLine {
     color-index: int,
 }
 
+// Draw the radial endpoints directly so every renderer places the bands correctly.
+component CircularBand inherits Path {
+    in property <angle> angle;
+    in property <length> band-length;
+    property <float> half-stroke: root.stroke-width / 2px;
+    property <float> inner-radius: 22.5 + root.half-stroke;
+    property <float> outer-radius: 22.5 + root.band-length / 1px - root.half-stroke;
+    property <float> radial-x: Math.sin(root.angle);
+    property <float> radial-y: -Math.cos(root.angle);
+
+    width: 88px;
+    height: 88px;
+    viewbox-width: 88;
+    viewbox-height: 88;
+    stroke-line-cap: round;
+    MoveTo { x: 44 + root.radial-x * root.inner-radius; y: 44 + root.radial-y * root.inner-radius; }
+    LineTo { x: 44 + root.radial-x * root.outer-radius; y: 44 + root.radial-y * root.outer-radius; }
+}
+
 export component RecordingVisual inherits Rectangle {
     width: root.visualizer-style == 9
         ? 128px
@@ -475,13 +494,11 @@ export component RecordingVisual inherits Rectangle {
                     // A restrained native glow approximates the reference without
                     // embedding video, shaders, or a blur pass.
                     // Soft duplicate bars provide a low-cost halo.
-                    for band-height[index] in root.spectrum-heights : Rectangle {
-                        width: 4px;
-                        height: band-height * 1px + 3px;
-                        x: (parent.width - self.width) / 2;
-                        y: parent.height / 2 - 22.5px - self.height;
-                        border-radius: self.width / 2;
-                        background: root.circular-palette == 1
+                    for band-height[index] in root.spectrum-heights : CircularBand {
+                        angle: index * 11.25deg;
+                        stroke-width: 4px;
+                        band-length: band-height * 1px + 3px;
+                        stroke: root.circular-palette == 1
                             ? index < 4 ? #7df5ff
                                 : index < 9 ? #35d9ff
                                 : index < 14 ? #1590ff
@@ -500,20 +517,13 @@ export component RecordingVisual inherits Rectangle {
                         opacity: root.circular-palette == 2
                             ? 0.18 + root.signal-opacity * 0.18
                             : root.signal-opacity * 0.18;
-                        transform-origin: {
-                            x: self.width / 2,
-                            y: parent.height / 2 - self.y,
-                        };
-                        transform-rotation: index * 11.25deg;
                     }
 
-                    for band-height[index] in root.spectrum-heights : Rectangle {
-                        width: 2.2px;
-                        height: band-height * 1px;
-                        x: (parent.width - self.width) / 2;
-                        y: parent.height / 2 - 22.5px - self.height;
-                        border-radius: self.width / 2;
-                        background: root.circular-palette == 1
+                    for band-height[index] in root.spectrum-heights : CircularBand {
+                        angle: index * 11.25deg;
+                        stroke-width: 2.2px;
+                        band-length: band-height * 1px;
+                        stroke: root.circular-palette == 1
                             ? index < 4 ? #7df5ff
                                 : index < 9 ? #35d9ff
                                 : index < 14 ? #1590ff
@@ -536,11 +546,6 @@ export component RecordingVisual inherits Rectangle {
                                     : index < 28 ? #ff361b
                                     : #ff7c12;
                         opacity: 0.72 + root.signal-opacity * 0.28;
-                        transform-origin: {
-                            x: self.width / 2,
-                            y: parent.height / 2 - self.y,
-                        };
-                        transform-rotation: index * 11.25deg;
                     }
                 }
 

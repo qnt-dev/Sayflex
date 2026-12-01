@@ -459,11 +459,12 @@ impl ScreenTranslationDocument {
         &self,
         request_id: RequestId,
         expected_revision: u64,
+        now_unix_ms: u64,
     ) -> Result<Self, DocumentError> {
         if expected_revision != self.revision {
             return Err(DocumentError::RevisionMismatch);
         }
-        if self.crop.is_none() {
+        if !self.has_pixels_at(now_unix_ms) {
             return Err(DocumentError::PixelsExpired);
         }
         self.result_snapshot()?;

@@ -511,6 +511,17 @@ impl ScreenTranslationCoordinator {
     }
 
     #[cfg(feature = "screen-translation")]
+    pub(crate) fn expired_reused_capture(
+        &self,
+        request_id: RequestId,
+        now_unix_ms: u64,
+    ) -> Option<RequestId> {
+        let document = self.documents.get(&request_id)?;
+        let capture_id = document.capture_id();
+        (capture_id != request_id && !document.has_pixels_at(now_unix_ms)).then_some(capture_id)
+    }
+
+    #[cfg(feature = "screen-translation")]
     pub(crate) fn source_text(&self, request_id: RequestId) -> Option<String> {
         self.documents
             .get(&request_id)
@@ -550,6 +561,7 @@ impl ScreenTranslationCoordinator {
         &mut self,
         request_id: RequestId,
         expected_revision: u64,
+        now_unix_ms: u64,
     ) -> Result<(RequestId, PhysicalRect), DocumentError> {
         if self.has_active_work() {
             return Err(DocumentError::TranslationInProgress);
@@ -561,7 +573,7 @@ impl ScreenTranslationCoordinator {
             .documents
             .get(&request_id)
             .ok_or(DocumentError::RequestMismatch)?;
-        let retried = document.retry(retry_id, expected_revision)?;
+        let retried = document.retry(retry_id, expected_revision, now_unix_ms)?;
         let direction = self.language_direction(request_id);
         if direction.is_none() && document.has_translation_requiring_direction() {
             return Err(DocumentError::IncompleteBlock);
@@ -2546,7 +2558,7 @@ mod tests {
         coordinator
             .save_user_edit(original, &ScreenBlockId::from("a"), 1, "Мой урон 25".into())
             .unwrap();
-        let (retry, _) = coordinator.begin_retry(original, 2).unwrap();
+        let (retry, _) = coordinator.begin_retry(original, 2, 100).unwrap();
         let base = coordinator.translation_input(retry).unwrap().0;
         assert_eq!(
             coordinator.apply_partial(
@@ -2695,7 +2707,7 @@ mod tests {
                 TranslationBackendCapabilities::structured(),
             )
             .unwrap();
-        let (retry, _) = coordinator.begin_retry(request_id, 1).unwrap();
+        let (retry, _) = coordinator.begin_retry(request_id, 1, 100).unwrap();
         assert_eq!(
             coordinator.display_snapshot(retry).unwrap().blocks[0].translation,
             "Урон 25"
@@ -2832,7 +2844,7 @@ mod tests {
             .unwrap();
         let (before, _, _) = coordinator.result_snapshot(original_id).unwrap();
 
-        let (retry_id, anchor) = coordinator.begin_retry(original_id, 2).unwrap();
+        let (retry_id, anchor) = coordinator.begin_retry(original_id, 2, 100).unwrap();
 
         assert_ne!(retry_id, original_id);
         assert_eq!(anchor, rect(0, 0, 2, 1));
@@ -2873,7 +2885,7 @@ mod tests {
 
         assert!(!coordinator.can_retry(retry_id));
         assert_eq!(
-            coordinator.begin_retry(retry_id, 4),
+            coordinator.begin_retry(retry_id, 4, 100),
             Err(DocumentError::RetryUnavailable)
         );
     }
@@ -2902,7 +2914,9 @@ mod tests {
             .unwrap();
         let original = coordinator.finished_snapshot(id).unwrap();
         assert_eq!(original.route_capabilities, Some(structured));
-        let (retry, _) = coordinator.begin_retry(id, original.revision).unwrap();
+        let (retry, _) = coordinator
+            .begin_retry(id, original.revision, original.created_unix_ms)
+            .unwrap();
         let pending = coordinator.display_snapshot(retry).unwrap();
         assert_eq!(pending.route_capabilities, None);
         assert_eq!(pending.blocks[0].translation, "Урон 25");
@@ -2995,7 +3009,7 @@ mod tests {
                 TranslationBackendCapabilities::structured(),
             )
             .unwrap();
-        let (retry_id, _) = coordinator.begin_retry(original_id, 1).unwrap();
+        let (retry_id, _) = coordinator.begin_retry(original_id, 1, 100).unwrap();
 
         assert!(
             coordinator
@@ -3211,6 +3225,7 @@ mod tests {
                     original_id
                 },
                 if case == "stale" { 0 } else { 1 },
+                100,
             );
 
             assert_eq!(outcome, Err(expected_error), "{case}");
@@ -3230,6 +3245,80 @@ mod tests {
                 assert!(coordinator.is_selecting(other_id));
             }
         }
+    }
+
+    #[cfg(feature = "screen-translation")]
+    #[test]
+    fn retry_rejects_the_retention_deadline_before_cleanup() {
+        let capture = RequestId::new();
+        let mut coordinator = ScreenTranslationCoordinator::default();
+        coordinator.insert_document(document(capture));
+        coordinator
+            .apply_completed(
+                capture,
+                0,
+                vec![translated("a", "Урон 25"), failed("b")],
+                TranslationLanguage::English,
+                TranslationLanguage::Russian,
+                TranslationBackendCapabilities::structured(),
+            )
+            .unwrap();
+        let edited = coordinator
+            .save_user_edit(capture, &ScreenBlockId::from("a"), 1, "Поправка 25".into())
+            .unwrap();
+        let before = coordinator.finished_snapshot(capture).unwrap();
+        assert!(before.crop.is_some());
+
+        for now in [before.expires_unix_ms, before.expires_unix_ms + 1] {
+            assert_eq!(
+                coordinator.begin_retry(capture, edited, now),
+                Err(DocumentError::PixelsExpired)
+            );
+            assert!(!coordinator.has_active_work());
+            assert_eq!(coordinator.documents.len(), 1);
+            let retained = coordinator.finished_snapshot(capture).unwrap();
+            assert_eq!(retained.capture_id, capture);
+            assert_eq!(retained.revision, edited);
+            assert!(retained.crop.is_some());
+            assert_eq!(retained.blocks[0].translation, "Поправка 25");
+            assert_eq!(retained.blocks[1].completion, BlockCompletion::Failed);
+        }
+
+        let (retry, _) = coordinator
+            .begin_retry(capture, edited, before.expires_unix_ms - 1)
+            .unwrap();
+        assert_ne!(retry, capture);
+        let (_, blocks, _) = coordinator.translation_input(retry).unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].block_id, ScreenBlockId::from("b"));
+
+        assert_eq!(
+            coordinator.expired_reused_capture(retry, before.expires_unix_ms - 1),
+            None
+        );
+        for now in [before.expires_unix_ms, before.expires_unix_ms + 1] {
+            assert_eq!(
+                coordinator.expired_reused_capture(retry, now),
+                Some(capture)
+            );
+        }
+
+        let fresh = RequestId::new();
+        coordinator.insert_document(document(fresh));
+        assert_eq!(
+            coordinator.expired_reused_capture(fresh, before.expires_unix_ms),
+            None
+        );
+        assert_eq!(
+            coordinator.invalidate_capture_pixels(capture),
+            (
+                retry,
+                Some(ScreenTranslationCancellation::Translation(retry))
+            )
+        );
+        assert!(!coordinator.has_active_work());
+        assert!(coordinator.translation_input(retry).is_none());
+        assert!(coordinator.translation_input(fresh).is_some());
     }
 
     #[cfg(feature = "screen-translation")]
@@ -3257,7 +3346,7 @@ mod tests {
         );
 
         assert_eq!(
-            coordinator.begin_retry(request_id, 1),
+            coordinator.begin_retry(request_id, 1, 100),
             Err(crate::screen_result::DocumentError::RetryUnavailable)
         );
         assert!(!coordinator.can_retry(request_id));
@@ -3297,7 +3386,7 @@ mod tests {
             }),
         );
         assert!(coordinator.can_retry(id));
-        let (retry, _) = coordinator.begin_retry(id, 1).unwrap();
+        let (retry, _) = coordinator.begin_retry(id, 1, 100).unwrap();
         let (revision, input, _) = coordinator.translation_input(retry).unwrap();
         assert_eq!(input.len(), 1);
         assert_eq!(input[0].block_id.as_str(), "b");
@@ -3353,7 +3442,7 @@ mod tests {
         coordinator
             .save_user_edit(id, &ScreenBlockId::from("a"), 1, "Ручная правка 25".into())
             .unwrap();
-        let (retry, _) = coordinator.begin_retry(id, 2).unwrap();
+        let (retry, _) = coordinator.begin_retry(id, 2, 100).unwrap();
         coordinator
             .apply_partial(
                 retry,
@@ -3388,7 +3477,7 @@ mod tests {
             Err(DocumentError::LanguageDirectionUnavailable)
         ));
         assert!(coordinator.can_retry(id));
-        let (retry, _) = coordinator.begin_retry(id, revision).unwrap();
+        let (retry, _) = coordinator.begin_retry(id, revision, 100).unwrap();
         assert!(coordinator.language_direction(retry).is_none());
         let (_, blocks, _) = coordinator.translation_input(retry).unwrap();
         assert_eq!(blocks.len(), 2);
@@ -3408,7 +3497,7 @@ mod tests {
         coordinator.restore_document(recovered, None);
         assert!(!coordinator.can_retry(id));
         assert_eq!(
-            coordinator.begin_retry(id, revision),
+            coordinator.begin_retry(id, revision, 100),
             Err(DocumentError::IncompleteBlock)
         );
         assert_eq!(
@@ -3583,7 +3672,9 @@ mod tests {
         let mut restored = ScreenTranslationCoordinator::default();
         restored.restore_archived_document(saved);
         assert!(restored.can_retry(id));
-        let (retry, _) = restored.begin_retry(id, snapshot.revision).unwrap();
+        let (retry, _) = restored
+            .begin_retry(id, snapshot.revision, now + 1)
+            .unwrap();
         assert!(restored.language_direction(retry).is_none());
         assert_eq!(restored.requested_target(retry), target);
         let (base, blocks, _) = restored.translation_input(retry).unwrap();
@@ -3769,7 +3860,9 @@ mod tests {
                     assert_eq!(restored, capture);
                     assert!(reopened.can_retry(restored));
                     let revision = reopened.finished_snapshot(restored).unwrap().revision;
-                    let (retry, _) = reopened.begin_retry(restored, revision).unwrap();
+                    let (retry, _) = reopened
+                        .begin_retry(restored, revision, document.created_unix_ms)
+                        .unwrap();
                     assert_ne!(retry, capture);
                     assert!(reopened.language_direction(retry).is_none());
                     let (_, blocks, _) = reopened.translation_input(retry).unwrap();
@@ -3928,7 +4021,7 @@ mod tests {
             assert_eq!(result.blocks[2].completion, BlockCompletion::Failed);
             let retry = restored
                 .document
-                .retry(RequestId::new(), result.revision)
+                .retry(RequestId::new(), result.revision, now)
                 .unwrap();
             let remaining = retry.machine_input_blocks();
             assert_eq!(remaining.len(), 1);
@@ -3993,7 +4086,9 @@ mod tests {
         assert_eq!(snapshot.revision, 1);
         assert_eq!(snapshot.blocks[0].translation, "Урон 25");
         assert_eq!(snapshot.blocks[1].completion, BlockCompletion::Failed);
-        let (retry, _) = coordinator.begin_retry(request, snapshot.revision).unwrap();
+        let (retry, _) = coordinator
+            .begin_retry(request, snapshot.revision, snapshot.created_unix_ms)
+            .unwrap();
         let (_, blocks, _) = coordinator.translation_input(retry).unwrap();
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].block_id, ScreenBlockId::from("b"));
@@ -4017,7 +4112,7 @@ mod tests {
                     TranslationBackendCapabilities::limited(),
                 )
                 .unwrap();
-            let (retry, _) = coordinator.begin_retry(id, 1).unwrap();
+            let (retry, _) = coordinator.begin_retry(id, 1, 100).unwrap();
             if received_partial {
                 coordinator
                     .apply_partial(
@@ -4080,7 +4175,7 @@ mod tests {
                 )
                 .unwrap();
             coordinator.restore_document(completed, Some(pair));
-            let (retry, _) = coordinator.begin_retry(capture, 1).unwrap();
+            let (retry, _) = coordinator.begin_retry(capture, 1, expires - 1).unwrap();
             coordinator
                 .apply_partial(retry, 2, "b".into(), "Перезарядка".into(), Some(pair))
                 .unwrap();

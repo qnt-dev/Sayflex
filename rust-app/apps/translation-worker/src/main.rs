@@ -2408,6 +2408,11 @@ fn translate_provider_blocks(
     is_current: &impl Fn() -> bool,
     mut route: impl FnMut(&ScreenTextBlock, Instant) -> Routed,
 ) -> Result<Option<Vec<TranslatedScreenBlock>>> {
+    let already_in_target = |text: &str| {
+        context.direction.is_some_and(|pair| {
+            screen_text_already_in_target(text, pair.source_language, pair.target_language)
+        })
+    };
     let mut translated = Vec::with_capacity(plan.blocks.len());
     for (index, block) in plan.blocks.iter().enumerate() {
         if !is_current() {
@@ -2422,13 +2427,7 @@ fn translate_provider_blocks(
             });
             continue;
         }
-        if context.direction.is_some_and(|pair| {
-            screen_text_already_in_target(
-                &block.source_text,
-                pair.source_language,
-                pair.target_language,
-            )
-        }) {
+        if already_in_target(&block.source_text) {
             // If routing later falls back to a different pair, decide again
             // with the local target before publishing any of these rows.
             translated.push(unchanged_screen_block(block));
@@ -2492,7 +2491,19 @@ fn translate_provider_blocks(
                     TranslationFailureKind::EmptyResponse => {
                         block_translation::BlockContentError::Empty.code()
                     }
-                    _ => return Err(TranslationRequestFailure(failure).into()),
+                    _ => {
+                        // This request has no fallback. Keep confirmed target
+                        // rows even when the remaining translations failed.
+                        publish_screen_passthrough(
+                            plan,
+                            writer,
+                            context,
+                            published,
+                            already_in_target,
+                            is_current,
+                        )?;
+                        return Err(TranslationRequestFailure(failure).into());
+                    }
                 };
                 translated.push(TranslatedScreenBlock {
                     block_id: block.block_id.clone(),
@@ -3369,6 +3380,7 @@ mod screen_progress_tests {
             ("update", "Дополнен 12 марта 2025"),
             ("other", "Натисніть, щоб відкрити"),
             ("mixed", "Читать ещё: Leer más"),
+            ("instruction", "Поворачивайте регулятор вправо."),
         ];
         plan.blocks = source_rows
             .iter()
@@ -3434,6 +3446,79 @@ mod screen_progress_tests {
             assert_eq!(row.translated_text, text);
             assert_eq!(row.completion, BlockCompletion::Completed);
         }
+    }
+
+    #[test]
+    fn hard_screen_provider_failure_preserves_confirmed_target_language_rows() {
+        let mut plan = provider_plan();
+        let template = plan.blocks[0].clone();
+        let inputs = [
+            ("date", "25 февраля 2025"),
+            ("review", "Calibrate the green dial before saving."),
+            ("updated", "Дополнен 12 марта 2025"),
+        ];
+        plan.blocks = inputs
+            .iter()
+            .map(|(id, text)| ScreenTextBlock {
+                block_id: ScreenBlockId::from(*id),
+                source_text: (*text).to_owned(),
+                ..template.clone()
+            })
+            .collect();
+        let (events, received) = mpsc::channel();
+        let writer = EventWriter { events };
+        let context = context();
+        let mut published = HashMap::new();
+        let mut routed = Vec::new();
+
+        let error = translate_provider_blocks(
+            &plan,
+            &writer,
+            context,
+            &mut published,
+            &|| true,
+            |block, _| {
+                routed.push(block.block_id.clone());
+                Routed::Exhausted {
+                    failure: TranslationFailureReport {
+                        kind: TranslationFailureKind::Unavailable,
+                        provider_id: Some("azure".into()),
+                        retry_after_ms: None,
+                        required_catalog_id: None,
+                        detail: "the service could not be reached".into(),
+                        attempts: Vec::new(),
+                    },
+                }
+            },
+        )
+        .unwrap_err();
+        let error = error.downcast_ref::<TranslationRequestFailure>().unwrap();
+        assert_eq!(error.0.kind, TranslationFailureKind::Unavailable);
+        assert_eq!(routed, [ScreenBlockId::from("review")]);
+
+        let ready = received
+            .try_iter()
+            .map(|event| {
+                let TranslationWorkerEvent::ScreenBlockPartial {
+                    request_id,
+                    base_revision,
+                    block_id,
+                    translated_text,
+                    direction,
+                    ..
+                } = event
+                else {
+                    panic!("expected an unchanged target-language row");
+                };
+                assert_eq!(request_id, context.request_id);
+                assert_eq!(base_revision, context.base_revision);
+                assert_eq!(direction, context.direction);
+                (block_id, translated_text)
+            })
+            .collect::<Vec<_>>();
+        let expected = [inputs[0], inputs[2]].map(|(id, text)| (id.into(), text.to_owned()));
+        assert_eq!(ready, expected);
+        assert_eq!(published, HashMap::from(expected));
     }
 
     #[test]
