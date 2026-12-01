@@ -267,6 +267,8 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
                 'screen_result_view::tests::adjacent_missing_rows_are_placed_together_only_over_verified_ink'
                 'screen_result_view::tests::a_caption_keeps_a_contaminated_graphic_mask_out_of_the_image'
                 'screen_result_view::tests::dual_pair_reflows_beside_or_below_the_image_and_uses_the_same_editor'
+                'screen_result_view::tests::dual_keeps_a_native_scale_document_inside_the_viewport_limit'
+                'screen_result_view::tests::document_reflow_keeps_protected_artwork_inside_the_source_bounds'
                 'screen_result_view::tests::failed_outline_keeps_safe_edges_around_a_nearby_translation'
                 'screen_result_view::tests::selected_translation_outline_keeps_the_preceding_source_pixels'
                 'screen_translation::tests::provider_failure_keeps_unpaired_numeric_rows_through_archive_and_retry'

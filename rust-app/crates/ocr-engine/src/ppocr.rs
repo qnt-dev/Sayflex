@@ -31,6 +31,7 @@ use rust_protocol::{OcrLanguagePolicy, OcrLine, PhysicalPoint, PhysicalQuad, Phy
 use crate::reconstruct::{is_russian_read_more_label, quad_bounds};
 use crate::{CancellationToken, InferenceAdapter, OcrDocument, OcrError};
 
+mod caption_icon;
 mod emphatic_case;
 mod hyphenated_case;
 mod isolated_row_reread;
@@ -1362,6 +1363,7 @@ impl InferenceAdapter for PpOcrAdapter {
         self.reread_decimal_prefixes(&rgb, &mut document.lines, cancellation)?;
         self.reread_emphatic_case(&rgb, language_policy, &mut document.lines, cancellation)?;
         self.reread_hyphenated_case(&rgb, language_policy, &mut document.lines, cancellation)?;
+        self.reread_caption_after_icon(&rgb, &mut document.lines, cancellation)?;
         Ok(document)
     }
 }

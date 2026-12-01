@@ -198,6 +198,7 @@ pub(crate) struct BlockLayout {
     pub(crate) source_background: Option<[u8; 3]>,
     placed_in_margin: bool,
     text_lines: Vec<(LayoutRect, String)>,
+    reflowed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -232,6 +233,7 @@ pub(crate) struct ScreenResultLayoutPlan {
     pub(crate) unplaceable_rows: Vec<ScreenBlockId>,
     source_fragments: Vec<Vec<LayoutRect>>,
     mask_left_limits: std::collections::HashMap<ScreenBlockId, i64>,
+    plain_text_masks: Vec<(PixelRect, [u8; 3])>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -336,20 +338,41 @@ pub(crate) fn plan_screen_result_layout_with_frame(
     measurer: &dyn ScreenTextMeasurer,
     frame: Option<&rust_platform_windows::screen_capture::RgbaFrame>,
 ) -> ScreenResultLayoutPlan {
-    let (image_width, image_height) = fitted_viewport(crop, work_area);
+    let fitted = fitted_viewport(crop, work_area);
+    // Keep dense text sharp when the whole capture fits across the window.
+    // The viewport can scroll vertically while the image stays at its original
+    // scale. Base this on OCR geometry so partial replies cannot change zoom.
+    let native_scale = frame.is_some()
+        && crop.width as f32 <= work_area.width - 32.0
+        && crop.height > fitted.1
+        && crop.height as f32 <= fitted.1 as f32 * 1.15
+        && blocks.windows(12).any(|column| {
+            column.windows(2).all(|pair| {
+                let [above, below] = [&pair[0], &pair[1]];
+                below.bounds.x.abs_diff(column[0].bounds.x) <= 8
+                    && below.bounds.y > above.bounds.y
+                    && i64::from(below.bounds.y) - pixel_rect(above.bounds).bottom <= 12
+            })
+        });
+    let (image_width, image_height) = if native_scale {
+        (crop.width, crop.height)
+    } else {
+        fitted
+    };
     let mut plan = ScreenResultLayoutPlan {
         blocks: Vec::new(),
         image_width,
         image_height,
         content_width: image_width,
         content_height: image_height,
-        viewport_height: image_height,
+        viewport_height: fitted.1,
         masks: Vec::new(),
         oriented_masks: Vec::new(),
         connectors: Vec::new(),
         unplaceable_rows: Vec::new(),
         source_fragments: Vec::new(),
         mask_left_limits: Default::default(),
+        plain_text_masks: Vec::new(),
     };
     if crop.width == 0 || crop.height == 0 || image_width == 0 || image_height == 0 {
         return plan;
@@ -440,6 +463,7 @@ pub(crate) fn plan_screen_result_layout_with_frame(
             source_background: None,
             placed_in_margin: false,
             text_lines: Vec::new(),
+            reflowed: false,
         };
         let short_caption = |row: &BlockLayout| {
             line_boxes[index].len() == 1
@@ -932,6 +956,11 @@ pub(crate) fn plan_screen_result_layout_with_frame(
             }
         }
     }
+    if projection == ResultViewMode::OnImage
+        && let Some(frame) = frame
+    {
+        reflow_plain_text_columns(&mut plan, blocks, frame, (scale_x, scale_y), measurer);
+    }
     if matches!(projection, ResultViewMode::Dual | ResultViewMode::OnImage) {
         let mut pair_height = 0.0;
         let available_width = (work_area.width - 32.0).max(1.0);
@@ -982,11 +1011,216 @@ pub(crate) fn plan_screen_result_layout_with_frame(
             // Opening a DUAL window can use the monitor's free area; the
             // live Slint column reflows independently if the user resizes it.
             plan.viewport_height = height
-                .min((work_area.height - 70.0).max(image_height as f32))
+                .min((work_area.height - 70.0).max(fitted.1 as f32))
                 .ceil() as u32;
         }
     }
     plan
+}
+
+/// A dense document needs the translated paragraphs to share their available
+/// space. Use this only for aligned text with a verified background.
+fn reflow_plain_text_columns(
+    plan: &mut ScreenResultLayoutPlan,
+    blocks: &[BlockLayoutInput],
+    frame: &RgbaFrame,
+    scale: (f32, f32),
+    measurer: &dyn ScreenTextMeasurer,
+) {
+    let horizontal = |quad: PhysicalQuad| {
+        let [a, b, c, d] = quad.points;
+        OrientedBox::new(quad).is_some_and(|bounds| bounds.angle.abs() < 2.0)
+            || (a.y.abs_diff(b.y) <= 3
+                && d.y.abs_diff(c.y) <= 3
+                && a.x.abs_diff(b.x).min(d.x.abs_diff(c.x)) >= 40)
+    };
+    let eligible = |block: &BlockLayoutInput| {
+        block.complete
+            && translation_needs_visual_replacement(&block.source, &block.translation)
+            && block.quad.is_none_or(horizontal)
+            && block.fragment_quads.iter().copied().all(horizontal)
+    };
+    let mut start = 0;
+    while start < blocks.len() {
+        let column = &blocks[start..];
+        if !eligible(&column[0]) {
+            start += 1;
+            continue;
+        }
+        let count = 1 + column
+            .windows(2)
+            .take_while(|pair| {
+                let [above, below] = [&pair[0], &pair[1]];
+                let gap = i64::from(below.bounds.y) - pixel_rect(above.bounds).bottom;
+                eligible(below)
+                    && column[0].bounds.x.abs_diff(below.bounds.x) as f32 * scale.0 <= 8.0
+                    && below.bounds.y > above.bounds.y
+                    && gap as f32 * scale.1 <= 12.0
+            })
+            .count();
+        let indices = start..start + count;
+        if count >= 6
+            && plan.blocks[indices.clone()]
+                .iter()
+                .any(|row| row.overflow || !row.placed)
+        {
+            reflow_plain_text_column(plan, blocks, indices.clone(), frame, scale, measurer);
+        }
+        start = indices.end;
+    }
+}
+
+fn reflow_plain_text_column(
+    plan: &mut ScreenResultLayoutPlan,
+    blocks: &[BlockLayoutInput],
+    indices: std::ops::Range<usize>,
+    frame: &RgbaFrame,
+    (scale_x, scale_y): (f32, f32),
+    measurer: &dyn ScreenTextMeasurer,
+) {
+    if blocks[indices.clone()]
+        .iter()
+        .any(|block| plan.mask_left_limits.contains_key(&block.block_id))
+    {
+        return;
+    }
+    let owned = blocks[indices.clone()]
+        .iter()
+        .flat_map(|block| {
+            if block.fragments.is_empty() {
+                std::slice::from_ref(&block.bounds)
+            } else {
+                &block.fragments
+            }
+        })
+        .map(|&bounds| pixel_rect(bounds))
+        .collect::<Vec<_>>();
+    let Some(union) = owned.iter().copied().reduce(|a, b| PixelRect {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    }) else {
+        return;
+    };
+    if union.left < 0
+        || union.top < 0
+        || union.right > i64::from(frame.rect.width)
+        || union.bottom > i64::from(frame.rect.height)
+        || owned
+            .iter()
+            .any(|rect| rect.width() <= 0 || rect.height() <= 0)
+    {
+        return;
+    }
+    let viewport = (plan.image_width as f32, plan.image_height as f32);
+    let other_blocks = |rect: PixelRect| {
+        let layout = scale_pixel_rect(rect, scale_x, scale_y, viewport);
+        plan.blocks.iter().enumerate().any(|(index, row)| {
+            !indices.contains(&index)
+                && (plan.source_fragments[index]
+                    .iter()
+                    .any(|&other| rectangles_overlap(layout, other))
+                    || (row.placed
+                        && rectangles_overlap(
+                            layout,
+                            painted_label_bounds((row.x, row.y, row.width, row.height), row.angle),
+                        )))
+        })
+    };
+    let candidate = [i64::from(frame.rect.width) - 4, union.right]
+        .into_iter()
+        .filter(|&right| right >= union.right)
+        .find_map(|right| {
+            let mut rect = PixelRect { right, ..union };
+            let sample_x = if right > union.right {
+                right - 1
+            } else {
+                union.left.checked_sub(1)?
+            };
+            let [r, g, b, 255] = frame.pixel(u32::try_from(sample_x).ok()?, rect.top as u32)?
+            else {
+                return None;
+            };
+            let background = [r, g, b];
+            if other_blocks(rect) || !is_plain_outside_text(frame, rect, background, &owned) {
+                return None;
+            }
+            // Borrow only consecutive rows of the same background below the text.
+            let last = (rect.bottom + 32).min(i64::from(frame.rect.height));
+            for top in rect.bottom..last {
+                let strip = PixelRect {
+                    top,
+                    bottom: top + 1,
+                    ..rect
+                };
+                if !is_plain_background(frame, strip, background) || other_blocks(strip) {
+                    break;
+                }
+                rect.bottom = top + 1;
+            }
+            let (x, top, width, height) = scale_pixel_rect(rect, scale_x, scale_y, viewport);
+            let mut y = top.ceil();
+            let bottom = (top + height).floor();
+            let text_width = width - TEXT_HORIZONTAL_PADDING;
+            if text_width <= 0.0 {
+                return None;
+            }
+            let mut positions = Vec::with_capacity(indices.len());
+            for row in &plan.blocks[indices.clone()] {
+                let height = measurer
+                    .measure(&row.display_translation, text_width, MIN_FONT_SIZE, false)
+                    .height
+                    .ceil();
+                if !height.is_finite() || height <= 0.0 || y + height > bottom {
+                    #[cfg(test)]
+                    if std::env::var_os("SAYFLEX_SCREEN_SAMPLE_OUTPUT").is_some() {
+                        eprintln!(
+                            "document reflow: {:?}, width={text_width:.1}, bottom={bottom}, next={:.1}",
+                            row.block_id,
+                            y + height
+                        );
+                    }
+                    return None;
+                }
+                positions.push((x, y, width, height));
+                y += height;
+            }
+            Some((background, positions))
+        });
+    let Some((background, positions)) = candidate else {
+        return;
+    };
+    let in_column = |id: &ScreenBlockId| {
+        blocks[indices.clone()]
+            .iter()
+            .any(|block| &block.block_id == id)
+    };
+    plan.masks.retain(|mask| !in_column(&mask.block_id));
+    plan.unplaceable_rows.retain(|id| !in_column(id));
+    plan.connectors.retain(|line| !in_column(&line.block_id));
+    plan.oriented_masks.retain(|quad| {
+        !blocks[indices.clone()]
+            .iter()
+            .any(|block| block.quad.as_ref() == Some(quad) || block.fragment_quads.contains(quad))
+    });
+    plan.plain_text_masks
+        .extend(owned.into_iter().map(|rect| (rect, background)));
+    for (row, position) in plan.blocks[indices].iter_mut().zip(positions) {
+        (row.x, row.y, row.width, row.height) = position;
+        row.angle = 0.0;
+        row.font_size = MIN_FONT_SIZE;
+        row.bold = false;
+        row.source_background = Some(background);
+        row.placed = true;
+        row.replace_source = true;
+        row.not_placeable = false;
+        row.placed_in_margin = false;
+        row.overflow = false;
+        row.callout = false;
+        row.text_lines.clear();
+        row.reflowed = true;
+    }
 }
 
 /// Fill the actual rows of a paragraph that ends beside a retained link.
@@ -3041,7 +3275,11 @@ pub(crate) fn apply_snapshot(
     });
     let repaired = frame
         .zip(scale)
-        .filter(|_| !plan.masks.is_empty() || !plan.oriented_masks.is_empty())
+        .filter(|_| {
+            !plan.masks.is_empty()
+                || !plan.oriented_masks.is_empty()
+                || !plan.plain_text_masks.is_empty()
+        })
         .map(|(frame, scale)| {
             let (image, failed_quads) = repaired_image(frame, &plan, scale);
             // If the picture offers no safe background sample, retain its
@@ -3181,6 +3419,7 @@ pub(crate) fn apply_snapshot(
                 },
                 editable_source: block.editable_source,
                 overflow: block.overflow,
+                reflowed: block.reflowed,
                 font_size: block.font_size,
                 angle: block.angle,
                 font_weight: if block.bold {
@@ -3420,6 +3659,16 @@ fn repaired_image(
         })
         .collect::<Vec<_>>();
     let failed = repair_oriented(frame, &mut pixels, &plan.oriented_masks, &protected_quads);
+    let stride = frame.rect.width as usize * 4;
+    for &(rect, [red, green, blue]) in &plan.plain_text_masks {
+        for y in rect.top as usize..rect.bottom as usize {
+            let from = y * stride + rect.left as usize * 4;
+            let to = y * stride + rect.right as usize * 4;
+            for pixel in pixels[from..to].chunks_exact_mut(4) {
+                pixel.copy_from_slice(&[red, green, blue, 255]);
+            }
+        }
+    }
     (
         Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
             &pixels,
@@ -3658,6 +3907,107 @@ mod tests {
         FakeMeasurer {
             height_multiplier: 1.0,
         }
+    }
+
+    fn dense_document_example() -> (Vec<BlockLayoutInput>, RgbaFrame) {
+        let blocks = (0..12)
+            .map(|index| BlockLayoutInput {
+                block_id: ScreenBlockId::from(format!("paragraph-{index}").as_str()),
+                source: "Paragraph".into(),
+                translation: "Абзац с переводом".into(),
+                bounds: CropLocalRect {
+                    x: 25,
+                    y: 25 + index * 21,
+                    width: 110,
+                    height: 18,
+                },
+                fragments: Vec::new(),
+                quad: None,
+                fragment_quads: Vec::new(),
+                complete: true,
+                confidence_milli: 990,
+            })
+            .collect();
+        let rect = PhysicalRect {
+            x: 0,
+            y: 0,
+            width: 900,
+            height: 680,
+        };
+        let frame = RgbaFrame::try_new(
+            rect,
+            rect.width * 4,
+            vec![255; (rect.width * rect.height * 4) as usize],
+        )
+        .unwrap();
+        (blocks, frame)
+    }
+
+    #[test]
+    fn dual_keeps_a_native_scale_document_inside_the_viewport_limit() {
+        let (mut blocks, frame) = dense_document_example();
+        blocks[0].translation = "Длинный абзац с несколькими предложениями. ".repeat(18);
+        let work_area = LogicalWorkArea {
+            width: 1280.0,
+            height: 700.0,
+        };
+        let plan = plan_screen_result_layout_with_frame(
+            CropPixelSize {
+                width: 900,
+                height: 680,
+            },
+            &blocks,
+            ResultViewMode::Dual,
+            work_area,
+            &normal_measurer(),
+            Some(&frame),
+        );
+        assert_eq!(plan.image_height, 680, "keep native image scale");
+        assert!(
+            plan.blocks.iter().any(|row| row.dual_pair),
+            "exercise DUAL pairs"
+        );
+        assert_eq!(
+            plan.viewport_height, 630,
+            "the image can scroll below the viewport"
+        );
+    }
+
+    #[test]
+    fn document_reflow_keeps_protected_artwork_inside_the_source_bounds() {
+        let (mut blocks, mut frame) = dense_document_example();
+        // An antialiased edge can lie just inside the OCR rectangle. The
+        // ordinary placer already separated this edge from the word.
+        let protected_pixel = (frame.stride * 28 + 26 * 4) as usize;
+        frame.pixels[protected_pixel..protected_pixel + 4].copy_from_slice(&[162, 183, 199, 255]);
+        blocks[0].translation = "Абзац с итоговым переводом".into();
+        let measurer = normal_measurer();
+        let mut plan = plan_screen_result_layout_with_frame(
+            CropPixelSize {
+                width: 900,
+                height: 680,
+            },
+            &blocks,
+            ResultViewMode::Original,
+            LogicalWorkArea {
+                width: 1280.0,
+                height: 800.0,
+            },
+            &measurer,
+            Some(&frame),
+        );
+        plan.blocks[0].overflow = true;
+        let first = blocks[0].block_id.clone();
+        plan.mask_left_limits.insert(first.clone(), 32);
+
+        super::reflow_plain_text_columns(&mut plan, &blocks, &frame, (1.0, 1.0), &measurer);
+        assert_eq!(plan.mask_left_limits[&first], 32);
+        assert!(plan.plain_text_masks.is_empty());
+        assert!(!plan.blocks[0].reflowed);
+
+        plan.mask_left_limits.remove(&first);
+        super::reflow_plain_text_columns(&mut plan, &blocks, &frame, (1.0, 1.0), &measurer);
+        assert!(plan.blocks.iter().all(|row| row.reflowed));
     }
 
     #[test]
@@ -8317,6 +8667,29 @@ mod tests {
             .expect("result PNG header should be valid")
             .write_image_data(rendered.as_bytes())
             .expect("result PNG should be written");
+        if let Some(notice_path) = std::env::var_os("SAYFLEX_QA_INSERTION_NOTICE_IMAGE") {
+            slint::select_bundled_translation("ru").expect("Russian notice strings");
+            let notice = crate::InsertionNotice::new().expect("native notice component");
+            notice.set_reason(
+                "Окно сменилось до вставки, поэтому SayFlex не стал вставлять текст в другое место.".into(),
+            );
+            notice.set_preview("Здесь будет фрагмент распознанного текста.".into());
+            notice.set_prepared(true);
+            notice.show().expect("notice should render offscreen");
+            let frame = notice.window().take_snapshot().expect("notice pixels");
+            let mut png = png::Encoder::new(
+                BufWriter::new(fs::File::create(notice_path).expect("notice output file")),
+                frame.width(),
+                frame.height(),
+            );
+            png.set_color(png::ColorType::Rgba);
+            png.set_depth(png::BitDepth::Eight);
+            png.write_header()
+                .unwrap()
+                .write_image_data(frame.as_bytes())
+                .unwrap();
+            notice.hide().expect("notice should close");
+        }
         if std::env::var_os("SAYFLEX_SCREEN_SAMPLE_EXPORT_PNG").is_some() {
             use crate::screen_image_export::{ImageProjection, render_translated_frame};
 

@@ -54,6 +54,7 @@ export struct ScreenBlockOverlay {
     selection-occlusion: ScreenWarningOcclusion,
     editable-source: bool,
     overflow: bool,
+    reflowed: bool,
     callout: bool,
     font-size: float,
     angle: float,
@@ -185,6 +186,7 @@ component TranslatedLabel inherits Rectangle {
     in property <bool> dimmed: false;
     in property <bool> callout: false;
     in property <bool> overflow: false;
+    in property <bool> reflowed: false;
     in property <length> text-size: 12px;
     in property <int> text-weight: 570;
     in property <bool> plated: true;
@@ -255,9 +257,9 @@ component TranslatedLabel inherits Rectangle {
     }
     translated-text-item := Text {
         x: 4px;
-        y: 1px;
+        y: root.reflowed ? 0px : 1px;
         width: parent.width - 8px;
-        height: parent.height - 2px;
+        height: parent.height - 2 * self.y;
         text: root.dual
             ? root.source-text + "\n" + root.translated-text
             : root.translated-text;
@@ -394,6 +396,7 @@ component ScreenImageCanvas inherits Rectangle {
         dimmed: root.interactive && root.dim-other-blocks && root.selected-block != self.logical-index;
         callout: block.callout;
         overflow: root.interactive && block.overflow;
+        reflowed: block.reflowed;
         text-size: max(root.minimum-overlay-font-size, block.font-size * 1px);
         text-weight: block.font-weight;
         plated: block.callout || root.view-mode == 2;

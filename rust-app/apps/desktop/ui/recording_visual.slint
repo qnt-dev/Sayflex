@@ -31,6 +31,42 @@ component CircularBand inherits Path {
     LineTo { x: 44 + root.radial-x * root.outer-radius; y: 44 + root.radial-y * root.outer-radius; }
 }
 
+export component BroadcastMicMark inherits Rectangle {
+    in property <brush> trace;
+    width: 12px;
+    height: 19px;
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 12px;
+        height: 15px;
+        border-radius: 5px;
+        border-width: 1px;
+        border-color: root.trace;
+
+        for line-y in [4, 7, 10]: Rectangle {
+            x: 3px;
+            y: line-y * 1px;
+            width: 6px;
+            height: 1px;
+            border-radius: 0.5px;
+            background: root.trace;
+            opacity: 0.78;
+        }
+    }
+
+    Rectangle {
+        x: 5px;
+        y: 15px;
+        width: 2px;
+        height: 4px;
+        border-radius: 1px;
+        background: root.trace;
+        opacity: 0.92;
+    }
+}
+
 export component RecordingVisual inherits Rectangle {
     width: root.visualizer-style == 9
         ? 128px
@@ -437,52 +473,10 @@ export component RecordingVisual inherits Rectangle {
                     // microphone into a boxed chip with a frame around it
                     // instead of a mark drawn in the same trace as the bars
                     // either side of it.
-                    Rectangle {
+                    BroadcastMicMark {
                         x: 33px;
                         y: 0px;
-                        width: 12px;
-                        height: 15px;
-                        border-radius: 5px;
-                        border-width: 1px;
-                        border-color: root.mic-trace;
-                        background: transparent;
-
-                        Rectangle {
-                            x: 3px;
-                            y: 4px;
-                            width: 6px;
-                            height: 1px;
-                            border-radius: 0.5px;
-                            background: root.mic-trace;
-                            opacity: 0.78;
-                        }
-                        Rectangle {
-                            x: 3px;
-                            y: 7px;
-                            width: 6px;
-                            height: 1px;
-                            border-radius: 0.5px;
-                            background: root.mic-trace;
-                            opacity: 0.78;
-                        }
-                        Rectangle {
-                            x: 3px;
-                            y: 10px;
-                            width: 6px;
-                            height: 1px;
-                            border-radius: 0.5px;
-                            background: root.mic-trace;
-                            opacity: 0.78;
-                        }
-                    }
-                    Rectangle {
-                        x: 38px;
-                        y: 15px;
-                        width: 2px;
-                        height: 4px;
-                        border-radius: 1px;
-                        background: root.mic-trace;
-                        opacity: 0.92;
+                        trace: root.mic-trace;
                     }
                 }
 
