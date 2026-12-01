@@ -159,7 +159,7 @@ impl InsertionNoticeController {
                 .as_deref()
                 .and_then(native_window_handle)
                 .is_some_and(|handle| {
-                    rust_platform_windows::prepare_action_window(handle)
+                    rust_platform_windows::prepare_notice_window(handle)
                         .and_then(|()| presenter.attach(handle))
                         .is_ok()
                 });

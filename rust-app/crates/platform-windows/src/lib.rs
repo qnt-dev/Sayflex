@@ -50,10 +50,10 @@ pub use overlay::{
     configure_transparent_overlay_window, disable_translation_live_backdrop,
     enable_translation_live_backdrop, overlay_window_is_cloaked, owned_overlay_bounds,
     position_screen_result_window_for_region, prepare_action_window,
-    prepare_blue_glass_overlay_window, prepare_overlay_frame, prepare_overlay_window,
-    prepare_translation_window, prepare_transparent_overlay_window, primary_pointer_button_is_down,
-    reconcile_interactive_overlay_window_contract, reconcile_overlay_window_contract,
-    request_repaint, restore_screen_result_window_bounds,
+    prepare_blue_glass_overlay_window, prepare_notice_window, prepare_overlay_frame,
+    prepare_overlay_window, prepare_translation_window, prepare_transparent_overlay_window,
+    primary_pointer_button_is_down, reconcile_interactive_overlay_window_contract,
+    reconcile_overlay_window_contract, request_repaint, restore_screen_result_window_bounds,
     restore_target_if_our_action_window_activated, reveal_overlay_window,
     screen_result_logical_work_area, set_screen_result_window_pinned,
     verify_interactive_overlay_window_contract, verify_overlay_window_contract,
@@ -377,6 +377,11 @@ pub fn configure_notice_window(_window_handle: u64) -> Result<(), String> {
 
 #[cfg(not(windows))]
 pub fn prepare_action_window(_window_handle: u64) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn prepare_notice_window(_window_handle: u64) -> Result<(), String> {
     Ok(())
 }
 

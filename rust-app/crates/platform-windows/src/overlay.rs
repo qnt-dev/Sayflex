@@ -842,6 +842,13 @@ fn apply_blue_glass_popup_style(hwnd: HWND) {
 }
 
 pub fn configure_action_window(window_handle: u64) -> Result<(), String> {
+    configure_action_window_with_composition(window_handle, apply_transient_backdrop)
+}
+
+fn configure_action_window_with_composition(
+    window_handle: u64,
+    apply_composition: unsafe fn(HWND),
+) -> Result<(), String> {
     let hwnd = window_handle as usize as HWND;
     if hwnd.is_null() {
         return Err("action window handle is not available".to_owned());
@@ -857,7 +864,7 @@ pub fn configure_action_window(window_handle: u64) -> Result<(), String> {
                 | WS_EX_NOACTIVATE as isize
                 | WS_EX_TOOLWINDOW as isize;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired_style);
-        apply_transient_backdrop(hwnd);
+        apply_composition(hwnd);
         if SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -1069,7 +1076,7 @@ pub fn configure_action_window_for_target(
 /// by the tray it was easy to miss, and over the dark taskbar its translucent
 /// material looked like an ordinary window. It never takes the keyboard focus.
 pub fn configure_notice_window(window_handle: u64) -> Result<(), String> {
-    configure_action_window(window_handle)?;
+    configure_action_window_with_composition(window_handle, apply_transparent_composition)?;
     let hwnd = window_handle as usize as HWND;
     let anchor = cursor_anchor().unwrap_or_default();
     unsafe {
@@ -1112,6 +1119,11 @@ pub fn configure_notice_window(window_handle: u64) -> Result<(), String> {
 
 pub fn prepare_action_window(window_handle: u64) -> Result<(), String> {
     configure_action_window(window_handle)?;
+    prepare_interactive_window(window_handle)
+}
+
+pub fn prepare_notice_window(window_handle: u64) -> Result<(), String> {
+    configure_action_window_with_composition(window_handle, apply_transparent_composition)?;
     prepare_interactive_window(window_handle)
 }
 
@@ -2047,11 +2059,9 @@ unsafe fn apply_transparent_composition(hwnd: HWND) {
         );
 
         // Winit enables per-pixel alpha through DWM blur-behind when the
-        // transparent surface is first created. A system backdrop applied by a
-        // previous visualizer replaces that composition state. Re-apply the
-        // empty blur region whenever the shared indicator HWND switches back
-        // to Circular Spectrum so transparent pixels reveal the target app
-        // instead of the swapchain's black clear color.
+        // transparent surface is first created. A system backdrop can replace
+        // that state. Restore the empty blur region so transparent pixels show
+        // the application behind the overlay.
         let region = CreateRectRgn(0, 0, -1, -1);
         if !region.is_null() {
             let blur = DWM_BLURBEHIND {
@@ -2358,7 +2368,11 @@ mod placement_tests {
 
 #[cfg(all(test, windows))]
 mod screen_result_contract_tests {
-    use std::ptr::null_mut;
+    use std::{mem::size_of_val, ptr::null_mut};
+
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DwmGetWindowAttribute,
+    };
 
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow,
@@ -2367,10 +2381,11 @@ mod screen_result_contract_tests {
 
     use super::{
         borderless_drag_position, clear_screen_result_window_mode, conceal_overlay_window,
-        configure_screen_result_window, move_screen_result_window_client,
-        overlay_window_is_app_cloaked, position_screen_result_window_for_region,
-        prepare_overlay_frame, reconcile_interactive_overlay_window_contract,
-        reveal_overlay_window, set_screen_result_window_pinned,
+        configure_action_window, configure_notice_window, configure_screen_result_window,
+        move_screen_result_window_client, overlay_window_is_app_cloaked,
+        position_screen_result_window_for_region, prepare_notice_window, prepare_overlay_frame,
+        reconcile_interactive_overlay_window_contract, reveal_overlay_window,
+        set_screen_result_window_pinned,
     };
 
     #[test]
@@ -2429,6 +2444,38 @@ mod screen_result_contract_tests {
                 DestroyWindow(self.0);
             }
         }
+    }
+
+    #[test]
+    fn notice_clears_the_system_backdrop_on_an_existing_action_window() {
+        let window = TestWindow::create();
+        let backdrop = || {
+            let mut value = DWMSBT_NONE;
+            let result = unsafe {
+                DwmGetWindowAttribute(
+                    window.0,
+                    DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                    (&raw mut value).cast(),
+                    size_of_val(&value) as u32,
+                )
+            };
+            (result >= 0).then_some(value)
+        };
+
+        configure_action_window(window.handle()).unwrap();
+        // Windows versions without the system backdrop attribute have no Acrylic
+        // material to clear in this native test.
+        let Some(initial) = backdrop() else {
+            return;
+        };
+        assert_eq!(initial, DWMSBT_TRANSIENTWINDOW);
+        prepare_notice_window(window.handle()).unwrap();
+        assert_eq!(backdrop(), Some(DWMSBT_NONE));
+
+        configure_action_window(window.handle()).unwrap();
+        assert_eq!(backdrop(), Some(DWMSBT_TRANSIENTWINDOW));
+        configure_notice_window(window.handle()).unwrap();
+        assert_eq!(backdrop(), Some(DWMSBT_NONE));
     }
 
     #[test]
