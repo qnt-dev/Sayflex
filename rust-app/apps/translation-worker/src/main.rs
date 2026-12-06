@@ -1762,10 +1762,24 @@ fn translate_text_request(
             },
         );
     }
+    let requested_direction = (source, target);
+    let selection_mask = selection_glossary_mask(glossary, &text, source, target);
+    if !is_current() {
+        return Err(TranslationCancelled.into());
+    }
+    // The mask and approved terms belong to one language pair. Let the provider
+    // autodetect only for an unmodified selection.
+    let provider_source = if selection_mask.is_some() {
+        Some(source)
+    } else {
+        source_language
+    };
     let routed = providers.map(|snapshot| {
         snapshot.translate(
-            &text,
-            source_language.map(|language| language.code()),
+            selection_mask
+                .as_ref()
+                .map_or(text.as_str(), |mask| &mask.input),
+            provider_source.map(|language| language.code()),
             target.code(),
             &is_current,
         )
@@ -1783,6 +1797,16 @@ fn translate_text_request(
                     .saturating_add(1)
                     .try_into()
                     .unwrap_or(u32::MAX);
+                let translated = match &selection_mask {
+                    Some(mask) => mask.restore_text(translated).ok_or_else(|| {
+                        request_failure(
+                            TranslationFailureKind::Internal,
+                            "the translation did not preserve the approved glossary term",
+                            attempts.clone(),
+                        )
+                    })?,
+                    None => translated,
+                };
                 let protected_values_changed =
                     !rust_translation_engine::protected_values_match(&text, &translated);
                 // The state is taken only to record the result, not for the
@@ -1833,6 +1857,12 @@ fn translate_text_request(
             target_language,
             language_policy,
         );
+        let mask = if requested_direction == (source, target) {
+            selection_mask
+        } else {
+            selection_glossary_mask(glossary, &text, source, target)
+        };
+        let model_input = mask.as_ref().map_or(text.as_str(), |mask| &mask.input);
         let deadline = started + TRANSLATION_OPERATION_TIMEOUT;
         let engine = state
             .request_engine(writer, source, target, deadline, &is_current)
@@ -1845,10 +1875,10 @@ fn translate_text_request(
         };
         let mut last_partial_at = None;
         let mut last_partial_text = String::new();
-        let output = match engine {
-            RequestEngine::ViaEnglish(pivot) => pivot.translate(&text, deadline, &is_current),
+        let mut output = match engine {
+            RequestEngine::ViaEnglish(pivot) => pivot.translate(model_input, deadline, &is_current),
             RequestEngine::Direct(engine) => engine.translate_streaming_until(
-                &text,
+                model_input,
                 Some(source),
                 Some(target),
                 deadline,
@@ -1856,6 +1886,11 @@ fn translate_text_request(
                 |partial, progress| {
                     if !is_current() {
                         return false;
+                    }
+                    // A partial may not contain the complete placeholder. Publish
+                    // only the final validated result for a glossary substitution.
+                    if mask.is_some() {
+                        return true;
                     }
                     let now = Instant::now();
                     let should_emit = last_partial_at.is_none()
@@ -1894,6 +1929,15 @@ fn translate_text_request(
         if !is_current() {
             return Err(TranslationCancelled.into());
         }
+        if let Some(mask) = mask {
+            output.text = mask.restore_text(output.text).ok_or_else(|| {
+                request_failure(
+                    TranslationFailureKind::Internal,
+                    "the translation did not preserve the approved glossary term",
+                    provider_attempts.clone(),
+                )
+            })?;
+        }
         let result = TranslationResult {
             request_id,
             source_text: text,
@@ -1912,6 +1956,26 @@ fn translate_text_request(
         };
         finish(state, writer, result)
     })
+}
+
+fn selection_glossary_mask(
+    glossary: Option<&GlossaryActor>,
+    text: &str,
+    source: TranslationLanguage,
+    target: TranslationLanguage,
+) -> Option<compact_glossary::MaskedTerm> {
+    // Include all matching entries so a broader term can protect a nested
+    // phrase from substitution. The store already bounds its entry count.
+    let entries = glossary?
+        .lookup(
+            text.to_owned(),
+            source,
+            target,
+            SourceContext::default(),
+            usize::MAX,
+        )
+        .ok()?;
+    compact_glossary::mask_selection(text, &entries)
 }
 
 #[allow(clippy::too_many_arguments)]

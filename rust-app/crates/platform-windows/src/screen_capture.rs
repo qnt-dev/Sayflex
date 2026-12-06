@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod dxgi;
 #[cfg(windows)]
 mod gdi;
+#[cfg(windows)]
+mod hdr;
 
 const BYTES_PER_PIXEL: u32 = 4;
 pub const MAX_CAPTURE_BYTES: usize = 512 * 1024 * 1024;

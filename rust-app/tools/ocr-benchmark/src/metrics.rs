@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 pub fn paragraph_normalize(text: &str) -> String {
     let line_normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     line_normalized
@@ -40,9 +42,36 @@ fn levenshtein_distance(reference: &[char], hypothesis: &[char]) -> usize {
     previous[hypothesis.len()]
 }
 
+pub fn word_counts(expected: &str, actual: &str) -> (usize, usize, usize) {
+    let mut remaining = HashMap::new();
+    let mut reference = 0;
+    for word in expected.split_whitespace() {
+        *remaining.entry(word).or_insert(0) += 1;
+        reference += 1;
+    }
+    let mut recognized = 0;
+    let mut matched = 0;
+    for word in actual.split_whitespace() {
+        recognized += 1;
+        if let Some(count) = remaining.get_mut(word)
+            && *count > 0
+        {
+            *count -= 1;
+            matched += 1;
+        }
+    }
+    (reference, recognized, matched)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{normalized_cer, paragraph_normalize};
+    use super::{normalized_cer, paragraph_normalize, word_counts};
+
+    #[test]
+    fn word_counts_treat_duplicates_as_separate_occurrences() {
+        assert_eq!(word_counts("one one two", "one two two extra"), (3, 4, 2));
+        assert_eq!(word_counts("one", ""), (1, 0, 0));
+    }
 
     #[test]
     fn exact_text_has_zero_character_error_rate() {

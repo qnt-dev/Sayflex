@@ -45,7 +45,6 @@ enum GlossaryCommand {
         entry_id: GlossaryEntryId,
         writer: EventWriter,
     },
-    #[allow(dead_code)] // Consumed by structured block translation in Task 11.
     Lookup {
         source_phrase: String,
         source_language: TranslationLanguage,
@@ -265,7 +264,6 @@ impl GlossaryActor {
         });
     }
 
-    #[allow(dead_code)] // Consumed by structured block translation in Task 11.
     pub(crate) fn lookup(
         &self,
         source_phrase: String,

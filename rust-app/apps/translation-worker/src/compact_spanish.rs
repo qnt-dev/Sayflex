@@ -11,7 +11,7 @@ pub(super) fn repair_screen_translation(
     if source != TranslationLanguage::Spanish || target != TranslationLanguage::Russian {
         return None;
     }
-    let price = repair_price_emphasis(original, translated);
+    let price = repair_price_emphasis(original, translated, source, target);
     let cursor =
         repair_cursor_translation(original, price.as_deref().unwrap_or(translated)).or(price);
     let assignment =
@@ -28,12 +28,16 @@ pub(super) fn repair_screen_translation(
     .or(launch)
 }
 
-fn repair_price_emphasis(spanish: &str, russian: &str) -> Option<String> {
-    const SOURCE: &str = "Y más por este precio.";
-    const CALQUE: &str = "И больше по этой цене.";
-    if spanish.matches(SOURCE).count() != 1 || russian.matches(CALQUE).count() != 1 {
-        return None;
-    }
+fn repair_price_emphasis(
+    spanish: &str,
+    russian: &str,
+    source: TranslationLanguage,
+    target: TranslationLanguage,
+) -> Option<String> {
+    let (source_phrase, calque, replacement) =
+        rust_translation_engine::compact_screen_appraisal_candidate(
+            spanish, russian, source, target,
+        )?;
     let originals = rust_translation_engine::compact_sentence_ranges(spanish);
     let translations = rust_translation_engine::compact_sentence_ranges(russian);
     if originals.len() != translations.len() {
@@ -41,9 +45,9 @@ fn repair_price_emphasis(spanish: &str, russian: &str) -> Option<String> {
     }
     let index = originals
         .iter()
-        .position(|span| &spanish[span.clone()] == SOURCE)?;
+        .position(|span| &spanish[span.clone()] == source_phrase)?;
     let target = &translations[index];
-    if &russian[target.clone()] != CALQUE
+    if &russian[target.clone()] != calque
         || inside_quote(&spanish[..originals[index].start])
         || inside_quote(&russian[..target.start])
     {
@@ -63,7 +67,7 @@ fn repair_price_emphasis(spanish: &str, russian: &str) -> Option<String> {
         }
     }
     let mut corrected = russian.to_owned();
-    corrected.replace_range(target.clone(), "Особенно за такую цену.");
+    corrected.replace_range(target.clone(), replacement);
     protected_values_match(russian, &corrected).then_some(corrected)
 }
 

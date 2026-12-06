@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+
+use crate::compact_screen_lexicon::PercentageRole;
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -60,16 +62,6 @@ pub fn protected_values_match(source: &str, translated: &str) -> bool {
         (Some(expected), Some(actual)) => expected == actual,
         _ => false,
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum PercentageRole {
-    Damage,
-    DamageTaken,
-    Armor,
-    Speed,
-    DebuffDuration,
-    SpellAmplification,
 }
 
 #[derive(Default)]
@@ -198,39 +190,7 @@ fn percentage_role(before: &str, after: &str) -> Option<PercentageRole> {
         ("", label) | (label, "") => label,
         _ => return None,
     };
-    match label.to_lowercase().as_str() {
-        "damage" | "урон" | "урона" | "к урону" | "dégâts" | "de dégâts" | "daño" | "de daño" => {
-            Some(PercentageRole::Damage)
-        }
-        "damage taken"
-        | "incoming damage"
-        | "получаемый урон"
-        | "получаемого урона"
-        | "к получаемому урону" => Some(PercentageRole::DamageTaken),
-        "armor" | "armour" | "броня" | "брони" | "к броне" => {
-            Some(PercentageRole::Armor)
-        }
-        "speed"
-        | "скорость"
-        | "скорости"
-        | "к скорости"
-        | "vitesse"
-        | "de vitesse"
-        | "velocidad"
-        | "de velocidad" => Some(PercentageRole::Speed),
-        "debuff duration"
-        | "длительность ослаблений"
-        | "длительности ослаблений"
-        | "к длительности ослаблений"
-        | "длительность дебаффов"
-        | "длительности дебаффов"
-        | "к длительности дебаффов" => Some(PercentageRole::DebuffDuration),
-        "spell amplification"
-        | "усиление заклинаний"
-        | "усиления заклинаний"
-        | "к усилению заклинаний" => Some(PercentageRole::SpellAmplification),
-        _ => None,
-    }
+    crate::compact_screen_lexicon::percentage_role(&label.to_lowercase())
 }
 
 fn protected_number(text: &str, start: usize, end: usize) -> ProtectedValue {

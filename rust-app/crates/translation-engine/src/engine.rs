@@ -3296,8 +3296,15 @@ fn compact_screen_russian_forms(
     if (source, target) != (TranslationLanguage::English, TranslationLanguage::Russian) {
         return decoded;
     }
-    let label_edit = compact_game_label_edit(original, &decoded)
-        .or_else(|| compact_keyboard_specification_edit(original, &decoded));
+    let label_edit = crate::compact_screen_lexicon::whole_block_or_percentage_edit(
+        original, &decoded, source, target,
+    )
+    .map(|(range, replacement)| (range, Cow::Borrowed(replacement)))
+    .or_else(|| compact_keyboard_specification_edit(original, &decoded, source, target))
+    .or_else(|| {
+        crate::compact_screen_lexicon::fragment_edit(original, &decoded, source, target)
+            .map(|(range, replacement)| (range, Cow::Borrowed(replacement)))
+    });
     let needs_sentence_edit = decoded.contains("погружьтесь")
         || decoded.contains("Погружьтесь")
         || decoded.contains("и многому друзья");
@@ -3337,68 +3344,15 @@ fn compact_screen_russian_forms(
     decoded
 }
 
-fn compact_game_label_edit(
-    source: &str,
-    decoded: &str,
-) -> Option<(Range<usize>, Cow<'static, str>)> {
-    if (source, decoded) == ("Damage", "Дата повреждены") {
-        return Some((0..decoded.len(), Cow::Borrowed("Урон")));
-    }
-
-    let (amount, decoded_amount, replacement) = [
-        (
-            " Debuff Duration",
-            " Протяжение Debuff Продолжительность",
-            " к длительности ослаблений",
-        ),
-        (
-            " Spell Amplification",
-            " Усиление очка",
-            " к усилению заклинаний",
-        ),
-    ]
-    .into_iter()
-    .find_map(|(label, wrong, repair)| {
-        Some((
-            source.strip_suffix(label)?,
-            decoded.strip_suffix(wrong)?,
-            repair,
-        ))
-    })?;
-    // Replace the known mistranslated label only after matching the entire
-    // number, including its sign. Other quantities and ordinary prose pass through.
-    if decoded_amount != amount
-        || !amount.ends_with('%')
-        || crate::protected_values::protected_value_spans(amount) != [(0, amount.len())]
-    {
-        return None;
-    }
-    Some((amount.len()..decoded.len(), Cow::Borrowed(replacement)))
-}
-
 fn compact_keyboard_specification_edit(
     source: &str,
     decoded: &str,
+    source_language: TranslationLanguage,
+    target_language: TranslationLanguage,
 ) -> Option<(Range<usize>, Cow<'static, str>)> {
-    // Match both sides of each confirmed field. A correct model response, a
-    // different material, or prose referring to the same parts passes through.
-    let field = match (source, decoded) {
-        (
-            "Material: ABS shell and keycap + aluminum alloy knob",
-            "Материал: ABS оболочка и клавиатура + алюминиевый сплав ручкой",
-        ) => Some(
-            "Материал: корпус и колпачок клавиши из ABS-пластика + ручка регулятора из алюминиевого сплава",
-        ),
-        (
-            "Indicator light: Charging indicator light, lights green when fully charged",
-            "Индикатор света: индикатор зарядки, огни зеленого при полной зарядке",
-        ) => Some("Индикатор зарядки: загорается зелёным при полной зарядке"),
-        _ => None,
-    };
-    if let Some(field) = field {
-        return Some((0..decoded.len(), Cow::Borrowed(field)));
-    }
-    if let Some(comparison) = compact_wired_model_comparison(source, decoded) {
+    if let Some(comparison) =
+        compact_wired_model_comparison(source, decoded, source_language, target_language)
+    {
         return Some(comparison);
     }
 
@@ -3417,34 +3371,14 @@ fn compact_keyboard_specification_edit(
         ));
     }
 
-    // Preserve the rest of a paragraph, including its separate sentences,
-    // numbers and literals. The keyboard connection disambiguates "key functions".
-    for (original, wrong, replacement) in [
-        (
-            "Customize operations such as zoom, track navigation and volume to ",
-            "Настройте такие операции, как зум, отслеживайте навигацию и объем, чтобы ",
-            "Настройте, например, зум, навигацию по трекам и громкость, чтобы ",
-        ),
-        (
-            "connect the keyboard to the computer. After the tool shows that the connection is successful, you can customize the key functions according to ",
-            "После того, как инструмент покажет, что соединение успешно, вы можете настроить ключевые функции в соответствии с ",
-            "После того, как инструмент покажет, что соединение успешно, вы можете настроить функции клавиш в соответствии с ",
-        ),
-    ] {
-        let mut locations = decoded.match_indices(wrong);
-        if let Some((start, _)) = locations.next()
-            && locations.next().is_none()
-            && source.matches(original).count() == 1
-        {
-            return Some((start..start + wrong.len(), Cow::Borrowed(replacement)));
-        }
-    }
     None
 }
 
 fn compact_wired_model_comparison(
     source: &str,
     decoded: &str,
+    source_language: TranslationLanguage,
+    target_language: TranslationLanguage,
 ) -> Option<(Range<usize>, Cow<'static, str>)> {
     let (numbering, comparison) = source.split_once("The wired model has one less ")?;
     if !numbering.is_empty()
@@ -3472,13 +3406,12 @@ fn compact_wired_model_comparison(
     if target_model.strip_suffix(punctuation) != Some(model) {
         return None;
     }
-    let noun = match (part, bad_count) {
-        ("toggle switch", "один переключатели меньше") => "переключатель",
-        ("charging indicator light", "на один индикатор меньше зарядки") => {
-            "индикатор зарядки"
-        }
-        _ => return None,
-    };
+    let noun = crate::compact_screen_lexicon::wired_model_part(
+        part,
+        bad_count,
+        source_language,
+        target_language,
+    )?;
     // Keep the original item number, exact model identifier and punctuation.
     let range = numbering.len()..decoded.len() - target_model.len();
     let replacement = format!("У проводной модели на один {noun} меньше, чем у модели ");
@@ -3753,22 +3686,8 @@ fn compact_screen_action(
     source: TranslationLanguage,
     target: TranslationLanguage,
 ) -> Option<&'static str> {
-    use TranslationLanguage::{Russian, Spanish};
-
-    if source != TranslationLanguage::English {
-        return None;
-    }
-    // These standalone controls need an action, which the compact model can
-    // misread as a noun or as the unrelated sense of the same English word.
-    match (target, text.trim()) {
-        (Russian, "SAVE") => Some("Сохранить"),
-        (Russian, "START") => Some("Начать"),
-        (Russian, "COPY") => Some("Копировать"),
-        (Spanish, "SAVE") => Some("Guardar"),
-        (Spanish, "START") => Some("Iniciar"),
-        (Spanish, "COPY") => Some("Copiar"),
-        _ => None,
-    }
+    // A standalone uppercase control can be misread as a noun by Compact.
+    crate::compact_screen_lexicon::control_label(text.trim(), source, target)
 }
 
 fn validate_protected_values(

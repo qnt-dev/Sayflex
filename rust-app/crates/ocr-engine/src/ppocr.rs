@@ -38,6 +38,7 @@ mod isolated_row_reread;
 mod line_orientation;
 mod missing_lines;
 mod mixed_word_geometry;
+mod native_tiles;
 mod neighbour_ink;
 mod operator_gap;
 mod quantity_prefix;
@@ -253,6 +254,15 @@ impl PpOcrAdapter {
         image: Arc<image::RgbImage>,
         cancellation: &CancellationToken,
     ) -> Result<Vec<CroppedLine>, OcrError> {
+        self.detect_selected_lines(image, cancellation, |_| true)
+    }
+
+    fn detect_selected_lines(
+        &self,
+        image: Arc<image::RgbImage>,
+        cancellation: &CancellationToken,
+        accept_box: impl FnMut(&BoundingBox) -> bool,
+    ) -> Result<Vec<CroppedLine>, OcrError> {
         if cancellation.is_cancelled() {
             return Err(OcrError::Cancelled);
         }
@@ -263,7 +273,7 @@ impl PpOcrAdapter {
                 None,
             )
             .map_err(|_| OcrError::Engine)?;
-        let boxes = sort_quad_boxes(
+        let mut boxes = sort_quad_boxes(
             &detection
                 .detections
                 .into_iter()
@@ -273,6 +283,13 @@ impl PpOcrAdapter {
                 .map(|detection| detection.bbox)
                 .collect::<Vec<_>>(),
         );
+        if cancellation.is_cancelled() {
+            return Err(OcrError::Cancelled);
+        }
+        boxes.retain(accept_box);
+        if boxes.is_empty() {
+            return Ok(Vec::new());
+        }
         let crops = TextCroppingProcessor::new(true)
             .process((image, boxes.clone()))
             .map_err(|_| OcrError::Engine)?;
@@ -1391,14 +1408,17 @@ impl InferenceAdapter for PpOcrAdapter {
         self.reread_emphatic_case(&rgb, language_policy, &mut document.lines, cancellation)?;
         self.reread_hyphenated_case(&rgb, language_policy, &mut document.lines, cancellation)?;
         self.reread_caption_after_icon(&rgb, &mut document.lines, cancellation)?;
+        let refined = std::time::Instant::now();
+        self.recover_native_tiles(image, &rgb, language_policy, &mut document, cancellation)?;
         eprintln!(
-            "ocr_stages width={} height={} rgba_to_rgb_ms={} initial_ms={} recovery_ms={} refinement_ms={}",
+            "ocr_stages width={} height={} rgba_to_rgb_ms={} initial_ms={} recovery_ms={} refinement_ms={} tile_recovery_ms={}",
             image.width(),
             image.height(),
             (converted - started).as_millis(),
             (recognized - converted).as_millis(),
             (recovered - recognized).as_millis(),
-            recovered.elapsed().as_millis(),
+            (refined - recovered).as_millis(),
+            refined.elapsed().as_millis(),
         );
         Ok(document)
     }
@@ -1412,7 +1432,18 @@ impl PpOcrAdapter {
         language_policy: &OcrLanguagePolicy,
         cancellation: &CancellationToken,
     ) -> Result<OcrDocument, OcrError> {
-        let mut crops = self.detect_shared_lines(Arc::clone(rgb), cancellation)?;
+        let crops = self.detect_shared_lines(Arc::clone(rgb), cancellation)?;
+        self.recognize_crops(image, rgb, language_policy, crops, cancellation)
+    }
+
+    fn recognize_crops(
+        &self,
+        image: &RgbaImage,
+        rgb: &image::RgbImage,
+        language_policy: &OcrLanguagePolicy,
+        mut crops: Vec<CroppedLine>,
+        cancellation: &CancellationToken,
+    ) -> Result<OcrDocument, OcrError> {
         let image_size = (image.width(), image.height());
         let (language, lines, first_disputed_byte) = match language_policy {
             OcrLanguagePolicy::Prefer(languages) => {

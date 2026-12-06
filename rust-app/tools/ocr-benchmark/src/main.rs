@@ -1,6 +1,5 @@
 #[cfg(feature = "comparators")]
 mod comparators;
-#[cfg(feature = "comparators")]
 mod metrics;
 mod shipped_fixtures;
 
@@ -30,14 +29,17 @@ struct Args {
     #[arg(long)]
     manifest: PathBuf,
     #[cfg(feature = "comparators")]
-    #[arg(long, required_unless_present = "check_shipped_fixtures")]
+    #[arg(long, required_unless_present_any = ["check_shipped_fixtures", "measure_worker_quality"])]
     models: Option<PathBuf>,
     #[cfg(feature = "comparators")]
-    #[arg(long, required_unless_present = "check_shipped_fixtures")]
+    #[arg(long, required_unless_present_any = ["check_shipped_fixtures", "measure_worker_quality"])]
     model_artifacts: Option<PathBuf>,
     /// Check the repository's pinned OCR fixtures using only the supplied worker and bundle.
     #[arg(long)]
     check_shipped_fixtures: bool,
+    /// Measure the supplied worker on a separate manifest without saving recognized text.
+    #[arg(long, conflicts_with = "check_shipped_fixtures")]
+    measure_worker_quality: bool,
     #[arg(long)]
     output_jsonl: PathBuf,
     #[arg(long)]
@@ -64,18 +66,22 @@ struct FixtureManifest {
 #[derive(Debug, Clone, Deserialize)]
 struct Fixture {
     file: String,
-    #[cfg(feature = "comparators")]
+    #[serde(default = "automatic_language")]
     language: String,
     #[cfg(feature = "comparators")]
     category: String,
     expected: String,
 }
 
+fn automatic_language() -> String {
+    "auto".into()
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     #[cfg(not(feature = "comparators"))]
-    if !args.check_shipped_fixtures {
-        bail!("pass --check-shipped-fixtures or build with the comparators feature");
+    if !args.check_shipped_fixtures && !args.measure_worker_quality {
+        bail!("pass --check-shipped-fixtures or --measure-worker-quality, or enable comparators");
     }
     #[cfg(feature = "comparators")]
     if args.iterations == 0 {
@@ -103,6 +109,9 @@ fn main() -> Result<()> {
             .with_context(|| format!("create {}", args.output_jsonl.display()))?,
     );
 
+    if args.measure_worker_quality {
+        return shipped_fixtures::measure(&args, &manifest.fixtures, fixture_root, &mut writer);
+    }
     #[cfg(feature = "comparators")]
     if !args.check_shipped_fixtures {
         return comparators::run(&args, &manifest.fixtures, fixture_root, &mut writer);
@@ -225,7 +234,6 @@ impl Drop for WorkerSession {
     }
 }
 
-#[cfg(any(test, feature = "comparators"))]
 /// The text the application builds from the worker's lines: the same
 /// confidence floor and the same row and paragraph reconstruction as screen
 /// translation. Joining raw lines measured a reading order the user never sees.

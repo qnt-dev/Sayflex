@@ -1,5 +1,7 @@
 use std::{
-    fmt, slice,
+    fmt,
+    num::NonZeroU32,
+    slice,
     sync::{Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
@@ -17,13 +19,14 @@ use windows::{
             },
             Dxgi::{
                 Common::{
-                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_IDENTITY,
-                    DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180,
-                    DXGI_MODE_ROTATION_ROTATE270, DXGI_SAMPLE_DESC,
+                    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION,
+                    DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_ROTATE90,
+                    DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_SAMPLE_DESC,
                 },
                 CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
                 DXGI_ERROR_NOT_FOUND, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT,
-                DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1,
+                DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutput6,
                 IDXGIOutputDuplication, IDXGIResource,
             },
         },
@@ -36,7 +39,7 @@ use rust_protocol::PhysicalRect;
 
 use super::{
     CAPTURE_REUSE_TTL, CaptureError, CapturedOutput, DesktopCapture, DesktopCaptureBackend,
-    Rotation, next_capture_generation,
+    Rotation, ensure_within_byte_cap, hdr, next_capture_generation,
 };
 
 const FRAME_TIMEOUT_MILLIS: u32 = 250;
@@ -130,10 +133,10 @@ impl DesktopCaptureBackend for DxgiDesktopCaptureBackend {
     fn capture(&self) -> Result<DesktopCapture, CaptureError> {
         let topology = current_topology()?;
         let mut session = lock(&self.session);
-        if session
-            .as_ref()
-            .is_none_or(|session| topology_requires_rebuild(&session.topology, &topology))
-        {
+        if session.as_ref().is_none_or(|session| {
+            topology_requires_rebuild(&session.topology, &topology)
+                || !unsafe { session.factory.IsCurrent() }.as_bool()
+        }) {
             replace_session(&mut session, DxgiCaptureSession::create)?;
         }
         let result = session
@@ -181,6 +184,7 @@ fn current_topology() -> Result<Vec<CaptureTopologyEntry>, CaptureError> {
 }
 
 struct DxgiCaptureSession {
+    factory: IDXGIFactory1,
     topology: Vec<CaptureTopologyEntry>,
     outputs: Vec<DxgiOutputCapture>,
 }
@@ -221,12 +225,23 @@ impl DxgiCaptureSession {
                 dpi_scale_milli: output.dpi_scale_milli,
             })
             .collect();
-        Ok(Self { topology, outputs })
+        Ok(Self {
+            factory,
+            topology,
+            outputs,
+        })
     }
 
     fn capture(&mut self) -> Result<DesktopCapture, CaptureError> {
         let mut captures = Vec::with_capacity(self.outputs.len());
         for output in &mut self.outputs {
+            if let Some(hdr_color) = output.hdr_color.as_mut()
+                && let Some(white) = hdr::sdr_white_level(&hdr_color.device_name)
+                && white != hdr_color.sdr_white
+            {
+                hdr_color.sdr_white = white;
+                output.last_frame = None;
+            }
             let now = Instant::now();
             let last_frame = output
                 .last_frame
@@ -238,6 +253,7 @@ impl DxgiCaptureSession {
                 &output.duplication,
                 output.bounds,
                 output.dpi_scale_milli,
+                output.hdr_color.as_ref().map(|color| color.sdr_white),
                 last_frame.as_ref(),
             )?;
             output.last_frame = Some(CachedFrame::new(captured.clone(), Instant::now()));
@@ -254,6 +270,12 @@ struct DxgiOutputCapture {
     bounds: PhysicalRect,
     dpi_scale_milli: u32,
     last_frame: Option<CachedFrame>,
+    hdr_color: Option<HdrColor>,
+}
+
+struct HdrColor {
+    device_name: [u16; 32],
+    sdr_white: NonZeroU32,
 }
 
 struct CachedFrame {
@@ -313,8 +335,6 @@ fn append_adapter_outputs(
         let output: IDXGIOutput1 = output
             .cast()
             .map_err(|error| map_dxgi_error_at("IDXGIOutput1 cast", error))?;
-        let duplication = unsafe { output.DuplicateOutput(&device) }
-            .map_err(|error| map_dxgi_error_at("DuplicateOutput", error))?;
         let desktop_width = u32::try_from(
             description.DesktopCoordinates.right - description.DesktopCoordinates.left,
         )
@@ -323,6 +343,15 @@ fn append_adapter_outputs(
             description.DesktopCoordinates.bottom - description.DesktopCoordinates.top,
         )
         .map_err(|_| CaptureError::InvalidGeometry)?;
+        let fp16_bytes = u64::from(desktop_width)
+            .saturating_mul(u64::from(desktop_height))
+            .saturating_mul(8);
+        let (duplication, hdr_color) = duplicate_output(
+            &output,
+            &device,
+            description.DeviceName,
+            fp16_bytes <= super::MAX_CAPTURE_BYTES as u64,
+        )?;
         captures.push(DxgiOutputCapture {
             device: device.clone(),
             context: context.clone(),
@@ -335,9 +364,44 @@ fn append_adapter_outputs(
             },
             dpi_scale_milli: dpi_scale_milli(description.Monitor),
             last_frame: None,
+            hdr_color,
         });
     }
     Ok(())
+}
+
+fn duplicate_output(
+    output: &IDXGIOutput1,
+    device: &ID3D11Device,
+    device_name: [u16; 32],
+    allows_fp16_size: bool,
+) -> Result<(IDXGIOutputDuplication, Option<HdrColor>), CaptureError> {
+    if allows_fp16_size
+        && let Ok(output6) = output.cast::<IDXGIOutput6>()
+        && let Ok(description) = unsafe { output6.GetDesc1() }
+        && description.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+        && let Some(sdr_white) = hdr::sdr_white_level(&device_name)
+    {
+        let formats = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM];
+        // IDXGIOutput6 inherits IDXGIOutput5. Include the documented BGRA8
+        // fallback alongside FP16 scRGB, and keep the original error semantics.
+        match unsafe { output6.DuplicateOutput1(device, 0, &formats) } {
+            Ok(duplication) => {
+                return Ok((
+                    duplication,
+                    Some(HdrColor {
+                        device_name,
+                        sdr_white,
+                    }),
+                ));
+            }
+            Err(error) if error.code() == DXGI_ERROR_UNSUPPORTED => {}
+            Err(error) => return Err(map_dxgi_error_at("DuplicateOutput1", error)),
+        }
+    }
+    unsafe { output.DuplicateOutput(device) }
+        .map(|duplication| (duplication, None))
+        .map_err(|error| map_dxgi_error_at("DuplicateOutput", error))
 }
 
 fn create_device(
@@ -373,6 +437,7 @@ fn capture_output(
     duplication: &IDXGIOutputDuplication,
     bounds: PhysicalRect,
     dpi_scale_milli: u32,
+    sdr_white: Option<NonZeroU32>,
     last_frame: Option<&CapturedOutput>,
 ) -> Result<CapturedOutput, CaptureError> {
     let bootstrap_started = Instant::now();
@@ -432,12 +497,17 @@ fn capture_output(
     let texture: ID3D11Texture2D = desktop_resource.cast().map_err(map_dxgi_error)?;
     let mut texture_desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { texture.GetDesc(&mut texture_desc) };
-    if texture_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
-        return Err(CaptureError::BackendFailure(format!(
-            "DXGI returned unsupported desktop format {:?}",
-            texture_desc.Format
-        )));
-    }
+    let scrgb = match texture_desc.Format {
+        DXGI_FORMAT_B8G8R8A8_UNORM => None,
+        DXGI_FORMAT_R16G16B16A16_FLOAT if sdr_white.is_some() => {
+            sdr_white.map(hdr::ScrgbToSrgb::new)
+        }
+        other => {
+            return Err(CaptureError::BackendFailure(format!(
+                "DXGI returned unsupported desktop format {other:?}"
+            )));
+        }
+    };
     let duplication_desc = unsafe { duplication.GetDesc() };
     let rotation = map_rotation(duplication_desc.Rotation)?;
     let expected_source_dimensions = rotation.source_dimensions(bounds.width, bounds.height);
@@ -447,6 +517,23 @@ fn capture_output(
             texture_desc.Width, texture_desc.Height, bounds.width, bounds.height
         )));
     }
+
+    let tight_stride = texture_desc
+        .Width
+        .checked_mul(4)
+        .ok_or(CaptureError::StrideOverflow {
+            width: texture_desc.Width,
+        })?;
+    let input_pixel_bytes = if scrgb.is_some() { 8 } else { 4 };
+    let input_stride =
+        texture_desc
+            .Width
+            .checked_mul(input_pixel_bytes)
+            .ok_or(CaptureError::StrideOverflow {
+                width: texture_desc.Width,
+            })?;
+    ensure_within_byte_cap(u64::from(input_stride) * u64::from(texture_desc.Height))?;
+    let byte_len = super::checked_byte_len(tight_stride, texture_desc.Height)?;
 
     let staging_desc = D3D11_TEXTURE2D_DESC {
         Width: texture_desc.Width,
@@ -480,47 +567,35 @@ fn capture_output(
             "D3D11 mapped the staging texture to null".into(),
         ));
     }
-    let tight_stride = texture_desc
-        .Width
-        .checked_mul(4)
-        .ok_or(CaptureError::StrideOverflow {
-            width: texture_desc.Width,
-        })?;
-    if mapped.RowPitch < tight_stride {
+    if mapped.RowPitch < input_stride {
         return Err(CaptureError::StrideTooSmall {
-            minimum: tight_stride,
+            minimum: input_stride,
             actual: mapped.RowPitch,
         });
     }
-    let byte_len = usize::try_from(
-        u64::from(tight_stride)
-            .checked_mul(u64::from(texture_desc.Height))
-            .ok_or(CaptureError::InvalidGeometry)?,
+    let last_source_row = texture_desc
+        .Height
+        .checked_sub(1)
+        .ok_or(CaptureError::InvalidGeometry)?;
+    let source_len = isize::try_from(
+        u64::from(mapped.RowPitch) * u64::from(last_source_row) + u64::from(input_stride),
     )
-    .map_err(|_| CaptureError::InvalidGeometry)?;
-    if byte_len > super::MAX_CAPTURE_BYTES {
-        return Err(CaptureError::AllocationTooLarge {
-            requested: byte_len as u64,
-            limit: super::MAX_CAPTURE_BYTES,
-        });
-    }
-    let source_len = usize::try_from(
-        u64::from(mapped.RowPitch)
-            .checked_mul(u64::from(texture_desc.Height))
-            .ok_or(CaptureError::InvalidGeometry)?,
-    )
-    .map_err(|_| CaptureError::InvalidGeometry)?;
-    let bgra = unsafe { slice::from_raw_parts(mapped.pData.cast::<u8>(), source_len) };
+    .map_err(|_| CaptureError::InvalidGeometry)? as usize;
+    // The map stays live for all scanlines. The last row need not include padding.
+    let mapped_pixels = unsafe { slice::from_raw_parts(mapped.pData.cast::<u8>(), source_len) };
     let mut rgba = vec![0_u8; byte_len];
-    for row in 0..texture_desc.Height as usize {
-        let source_row = &bgra[row * mapped.RowPitch as usize
-            ..row * mapped.RowPitch as usize + tight_stride as usize];
-        let target_row = &mut rgba[row * tight_stride as usize..(row + 1) * tight_stride as usize];
-        for (source, target) in source_row
-            .chunks_exact(4)
-            .zip(target_row.chunks_exact_mut(4))
-        {
-            target.copy_from_slice(&[source[2], source[1], source[0], u8::MAX]);
+    for (row, target_row) in rgba.chunks_exact_mut(tight_stride as usize).enumerate() {
+        let source_start = row * mapped.RowPitch as usize;
+        let source_row = &mapped_pixels[source_start..source_start + input_stride as usize];
+        if let Some(transform) = &scrgb {
+            transform.convert_row(source_row, target_row);
+        } else {
+            for (source, target) in source_row
+                .chunks_exact(4)
+                .zip(target_row.chunks_exact_mut(4))
+            {
+                target.copy_from_slice(&[source[2], source[1], source[0], u8::MAX]);
+            }
         }
     }
     drop(mapped_guard);

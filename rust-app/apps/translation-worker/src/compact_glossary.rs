@@ -57,24 +57,33 @@ impl MaskedTerm {
             row.translated_text.clear();
             return row;
         }
+        if let Some(text) = self.restore_text(std::mem::take(&mut row.translated_text)) {
+            row.translated_text = text;
+            row
+        } else {
+            reject(row)
+        }
+    }
+
+    pub(super) fn restore_text(&self, mut translated: String) -> Option<String> {
         // Braced placeholders are exact protected values. Both Compact legs already
         // validate them before passing text to the next leg, including multiplicity.
-        if !protected_values_match(&self.input, &row.translated_text) {
-            return reject(row);
+        if !protected_values_match(&self.input, &translated) {
+            return None;
         }
         for replacement in &self.replacements {
             let marker = &replacement.marker;
-            let mut hits = row.translated_text.match_indices(marker.as_str());
+            let mut hits = translated.match_indices(marker.as_str());
             let Some((start, _)) = hits.next() else {
-                return reject(row);
+                return None;
             };
             let end = start + marker.len();
             let word_neighbor = |c: char| c.is_alphanumeric() || c == '_';
             if hits.next().is_some()
-                || row.translated_text[..start].ends_with(word_neighbor)
-                || row.translated_text[end..].starts_with(word_neighbor)
+                || translated[..start].ends_with(word_neighbor)
+                || translated[end..].starts_with(word_neighbor)
             {
-                return reject(row);
+                return None;
             }
             if replacement.target == "ПО"
                 && matches!(
@@ -82,28 +91,24 @@ impl MaskedTerm {
                     "el soft" | "el software"
                 )
             {
-                restore_neuter_software_predicate(&mut row.translated_text, end);
+                restore_neuter_software_predicate(&mut translated, end);
             }
-            row.translated_text
-                .replace_range(start..end, &replacement.target);
+            translated.replace_range(start..end, &replacement.target);
         }
-        if !protected_values_match(&self.source, &row.translated_text) {
-            return reject(row);
+        if !protected_values_match(&self.source, &translated) {
+            return None;
         }
         if let Some(press) = &self.key_press
-            && let Some(candidate) = press.restore(&row.translated_text)
+            && let Some(candidate) = press.restore(&translated)
             && protected_values_match(&self.source, &candidate)
         {
-            row.translated_text = candidate;
+            translated = candidate;
         }
         if let Some(command) = &self.localized_command
-            && let Some(span) = command_label::localized_label_range(
-                &row.translated_text,
-                &command.filename,
-                &command.label,
-            )
+            && let Some(span) =
+                command_label::localized_label_range(&translated, &command.filename, &command.label)
         {
-            let mut candidate = row.translated_text.clone();
+            let mut candidate = translated.clone();
             const DEVICE_GLOSS: &str = " (скачать на клавиатуру)";
             if command.keyboard_transfer && candidate[span.end..].starts_with(DEVICE_GLOSS) {
                 candidate.replace_range(
@@ -113,10 +118,10 @@ impl MaskedTerm {
             }
             candidate.replace_range(span, &command.label);
             if protected_values_match(&self.source, &candidate) {
-                row.translated_text = candidate;
+                translated = candidate;
             }
         }
-        row
+        Some(translated)
     }
 }
 
@@ -368,6 +373,53 @@ fn glossary_term<'a>(
     Some((span, entry.approved_translation.as_str()))
 }
 
+/// Text selections have no OCR layout or application scope. Reuse the same
+/// inline glossary rules, without applying screen-specific command repairs.
+pub(super) fn mask_selection(source: &str, entries: &[GlossaryEntry]) -> Option<MaskedTerm> {
+    // Overlapping entries own their ranges even when they cannot be inserted
+    // verbatim. Bound the total number of placeholders and overlap checks.
+    const MAX_MATCHES: usize = 128;
+    let mut claims = entries
+        .iter()
+        .flat_map(|entry| {
+            phrase_ranges(source, &entry.source_phrase).map(move |span| (span, entry))
+        })
+        .take(MAX_MATCHES + 1)
+        .collect::<Vec<_>>();
+    if claims.is_empty() || claims.len() > MAX_MATCHES {
+        return None;
+    }
+    claims.sort_unstable_by_key(|(span, _)| span.start);
+    let literals = rust_app_core::text_values::technical_literal_spans(source);
+    let mut previous_end = 0;
+    let mut spans = Vec::new();
+    for (index, (span, entry)) in claims.iter().enumerate() {
+        let overlaps = span.start < previous_end
+            || claims
+                .get(index + 1)
+                .is_some_and(|(next, _)| next.start < span.end);
+        previous_end = previous_end.max(span.end);
+        let target = entry.approved_translation.as_str();
+        let is_abbreviation =
+            (2..=10).contains(&target.chars().count()) && target.chars().all(char::is_uppercase);
+        if !overlaps
+            && is_abbreviation
+            && entry
+                .source_phrase
+                .chars()
+                .all(|c| c.is_alphabetic() || c == ' ')
+            && !literals
+                .iter()
+                .any(|&(start, end)| span.start < end && start < span.end)
+        {
+            spans.push((span.clone(), target));
+        }
+    }
+    let mask = make_mask(source, spans, None, None)?;
+    // Reject a change to protected source values before sending it to a model.
+    mask.restore_text(mask.input.clone()).map(|_| mask)
+}
+
 fn mask_for(
     source: &str,
     entries: &[&GlossaryEntry],
@@ -423,6 +475,15 @@ fn mask_for(
             }
         }
     }
+    make_mask(source, spans, localized_command, key_press)
+}
+
+fn make_mask(
+    source: &str,
+    mut spans: Vec<(Range<usize>, &str)>,
+    localized_command: Option<ProgramCommand>,
+    key_press: Option<key_press::KeyPress>,
+) -> Option<MaskedTerm> {
     if spans.is_empty() && localized_command.is_none() && key_press.is_none() {
         return None;
     }
@@ -518,6 +579,31 @@ mod tests {
             completion: BlockCompletion::Completed,
             failure_message: None,
         }
+    }
+
+    #[test]
+    fn selection_restores_multiple_terms_without_touching_original_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = GlossaryStore::empty(tmp.path().join("glossary.json"));
+        let entries = [
+            store.save(draft("el soft", "ПО", ""), 1).unwrap(),
+            store.save(draft("memoria", "ОЗУ", ""), 2).unwrap(),
+        ];
+        let mask = mask_selection("el soft y memoria. el soft usa 25 MB. {0}", &entries).unwrap();
+        assert_eq!(mask.input, "{1} y {2}. {3} usa 25 MB. {0}");
+        assert_eq!(
+            mask.restore_text("{1} и {2}. {3} использует 25 MB. {0}".into())
+                .as_deref(),
+            Some("ПО и ОЗУ. ПО использует 25 MB. {0}"),
+        );
+        assert!(
+            mask.restore_text(mask.input.replace("{3}", "{2}"))
+                .is_none()
+        );
+        assert!(
+            mask.restore_text(mask.input.replace("25 MB", "52 MB"))
+                .is_none()
+        );
     }
 
     #[test]

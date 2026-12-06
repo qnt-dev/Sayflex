@@ -1,4 +1,5 @@
 mod catalog;
+mod compact_screen_lexicon;
 mod engine;
 mod firefox;
 mod protected_values;
@@ -7,6 +8,7 @@ pub use catalog::{
     FirefoxDirectionDescriptor, TranslationBackendDescriptor, TranslationCatalog,
     TranslationCatalogError, TranslationPackDescriptor,
 };
+pub use compact_screen_lexicon::compact_screen_appraisal_candidate;
 pub use engine::{
     BlockTranslationOutput, TRANSLATION_OPERATION_TIMEOUT, TranslationCancelled, TranslationEngine,
     TranslationIncomplete, TranslationInputTooLong, TranslationOutput, detect_language,

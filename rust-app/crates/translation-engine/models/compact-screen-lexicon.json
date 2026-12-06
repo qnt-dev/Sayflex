@@ -1,0 +1,183 @@
+{
+  "repairs": [
+    {
+      "id": "game_damage",
+      "match": "whole_block",
+      "source_language": "english",
+      "target_language": "russian",
+      "source": "Damage",
+      "rejected": "Дата повреждены",
+      "replacement": "Урон"
+    },
+    {
+      "id": "keyboard_material",
+      "match": "whole_block",
+      "source_language": "english",
+      "target_language": "russian",
+      "source": "Material: ABS shell and keycap + aluminum alloy knob",
+      "rejected": "Материал: ABS оболочка и клавиатура + алюминиевый сплав ручкой",
+      "replacement": "Материал: корпус и колпачок клавиши из ABS-пластика + ручка регулятора из алюминиевого сплава"
+    },
+    {
+      "id": "charging_indicator",
+      "match": "whole_block",
+      "source_language": "english",
+      "target_language": "russian",
+      "source": "Indicator light: Charging indicator light, lights green when fully charged",
+      "rejected": "Индикатор света: индикатор зарядки, огни зеленого при полной зарядке",
+      "replacement": "Индикатор зарядки: загорается зелёным при полной зарядке"
+    },
+    {
+      "id": "game_debuff_duration",
+      "match": "percentage_suffix",
+      "source_language": "english",
+      "target_language": "russian",
+      "source": " Debuff Duration",
+      "rejected": " Протяжение Debuff Продолжительность",
+      "replacement": " к длительности ослаблений"
+    },
+    {
+      "id": "game_spell_amplification",
+      "match": "percentage_suffix",
+      "source_language": "english",
+      "target_language": "russian",
+      "source": " Spell Amplification",
+      "rejected": " Усиление очка",
+      "replacement": " к усилению заклинаний"
+    },
+    {
+      "id": "keyboard_track_and_volume",
+      "match": "unique_fragment",
+      "source_language": "english",
+      "target_language": "russian",
+      "source": "Customize operations such as zoom, track navigation and volume to ",
+      "rejected": "Настройте такие операции, как зум, отслеживайте навигацию и объем, чтобы ",
+      "replacement": "Настройте, например, зум, навигацию по трекам и громкость, чтобы "
+    },
+    {
+      "id": "keyboard_key_functions",
+      "match": "unique_fragment",
+      "source_language": "english",
+      "target_language": "russian",
+      "source": "connect the keyboard to the computer. After the tool shows that the connection is successful, you can customize the key functions according to ",
+      "rejected": "После того, как инструмент покажет, что соединение успешно, вы можете настроить ключевые функции в соответствии с ",
+      "replacement": "После того, как инструмент покажет, что соединение успешно, вы можете настроить функции клавиш в соответствии с "
+    },
+    {
+      "id": "wired_toggle_switch",
+      "match": "wired_part",
+      "source_language": "english",
+      "target_language": "russian",
+      "source": "toggle switch",
+      "rejected": "один переключатели меньше",
+      "replacement": "переключатель"
+    },
+    {
+      "id": "wired_charging_indicator",
+      "match": "wired_part",
+      "source_language": "english",
+      "target_language": "russian",
+      "source": "charging indicator light",
+      "rejected": "на один индикатор меньше зарядки",
+      "replacement": "индикатор зарядки"
+    },
+    {
+      "id": "price_appraisal",
+      "match": "appraisal_sentence",
+      "source_language": "spanish",
+      "target_language": "russian",
+      "source": "Y más por este precio.",
+      "rejected": "И больше по этой цене.",
+      "replacement": "Особенно за такую цену."
+    }
+  ],
+  "control_labels": [
+    {
+      "source_language": "english",
+      "target_language": "russian",
+      "source": "SAVE",
+      "translation": "Сохранить"
+    },
+    {
+      "source_language": "english",
+      "target_language": "russian",
+      "source": "START",
+      "translation": "Начать"
+    },
+    {
+      "source_language": "english",
+      "target_language": "russian",
+      "source": "COPY",
+      "translation": "Копировать"
+    },
+    {
+      "source_language": "english",
+      "target_language": "spanish",
+      "source": "SAVE",
+      "translation": "Guardar"
+    },
+    {
+      "source_language": "english",
+      "target_language": "spanish",
+      "source": "START",
+      "translation": "Iniciar"
+    },
+    {
+      "source_language": "english",
+      "target_language": "spanish",
+      "source": "COPY",
+      "translation": "Copiar"
+    }
+  ],
+  "percentage_roles": {
+    "damage": [
+      "damage",
+      "урон",
+      "урона",
+      "к урону",
+      "dégâts",
+      "de dégâts",
+      "daño",
+      "de daño"
+    ],
+    "damage_taken": [
+      "damage taken",
+      "incoming damage",
+      "получаемый урон",
+      "получаемого урона",
+      "к получаемому урону"
+    ],
+    "armor": [
+      "armor",
+      "armour",
+      "броня",
+      "брони",
+      "к броне"
+    ],
+    "speed": [
+      "speed",
+      "скорость",
+      "скорости",
+      "к скорости",
+      "vitesse",
+      "de vitesse",
+      "velocidad",
+      "de velocidad"
+    ],
+    "debuff_duration": [
+      "debuff duration",
+      "длительность ослаблений",
+      "длительности ослаблений",
+      "к длительности ослаблений",
+      "длительность дебаффов",
+      "длительности дебаффов",
+      "к длительности дебаффов"
+    ],
+    "spell_amplification": [
+      "spell amplification",
+      "усиление заклинаний",
+      "усиления заклинаний",
+      "к усилению заклинаний"
+    ]
+  }
+}

@@ -7,7 +7,8 @@ use rust_protocol::{OcrLanguagePolicy, OcrLine, PhysicalQuad, PhysicalRect};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Args, Fixture, WorkerSession, sha256_file, worker_lines};
+use super::metrics::{normalized_cer, word_counts};
+use super::{Args, Fixture, WorkerSession, application_text, sha256_file, worker_lines};
 
 #[derive(Deserialize)]
 struct GroundTruth {
@@ -37,12 +38,7 @@ enum HorizontalOrientation {
     UpsideDown,
 }
 
-pub(super) fn run(
-    args: &Args,
-    fixtures: &[Fixture],
-    root: &Path,
-    output: &mut impl Write,
-) -> Result<()> {
+fn open_shipped_worker(args: &Args) -> Result<WorkerSession> {
     let worker = args
         .ocr_worker
         .as_deref()
@@ -70,7 +66,64 @@ pub(super) fn run(
     }
     // WorkerSession checks the receipt and the actual engine/protocol handshake.
     // Never enter model installation, network fetches, or the comparator engines.
-    let mut session = WorkerSession::spawn(&worker, &bundle)?;
+    WorkerSession::spawn(&worker, &bundle)
+}
+
+pub(super) fn measure(
+    args: &Args,
+    fixtures: &[Fixture],
+    root: &Path,
+    output: &mut impl Write,
+) -> Result<()> {
+    ensure!(!fixtures.is_empty(), "empty OCR quality manifest");
+    let worker_path = args
+        .ocr_worker
+        .as_deref()
+        .context("--ocr-worker is required")?;
+    let worker_sha256 = sha256_file(worker_path)?;
+    let mut session = open_shipped_worker(args)?;
+    for fixture in fixtures {
+        let path = root.join(&fixture.file);
+        let sha256 = sha256_file(&path).with_context(|| format!("read {}", path.display()))?;
+        let image = image::open(&path)
+            .with_context(|| format!("decode {}", path.display()))?
+            .to_rgba8();
+        let policy = if fixture.language == "auto" {
+            OcrLanguagePolicy::Auto
+        } else {
+            OcrLanguagePolicy::Prefer(vec![fixture.language.clone()])
+        };
+        let (id, event, time) = session.read_image(&image, policy)?;
+        let (lines, elapsed_ms) = worker_lines(id, event, time)
+            .with_context(|| format!("recognize {}", path.display()))?;
+        let actual = application_text(&lines);
+        let (reference_words, recognized_words, matched_words) =
+            word_counts(&fixture.expected, &actual);
+        let recall = (reference_words != 0).then(|| matched_words as f64 / reference_words as f64);
+        let precision =
+            (recognized_words != 0).then(|| matched_words as f64 / recognized_words as f64);
+        let record = json!({
+            "fixture": fixture.file, "sha256": sha256, "worker_sha256": worker_sha256,
+            "language": fixture.language, "width": image.width(), "height": image.height(),
+            "normalized_char_distance": normalized_cer(&fixture.expected, &actual),
+            "reference_words": reference_words, "recognized_words": recognized_words,
+            "matched_words": matched_words, "word_recall": recall, "word_precision": precision,
+            "elapsed_ms": elapsed_ms
+        });
+        serde_json::to_writer(&mut *output, &record)?;
+        writeln!(output)?;
+    }
+    output.flush()?;
+    Ok(())
+}
+
+pub(super) fn run(
+    args: &Args,
+    fixtures: &[Fixture],
+    root: &Path,
+    output: &mut impl Write,
+) -> Result<()> {
+    let mut session = open_shipped_worker(args)?;
     let cases: Vec<GroundTruth> = serde_json::from_str(include_str!(
         "../../../tests/fixtures/ocr-screen/ink-regions.json"
     ))?;
