@@ -19,8 +19,8 @@ use crate::{
 /// Performs a prepared request. Separated so the walk can be tested without a
 /// network, and so the transport can be replaced without touching the rule.
 pub trait RequestExecutor {
-    /// `budget` is what is left of the deadline for the whole recording, not
-    /// for this provider: the user is waiting for words, not for a service.
+    /// `budget` bounds one request and never exceeds the remaining time for
+    /// the whole recording.
     fn execute(
         &self,
         id: &ProviderId,
@@ -92,15 +92,18 @@ pub enum RouteOutcome {
     Exhausted { attempts: Vec<Attempt> },
 }
 
-/// How long the whole walk may take, however many providers it visits.
-///
-/// A per-provider timeout alone lets a list of five services keep a user
-/// waiting for minutes with their words undelivered. This is the number that
-/// matters to them, so it is the one that is enforced.
+/// Shared network budget for a short dictation, regardless of provider count.
 pub const TOTAL_DEADLINE: Duration = Duration::from_secs(25);
-/// No single provider may consume the entire budget: there has to be room left
-/// for the one after it, and for the local engine at the end.
+/// Upper bound for an individual provider on a short dictation.
 pub const PER_PROVIDER_LIMIT: Duration = Duration::from_secs(12);
+const SHORT_AUDIO_MS: u64 = 30_000;
+const MAX_EXTRA_PROVIDER_TIME: Duration = Duration::from_secs(27);
+
+fn extra_provider_time(audio_duration_ms: u64) -> Duration {
+    // Allow 100 ms per extra second of audio for upload and processing.
+    let extra_ms = audio_duration_ms.saturating_sub(SHORT_AUDIO_MS) / 10;
+    Duration::from_millis(extra_ms).min(MAX_EXTRA_PROVIDER_TIME)
+}
 
 #[derive(Clone)]
 pub struct Router {
@@ -162,7 +165,10 @@ impl Router {
             !id.needs_credential() || secret_for(id).is_some()
         });
         let mut attempts = Vec::new();
-        let deadline = started + TOTAL_DEADLINE;
+        let extra = extra_provider_time(request.audio_duration_ms);
+        let per_provider_limit = PER_PROVIDER_LIMIT + extra;
+        // Keep room for a second full attempt while bounding the whole walk.
+        let deadline = started + TOTAL_DEADLINE + extra * 2;
         let mut network_budget_exhausted = false;
 
         for id in candidates {
@@ -232,7 +238,7 @@ impl Router {
                 continue;
             };
 
-            match executor.execute(&id, plan, budget.min(PER_PROVIDER_LIMIT)) {
+            match executor.execute(&id, plan, budget.min(per_provider_limit)) {
                 Ok(text) => {
                     self.ledger.record_success(&id);
                     return RouteOutcome::Transcribed {
@@ -298,6 +304,7 @@ mod tests {
 
     use super::{AttemptOutcome, RequestExecutor, RouteOutcome, Router, TOTAL_DEADLINE};
     use crate::{
+        audio::upload_duration_ms,
         capability::{LanguageHint, TranscriptionRequest},
         chain::Chain,
         failure::ProviderFailure,
@@ -317,7 +324,7 @@ mod tests {
     /// Answers each provider with a prepared result and records who was asked.
     struct ScriptedExecutor {
         answers: Vec<(String, Result<String, ProviderFailure>)>,
-        asked: RefCell<Vec<String>>,
+        asked: RefCell<Vec<(String, Duration)>>,
     }
 
     impl ScriptedExecutor {
@@ -337,7 +344,19 @@ mod tests {
         }
 
         fn asked(&self) -> Vec<String> {
-            self.asked.borrow().clone()
+            self.asked
+                .borrow()
+                .iter()
+                .map(|(id, _)| id.clone())
+                .collect()
+        }
+
+        fn budgets(&self) -> Vec<Duration> {
+            self.asked
+                .borrow()
+                .iter()
+                .map(|(_, budget)| *budget)
+                .collect()
         }
     }
 
@@ -346,9 +365,9 @@ mod tests {
             &self,
             id: &ProviderId,
             _: RequestPlan,
-            _: std::time::Duration,
+            budget: Duration,
         ) -> Result<String, ProviderFailure> {
-            self.asked.borrow_mut().push(id.to_string());
+            self.asked.borrow_mut().push((id.to_string(), budget));
             self.answers
                 .iter()
                 .find(|(candidate, _)| candidate == id.as_str())
@@ -376,6 +395,70 @@ mod tests {
 
     fn every_key(_: &ProviderId) -> Option<String> {
         Some("key".to_owned())
+    }
+
+    #[test]
+    fn the_provider_gets_extra_time_only_for_longer_recordings() {
+        let mut router = router_of(&[(ProviderId::GROQ, true)]);
+        let executor = ScriptedExecutor::new(&[(ProviderId::GROQ, Ok("result"))]);
+
+        for duration_ms in [4_000, 30_000, 60_000, 300_000, u64::MAX] {
+            let recording = TranscriptionRequest {
+                audio_duration_ms: duration_ms,
+                ..request()
+            };
+            router.transcribe(
+                b"wav",
+                &recording,
+                Instant::now(),
+                &every_key,
+                &executor,
+                &(),
+            );
+        }
+
+        assert_eq!(
+            executor.budgets(),
+            [12, 12, 15, 39, 39].map(Duration::from_secs)
+        );
+    }
+
+    #[test]
+    fn a_long_recording_uses_only_the_time_left_in_its_shared_budget() {
+        let mut router = router_of(&[(ProviderId::GROQ, true)]);
+        let executor = ScriptedExecutor::new(&[(ProviderId::GROQ, Ok("result"))]);
+        let recording = TranscriptionRequest {
+            audio_duration_ms: 300_000,
+            upload_bytes: 9_600_044,
+            ..request()
+        };
+        let started = Instant::now() - Duration::from_secs(50);
+
+        let outcome = router.transcribe(b"wav", &recording, started, &every_key, &executor, &());
+
+        assert!(matches!(outcome, RouteOutcome::Transcribed { .. }));
+        let budgets = executor.budgets();
+        assert_eq!(budgets.len(), 1);
+        let remaining =
+            (started + Duration::from_secs(79)).saturating_duration_since(Instant::now());
+        assert!((remaining..=Duration::from_secs(29)).contains(&budgets[0]));
+    }
+
+    #[test]
+    fn an_expired_long_recording_budget_still_allows_local_transcription() {
+        let mut router = router_of(&[(ProviderId::GROQ, true), (ProviderId::LOCAL, true)]);
+        let executor = ScriptedExecutor::new(&[]);
+        let recording = TranscriptionRequest {
+            audio_duration_ms: 300_000,
+            upload_bytes: 9_600_044,
+            ..request()
+        };
+        let started = Instant::now() - Duration::from_secs(79);
+
+        let outcome = router.transcribe(b"wav", &recording, started, &every_key, &executor, &());
+
+        assert!(matches!(outcome, RouteOutcome::UseLocalEngine { .. }));
+        assert!(executor.asked().is_empty());
     }
 
     #[test]
@@ -549,25 +632,63 @@ mod tests {
     }
 
     #[test]
-    fn a_service_that_cannot_serve_this_recording_is_stepped_over_untried() {
+    fn azure_accepts_sixty_seconds_and_skips_one_sample_over() {
         let mut router = router_of(&[
             (ProviderId::AZURE, true),
             (ProviderId::GROQ, true),
             (ProviderId::LOCAL, true),
         ]);
-        let executor = ScriptedExecutor::new(&[(ProviderId::GROQ, Ok("long recording"))]);
-        let long = TranscriptionRequest {
-            audio_duration_ms: 120_000,
+        let executor = ScriptedExecutor::new(&[
+            (ProviderId::AZURE, Ok("one minute of audio")),
+            (
+                ProviderId::GROQ,
+                Err(ProviderFailure::Rejected("model unavailable".to_owned())),
+            ),
+        ]);
+        let at_limit = TranscriptionRequest {
+            audio_duration_ms: upload_duration_ms(960_000),
+            upload_bytes: 1_920_044,
+            ..request()
+        };
+        let over_limit = TranscriptionRequest {
+            audio_duration_ms: upload_duration_ms(960_001),
+            upload_bytes: 1_920_046,
             ..request()
         };
 
-        let outcome = router.transcribe(b"wav", &long, Instant::now(), &every_key, &executor, &());
+        let outcome = router.transcribe(
+            b"wav",
+            &at_limit,
+            Instant::now(),
+            &every_key,
+            &executor,
+            &(),
+        );
+        assert!(matches!(
+            outcome,
+            RouteOutcome::Transcribed { provider, attempts, .. }
+                if provider.as_str() == ProviderId::AZURE && attempts.is_empty()
+        ));
 
-        let RouteOutcome::Transcribed { attempts, .. } = outcome else {
-            panic!("Groq takes a two minute clip");
+        let outcome = router.transcribe(
+            b"wav",
+            &over_limit,
+            Instant::now(),
+            &every_key,
+            &executor,
+            &(),
+        );
+        let RouteOutcome::UseLocalEngine { attempts } = outcome else {
+            panic!("the walk must reach the local engine");
         };
-        assert_eq!(executor.asked(), [ProviderId::GROQ], "Azure is never asked");
-        assert!(matches!(attempts[0].outcome, AttemptOutcome::Skipped(_)));
+        assert_eq!(executor.asked(), [ProviderId::AZURE, ProviderId::GROQ]);
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].provider.as_str(), ProviderId::AZURE);
+        assert_eq!(
+            attempts[0].outcome,
+            AttemptOutcome::Skipped("recording is longer than this service accepts")
+        );
+        assert_eq!(attempts[1].provider.as_str(), ProviderId::GROQ);
     }
 
     #[test]

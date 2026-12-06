@@ -42,6 +42,7 @@ impl LanguageHint {
 /// One recording, described in the terms a provider is chosen by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptionRequest {
+    /// Duration of the uploaded audio, rounded up to whole milliseconds.
     pub audio_duration_ms: u64,
     pub upload_bytes: u64,
     /// The user asked for English out of non-English speech.

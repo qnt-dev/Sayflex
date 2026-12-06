@@ -9,6 +9,15 @@
 /// resample it, which costs quality and time.
 pub const UPLOAD_SAMPLE_RATE_HZ: u32 = 16_000;
 
+/// Duration of the resampled PCM sent to a provider, rounded up so that a
+/// partial millisecond beyond an audio limit is still detected.
+#[must_use]
+pub fn upload_duration_ms(sample_count: usize) -> u64 {
+    (sample_count as u64)
+        .saturating_mul(1_000)
+        .div_ceil(u64::from(UPLOAD_SAMPLE_RATE_HZ))
+}
+
 /// Writes mono 16-bit PCM samples into a WAV container.
 ///
 /// Samples outside -1.0..=1.0 are clamped rather than allowed to wrap: a wrap

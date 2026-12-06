@@ -17,8 +17,7 @@ use crate::{
     router::RequestExecutor,
 };
 
-/// An upper bound on any single request. The walk hands down a smaller budget
-/// whenever less of the recording's deadline is left.
+/// Client default. Each routed request supplies its own timeout.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// A reply larger than this is not a transcript of a few seconds of speech. A
@@ -122,12 +121,9 @@ mod tests {
     use super::{DEFAULT_TIMEOUT, HttpExecutor, parse_retry_after};
 
     #[test]
-    fn a_client_is_built_with_a_bounded_wait() {
+    fn a_client_is_built_with_a_bounded_default_wait() {
         assert!(HttpExecutor::new(DEFAULT_TIMEOUT).is_ok());
-        assert!(
-            DEFAULT_TIMEOUT <= Duration::from_secs(30),
-            "a dictation cannot wait longer"
-        );
+        assert!(DEFAULT_TIMEOUT <= Duration::from_secs(30));
     }
 
     #[test]

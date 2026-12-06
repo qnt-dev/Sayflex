@@ -26,7 +26,7 @@ use rust_app_core::credentials::CredentialStore;
 use rust_cloud_speech::{
     Chain, HttpExecutor, LanguageHint, ProviderEntry, ProviderId, RouteOutcome, Router,
     TranscriptionRequest, Unavailable,
-    audio::{UPLOAD_SAMPLE_RATE_HZ, encode_wav},
+    audio::{UPLOAD_SAMPLE_RATE_HZ, encode_wav, upload_duration_ms},
     http::DEFAULT_TIMEOUT,
 };
 use rust_platform_windows::credentials::DpapiCipher;
@@ -353,10 +353,11 @@ impl NetworkJob {
             watcher.complete();
             return;
         }
+        let duration_ms = upload_duration_ms(audio.len());
         let wav = encode_wav(&audio, UPLOAD_SAMPLE_RATE_HZ);
         drop(audio);
         let request = TranscriptionRequest {
-            audio_duration_ms: self.recording.duration_ms,
+            audio_duration_ms: duration_ms,
             upload_bytes: wav.len() as u64,
             translate_to_english: self.output_mode == SpeechOutputMode::TranslateToEnglish,
             language: self.language.locale().and_then(LanguageHint::new),
