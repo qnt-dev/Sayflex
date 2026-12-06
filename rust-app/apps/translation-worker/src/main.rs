@@ -40,13 +40,11 @@ use rust_protocol::{
     TranslationModelSummary, TranslationProviderEntry, TranslationResult, TranslationTier,
     TranslationWorkerCommand, TranslationWorkerEvent,
 };
-#[cfg(test)]
-use rust_translation_engine::latin_function_word_language;
 use rust_translation_engine::{
     TRANSLATION_OPERATION_TIMEOUT, TranslationCancelled, TranslationCatalog, TranslationEngine,
     TranslationPackDescriptor, detect_language_with_policy, detect_screen_prose_language,
-    reliable_latin_language, same_script, screen_has_english_interface_labels,
-    screen_text_already_in_target,
+    latin_function_word_language, reliable_latin_language, same_script,
+    screen_has_english_interface_labels, screen_text_already_in_target,
 };
 
 use crate::providers::{Providers, Routed};
@@ -799,7 +797,10 @@ impl WorkerState {
         // Once the prose identifies the source, report a missing package for
         // that language. The installed same-script fallback is for ambiguous text.
         let source_confirmed = source_named
-            || reliable_latin_language(&screen_language_evidence(blocks).0) == Some(detected.0);
+            || reliable_latin_language(&screen_language_evidence(blocks).0) == Some(detected.0)
+            || target_named.is_some_and(|target| {
+                confirmed_non_target_screen_source(blocks, target, policy) == Some(detected.0)
+            });
         self.local_direction(detected, source_confirmed, target_named, policy)
     }
 
@@ -1639,10 +1640,8 @@ enum DirectionError {
 
 /// The direction one request will actually be translated in.
 ///
-/// The caller may name neither language, one, or both. Whatever it names, both
-/// paths must agree, and both must be told: the local engine would otherwise
-/// detect the language for itself while a service was told to translate English
-/// into English.
+/// Resolve the local source and the shared target. Cloud routes can detect
+/// their own source when the caller leaves it automatic.
 fn resolve_direction(
     text: &str,
     source_language: Option<TranslationLanguage>,
@@ -1711,8 +1710,44 @@ fn resolve_screen_direction_with_evidence(
             language_policy.primary
         })
     };
-    resolve_direction(&evidence, source_language, target_language, language_policy)
-        .map(|direction| (direction, short_latin_screen_evidence(&evidence)))
+    match resolve_direction(&evidence, source_language, target_language, language_policy) {
+        Ok(direction) => Ok((direction, short_latin_screen_evidence(&evidence))),
+        Err(error @ DirectionError::SourceAndTargetSame) => {
+            // The dominant text can already be in the requested language.
+            // Independently identify foreign prose instead of losing the capture.
+            let target = target_language.ok_or(error)?;
+            let source = confirmed_non_target_screen_source(blocks, target, language_policy)
+                .ok_or(DirectionError::SourceAndTargetSame)?;
+            Ok(((source, target), false))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn confirmed_non_target_screen_source(
+    blocks: &[ScreenTextBlock],
+    target: TranslationLanguage,
+    policy: TranslationLanguagePolicy,
+) -> Option<TranslationLanguage> {
+    blocks
+        .iter()
+        .filter_map(|block| {
+            let (evidence, _) = screen_language_evidence(std::slice::from_ref(block));
+            let source = if let Some(latin) = reliable_latin_language(&evidence) {
+                latin
+            } else {
+                let source = detect_screen_prose_language(&evidence, policy);
+                if same_script(source, TranslationLanguage::English)
+                    || !screen_text_already_in_target(&evidence, target, source)
+                {
+                    return None;
+                }
+                source
+            };
+            (source != target).then_some((source, evidence.len()))
+        })
+        .max_by_key(|(_, length)| *length)
+        .map(|(language, _)| language)
 }
 
 fn short_latin_screen_evidence(text: &str) -> bool {
@@ -2184,6 +2219,7 @@ fn translate_blocks_request(
             source_language: source,
             target_language: target,
         }),
+        source_is_explicit: source_language.is_some(),
         source_uncertain,
         started,
     };
@@ -2230,7 +2266,7 @@ fn translate_blocks_request(
                     .collect::<Vec<_>>();
                 snapshot.translate_batch(
                     &texts,
-                    Some(source.code()),
+                    source_language.map(TranslationLanguage::code),
                     target.code(),
                     started,
                     &is_current,
@@ -2282,7 +2318,7 @@ fn translate_blocks_request(
             writer,
             publication_context,
             &mut published,
-            |text| screen_text_already_in_target(text, source, target),
+            |text| publication_context.is_already_in_target(text),
             &is_current,
         )?;
         if published.len() == plan.blocks.len() {
@@ -2843,11 +2879,7 @@ fn publish_approved_provider_blocks(
             continue;
         };
         if published.contains_key(&block.block_id)
-            || screen_text_already_in_target(
-                &block.source_text,
-                direction.source_language,
-                direction.target_language,
-            )
+            || context.is_already_in_target(&block.source_text)
         {
             continue;
         }
@@ -2895,11 +2927,7 @@ fn translate_provider_batches(
     max_blocks: usize,
     mut route: impl FnMut(&[&ScreenTextBlock], Instant) -> Vec<Routed>,
 ) -> Result<Option<Vec<TranslatedScreenBlock>>> {
-    let already_in_target = |text: &str| {
-        context.direction.is_some_and(|pair| {
-            screen_text_already_in_target(text, pair.source_language, pair.target_language)
-        })
-    };
+    let already_in_target = |text: &str| context.is_already_in_target(text);
     let mut translated = vec![None; plan.blocks.len()];
     let mut pending = Vec::new();
     for (index, block) in plan.blocks.iter().enumerate() {
@@ -3051,8 +3079,23 @@ struct ScreenBlockPublicationContext {
     request_id: RequestId,
     base_revision: u64,
     direction: Option<ScreenTranslationDirection>,
+    source_is_explicit: bool,
     source_uncertain: bool,
     started: Instant,
+}
+
+impl ScreenBlockPublicationContext {
+    fn is_already_in_target(self, text: &str) -> bool {
+        self.direction.is_some_and(|direction| {
+            screen_text_already_in_target(
+                text,
+                direction.source_language,
+                direction.target_language,
+            ) || !self.source_is_explicit
+                && same_script(direction.source_language, direction.target_language)
+                && reliable_latin_language(text) == Some(direction.target_language)
+        })
+    }
 }
 
 fn publish_screen_blocks(
@@ -4002,6 +4045,46 @@ mod screen_progress_tests {
     }
 
     #[test]
+    fn a_fixed_target_can_translate_foreign_prose_on_a_mostly_target_language_page() {
+        use TranslationLanguage::{English, Russian, Spanish};
+        let policy = TranslationLanguagePolicy::default();
+        let template = provider_plan().blocks.remove(0);
+        let mut blocks = [
+            "На странице собрана информация о настройках, обновлениях и поддержке. +             Здесь можно прочитать описание и выбрать нужное действие."
+                .repeat(4),
+            "Para abrir el menú, haga clic en el botón y siga las instrucciones de la página."
+                .to_owned(),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, source_text)| ScreenTextBlock {
+            block_id: format!("mixed-row-{index}").into(),
+            source_text,
+            ..template.clone()
+        })
+        .collect::<Vec<_>>();
+
+        assert_eq!(
+            resolve_screen_direction(&blocks, None, None, policy).unwrap(),
+            (Russian, English)
+        );
+        assert_eq!(
+            resolve_screen_direction(&blocks, None, Some(Russian), policy).unwrap(),
+            (Spanish, Russian)
+        );
+        assert!(matches!(
+            resolve_screen_direction(&blocks, Some(Russian), Some(Russian), policy),
+            Err(DirectionError::SourceAndTargetSame)
+        ));
+
+        blocks[1].source_text = "Save Changes".into();
+        assert!(matches!(
+            resolve_screen_direction(&blocks, None, Some(Russian), policy),
+            Err(DirectionError::SourceAndTargetSame)
+        ));
+    }
+
+    #[test]
     fn isolated_numeric_counter_keeps_mixed_menu_direction_and_unchanged_partial() {
         use TranslationLanguage::{English, Russian};
         let policy = TranslationLanguagePolicy::default();
@@ -4267,6 +4350,53 @@ mod screen_progress_tests {
                 "{texts:?}"
             );
         }
+    }
+
+    #[test]
+    fn automatic_mixed_latin_screen_preserves_confirmed_target_rows() {
+        let mut plan = provider_plan();
+        let existing = "Click on the button and follow the instructions in the window.";
+        plan.blocks[0].source_text = existing.into();
+        plan.blocks[1].source_text =
+            "Para abrir el menú, haga clic en el botón y siga las instrucciones.".into();
+        let (events, _received) = mpsc::channel();
+        let writer = EventWriter { events };
+        let context = ScreenBlockPublicationContext {
+            direction: Some(ScreenTranslationDirection {
+                source_language: TranslationLanguage::Spanish,
+                target_language: TranslationLanguage::English,
+            }),
+            ..context()
+        };
+        let mut routed = Vec::new();
+        let rows = translate_provider_blocks(
+            &plan,
+            &writer,
+            context,
+            &mut HashMap::new(),
+            &|| true,
+            |block, _| {
+                routed.push(block.block_id.clone());
+                Routed::Translated {
+                    provider: "fixture".into(),
+                    text: "Open the menu and follow the instructions.".into(),
+                    attempts: Vec::new(),
+                }
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(routed, [plan.blocks[1].block_id.clone()]);
+        assert_eq!(rows[0].translated_text, existing);
+        assert_eq!(rows[0].completion, BlockCompletion::Completed);
+
+        assert!(
+            !ScreenBlockPublicationContext {
+                source_is_explicit: true,
+                ..context
+            }
+            .is_already_in_target(existing)
+        );
     }
 
     #[test]
@@ -4879,6 +5009,7 @@ mod screen_progress_tests {
                 source_language: TranslationLanguage::English,
                 target_language: TranslationLanguage::Russian,
             }),
+            source_is_explicit: false,
             source_uncertain: false,
             started: Instant::now(),
         }
