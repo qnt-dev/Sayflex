@@ -208,6 +208,8 @@ pub fn deliver(
                     }
                     inject::InjectionError::Protected => clipboard::ClipboardError::Protected,
                     inject::InjectionError::Partial { sent, .. } if sent != 0 => {
+                        // SendInput reports a count, not a per-key receipt.
+                        // Allow time for an already queued paste to read the payload.
                         clipboard::ClipboardError::DeliveryUnconfirmed
                     }
                     _ => clipboard::ClipboardError::Paste,

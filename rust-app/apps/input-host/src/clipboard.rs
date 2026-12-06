@@ -1462,21 +1462,20 @@ pub fn dispatch_paste<Baseline>(
     } else {
         Err(ClipboardError::Superseded)
     };
-    if let Err(error) = dispatch {
-        if let Err(restore_error) = host.finish_publication(snapshot, publication) {
-            crate::diagnostic_line(&format!(
-                "clipboard_transaction restore=failed after=dispatch_error error={restore_error}"
-            ));
-        }
-        return Err(error);
-    }
-    on_dispatched();
-
-    let outcome = host.await_target_read(target_still_focused, || {
-        baseline.as_ref().is_some_and(&mut target_contains_payload)
+    let outcome = await_paste_read(dispatch, on_dispatched, || {
+        host.await_target_read(target_still_focused, || {
+            baseline.as_ref().is_some_and(&mut target_contains_payload)
+        })
     });
     let ansi_renders = host.state.borrow().ansi_renders;
     let restored = host.finish_publication(snapshot, publication);
+    if outcome.is_err()
+        && let Err(restore_error) = &restored
+    {
+        crate::diagnostic_line(&format!(
+            "clipboard_transaction restore=failed after=paste_error error={restore_error}"
+        ));
+    }
     let disposition = settled_disposition(outcome?, restored)?;
 
     let settled_owner_process_id = {
@@ -1497,6 +1496,31 @@ pub fn dispatch_paste<Baseline>(
         ansi_renders,
         settled_owner_process_id,
     })
+}
+
+fn await_paste_read(
+    dispatch: Result<(), ClipboardError>,
+    on_dispatched: &mut dyn FnMut(),
+    await_read: impl FnOnce() -> Result<ClipboardReadOutcome, ClipboardError>,
+) -> Result<ClipboardReadOutcome, ClipboardError> {
+    match dispatch {
+        Ok(()) => {
+            on_dispatched();
+            await_read()
+        }
+        Err(ClipboardError::DeliveryUnconfirmed) => {
+            // A partial shortcut may have queued the paste key. Restoring now
+            // could give that paste the previous contents instead of the payload.
+            match await_read()? {
+                outcome @ (ClipboardReadOutcome::TargetVerified
+                | ClipboardReadOutcome::TargetRead) => Ok(outcome),
+                ClipboardReadOutcome::DispatchedUnverified | ClipboardReadOutcome::NoRead => {
+                    Err(ClipboardError::DeliveryUnconfirmed)
+                }
+            }
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// What a finished paste means once the attempt to restore the user's
@@ -2477,8 +2501,39 @@ mod tests {
 #[cfg(test)]
 mod settled_disposition_tests {
     use super::{
-        ClipboardError, ClipboardPasteDisposition, ClipboardReadOutcome, settled_disposition,
+        ClipboardError, ClipboardPasteDisposition, ClipboardReadOutcome, await_paste_read,
+        settled_disposition,
     };
+
+    #[test]
+    fn a_partial_paste_waits_for_a_target_read_without_announcing_dispatch() {
+        let outcome = await_paste_read(
+            Err(ClipboardError::DeliveryUnconfirmed),
+            &mut || panic!("partial shortcut must not announce dispatch"),
+            || Ok(ClipboardReadOutcome::TargetRead),
+        );
+        assert_eq!(outcome, Ok(ClipboardReadOutcome::TargetRead));
+    }
+
+    #[test]
+    fn a_partial_paste_with_only_an_anonymous_read_stays_unconfirmed() {
+        let outcome = await_paste_read(
+            Err(ClipboardError::DeliveryUnconfirmed),
+            &mut || panic!("partial shortcut must not announce dispatch"),
+            || Ok(ClipboardReadOutcome::DispatchedUnverified),
+        );
+        assert_eq!(outcome, Err(ClipboardError::DeliveryUnconfirmed));
+    }
+
+    #[test]
+    fn a_rejected_paste_does_not_wait_for_a_read() {
+        let outcome = await_paste_read(
+            Err(ClipboardError::Paste),
+            &mut || panic!("rejected shortcut must not announce dispatch"),
+            || panic!("rejected shortcut must not wait for acknowledgement"),
+        );
+        assert_eq!(outcome, Err(ClipboardError::Paste));
+    }
 
     #[test]
     fn an_unverified_dispatched_paste_is_not_reported_as_not_delivered_on_restore_failure() {
@@ -2521,10 +2576,6 @@ mod settled_disposition_tests {
         assert!(matches!(
             settled_disposition(ClipboardReadOutcome::NoRead, Ok(true)),
             Err(ClipboardError::DeliveryUnconfirmed)
-        ));
-        assert!(matches!(
-            settled_disposition(ClipboardReadOutcome::TargetChanged, Ok(true)),
-            Err(ClipboardError::TargetChanged)
         ));
     }
 }
