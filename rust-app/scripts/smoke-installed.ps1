@@ -17,7 +17,7 @@ Import-Module $validationModule -Force
 $rustRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $channel = if ($TestNvidia) { 'test-nvidia' } else { 'production' }
 $profileName = if ($TestNvidia) { 'SayFlex-Test-Nvidia' } else { 'SayFlex' }
-$installedRoot = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA "Programs\$profileName"))
+$installedRoot = (Get-SayFlexInstalledApplication -TestNvidia:$TestNvidia).Directory
 if (-not [string]::IsNullOrWhiteSpace($AppDirectory)) {
     $requestedRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($AppDirectory).TrimEnd('\')
     if (-not $installedRoot.Equals($requestedRoot, [StringComparison]::OrdinalIgnoreCase)) {
@@ -57,7 +57,8 @@ try {
         '-NoProfile', '-ExecutionPolicy', 'Bypass',
         '-File', (Join-Path $PSScriptRoot 'validate-release.ps1'),
         '-AppDirectory', $StagedDirectory,
-        '-Installed'
+        '-Installed',
+        '-ExpectedInstalledDirectory', $installedRoot
     )
     if (-not [string]::IsNullOrWhiteSpace($InstallerPath)) {
         $arguments += @('-InstallerPath', $InstallerPath)

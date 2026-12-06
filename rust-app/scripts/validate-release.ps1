@@ -10,6 +10,7 @@ param(
     # installing: during a publish the installed copy is still the previous
     # release, so this would always fail.
     [switch]$Installed,
+    [string]$ExpectedInstalledDirectory,
     # Public artifacts must prove Authenticode on every executable and the
     # exact installer named by -InstallerPath. Developer builds may omit it.
     [switch]$RequireSignature,
@@ -327,11 +328,25 @@ if ($RequireSignature) {
 #    that point — and a gate that always fails is a gate nobody reads. Run this
 #    again after installing, which is when the question means something.
 if ($Installed) {
-    $installDirectory = if ($TestNvidia) { 'Programs\SayFlex-Test-Nvidia' } else { 'Programs\SayFlex' }
-    $installedRoot = Join-Path $env:LOCALAPPDATA $installDirectory
-    if (-not (Test-Path -LiteralPath $installedRoot)) {
-        $failures.Add('-Installed was asked for, and there is no installed copy')
-    } else {
+    $installedRoot = $null
+    try {
+        $installation = Get-SayFlexInstalledApplication -TestNvidia:$TestNvidia
+        if ($ExpectedInstalledDirectory) {
+            $expectedDirectory = [IO.Path]::GetFullPath($ExpectedInstalledDirectory).TrimEnd('\')
+            if (-not $installation.Directory.Equals($expectedDirectory, [StringComparison]::OrdinalIgnoreCase)) {
+                throw 'The SayFlex installed directory changed since the smoke check began.'
+            }
+        }
+        $installedRoot = $installation.Directory
+        if ($installation.Version -cne $expectedVersion) {
+            $failures.Add("uninstall registration reports $($installation.Version), not $expectedVersion")
+        }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    if ($installedRoot -and -not (Test-Path -LiteralPath $installedRoot -PathType Container)) {
+        $failures.Add('the registered SayFlex installed directory is missing')
+    } elseif ($installedRoot) {
         # Compare every byte that the build manifest owns, rather than only
         # the small `$required` bootability subset. Otherwise a stale model
         # runtime DLL or asset could survive installation while this check
@@ -361,25 +376,6 @@ if ($Installed) {
             $hash = (Get-FileHash -LiteralPath $there -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($item.Length -ne $row.bytes -or $hash -ne $row.sha256) {
                 $failures.Add("$($row.path) installed is not the staged build")
-            }
-        }
-        # Inno's stable AppId is the registry identity. Its default display
-        # name is versioned ("SayFlex version 0.6.1"), so discovering the key
-        # through a presentation string made a correct installation look
-        # absent. Address the exact product key and read its values explicitly.
-        $appId = if ($TestNvidia) { '{62070119-61B5-41BE-A387-381D775B526B}' } else { '{BE541A7B-AF41-4F29-8D3F-D9F75AB68F66}' }
-        $uninstallPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$($appId)_is1"
-        $uninstall = Get-ItemProperty -LiteralPath $uninstallPath -ErrorAction SilentlyContinue
-        if (-not $uninstall) {
-            $failures.Add('the installed copy has no SayFlex uninstall registration')
-        } else {
-            if ($uninstall.DisplayVersion -ne $expectedVersion) {
-                $failures.Add("uninstall registration reports $($uninstall.DisplayVersion), not $expectedVersion")
-            }
-            $registeredLocation = "$($uninstall.InstallLocation)".TrimEnd('\')
-            if ($registeredLocation -and
-                -not $registeredLocation.Equals($installedRoot.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) {
-                $failures.Add("uninstall registration points at '$registeredLocation', not '$installedRoot'")
             }
         }
     }

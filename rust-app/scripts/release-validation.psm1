@@ -646,6 +646,89 @@ function Enter-SayFlexPublishLock {
     }
 }
 
+function ConvertTo-SayFlexRegisteredFolder {
+    param([Parameter(Mandatory)][object]$Value)
+
+    if ($Value -isnot [string] -or [string]::IsNullOrWhiteSpace($Value) -or
+        $Value -cne $Value.Trim() -or $Value -match '[\x00-\x1f<>"|?*]') {
+        throw 'SayFlex uninstall registration has an invalid installed directory.'
+    }
+    $folder = $Value.Replace('/', '\')
+    if ($folder -notmatch '^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+(?:\\|$))' -or
+        $folder.StartsWith('\\.\', [StringComparison]::Ordinal) -or
+        $folder.Substring(2).Contains(':')) {
+        throw 'SayFlex uninstall registration has an invalid installed directory.'
+    }
+    $fullPath = [IO.Path]::GetFullPath($folder)
+    if ($fullPath.TrimEnd('\') -eq [IO.Path]::GetPathRoot($fullPath).TrimEnd('\')) {
+        throw 'SayFlex uninstall registration must name an installed directory within a volume.'
+    }
+    return $fullPath.TrimEnd('\')
+}
+
+function Resolve-SayFlexRegisteredInstallDirectory {
+    param(
+        [AllowNull()][object]$AppPath,
+        [AllowNull()][object]$InstallLocation,
+        [switch]$TestNvidia
+    )
+
+    $appDirectory = if ($null -ne $AppPath) { ConvertTo-SayFlexRegisteredFolder $AppPath }
+    $locationDirectory = if ($null -ne $InstallLocation) { ConvertTo-SayFlexRegisteredFolder $InstallLocation }
+    if ($appDirectory -and $locationDirectory -and
+        -not $appDirectory.Equals($locationDirectory, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'SayFlex uninstall registration paths disagree.'
+    }
+    $installedDirectory = if ($appDirectory) { $appDirectory } else { $locationDirectory }
+    if (-not $installedDirectory) {
+        throw 'SayFlex uninstall registration does not specify the installed directory.'
+    }
+    $testDirectory = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Programs\SayFlex-Test-Nvidia')).TrimEnd('\')
+    $isTestDirectory = $installedDirectory.Equals($testDirectory, [StringComparison]::OrdinalIgnoreCase)
+    if ([bool]$TestNvidia -ne $isTestDirectory) {
+        throw 'SayFlex uninstall registration points to an installed directory outside its channel.'
+    }
+    return $installedDirectory
+}
+
+function Get-SayFlexInstalledApplication {
+    [CmdletBinding()]
+    param([switch]$TestNvidia)
+
+    # Inno installs per user in 64-bit mode for both channels.
+    $appId = if ($TestNvidia) { '{62070119-61B5-41BE-A387-381D775B526B}' } else { '{BE541A7B-AF41-4F29-8D3F-D9F75AB68F66}' }
+    $keyPath = "Software\Microsoft\Windows\CurrentVersion\Uninstall\$($appId)_is1"
+    $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+        [Microsoft.Win32.RegistryHive]::CurrentUser,
+        [Microsoft.Win32.RegistryView]::Registry64
+    )
+    try {
+        $key = $hive.OpenSubKey($keyPath)
+        if ($null -eq $key) {
+            throw 'The installed copy has no SayFlex uninstall registration for the selected channel.'
+        }
+        try {
+            $regOptions = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+            $appPath = $key.GetValue('Inno Setup: App Path', $null, $regOptions)
+            $installLocation = $key.GetValue('InstallLocation', $null, $regOptions)
+            $version = $key.GetValue('DisplayVersion', $null, $regOptions)
+        } finally {
+            $key.Dispose()
+        }
+    } finally {
+        $hive.Dispose()
+    }
+    if ($version -isnot [string] -or [string]::IsNullOrWhiteSpace($version)) {
+        throw 'SayFlex uninstall registration does not specify the installed version.'
+    }
+    $registration = @{ AppPath = $appPath; InstallLocation = $installLocation; TestNvidia = $TestNvidia }
+    $directory = Resolve-SayFlexRegisteredInstallDirectory @registration
+    if (-not $TestNvidia -and (Test-Path -LiteralPath (Join-Path $directory 'sayflex-test-channel'))) {
+        throw 'SayFlex uninstall registration points to a test-NVIDIA installed directory.'
+    }
+    [pscustomobject]@{ Directory = $directory; Version = $version }
+}
+
 function Get-InstalledPayloadFilePaths {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$AppDirectory)
@@ -1066,4 +1149,4 @@ function Assert-SayFlexControlFlowGuard {
     }
 }
 
-Export-ModuleMember -Function Assert-SayFlexPublicReleaseSource, Assert-SayFlexControlFlowGuard, Assert-SayFlexDebugSymbols, Enter-SayFlexPublishLock, Get-SayFlexInteractiveSmokeCheckIds, Get-SayFlexAutomatedSmokeCheckIds, Get-InstallerArtifactFailures, Get-SmokeEvidenceFailures, Get-DelayedClipboardImageReceiptFailures, Get-MsixLayoutFailures, Get-MsixArtifactFailures, Get-DesktopInferenceImportFailures, Get-InstalledPayloadFilePaths, Get-RetiredCompanionPayloadFailures, Get-SayFlexBuildPathFailures
+Export-ModuleMember -Function Assert-SayFlexPublicReleaseSource, Assert-SayFlexControlFlowGuard, Assert-SayFlexDebugSymbols, Enter-SayFlexPublishLock, Get-SayFlexInteractiveSmokeCheckIds, Get-SayFlexAutomatedSmokeCheckIds, Get-InstallerArtifactFailures, Get-SmokeEvidenceFailures, Get-DelayedClipboardImageReceiptFailures, Get-MsixLayoutFailures, Get-MsixArtifactFailures, Get-DesktopInferenceImportFailures, Get-SayFlexInstalledApplication, Get-InstalledPayloadFilePaths, Get-RetiredCompanionPayloadFailures, Get-SayFlexBuildPathFailures

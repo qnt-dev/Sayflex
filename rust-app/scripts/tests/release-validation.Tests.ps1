@@ -816,12 +816,24 @@ Describe 'SayFlex installed smoke channel selection' {
         foreach ($name in @('smoke-installed.ps1', 'release-validation.psm1')) {
             Copy-Item -LiteralPath (Join-Path $PSScriptRoot "..\$name") -Destination $scripts
         }
+        # Replace only the OS registration lookup in this copied test module.
+        @'
+function Get-SayFlexInstalledApplication {
+    param([switch]$TestNvidia)
+    $name = if ($TestNvidia) { 'test-registration.json' } else { 'production-registration.json' }
+    $entry = Get-Content -LiteralPath (Join-Path $PSScriptRoot $name) -Raw | ConvertFrom-Json
+    $options = @{ AppPath = $entry.AppPath; InstallLocation = $entry.InstallLocation; TestNvidia = $TestNvidia }
+    [pscustomobject]@{ Directory = (Resolve-SayFlexRegisteredInstallDirectory @options); Version = '0.8.12' }
+}
+'@ | Add-Content -LiteralPath (Join-Path $scripts 'release-validation.psm1')
         # Capture the subprocess boundary. No real release probes or registry reads run.
         @'
-param([string]$AppDirectory, [switch]$Installed, [switch]$TestNvidia, [string]$InstallerPath)
+param([string]$AppDirectory, [switch]$Installed, [switch]$TestNvidia, [string]$InstallerPath,
+    [string]$ExpectedInstalledDirectory)
 [pscustomobject]@{
     staged = $AppDirectory
     installed = [bool]$Installed
+    installed_directory = $ExpectedInstalledDirectory
     test_channel = [bool]$TestNvidia
     installer = $InstallerPath
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'call.json')
@@ -842,6 +854,12 @@ if ($InstallerPath) {
         $productionInstall = Join-Path $env:LOCALAPPDATA 'Programs\SayFlex'
         $testInstall = Join-Path $env:LOCALAPPDATA 'Programs\SayFlex-Test-Nvidia'
         New-Item -ItemType Directory -Path $productionInstall, $testInstall -Force | Out-Null
+        $productionRegistration = Join-Path $scripts 'production-registration.json'
+        $testRegistration = Join-Path $scripts 'test-registration.json'
+        @{AppPath=$productionInstall; InstallLocation=$productionInstall} | ConvertTo-Json |
+            Set-Content -LiteralPath $productionRegistration
+        @{AppPath=$testInstall; InstallLocation=$testInstall} | ConvertTo-Json |
+            Set-Content -LiteralPath $testRegistration
     }
     AfterEach { $env:LOCALAPPDATA = $originalLocalAppData }
 
@@ -860,12 +878,53 @@ if ($InstallerPath) {
             $receipt.channel | Should Be $channel
             $receipt.staged_directory | Should Be $call.staged
             $receipt.installed_directory | Should Be (Join-Path $env:LOCALAPPDATA "Programs\$name")
+            $call.installed_directory | Should Be $receipt.installed_directory
             $receipt.canonical_profile_directory | Should Be (Join-Path $env:LOCALAPPDATA $name)
             $receipt.canonical_profile_directory | Should Not Exist
             $receipt.checks.artifact_identity.status | Should Be 'PASS'
         }
         $production = Get-Content -LiteralPath (Join-Path $distribution 'smoke-receipt.json') -Raw | ConvertFrom-Json
         $production.channel | Should Be 'production'
+    }
+
+    It 'uses the registered custom directory even when the previous default still exists' {
+        $custom = Join-Path $fixture 'Custom SayFlex'
+        New-Item -ItemType Directory -Path $custom | Out-Null
+        @{AppPath="$custom\"; InstallLocation=$custom} | ConvertTo-Json |
+            Set-Content -LiteralPath $productionRegistration
+
+        { & $runner -AppDirectory $productionInstall } | Should Throw 'installed directory'
+        & $runner -AppDirectory $custom
+        $call = Get-Content -LiteralPath (Join-Path $scripts 'call.json') -Raw | ConvertFrom-Json
+        $call.installed_directory | Should Be $custom
+        $receipt = Get-Content -LiteralPath (Join-Path $distribution 'smoke-receipt.json') -Raw |
+            ConvertFrom-Json
+        $receipt.installed_directory | Should Be $custom
+        $receipt.canonical_profile_directory | Should Be (Join-Path $env:LOCALAPPDATA 'SayFlex')
+    }
+
+    It 'rejects conflicting, invalid, and missing registered paths' {
+        @{AppPath="$productionInstall\custom"; InstallLocation=$productionInstall} | ConvertTo-Json |
+            Set-Content -LiteralPath $productionRegistration
+        { & $runner } | Should Throw 'registration paths disagree'
+
+        @{AppPath='relative\SayFlex'; InstallLocation=$productionInstall} | ConvertTo-Json |
+            Set-Content -LiteralPath $productionRegistration
+        { & $runner } | Should Throw 'invalid installed directory'
+
+        @{AppPath=$null; InstallLocation=$null} | ConvertTo-Json |
+            Set-Content -LiteralPath $productionRegistration
+        { & $runner } | Should Throw 'does not specify the installed directory'
+    }
+
+    It 'rejects a registered directory belonging to the other channel' {
+        @{AppPath=$testInstall; InstallLocation=$null} | ConvertTo-Json |
+            Set-Content -LiteralPath $productionRegistration
+        { & $runner } | Should Throw 'outside its channel'
+
+        @{AppPath=$null; InstallLocation=$productionInstall} | ConvertTo-Json |
+            Set-Content -LiteralPath $testRegistration
+        { & $runner -TestNvidia } | Should Throw 'outside its channel'
     }
 
     It 'rejects either opposite-channel installed directory before recording an artifact pass' {
