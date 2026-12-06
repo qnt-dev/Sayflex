@@ -2429,6 +2429,65 @@ mod tests {
     }
 
     #[test]
+    fn translation_language_menu_keeps_both_ends_reachable_when_scrolled() {
+        use std::{cell::RefCell, rc::Rc, time::Duration};
+
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        use slint::{
+            ComponentHandle, SharedString,
+            platform::{Key, PointerEventButton, WindowEvent},
+        };
+
+        i_slint_backend_testing::init_no_event_loop();
+        let seed = crate::SettingsWindow::new().expect("seed settings surface");
+        slint::select_bundled_translation("en").expect("select English bundle");
+        let settings = crate::SettingsWindow::new().expect("settings surface");
+        settings.show().expect("show headless settings surface");
+        settings.set_active_page(2);
+        i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+
+        let selected = Rc::new(RefCell::new(String::new()));
+        let selection = Rc::clone(&selected);
+        settings.on_set_translation_primary_language(move |language| {
+            *selection.borrow_mut() = language.to_string();
+        });
+        let primary = ElementHandle::find_by_accessible_label(&settings, "Primary language")
+            .find(|element| element.accessible_role() == Some(AccessibleRole::Combobox))
+            .expect("primary translation language menu");
+        let press = |key: SharedString| {
+            settings
+                .window()
+                .dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+            settings
+                .window()
+                .dispatch_event(WindowEvent::KeyReleased { text: key });
+            i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+        };
+        let steps = rust_protocol::TranslationLanguage::ALL.len() - 1;
+
+        primary.invoke_accessible_default_action();
+        for _ in 0..steps {
+            press(Key::DownArrow.into());
+        }
+        let last = ElementHandle::find_by_accessible_label(&settings, "Turkish")
+            .find(|element| element.accessible_role() == Some(AccessibleRole::ListItem))
+            .expect("last language option after keyboard scrolling");
+        last.mock_single_click(PointerEventButton::Left);
+        assert_eq!(selected.borrow().as_str(), "tr");
+
+        settings.set_translation_primary_language("Turkish".into());
+        settings.set_translation_primary_language_value("tr".into());
+        i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+        primary.invoke_accessible_default_action();
+        for _ in 0..steps {
+            press(Key::UpArrow.into());
+        }
+        press(Key::Return.into());
+        assert_eq!(selected.borrow().as_str(), "en");
+        drop(seed);
+    }
+
+    #[test]
     fn translator_controls_fit_and_remain_addressable_in_every_locale() {
         use i_slint_backend_testing::{ElementHandle, ElementRoot};
         use slint::{ComponentHandle, PhysicalSize};

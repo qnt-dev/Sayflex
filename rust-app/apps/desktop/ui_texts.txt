@@ -332,6 +332,9 @@ JapaneseLanguage|Japanese
 KoreanLanguage|Korean
 HindiLanguage|Hindi
 ArabicLanguage|Arabic
+PolishLanguage|Polish
+CzechLanguage|Czech
+TurkishLanguage|Turkish
 QuickTranslation|Quick translation
 TranslateCtrlEnter|Translate (Ctrl+Enter)
 ScreenCaptureUnavailable|Screen capture is unavailable. Try again.

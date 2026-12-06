@@ -14,6 +14,7 @@ use uuid::Uuid;
 // Version 38 announces the start of native speech model preparation.
 // Version 39 identifies speech model installation attempts and their failures.
 // Version 40 separates the speech worker handshake from model file inventory.
+// Version 41 adds Polish, Czech, and Turkish to the translation language enum.
 // All packaged processes must agree on this schema before exchanging commands.
 /// The shape of every message in this file, as one number.
 ///
@@ -24,7 +25,7 @@ use uuid::Uuid;
 /// happily. A desktop and a worker from those two builds would have agreed they
 /// understood each other and then quietly disagreed about where a translation
 /// came from.
-pub const PROTOCOL_VERSION: u32 = 40;
+pub const PROTOCOL_VERSION: u32 = 41;
 /// Source identity injected by the release builder. Development builds say so
 /// explicitly instead of pretending to belong to an arbitrary checkout.
 pub const BUILD_COMMIT: &str = match option_env!("SAYFLEX_BUILD_COMMIT") {
@@ -301,10 +302,13 @@ pub enum TranslationLanguage {
     Korean,
     Hindi,
     Arabic,
+    Polish,
+    Czech,
+    Turkish,
 }
 
 impl TranslationLanguage {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 17] = [
         Self::English,
         Self::Russian,
         Self::Ukrainian,
@@ -319,6 +323,9 @@ impl TranslationLanguage {
         Self::Korean,
         Self::Hindi,
         Self::Arabic,
+        Self::Polish,
+        Self::Czech,
+        Self::Turkish,
     ];
 
     #[must_use]
@@ -338,6 +345,9 @@ impl TranslationLanguage {
             Self::Korean => "ko",
             Self::Hindi => "hi",
             Self::Arabic => "ar",
+            Self::Polish => "pl",
+            Self::Czech => "cs",
+            Self::Turkish => "tr",
         }
     }
 
@@ -358,6 +368,9 @@ impl TranslationLanguage {
             Self::Korean => "Korean",
             Self::Hindi => "Hindi",
             Self::Arabic => "Arabic",
+            Self::Polish => "Polish",
+            Self::Czech => "Czech",
+            Self::Turkish => "Turkish",
         }
     }
 
@@ -2923,10 +2936,26 @@ mod wire_schema_tests {
     #[test]
     fn the_wire_shape_belongs_to_this_version() {
         assert_eq!(
-            PROTOCOL_VERSION, 40,
-            "the wire schema below belongs to protocol 40: if a shape \
+            PROTOCOL_VERSION, 41,
+            "the wire schema below belongs to protocol 41: if a shape \
              changes, this number changes with it"
         );
+    }
+
+    #[test]
+    fn new_translation_languages_keep_distinct_codes_and_wire_names() {
+        for (language, code, name) in [
+            (TranslationLanguage::Polish, "PL", "polish"),
+            (TranslationLanguage::Czech, "CS", "czech"),
+            (TranslationLanguage::Turkish, "TR", "turkish"),
+        ] {
+            assert_eq!(TranslationLanguage::from_code(code), Some(language));
+            assert_eq!(serde_json::to_value(language).unwrap(), name);
+            assert_eq!(
+                serde_json::from_value::<TranslationLanguage>(Value::String(name.into())).unwrap(),
+                language,
+            );
+        }
     }
 
     #[test]

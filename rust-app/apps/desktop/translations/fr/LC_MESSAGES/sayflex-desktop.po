@@ -112,6 +112,15 @@ msgstr "Application en cours"
 msgid "Arabic"
 msgstr "Arabe"
 
+msgid "Polish"
+msgstr "Polonais"
+
+msgid "Czech"
+msgstr "Tchèque"
+
+msgid "Turkish"
+msgstr "Turc"
+
 msgid "Arctic"
 msgstr "Arctique"
 

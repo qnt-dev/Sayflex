@@ -1067,6 +1067,7 @@ export component ScreenImageResult inherits Rectangle {
         compact: true;
         command-menu: true;
         label: @tr("Target language for this image");
+        max-panel-height: 320px;
         icon-only: root.compact-toolbar;
         property <string> auto-code: root.compact-toolbar ? "AUTO" : @tr("AUTO");
         property <string> source: root.source-language-label == "" ? self.auto-code : root.source-language-label;

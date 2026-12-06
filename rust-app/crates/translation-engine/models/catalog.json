@@ -1230,6 +1230,279 @@
       ]
     },
     {
+      "id": "firefox-pl-en-v3",
+      "display_name": "Polish ↔ English",
+      "description": "Small CPU-only language package for fast everyday translation.",
+      "tier": "compact",
+      "license": "MPL-2.0",
+      "recommended_locales": [
+        "pl"
+      ],
+      "backend": {
+        "kind": "firefox",
+        "directions": [
+          {
+            "source": "english",
+            "target": "polish",
+            "model_file": "en-pl/model.bin",
+            "source_vocab_file": "en-pl/vocab.spm",
+            "target_vocab_file": "en-pl/vocab.spm",
+            "shortlist_file": "en-pl/lex.bin"
+          },
+          {
+            "source": "polish",
+            "target": "english",
+            "model_file": "pl-en/model.bin",
+            "source_vocab_file": "pl-en/vocab.spm",
+            "target_vocab_file": "pl-en/vocab.spm",
+            "shortlist_file": "pl-en/lex.bin"
+          }
+        ]
+      },
+      "artifacts": [
+        {
+          "relative_path": "en-pl/model.bin",
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models-v2/251fa2ec-4d4e-4c44-8520-8c5c35d967a0.zst",
+          "bytes": 21869196,
+          "sha256": "4c3e2a71b7f801eeb81394b3b4a66189b4ee850cf7202855157776c7fa55bf0b",
+          "compression": "zstd",
+          "expanded_bytes": 31561787,
+          "expanded_sha256": "b0b59716bcc8f46b8dc6ab5c32a2732acaad42a5a6d9ae9b472526a1bb0d71d4"
+        },
+        {
+          "relative_path": "en-pl/vocab.spm",
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models-v2/900a6ffd-7ef3-4e05-8a2b-236d4ef616d3.zst",
+          "bytes": 351738,
+          "sha256": "7926a0be1849310fe58241d9b9539fe65f796dffcc7a8c52daa4a78234ebb2c0",
+          "compression": "zstd",
+          "expanded_bytes": 821612,
+          "expanded_sha256": "2000f182efa8ce5f69bc3f9e574666b5bc2c0af684eedd32f69d15aa9021ea85"
+        },
+        {
+          "relative_path": "en-pl/lex.bin",
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models-v2/0c4c3c04-92c0-495d-9216-5ee715575bc1.zst",
+          "bytes": 1379394,
+          "sha256": "9934637772a0408e97b767b87580bd56678bbde6a1b9f73afd503aad174cba60",
+          "compression": "zstd",
+          "expanded_bytes": 3540052,
+          "expanded_sha256": "d7d7b364673f633763c9f8f2e8ee9c7a184e92f4086e8b84abe870a2a8dbe5d5"
+        },
+        {
+          "relative_path": "pl-en/model.bin",
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models-v2/5e139d66-ff65-435b-8b43-3602b0b492cf.zst",
+          "bytes": 21997629,
+          "sha256": "bac2aaa11d0dd40aae999929702b3e97dd4c6e8780920a55edb58b40705593e5",
+          "compression": "zstd",
+          "expanded_bytes": 31561787,
+          "expanded_sha256": "06dbab3baa3bbceab746bc6a3bba807878f38536382c03acddf59d3edf3b5d94"
+        },
+        {
+          "relative_path": "pl-en/vocab.spm",
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models-v2/a28acc03-8d4b-468e-a781-67f395ce66c6.zst",
+          "bytes": 351738,
+          "sha256": "7926a0be1849310fe58241d9b9539fe65f796dffcc7a8c52daa4a78234ebb2c0",
+          "compression": "zstd",
+          "expanded_bytes": 821612,
+          "expanded_sha256": "2000f182efa8ce5f69bc3f9e574666b5bc2c0af684eedd32f69d15aa9021ea85"
+        },
+        {
+          "relative_path": "pl-en/lex.bin",
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models-v2/bf697ced-51fc-43c9-8600-51d7e2109505.zst",
+          "bytes": 1809189,
+          "sha256": "9ba237b1684337cd937e20205d2947fec2db65c08fa17b555e52236e87a41b09",
+          "compression": "zstd",
+          "expanded_bytes": 4964208,
+          "expanded_sha256": "b295dfefa7022a62e105276e8c39fdfd67bffe588f4fd78583edd4e04ee0cb3b"
+        }
+      ],
+      "languages": [
+        "english",
+        "polish"
+      ]
+    },
+    {
+      "id": "firefox-cs-en-v3",
+      "display_name": "Czech ↔ English",
+      "description": "Small CPU-only language package for fast everyday translation.",
+      "tier": "compact",
+      "license": "MPL-2.0",
+      "recommended_locales": [
+        "cs"
+      ],
+      "backend": {
+        "kind": "firefox",
+        "directions": [
+          {
+            "source": "english",
+            "target": "czech",
+            "model_file": "en-cs/model.bin",
+            "source_vocab_file": "en-cs/vocab.spm",
+            "target_vocab_file": "en-cs/vocab.spm",
+            "shortlist_file": "en-cs/lex.bin"
+          },
+          {
+            "source": "czech",
+            "target": "english",
+            "model_file": "cs-en/model.bin",
+            "source_vocab_file": "cs-en/vocab.spm",
+            "target_vocab_file": "cs-en/vocab.spm",
+            "shortlist_file": "cs-en/lex.bin"
+          }
+        ]
+      },
+      "artifacts": [
+        {
+          "relative_path": "en-cs/model.bin",
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models-v2/1b7dfd02-c40e-4ca7-8a34-fc50daa42fbf.zst",
+          "bytes": 22714358,
+          "sha256": "7a83ea3580b2d4f8fc490b38b74d7638e8eb488f2860f1ae66e0d5e7f75ba38d",
+          "compression": "zstd",
+          "expanded_bytes": 31561787,
+          "expanded_sha256": "1d7855f91c3e2b8ef79fbea62707d46ceb8a1ad01834ef6dd500f32a7006cc2c"
+        },
+        {
+          "relative_path": "en-cs/vocab.spm",
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models-v2/3cc5bdb9-d6a4-4d3b-a394-ed1141d650df.zst",
+          "bytes": 350374,
+          "sha256": "f9955569c41ac41578c5f9923bb7d7dbe62ed343f6475cf31078608bd9f753d4",
+          "compression": "zstd",
+          "expanded_bytes": 815154,
+          "expanded_sha256": "ee4b8ce15c8e1237c5f7a2d04741341beb0a5d5c09820f7ec08f13ee2b212755"
+        },
+        {
+          "relative_path": "en-cs/lex.bin",
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models-v2/093fce8e-5584-433a-b278-baad59426a2a.zst",
+          "bytes": 1399382,
+          "sha256": "d08adc371880efb2685ba5f36d466027993b9788272ad8a37ccac63ee940ef54",
+          "compression": "zstd",
+          "expanded_bytes": 3572436,
+          "expanded_sha256": "699b9b59fe3acbcddf831380024b2e139f2cbe225dce96d59ade2b159318f58b"
+        },
+        {
+          "relative_path": "cs-en/model.bin",
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models-v2/859d2cbf-a174-4747-84cf-73740298ac9f.zst",
+          "bytes": 22287863,
+          "sha256": "68317506ddfb9c6b0ca38aaa47da82837a20764de83de54e9fe14f5a6c215f46",
+          "compression": "zstd",
+          "expanded_bytes": 31561787,
+          "expanded_sha256": "c815273b31074492eaab0ccd78d33d7ac16f94088707ab2492abaedcb9ee0b75"
+        },
+        {
+          "relative_path": "cs-en/vocab.spm",
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models-v2/64090225-9ac6-458f-95a4-96ffdd7e6ba8.zst",
+          "bytes": 350374,
+          "sha256": "f9955569c41ac41578c5f9923bb7d7dbe62ed343f6475cf31078608bd9f753d4",
+          "compression": "zstd",
+          "expanded_bytes": 815154,
+          "expanded_sha256": "ee4b8ce15c8e1237c5f7a2d04741341beb0a5d5c09820f7ec08f13ee2b212755"
+        },
+        {
+          "relative_path": "cs-en/lex.bin",
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models-v2/279d0bdb-1a73-4fb9-a0f8-3b8287159336.zst",
+          "bytes": 1817446,
+          "sha256": "589ccd8040ee6072e72d82f3ace02062491c26a61afd41ddd94089bc54fed3ce",
+          "compression": "zstd",
+          "expanded_bytes": 4990588,
+          "expanded_sha256": "eba6bd9575251525f1941640ea0b6527a06e72a46421579eafea04d635ee20a8"
+        }
+      ],
+      "languages": [
+        "english",
+        "czech"
+      ]
+    },
+    {
+      "id": "firefox-tr-en-v3",
+      "display_name": "Turkish ↔ English",
+      "description": "Small CPU-only language package for fast everyday translation.",
+      "tier": "compact",
+      "license": "MPL-2.0",
+      "recommended_locales": [
+        "tr"
+      ],
+      "backend": {
+        "kind": "firefox",
+        "directions": [
+          {
+            "source": "english",
+            "target": "turkish",
+            "model_file": "en-tr/model.bin",
+            "source_vocab_file": "en-tr/vocab.spm",
+            "target_vocab_file": "en-tr/vocab.spm",
+            "shortlist_file": "en-tr/lex.bin"
+          },
+          {
+            "source": "turkish",
+            "target": "english",
+            "model_file": "tr-en/model.bin",
+            "source_vocab_file": "tr-en/vocab.spm",
+            "target_vocab_file": "tr-en/vocab.spm",
+            "shortlist_file": "tr-en/lex.bin"
+          }
+        ]
+      },
+      "artifacts": [
+        {
+          "relative_path": "en-tr/model.bin",
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models-v2/b62e0867-6109-42e0-8712-d776a41a8773.zst",
+          "bytes": 13065518,
+          "sha256": "c76db256457a62adfcc138e0e506901ad5e2c7000fd3c7e2cfa6a19f022eb1af",
+          "compression": "zstd",
+          "expanded_bytes": 17141051,
+          "expanded_sha256": "ea3cd4ee09de190df265c78d84260e277a9a8a3ddff05eb55d72afe7fc0fdbf4"
+        },
+        {
+          "relative_path": "en-tr/vocab.spm",
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models-v2/a7764c47-aaa1-4642-a9b9-c7f9dadb1bde.zst",
+          "bytes": 335980,
+          "sha256": "263c27a85922e52099a0c6e12ff3599d72ce870d2255b0af1a693a1213802497",
+          "compression": "zstd",
+          "expanded_bytes": 798793,
+          "expanded_sha256": "a220363d60391f7ce3df8ec9785424dbc00c24d5786d1a4308cf8ca3ed3385c2"
+        },
+        {
+          "relative_path": "en-tr/lex.bin",
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models-v2/4eeb0e3d-4c49-443c-9c14-910e73c8327c.zst",
+          "bytes": 1142021,
+          "sha256": "788b3ef3a65fc604354942cccd9492ffb80472d0680bb9f2a47fd707a02e5801",
+          "compression": "zstd",
+          "expanded_bytes": 3261300,
+          "expanded_sha256": "3aba0be842bd4c192659c781e6fdce8eb9b2b1fff29a40d22f75da369d59f46f"
+        },
+        {
+          "relative_path": "tr-en/model.bin",
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models-v2/89d75d11-df6a-4974-ae4a-0e3fb549ff80.zst",
+          "bytes": 11959737,
+          "sha256": "7797f95b4b44a62de8ff4233530e7b752e62d90aa17622a63631e7e706891be1",
+          "compression": "zstd",
+          "expanded_bytes": 17140836,
+          "expanded_sha256": "bd18594ac5a7f1d9997e7ea5bd80272082219cf8b1ce604766e4f207eb86abbf"
+        },
+        {
+          "relative_path": "tr-en/vocab.spm",
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models-v2/7179995b-36d8-4a3d-bf3c-4cf8afb554cc.zst",
+          "bytes": 349554,
+          "sha256": "e3b7133eb69572fc04634c0d0ec5926657fa5eb36d31d715781fe3413abed368",
+          "compression": "zstd",
+          "expanded_bytes": 811353,
+          "expanded_sha256": "ed328e589a3ccd70fd3ce7773fc3c01d8b7b18c687464cacf17fd40a8c0daadd"
+        },
+        {
+          "relative_path": "tr-en/lex.bin",
+          "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models-v2/f3f6dfe9-476d-4d7b-a66e-37180d0164c1.zst",
+          "bytes": 1817316,
+          "sha256": "e86a893872b19a02286b260b189c1c98c602b09eea2e05e8eb0af8d389bb7844",
+          "compression": "zstd",
+          "expanded_bytes": 4662492,
+          "expanded_sha256": "d3374ab5267a73ee1aa1d926a298bd349426835f40856991ee959bc5cd4f9fce"
+        }
+      ],
+      "languages": [
+        "english",
+        "turkish"
+      ]
+    },
+    {
       "id": "qwen35-4b-q4",
       "display_name": "Qwen3.5 4B · Fast",
       "description": "Modern multilingual 4B model accelerated locally through Vulkan.",
@@ -1266,7 +1539,10 @@
         "japanese",
         "korean",
         "hindi",
-        "arabic"
+        "arabic",
+        "polish",
+        "czech",
+        "turkish"
       ]
     },
     {
@@ -1306,7 +1582,10 @@
         "japanese",
         "korean",
         "hindi",
-        "arabic"
+        "arabic",
+        "polish",
+        "czech",
+        "turkish"
       ]
     }
   ]

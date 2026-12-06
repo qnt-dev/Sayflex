@@ -40,10 +40,12 @@ use rust_protocol::{
     TranslationModelSummary, TranslationProviderEntry, TranslationResult, TranslationTier,
     TranslationWorkerCommand, TranslationWorkerEvent,
 };
+#[cfg(test)]
+use rust_translation_engine::latin_function_word_language;
 use rust_translation_engine::{
     TRANSLATION_OPERATION_TIMEOUT, TranslationCancelled, TranslationCatalog, TranslationEngine,
     TranslationPackDescriptor, detect_language_with_policy, detect_screen_prose_language,
-    latin_function_word_language, same_script, screen_has_english_interface_labels,
+    reliable_latin_language, same_script, screen_has_english_interface_labels,
     screen_text_already_in_target,
 };
 
@@ -688,11 +690,11 @@ impl WorkerState {
     fn local_direction(
         &self,
         detected: (TranslationLanguage, TranslationLanguage),
-        source_named: bool,
+        source_confirmed: bool,
         target_named: Option<TranslationLanguage>,
         policy: TranslationLanguagePolicy,
     ) -> (TranslationLanguage, TranslationLanguage) {
-        if source_named {
+        if source_confirmed {
             return detected;
         }
         local_direction_fallback(
@@ -714,20 +716,11 @@ impl WorkerState {
         target_named: Option<TranslationLanguage>,
         policy: TranslationLanguagePolicy,
     ) -> (TranslationLanguage, TranslationLanguage) {
-        let fallback = self.local_direction(detected, source_named, target_named, policy);
-        // An installed same-script pack can rescue ambiguous labels. When the
-        // review's grammar confirms a catalogued direct pair, offer its missing pack.
-        if fallback != detected
-            && self.selected_tier == Some(TranslationTier::Compact)
-            && self
-                .catalog
-                .compact_for_pair(detected.0, detected.1)
-                .is_some()
-            && latin_function_word_language(&screen_language_evidence(blocks).0) == Some(detected.0)
-        {
-            return detected;
-        }
-        fallback
+        // Once the prose identifies the source, report a missing package for
+        // that language. The installed same-script fallback is for ambiguous text.
+        let source_confirmed = source_named
+            || reliable_latin_language(&screen_language_evidence(blocks).0) == Some(detected.0);
+        self.local_direction(detected, source_confirmed, target_named, policy)
     }
 
     fn request_engine(
@@ -1913,7 +1906,7 @@ fn translate_text_request(
         };
         let (source, target) = state.local_direction(
             (source, target),
-            source_language.is_some(),
+            source_language.is_some() || reliable_latin_language(&text) == Some(source),
             target_language,
             language_policy,
         );
@@ -3294,6 +3287,69 @@ mod screen_progress_tests {
             TranslationWorkerEvent::ScreenBlockPartial { .. }
                 | TranslationWorkerEvent::ScreenBlocksCompleted { .. }
         )));
+    }
+
+    #[test]
+    fn confirmed_new_screen_languages_request_the_right_missing_compact_pack() {
+        use TranslationLanguage::{Czech, English, Polish, Russian, Turkish};
+
+        let root = tempfile::tempdir().unwrap();
+        let (history, history_thread) =
+            TranslationHistoryActor::start(root.path().join("history.json")).unwrap();
+        let mut worker = WorkerState::new(history.clone()).unwrap();
+        worker.selected_tier = Some(TranslationTier::Compact);
+        worker.selected_catalog_id = Some("firefox-ru-en-v3.1".into());
+        worker.installer = BundleInstaller::new(root.path().join("models"));
+        write_stub_compact_pack(&mut worker, "firefox-ru-en-v3.1");
+        let policy = TranslationLanguagePolicy::default();
+
+        for (language, expected_pack, text) in [
+            (
+                Polish,
+                "firefox-pl-en-v3",
+                "Proszę sprawdzić, czy najnowsza wersja dokumentu została zapisana w odpowiednim folderze. Jutro pójdziemy na spacer, jeśli pogoda będzie dobra.",
+            ),
+            (
+                Czech,
+                "firefox-cs-en-v3",
+                "Otevřete nastavení a vyberte položku, kterou chcete změnit. Příští týden navštívíme přátele, kteří bydlí nedaleko náměstí.",
+            ),
+            (
+                Turkish,
+                "firefox-tr-en-v3",
+                "Değişiklikleri görmek için uygulamanın ayarlarını açın ve sayfayı yeniden yükleyin. Gelecek hafta arkadaşlarımızla birlikte kıyıya gideceğiz.",
+            ),
+        ] {
+            let mut block = provider_plan().blocks.remove(0);
+            block.source_text = text.into();
+            let blocks = [block];
+            let detected = resolve_screen_direction(&blocks, None, None, policy).unwrap();
+            assert_eq!(detected, (language, English));
+            assert_eq!(
+                worker.local_screen_direction(&blocks, detected, false, None, policy),
+                detected
+            );
+            assert_eq!(
+                select_local_catalog_id(
+                    &worker.catalog,
+                    worker.selected_tier,
+                    worker.selected_catalog_id.as_deref(),
+                    language,
+                    English,
+                    |id| worker.model_installed(id),
+                ),
+                Err(LocalPackSelectionError::Missing {
+                    catalog_id: expected_pack.into()
+                })
+            );
+            let pivot = compact_pivot_packs(&worker.catalog, language, Russian).unwrap();
+            assert_eq!(
+                (pivot.0.id.as_str(), pivot.1.id.as_str()),
+                (expected_pack, "firefox-ru-en-v3.1")
+            );
+        }
+        history.shutdown();
+        history_thread.join().unwrap();
     }
 
     #[test]

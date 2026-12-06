@@ -585,6 +585,9 @@ mod tests {
             ("ko", "KO", "KO"),
             ("hi", "HI", "HI"),
             ("ar", "AR", "AR"),
+            ("pl", "PL", "PL"),
+            ("cs", "CS", "CS"),
+            ("tr", "TR", "TR"),
         ];
         assert_eq!(TranslationLanguage::ALL.len(), deepl_names.len());
 

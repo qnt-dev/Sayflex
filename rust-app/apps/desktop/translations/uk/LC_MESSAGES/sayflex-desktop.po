@@ -112,6 +112,15 @@ msgstr "Застосовується"
 msgid "Arabic"
 msgstr "Арабська"
 
+msgid "Polish"
+msgstr "Польська"
+
+msgid "Czech"
+msgstr "Чеська"
+
+msgid "Turkish"
+msgstr "Турецька"
+
 msgid "Arctic"
 msgstr "Арктика"
 

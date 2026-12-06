@@ -119,7 +119,7 @@ $expectedCompactIds = @(
     'firefox-pt-en-v3', 'firefox-de-en-v3', 'firefox-fr-en-v3',
     'firefox-it-en-v3', 'firefox-zh-hans-en-v3', 'firefox-zh-hant-en-v3',
     'firefox-ja-en-v3', 'firefox-ko-en-v3', 'firefox-hi-en-v3',
-    'firefox-ar-en-v3'
+    'firefox-ar-en-v3', 'firefox-pl-en-v3', 'firefox-cs-en-v3', 'firefox-tr-en-v3'
 )
 $actualCompactIds = @($compactPacks.id | Sort-Object)
 if (
@@ -133,6 +133,7 @@ if (
         $compactArtifacts = @($compactPack.artifacts)
         $verifiedExpanded = @($compactArtifacts | Where-Object {
             $_.compression -eq 'zstd' -and
+            $_.url -match '^https://firefox-settings-attachments\.cdn\.mozilla\.net/main-workspace/translations-models-v2/[^/]+\.zst$' -and
             $_.bytes -gt 0 -and
             $_.sha256 -match '^[0-9a-f]{64}$' -and
             $_.expanded_bytes -gt 0 -and

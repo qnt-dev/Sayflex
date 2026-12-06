@@ -112,6 +112,15 @@ msgstr "Aplicando"
 msgid "Arabic"
 msgstr "Árabe"
 
+msgid "Polish"
+msgstr "Polonês"
+
+msgid "Czech"
+msgstr "Tcheco"
+
+msgid "Turkish"
+msgstr "Turco"
+
 msgid "Arctic"
 msgstr "Ártico"
 

@@ -90,6 +90,8 @@ export component TranslationPage inherits VerticalLayout {
         hint: @tr("Foreign text is translated into this language");
         MenuButton {
             compact: true;
+            label: @tr("Primary language");
+            max-panel-height: 320px;
             text: root.primary-language;
             value: root.primary-language-value;
             current-index: root.primary-language-value == "en" ? 0
@@ -104,22 +106,28 @@ export component TranslationPage inherits VerticalLayout {
                 : root.primary-language-value == "zh-Hant" ? 9
                 : root.primary-language-value == "ja" ? 10
                 : root.primary-language-value == "ko" ? 11
-                : root.primary-language-value == "hi" ? 12 : 13;
+                : root.primary-language-value == "hi" ? 12
+                : root.primary-language-value == "pl" ? 14
+                : root.primary-language-value == "cs" ? 15
+                : root.primary-language-value == "tr" ? 16 : 13;
             options: [
-                { value: "en", label: @tr("English"), note: @tr("Primary language") },
-                { value: "ru", label: @tr("Russian"), note: @tr("Primary language") },
-                { value: "uk", label: @tr("Ukrainian"), note: @tr("Primary language") },
-                { value: "es", label: @tr("Spanish"), note: @tr("Primary language") },
-                { value: "pt-BR", label: @tr("Portuguese (Brazil)"), note: @tr("Primary language") },
-                { value: "de", label: @tr("German"), note: @tr("Primary language") },
-                { value: "fr", label: @tr("French"), note: @tr("Primary language") },
-                { value: "it", label: @tr("Italian"), note: @tr("Primary language") },
-                { value: "zh-Hans", label: @tr("Chinese (Simplified)"), note: @tr("Primary language") },
-                { value: "zh-Hant", label: @tr("Chinese (Traditional)"), note: @tr("Primary language") },
-                { value: "ja", label: @tr("Japanese"), note: @tr("Primary language") },
-                { value: "ko", label: @tr("Korean"), note: @tr("Primary language") },
-                { value: "hi", label: @tr("Hindi"), note: @tr("Primary language") },
-                { value: "ar", label: @tr("Arabic"), note: @tr("Primary language") },
+                { value: "en", label: @tr("English") },
+                { value: "ru", label: @tr("Russian") },
+                { value: "uk", label: @tr("Ukrainian") },
+                { value: "es", label: @tr("Spanish") },
+                { value: "pt-BR", label: @tr("Portuguese (Brazil)") },
+                { value: "de", label: @tr("German") },
+                { value: "fr", label: @tr("French") },
+                { value: "it", label: @tr("Italian") },
+                { value: "zh-Hans", label: @tr("Chinese (Simplified)") },
+                { value: "zh-Hant", label: @tr("Chinese (Traditional)") },
+                { value: "ja", label: @tr("Japanese") },
+                { value: "ko", label: @tr("Korean") },
+                { value: "hi", label: @tr("Hindi") },
+                { value: "ar", label: @tr("Arabic") },
+                { value: "pl", label: @tr("Polish") },
+                { value: "cs", label: @tr("Czech") },
+                { value: "tr", label: @tr("Turkish") },
             ];
             chosen(value) => { root.set-primary-language(value); }
         }
@@ -130,6 +138,8 @@ export component TranslationPage inherits VerticalLayout {
         hint: @tr("Primary-language text is translated into this one");
         MenuButton {
             compact: true;
+            label: @tr("Secondary language");
+            max-panel-height: 320px;
             text: root.secondary-language;
             value: root.secondary-language-value;
             current-index: root.secondary-language-value == "en" ? 0
@@ -144,22 +154,28 @@ export component TranslationPage inherits VerticalLayout {
                 : root.secondary-language-value == "zh-Hant" ? 9
                 : root.secondary-language-value == "ja" ? 10
                 : root.secondary-language-value == "ko" ? 11
-                : root.secondary-language-value == "hi" ? 12 : 13;
+                : root.secondary-language-value == "hi" ? 12
+                : root.secondary-language-value == "pl" ? 14
+                : root.secondary-language-value == "cs" ? 15
+                : root.secondary-language-value == "tr" ? 16 : 13;
             options: [
-                { value: "en", label: @tr("English"), note: @tr("Secondary language") },
-                { value: "ru", label: @tr("Russian"), note: @tr("Secondary language") },
-                { value: "uk", label: @tr("Ukrainian"), note: @tr("Secondary language") },
-                { value: "es", label: @tr("Spanish"), note: @tr("Secondary language") },
-                { value: "pt-BR", label: @tr("Portuguese (Brazil)"), note: @tr("Secondary language") },
-                { value: "de", label: @tr("German"), note: @tr("Secondary language") },
-                { value: "fr", label: @tr("French"), note: @tr("Secondary language") },
-                { value: "it", label: @tr("Italian"), note: @tr("Secondary language") },
-                { value: "zh-Hans", label: @tr("Chinese (Simplified)"), note: @tr("Secondary language") },
-                { value: "zh-Hant", label: @tr("Chinese (Traditional)"), note: @tr("Secondary language") },
-                { value: "ja", label: @tr("Japanese"), note: @tr("Secondary language") },
-                { value: "ko", label: @tr("Korean"), note: @tr("Secondary language") },
-                { value: "hi", label: @tr("Hindi"), note: @tr("Secondary language") },
-                { value: "ar", label: @tr("Arabic"), note: @tr("Secondary language") },
+                { value: "en", label: @tr("English") },
+                { value: "ru", label: @tr("Russian") },
+                { value: "uk", label: @tr("Ukrainian") },
+                { value: "es", label: @tr("Spanish") },
+                { value: "pt-BR", label: @tr("Portuguese (Brazil)") },
+                { value: "de", label: @tr("German") },
+                { value: "fr", label: @tr("French") },
+                { value: "it", label: @tr("Italian") },
+                { value: "zh-Hans", label: @tr("Chinese (Simplified)") },
+                { value: "zh-Hant", label: @tr("Chinese (Traditional)") },
+                { value: "ja", label: @tr("Japanese") },
+                { value: "ko", label: @tr("Korean") },
+                { value: "hi", label: @tr("Hindi") },
+                { value: "ar", label: @tr("Arabic") },
+                { value: "pl", label: @tr("Polish") },
+                { value: "cs", label: @tr("Czech") },
+                { value: "tr", label: @tr("Turkish") },
             ];
             chosen(value) => { root.set-secondary-language(value); }
         }

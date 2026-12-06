@@ -916,6 +916,9 @@ fn detect_language_from_evidence(
             Lang::Deu,
             Lang::Fra,
             Lang::Ita,
+            Lang::Pol,
+            Lang::Ces,
+            Lang::Tur,
             Lang::Cmn,
             Lang::Jpn,
             Lang::Kor,
@@ -1091,6 +1094,9 @@ fn supported_language(language: whatlang::Lang) -> Option<TranslationLanguage> {
         Lang::Deu => German,
         Lang::Fra => French,
         Lang::Ita => Italian,
+        Lang::Pol => Polish,
+        Lang::Ces => Czech,
+        Lang::Tur => Turkish,
         Lang::Cmn => ChineseSimplified,
         Lang::Jpn => Japanese,
         Lang::Kor => Korean,
@@ -1365,13 +1371,14 @@ pub fn same_script(left: TranslationLanguage, right: TranslationLanguage) -> boo
 
 fn language_script(language: TranslationLanguage) -> whatlang::Script {
     use TranslationLanguage::{
-        Arabic, ChineseSimplified, ChineseTraditional, English, French, German, Hindi, Italian,
-        Japanese, Korean, PortugueseBrazil, Russian, Spanish, Ukrainian,
+        Arabic, ChineseSimplified, ChineseTraditional, Czech, English, French, German, Hindi,
+        Italian, Japanese, Korean, Polish, PortugueseBrazil, Russian, Spanish, Turkish, Ukrainian,
     };
     use whatlang::Script;
 
     match language {
-        English | Spanish | PortugueseBrazil | German | French | Italian => Script::Latin,
+        English | Spanish | PortugueseBrazil | German | French | Italian | Polish | Czech
+        | Turkish => Script::Latin,
         Russian | Ukrainian => Script::Cyrillic,
         ChineseSimplified | ChineseTraditional => Script::Mandarin,
         Japanese => Script::Hiragana,
@@ -1463,6 +1470,29 @@ pub fn latin_function_word_language(text: &str) -> Option<TranslationLanguage> {
         .sum();
     (supported_letters * 2 > prose.chars().filter(|c| c.is_alphabetic()).count())
         .then_some(language)
+}
+
+/// Identifies Latin prose confidently enough to preserve its source language
+/// when the installed translation model supports another language in the same script.
+#[must_use]
+pub fn reliable_latin_language(text: &str) -> Option<TranslationLanguage> {
+    if let Some(language) = latin_function_word_language(text) {
+        return Some(language);
+    }
+    let prose = unquoted_language_evidence(text);
+    if prose
+        .split(|character: char| !character.is_alphabetic())
+        .filter(|word| !word.is_empty())
+        .nth(3)
+        .is_none()
+    {
+        return None;
+    }
+    let detected = whatlang::detect(&prose)?;
+    if detected.script() == whatlang::Script::Latin && detected.is_reliable() {
+        return supported_language(detected.lang());
+    }
+    None
 }
 
 fn unquoted_language_evidence(text: &str) -> Cow<'_, str> {
@@ -3755,15 +3785,8 @@ fn mixed_script_tokens<'a>(
     protected_tokens: &[String],
 ) -> Vec<&'a str> {
     let checks_latin_cyrillic_mix = matches!(
-        target_language,
-        TranslationLanguage::English
-            | TranslationLanguage::Russian
-            | TranslationLanguage::Ukrainian
-            | TranslationLanguage::Spanish
-            | TranslationLanguage::PortugueseBrazil
-            | TranslationLanguage::German
-            | TranslationLanguage::French
-            | TranslationLanguage::Italian
+        language_script(target_language),
+        whatlang::Script::Latin | whatlang::Script::Cyrillic
     );
     if !checks_latin_cyrillic_mix {
         return Vec::new();
@@ -6329,6 +6352,61 @@ mod tests {
     }
 
     #[test]
+    fn central_european_and_turkish_prose_use_their_own_translation_languages() {
+        use TranslationLanguage::{Czech, English, Polish, Turkish};
+
+        for (language, name, samples) in [
+            (
+                Polish,
+                "Polish",
+                [
+                    "Proszę sprawdzić, czy najnowsza wersja dokumentu została zapisana w odpowiednim folderze.",
+                    "Jutro pójdziemy na spacer, jeśli pogoda będzie dobra. Zobaczymy, gdzie rosną te drzewa.",
+                ],
+            ),
+            (
+                Czech,
+                "Czech",
+                [
+                    "Otevřete nastavení a vyberte položku, kterou chcete změnit. Změny potvrďte tlačítkem Uložit.",
+                    "Příští týden navštívíme přátele, kteří bydlí nedaleko náměstí. Cestou se zastavíme v kavárně.",
+                ],
+            ),
+            (
+                Turkish,
+                "Turkish",
+                [
+                    "Değişiklikleri görmek için uygulamanın ayarlarını açın ve sayfayı yeniden yükleyin.",
+                    "Gelecek hafta arkadaşlarımızla birlikte kıyıya gideceğiz. Hava güzel olursa bütün gün yüzeceğiz.",
+                ],
+            ),
+        ] {
+            for text in samples {
+                assert_eq!(detect_language(text), language, "{text}");
+                assert_eq!(
+                    super::detect_screen_prose_language(text, Default::default()),
+                    language,
+                    "{text}"
+                );
+            }
+            assert_eq!(
+                super::reliable_latin_language(&samples.join(" ")),
+                Some(language)
+            );
+            let message: serde_json::Value = serde_json::from_str(
+                &super::translation_user_message(samples[0], language, English),
+            )
+            .unwrap();
+            assert_eq!(message["source_language"], name);
+            let message: serde_json::Value =
+                serde_json::from_str(&super::translation_user_message("Hello", English, language))
+                    .unwrap();
+            assert_eq!(message["target_language"], name);
+            assert!(super::validate_target_script("Save", "Sаve", language, &[]).is_err());
+        }
+    }
+
+    #[test]
     fn script_distinct_single_words_are_detected_without_sentence_context() {
         for (text, expected) in [
             ("привет", TranslationLanguage::Russian),
@@ -6343,6 +6421,7 @@ mod tests {
     #[test]
     fn ambiguous_single_words_preserve_the_established_english_lookup_direction() {
         assert_eq!(detect_language("hello"), TranslationLanguage::English);
+        assert_eq!(super::reliable_latin_language("hello"), None);
     }
 
     #[test]

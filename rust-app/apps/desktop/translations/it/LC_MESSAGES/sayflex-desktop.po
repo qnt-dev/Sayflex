@@ -112,6 +112,15 @@ msgstr "In fase di applicazione"
 msgid "Arabic"
 msgstr "Arabo"
 
+msgid "Polish"
+msgstr "Polacco"
+
+msgid "Czech"
+msgstr "Ceco"
+
+msgid "Turkish"
+msgstr "Turco"
+
 msgid "Arctic"
 msgstr "Artico"
 

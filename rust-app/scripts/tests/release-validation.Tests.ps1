@@ -224,7 +224,9 @@ Describe 'SayFlex public repository presentation' {
         $notice | Should Match 'github\.com/GreatV/oar-ocr/releases/tag/v0\.3\.0'
         $notice | Should Not Match '(?m)^## HY-MT2'
     }
+}
 
+Describe 'SayFlex Compact translation catalog' {
     It 'pins every supported compact Firefox language pack without bundling another runtime' {
         $catalogPath = Join-Path $PSScriptRoot '..\..\crates\translation-engine\models\catalog.json'
         $catalog = Get-Content -LiteralPath $catalogPath -Raw | ConvertFrom-Json
@@ -234,7 +236,7 @@ Describe 'SayFlex public repository presentation' {
             'firefox-pt-en-v3', 'firefox-de-en-v3', 'firefox-fr-en-v3',
             'firefox-it-en-v3', 'firefox-zh-hans-en-v3', 'firefox-zh-hant-en-v3',
             'firefox-ja-en-v3', 'firefox-ko-en-v3', 'firefox-hi-en-v3',
-            'firefox-ar-en-v3'
+            'firefox-ar-en-v3', 'firefox-pl-en-v3', 'firefox-cs-en-v3', 'firefox-tr-en-v3'
         )
         $generator = Get-Content -LiteralPath (
             Join-Path $PSScriptRoot '..\generate-third-party-notices.ps1'
@@ -243,7 +245,7 @@ Describe 'SayFlex public repository presentation' {
         $validator = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\validate-release.ps1') -Raw
 
         $catalog.schema_version | Should Be 4
-        $compact.Count | Should Be 13
+        $compact.Count | Should Be 16
         @($compact.id | Sort-Object) -join ',' | Should Be (@($expected | Sort-Object) -join ',')
         foreach ($pack in $compact) {
             $pack.license | Should Be 'MPL-2.0'
@@ -252,6 +254,7 @@ Describe 'SayFlex public repository presentation' {
             @($pack.artifacts).Count | Should BeGreaterThan 5
             @($pack.artifacts | Where-Object {
                 $_.compression -eq 'zstd' -and
+                $_.url -match '^https://firefox-settings-attachments\.cdn\.mozilla\.net/main-workspace/translations-models-v2/[^/]+\.zst$' -and
                 $_.bytes -gt 0 -and
                 $_.sha256 -match '^[0-9a-f]{64}$' -and
                 $_.expanded_bytes -gt 0 -and
@@ -264,6 +267,44 @@ Describe 'SayFlex public repository presentation' {
         $notice | Should Match '(?s)Firefox Translations.*installed separately on demand'
         $validator | Should Match 'expectedCompactIds'
         $validator | Should Match 'Python\|WASM\|MKL'
+    }
+
+    It 'provides both directions and their exact files for Polish, Czech, and Turkish' {
+        $catalogPath = Join-Path $PSScriptRoot '..\..\crates\translation-engine\models\catalog.json'
+        $catalog = Get-Content -LiteralPath $catalogPath -Raw | ConvertFrom-Json
+        $expected = [ordered]@{ pl = 'polish'; cs = 'czech'; tr = 'turkish' }
+        foreach ($code in $expected.Keys) {
+            $language = $expected[$code]
+            $pack = @($catalog.packs | Where-Object id -eq "firefox-$code-en-v3")
+            $pack.Count | Should Be 1
+            ($pack[0].languages -join ',') | Should Be "english,$language"
+            ($pack[0].recommended_locales -join ',') | Should Be $code
+            $pack[0].backend.kind | Should Be 'firefox'
+            $forward, $reverse = $pack[0].backend.directions
+            "$($forward.source),$($forward.target)" | Should Be "english,$language"
+            "$($reverse.source),$($reverse.target)" | Should Be "$language,english"
+            $paths = @()
+            foreach ($direction in @(
+                @{ Data = $forward; Prefix = "en-$code" },
+                @{ Data = $reverse; Prefix = "$code-en" }
+            )) {
+                $prefix = $direction.Prefix
+                $direction.Data.model_file | Should Be "$prefix/model.bin"
+                $direction.Data.source_vocab_file | Should Be "$prefix/vocab.spm"
+                $direction.Data.target_vocab_file | Should Be "$prefix/vocab.spm"
+                $direction.Data.shortlist_file | Should Be "$prefix/lex.bin"
+                $paths += @("$prefix/model.bin", "$prefix/vocab.spm", "$prefix/lex.bin")
+            }
+            (@($pack[0].artifacts.relative_path | Sort-Object) -join ',') |
+                Should Be (@($paths | Sort-Object) -join ',')
+        }
+        foreach ($id in @('qwen35-4b-q4', 'qwen35-9b-q4')) {
+            $pack = @($catalog.packs | Where-Object id -eq $id)
+            $pack.Count | Should Be 1
+            foreach ($language in $expected.Values) {
+                (@($pack[0].languages) -contains $language) | Should Be $true
+            }
+        }
     }
 }
 

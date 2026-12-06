@@ -1087,6 +1087,40 @@ mod settings_document_tests {
     }
 
     #[test]
+    fn new_translation_languages_survive_a_profile_round_trip() {
+        let settings = parse_settings(
+            br#"{
+                "history_enabled": false,
+                "translation_primary_language": "polish",
+                "translation_secondary_language": "czech",
+                "screen_translation_target_language": "turkish"
+            }"#,
+        );
+        let state = AppState::new(
+            "whisper-large-v3-turbo".to_owned(),
+            SpeechOutputMode::OriginalLanguage,
+            SpeechBackend::Cpu,
+            &settings,
+        );
+        let saved = serde_json::to_vec(&SavedSettings::from_state(&state)).unwrap();
+        let recovered = parse_settings(&saved);
+
+        assert!(!recovered.history_enabled);
+        assert_eq!(
+            recovered.translation_primary_language,
+            TranslationLanguage::Polish
+        );
+        assert_eq!(
+            recovered.translation_secondary_language,
+            TranslationLanguage::Czech
+        );
+        assert_eq!(
+            recovered.screen_translation_target_language,
+            Some(TranslationLanguage::Turkish)
+        );
+    }
+
+    #[test]
     fn one_unusable_value_does_not_reset_the_other_settings() {
         // "orb" was never a variant name; a renamed enum or a hand edit looks
         // exactly like this.
@@ -1966,6 +2000,16 @@ mod settings_document_tests {
             ),
             "a language without translation support is skipped"
         );
+        for (code, language) in [
+            ("pl", TranslationLanguage::Polish),
+            ("cs", TranslationLanguage::Czech),
+            ("tr", TranslationLanguage::Turkish),
+        ] {
+            assert_eq!(
+                super::system_translation_pair(&codes(&[code])),
+                (language, TranslationLanguage::English)
+            );
+        }
         assert_eq!(
             super::system_translation_pair(&[]),
             (TranslationLanguage::English, TranslationLanguage::Spanish)

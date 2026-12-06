@@ -112,6 +112,15 @@ msgstr "적용 중"
 msgid "Arabic"
 msgstr "아랍어"
 
+msgid "Polish"
+msgstr "폴란드어"
+
+msgid "Czech"
+msgstr "체코어"
+
+msgid "Turkish"
+msgstr "튀르키예어"
+
 msgid "Arctic"
 msgstr "북극"
 

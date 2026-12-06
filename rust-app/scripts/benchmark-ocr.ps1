@@ -183,7 +183,7 @@ $Evidence = @"
 - Decision: **$Decision**
 - ``screen_translation_packaging=$Packaging``
 - Iterations per fixture and candidate: $Iterations
-- Corpus: 17 immutable PNG fixtures covering all 14 SayFlex source languages plus small mixed text, two columns, and blank input
+- Corpus: pinned PNG fixtures covering all supported source languages, small mixed text, multiple columns, rotation, and blank input
 - CPU: $Cpu
 - Windows: $($Os.Caption) build $($Os.BuildNumber)
 - Rust: $Rust

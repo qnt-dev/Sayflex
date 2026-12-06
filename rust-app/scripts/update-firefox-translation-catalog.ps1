@@ -20,7 +20,10 @@ $languages = @(
     [ordered]@{ Code = 'ja'; Rust = 'japanese'; Name = 'Japanese'; Id = 'firefox-ja-en-v3'; Locale = 'ja' },
     [ordered]@{ Code = 'ko'; Rust = 'korean'; Name = 'Korean'; Id = 'firefox-ko-en-v3'; Locale = 'ko' },
     [ordered]@{ Code = 'hi'; Rust = 'hindi'; Name = 'Hindi'; Id = 'firefox-hi-en-v3'; Locale = 'hi' },
-    [ordered]@{ Code = 'ar'; Rust = 'arabic'; Name = 'Arabic'; Id = 'firefox-ar-en-v3'; Locale = 'ar' }
+    [ordered]@{ Code = 'ar'; Rust = 'arabic'; Name = 'Arabic'; Id = 'firefox-ar-en-v3'; Locale = 'ar' },
+    [ordered]@{ Code = 'pl'; Rust = 'polish'; Name = 'Polish'; Id = 'firefox-pl-en-v3'; Locale = 'pl' },
+    [ordered]@{ Code = 'cs'; Rust = 'czech'; Name = 'Czech'; Id = 'firefox-cs-en-v3'; Locale = 'cs' },
+    [ordered]@{ Code = 'tr'; Rust = 'turkish'; Name = 'Turkish'; Id = 'firefox-tr-en-v3'; Locale = 'tr' }
 )
 
 function Get-VersionRank([string]$Version) {

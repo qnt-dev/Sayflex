@@ -480,9 +480,11 @@ export component MenuButton inherits Rectangle {
     in property <bool> command-menu: false;
     in property <bool> menu-enabled: true;
     in property <length> panel-min-width: 240px;
+    in property <length> max-panel-height: 0px;
     in property <length> panel-offset-x: root.command-menu ? root.width - max(root.width, root.panel-min-width) : 0px;
     in property <bool> icon-only: false;
     property <int> active-index: 0;
+    property <int> active-scroll-revision: 0;
     callback chosen(string);
 
     function open-menu() {
@@ -491,6 +493,13 @@ export component MenuButton inherits Rectangle {
         }
         root.active-index = root.current-index.clamp(0, root.options.length - 1);
         panel.show();
+        root.scroll-to-active-option();
+    }
+
+    function scroll-to-active-option() {
+        if root.max-panel-height > 0px {
+            root.active-scroll-revision += 1;
+        }
     }
 
     function close-menu() {
@@ -593,18 +602,27 @@ export component MenuButton inherits Rectangle {
         x: root.panel-offset-x;
         y: root.height + 2px;
         width: max(root.width, root.panel-min-width);
-        height: items.preferred-height;
+        height: root.max-panel-height > 0px
+            ? min(root.max-panel-height, items.preferred-height) : items.preferred-height;
         close-policy: close-on-click-outside;
         forward-focus: panel-focus;
 
         panel-focus := FocusScope {
+            changed has-focus => {
+                if self.has-focus {
+                    root.scroll-to-active-option();
+                }
+            }
+
             key-pressed(event) => {
                 if (event.text == Key.UpArrow) {
                     root.active-index = max(0, root.active-index - 1);
+                    root.scroll-to-active-option();
                     return accept;
                 }
                 if (event.text == Key.DownArrow) {
                     root.active-index = min(root.options.length - 1, root.active-index + 1);
+                    root.scroll-to-active-option();
                     return accept;
                 }
                 if (event.text == " " || event.text == "\n") {
@@ -623,98 +641,133 @@ export component MenuButton inherits Rectangle {
                 border-width: 1px;
                 border-color: Sheet.ink;
 
-                items := VerticalLayout {
-                    padding-top: 5px;
-                    padding-bottom: 5px;
+                menu-scroll := Flickable {
+                    width: parent.width - (self.viewport-height > self.height ? 8px : 0px);
+                    height: parent.height;
+                    viewport-width: self.width;
+                    viewport-height: max(self.height, items.preferred-height);
+                    interactive: self.viewport-height > self.height;
 
-                    for option[index] in root.options : Rectangle {
-                        property <bool> is-current: option.value == root.value;
-                        changed is-current => {
-                            if self.is-current {
-                                root.active-index = index;
-                            }
+                    function show-option(top: length, option-height: length) {
+                        if top + self.viewport-y < 0px {
+                            self.viewport-y = -top;
+                        } else if top + option-height + self.viewport-y > self.height {
+                            self.viewport-y = self.height - top - option-height;
                         }
-                        // A note gets two lines: translated notes were cut
-                        // off after a few words.
-                        height: option.separator
-                            ? 9px
-                            : (option.note == "" && option.reason == "" ? 32px : 60px);
+                    }
 
-                        if option.separator : Rectangle {
-                            height: 1px;
-                            y: 4px;
-                            x: 11px;
-                            width: parent.width - 22px;
-                            background: Sheet.hairline;
-                        }
+                    items := VerticalLayout {
+                        width: menu-scroll.viewport-width;
+                        height: menu-scroll.viewport-height;
+                        padding-top: 5px;
+                        padding-bottom: 5px;
 
-                        if !option.separator : Rectangle {
-                            accessible-role: list-item;
-                            accessible-label: option.label;
-                            accessible-enabled: option.reason == "";
-                            accessible-action-default => {
-                                if option.reason == "" {
-                                    root.chosen(option.value);
-                                    root.close-menu();
+                        for option[index] in root.options : Rectangle {
+                            property <bool> is-current: option.value == root.value;
+                            property <int> scroll-revision: root.active-index == index
+                                ? root.active-scroll-revision : 0;
+                            changed scroll-revision => {
+                                if self.scroll-revision > 0 {
+                                    menu-scroll.show-option(self.y, self.height);
                                 }
                             }
-                            background: (item-touch.has-hover || (panel-focus.has-focus && root.active-index == index)) && option.reason == ""
-                                ? Sheet.raised-strong
-                                : transparent;
-                            border-width: panel-focus.has-focus && root.active-index == index ? 1px : 0px;
-                            border-color: Sheet.ink;
-
-                            HorizontalLayout {
-                                padding-left: 12px;
-                                padding-right: 12px;
-                                spacing: 9px;
-
-                                // The choice in force is an ink block, the same
-                                // signal the navigation carries.
-                                Rectangle {
-                                    width: 8px;
-                                    height: 8px;
-                                    y: 12px;
-                                    background: option.value == root.value ? Sheet.ink : transparent;
-                                    border-width: 1px;
-                                    border-color: option.value == root.value
-                                        ? Sheet.ink
-                                        : Sheet.hairline;
-                                }
-
-                                VerticalLayout {
-                                    alignment: center;
-                                    spacing: 3px;
-                                    horizontal-stretch: 1;
-                                    Text {
-                                        text: option.label;
-                                        color: option.reason != ""
-                                            ? Sheet.muted
-                                            : (option.danger ? Sheet.signal-text : Sheet.ink);
-                                        font-size: Sheet.detail-size;
-                                        font-weight: option.value == root.value ? 650 : 400;
-                                    }
-                                    if option.note != "" || option.reason != "" : Text {
-                                        text: option.reason != "" ? option.reason : option.note;
-                                        color: option.reason != "" ? Sheet.signal-text : Sheet.muted;
-                                        font-size: Sheet.label-size;
-                                        wrap: word-wrap;
-                                        overflow: elide;
-                                    }
-                                }
-                            }
-
-                            item-touch := TouchArea {
-                                enabled: option.reason == "";
-                                mouse-cursor: option.reason == "" ? pointer : not-allowed;
-                                clicked => {
+                            changed is-current => {
+                                if self.is-current {
                                     root.active-index = index;
-                                    root.chosen(option.value);
-                                    root.close-menu();
+                                }
+                            }
+                            // A note gets two lines: translated notes were cut
+                            // off after a few words.
+                            height: option.separator
+                                ? 9px
+                                : (option.note == "" && option.reason == "" ? 32px : 60px);
+
+                            if option.separator : Rectangle {
+                                height: 1px;
+                                y: 4px;
+                                x: 11px;
+                                width: parent.width - 22px;
+                                background: Sheet.hairline;
+                            }
+
+                            if !option.separator : Rectangle {
+                                accessible-role: list-item;
+                                accessible-label: option.label;
+                                accessible-enabled: option.reason == "";
+                                accessible-action-default => {
+                                    if option.reason == "" {
+                                        root.chosen(option.value);
+                                        root.close-menu();
+                                    }
+                                }
+                                background: (item-touch.has-hover || (panel-focus.has-focus && root.active-index == index)) && option.reason == ""
+                                    ? Sheet.raised-strong
+                                    : transparent;
+                                border-width: panel-focus.has-focus && root.active-index == index ? 1px : 0px;
+                                border-color: Sheet.ink;
+
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    spacing: 9px;
+
+                                    // The choice in force is an ink block, the same
+                                    // signal the navigation carries.
+                                    Rectangle {
+                                        width: 8px;
+                                        height: 8px;
+                                        y: 12px;
+                                        background: option.value == root.value ? Sheet.ink : transparent;
+                                        border-width: 1px;
+                                        border-color: option.value == root.value
+                                            ? Sheet.ink
+                                            : Sheet.hairline;
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 3px;
+                                        horizontal-stretch: 1;
+                                        Text {
+                                            text: option.label;
+                                            color: option.reason != ""
+                                                ? Sheet.muted
+                                                : (option.danger ? Sheet.signal-text : Sheet.ink);
+                                            font-size: Sheet.detail-size;
+                                            font-weight: option.value == root.value ? 650 : 400;
+                                        }
+                                        if option.note != "" || option.reason != "" : Text {
+                                            text: option.reason != "" ? option.reason : option.note;
+                                            color: option.reason != "" ? Sheet.signal-text : Sheet.muted;
+                                            font-size: Sheet.label-size;
+                                            wrap: word-wrap;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+
+                                item-touch := TouchArea {
+                                    enabled: option.reason == "";
+                                    mouse-cursor: option.reason == "" ? pointer : not-allowed;
+                                    clicked => {
+                                        root.active-index = index;
+                                        root.chosen(option.value);
+                                        root.close-menu();
+                                    }
                                 }
                             }
                         }
                     }
+                }
+
+                if menu-scroll.viewport-height > menu-scroll.height : ScrollRail {
+                    x: parent.width - 8px;
+                    width: 7px;
+                    height: menu-scroll.height;
+                    content: menu-scroll.viewport-height;
+                    shown: menu-scroll.height;
+                    offset: -menu-scroll.viewport-y;
+                    scrolled(next) => { menu-scroll.viewport-y = -next; }
                 }
             }
         }

@@ -276,6 +276,9 @@ pub(crate) const fn translation_language_text(language: TranslationLanguage) -> 
         TranslationLanguage::Korean => UiText::KoreanLanguage,
         TranslationLanguage::Hindi => UiText::HindiLanguage,
         TranslationLanguage::Arabic => UiText::ArabicLanguage,
+        TranslationLanguage::Polish => UiText::PolishLanguage,
+        TranslationLanguage::Czech => UiText::CzechLanguage,
+        TranslationLanguage::Turkish => UiText::TurkishLanguage,
     }
 }
 

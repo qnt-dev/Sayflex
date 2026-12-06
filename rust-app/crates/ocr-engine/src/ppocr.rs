@@ -2666,6 +2666,17 @@ mod tests {
     }
 
     #[test]
+    fn central_european_and_turkish_languages_share_one_latin_recognizer() {
+        for code in ["pl", "cs", "tr"] {
+            assert_eq!(ModelFamily::for_language(code), Some(ModelFamily::Latin));
+        }
+        assert_eq!(
+            preferred_model_families(&["pl".into(), "cs".into(), "tr".into()]),
+            [("pl".into(), ModelFamily::Latin)]
+        );
+    }
+
+    #[test]
     fn unsupported_language_has_no_model_family() {
         assert_eq!(ModelFamily::for_language("xx"), None);
     }

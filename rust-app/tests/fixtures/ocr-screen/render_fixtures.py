@@ -88,7 +88,7 @@ def main() -> None:
             if fixture["category"] == "screen-recovery":
                 render_recovery_screen(fixture)
                 continue
-            if fixture["category"] in {"screen-low-contrast", "screen-protected"}:
+            if fixture["category"] in {"screen-language", "screen-low-contrast", "screen-protected"}:
                 render_text_screen(fixture)
                 continue
             if fixture["category"] == "screen-decorative":
