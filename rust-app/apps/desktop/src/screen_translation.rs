@@ -1811,7 +1811,7 @@ impl ScreenSelectionSurface {
         let ticket = self.presenter.begin_prepare()?;
         let result = (|| {
             let frame = capture
-                .crop(self.region.bounds)
+                .crop_for_selection_preview(self.region.bounds)
                 .map_err(|error| error.to_string())?;
             if frame.stride != frame.rect.width * 4 {
                 return Err("screen-selection crop is not tightly packed RGBA".into());

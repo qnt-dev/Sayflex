@@ -300,6 +300,20 @@ impl DesktopCapture {
     }
 
     pub fn crop(&self, requested: PhysicalRect) -> Result<RgbaFrame, CaptureError> {
+        let frame = self.crop_for_selection_preview(requested)?;
+        if frame.display_reported_protected_content && !frame.has_visible_rgb() {
+            return Err(CaptureError::ProtectedContent);
+        }
+        Ok(frame)
+    }
+
+    /// Copies the frozen frame for the selection overlay. A monitor already
+    /// masked by DXGI can still appear black while another monitor is selectable.
+    /// Use `crop` for the selection submitted to OCR or saved as a screenshot.
+    pub fn crop_for_selection_preview(
+        &self,
+        requested: PhysicalRect,
+    ) -> Result<RgbaFrame, CaptureError> {
         validate_rect(requested)?;
         let clipped = intersection(requested, self.bounds)?.ok_or(CaptureError::OutsideDesktop)?;
         let stride =
@@ -335,9 +349,6 @@ impl DesktopCapture {
             }
         }
         let mut frame = RgbaFrame::try_new(clipped, stride, pixels)?;
-        if display_reported_protected_content && !frame.has_visible_rgb() {
-            return Err(CaptureError::ProtectedContent);
-        }
         frame.display_reported_protected_content = display_reported_protected_content;
         Ok(frame)
     }

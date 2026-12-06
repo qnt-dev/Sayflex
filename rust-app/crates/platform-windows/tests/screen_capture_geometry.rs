@@ -324,6 +324,9 @@ fn all_black_primary_keeps_the_protection_flag_of_the_reporting_monitor() {
     assert_eq!(*calls.lock().unwrap(), vec!["dxgi"]);
     assert_eq!(capture.backend(), CaptureBackendKind::Primary);
     assert_eq!(capture.crop(masked), Err(CaptureError::ProtectedContent));
+    let preview = capture.crop_for_selection_preview(masked).unwrap();
+    assert_eq!(preview.pixel(0, 0), Some([0, 0, 0, 255]));
+    assert!(preview.display_reported_protected_content);
     let dark = capture.crop(unmasked).unwrap();
     assert_eq!(dark.pixel(0, 0), Some([0, 0, 0, 255]));
     assert!(!dark.display_reported_protected_content());
