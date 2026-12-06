@@ -514,7 +514,10 @@ impl ScreenResultWindowRegistry {
             .slots
             .iter()
             .filter_map(|(&request_id, slot)| {
-                (!slot.is_pinned() && Some(request_id) != keep_request).then_some(request_id)
+                (!slot.is_pinned()
+                    && !slot.window.get_screen_saving_file()
+                    && Some(request_id) != keep_request)
+                    .then_some(request_id)
             })
             .collect::<Vec<_>>();
         for request_id in &requests {
@@ -1271,14 +1274,16 @@ mod screen_result_window_tests {
     }
 
     #[test]
-    fn a_new_capture_keeps_the_editor_host_and_pinned_results() {
+    fn a_new_capture_keeps_the_editor_host_pinned_results_and_active_exports() {
         i_slint_backend_testing::init_no_event_loop();
         let editor = ScreenResultWindowSlot::test_slot(RequestId::new(), 61);
         let pinned = ScreenResultWindowSlot::test_slot(RequestId::new(), 62);
         pinned.set_test_pinned(true);
         let unpinned = ScreenResultWindowSlot::test_slot(RequestId::new(), 63);
+        let saving = ScreenResultWindowSlot::test_slot(RequestId::new(), 64);
+        saving.window.set_screen_saving_file(true);
         let mut registry = ScreenResultWindowRegistry::default();
-        for slot in [&editor, &pinned, &unpinned] {
+        for slot in [&editor, &pinned, &unpinned, &saving] {
             registry.insert(slot.clone());
         }
 
@@ -1289,11 +1294,19 @@ mod screen_result_window_tests {
         assert_eq!(unpinned.test_retire_count(), 1);
         assert!(registry.slot_by_handle(editor.handle()).is_some());
         assert!(registry.slot_by_handle(pinned.handle()).is_some());
+        assert!(registry.slot_by_handle(saving.handle()).is_some());
         assert_eq!(
             registry.retire_unpinned_except(None, "superseded"),
             vec![editor.request_id()]
         );
         assert!(registry.slot_by_handle(pinned.handle()).is_some());
+        assert!(registry.slot_by_handle(saving.handle()).is_some());
+
+        saving.window.set_screen_saving_file(false);
+        assert_eq!(
+            registry.retire_unpinned_except(None, "superseded"),
+            vec![saving.request_id()]
+        );
     }
 
     #[test]

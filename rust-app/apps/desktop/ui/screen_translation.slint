@@ -560,8 +560,9 @@ export component TranslationCorrectionPanel inherits Rectangle {
     property <bool> source-changed: root.original-text != root.block-source;
     property <bool> translation-changed: root.edited-translation != root.baseline-translation;
     property <bool> both-changed: root.source-changed && root.translation-changed;
+    in property <bool> can-commit-source-edit: true;
     property <bool> can-save: root.editor-focusable && !root.both-changed
-        && (root.source-changed ? root.original-text != ""
+        && (root.source-changed ? root.can-commit-source-edit && root.original-text != ""
             : root.translation-changed && root.edited-translation != "");
     in property <[ScreenSplitBoundary]> split-options;
     in property <image> original-image;
@@ -704,7 +705,8 @@ export component TranslationCorrectionPanel inherits Rectangle {
             label: @tr("Split at line break");
             keyboard-focusable: true;
             label-inset: 5px;
-            enabled: root.editor-focusable && root.split-options.length > 0 && !root.translation-changed
+            enabled: root.editor-focusable && root.can-commit-source-edit
+                && root.split-options.length > 0 && !root.translation-changed
                 && root.valid-split(root.original-text);
             clicked => {
                 if root.split-options.length == 1 {
@@ -721,7 +723,8 @@ export component TranslationCorrectionPanel inherits Rectangle {
             label: @tr("Merge with next block");
             keyboard-focusable: true;
             label-inset: 5px;
-            enabled: root.editor-focusable && root.can-merge && !root.source-changed && !root.translation-changed;
+            enabled: root.editor-focusable && root.can-commit-source-edit && root.can-merge
+                && !root.source-changed && !root.translation-changed;
             clicked => { root.merge-requested(); }
         }
     }
@@ -1084,7 +1087,8 @@ export component ScreenImageResult inherits Rectangle {
         value: root.target-language-code;
         options: root.target-language-options;
         current-index: root.target-language-index;
-        menu-enabled: self.options.length > 0 && !root.translating && !root.editor-visible && !root.image-expired;
+        menu-enabled: self.options.length > 0 && !root.translating && !root.editor-visible
+            && !root.image-expired && !root.saving-file;
         chosen(code) => {
             if self.menu-enabled && code != root.target-language-code {
                 root.target-language-requested(code);
@@ -1137,7 +1141,8 @@ export component ScreenImageResult inherits Rectangle {
             width: 100px; label: @tr("Retry translation");
             label-inset: 5px;
             visible: root.show-translation-status;
-            enabled: root.translation-retry-enabled && !root.translating && !root.image-expired && !root.editor-visible;
+            enabled: root.translation-retry-enabled && !root.translating && !root.image-expired
+                && !root.editor-visible && !root.saving-file;
             clicked => { root.translation-retry-requested(); }
         }
     }
@@ -1425,6 +1430,7 @@ export component ScreenImageResult inherits Rectangle {
             edited-translation <=> root.editor-translation;
             save-error: root.save-error;
             editor-focusable: !root.editor-saving;
+            can-commit-source-edit: !root.saving-file;
             switch-blocked: root.editor-switch-blocked;
             split-options: root.editor-split-options;
             original-image: root.crop-image;

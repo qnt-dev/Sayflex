@@ -4391,6 +4391,9 @@ fn edit_screen_translation_document(action: ScreenEditorAction, runtime: &Runtim
         }
     };
     if let Some(edit) = edit {
+        if slot.window.get_screen_saving_file() {
+            return;
+        }
         let started = unix_ms();
         let attempt = runtime.screen_translation.borrow_mut().begin_ocr_edit(
             key.request_id,
@@ -7964,7 +7967,10 @@ fn retranslate_screen_result(window_handle: u64, kind: ScreenRetranslation, runt
     let Some(slot) = slot else {
         return;
     };
-    if slot.window.get_screen_translating() || slot.window.get_screen_editor_visible() {
+    if slot.window.get_screen_translating()
+        || slot.window.get_screen_editor_visible()
+        || slot.window.get_screen_saving_file()
+    {
         return;
     }
     set_screen_action_notice(&slot.window, "");
