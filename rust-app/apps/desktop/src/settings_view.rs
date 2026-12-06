@@ -37,11 +37,10 @@ use crate::{
     ActionPalette, AppState, AppTray, Fact, HISTORY_LIMIT, HistoryRow, HotkeyRow,
     MAX_TRANSLATION_BLUR_RADIUS, ModelRow, PendingCredential, PendingSelection, PendingTranslation,
     QueuedModelMatch, QueuedModelTranslation, RecordingOverlays, RuntimeEvent, SelectionChooser,
-    SelectionTranslationRequest, SettingsWindow, SpeechInventoryCheck, TRANSLATION_DEADLINE,
-    TextActionMode, TranslationDelivery, TranslationOrigin, TranslatorWindow,
-    begin_selection_translation, configure_standard_app_window,
-    discard_matching_queued_model_translation, dispatch_or_defer_selection_replacement,
-    dispatch_runtime_event, flow_sphere,
+    SelectionTranslationRequest, SettingsWindow, SpeechInventoryCheck, TextActionMode,
+    TranslationDelivery, TranslationOrigin, TranslatorWindow, begin_selection_translation,
+    configure_standard_app_window, discard_matching_queued_model_translation,
+    dispatch_or_defer_selection_replacement, dispatch_runtime_event, flow_sphere,
     localization::{UiLocale, UiText, active_locale, render, text},
     native_window_handle,
     overlay_presenter::OverlayPresenter,
@@ -3051,12 +3050,8 @@ pub(crate) fn wire_settings(
             };
             if let Some(catalog_id) = selected {
                 state.borrow_mut().translation_ready = false;
-                let _ = workers
-                    .translation
-                    .send(&TranslationWorkerCommand::SelectModel {
-                        catalog_id,
-                        keep_warm: state.borrow().translation_keep_warm,
-                    });
+                let keep_warm = state.borrow().translation_keep_warm;
+                let _ = crate::select_translation_model(&workers, &state, catalog_id, keep_warm);
             }
             let _ = save_settings(&state.borrow());
             sync_action_settings(&settings_weak, &state);
@@ -3521,20 +3516,16 @@ pub(crate) fn wire_translator(
                 stable_paragraphs: None,
             };
             if let Some(catalog_id) = selected_catalog_id.filter(|_| !path_ready) {
+                let wait_budget = state.borrow().translation_model_wait_budget();
                 state.borrow_mut().queued_model_translation = Some(QueuedModelTranslation {
                     catalog_id: catalog_id.clone(),
                     request_id,
-                    model_wait_deadline: Some(pending.started + TRANSLATION_DEADLINE),
+                    model_wait_deadline: Some(pending.started + wait_budget),
                     pending,
                 });
                 if reload_on_next_use
                     && let Err(error) =
-                        workers
-                            .translation
-                            .send(&TranslationWorkerCommand::SelectModel {
-                                catalog_id,
-                                keep_warm,
-                            })
+                        crate::select_translation_model(&workers, &state, catalog_id, keep_warm)
                 {
                     state.borrow_mut().queued_model_translation = None;
                     let message = render(

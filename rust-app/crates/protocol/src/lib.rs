@@ -15,6 +15,7 @@ use uuid::Uuid;
 // Version 39 identifies speech model installation attempts and their failures.
 // Version 40 separates the speech worker handshake from model file inventory.
 // Version 41 adds Polish, Czech, and Turkish to the translation language enum.
+// Version 42 correlates translation model preparation and its download progress.
 // All packaged processes must agree on this schema before exchanging commands.
 /// The shape of every message in this file, as one number.
 ///
@@ -25,7 +26,7 @@ use uuid::Uuid;
 /// happily. A desktop and a worker from those two builds would have agreed they
 /// understood each other and then quietly disagreed about where a translation
 /// came from.
-pub const PROTOCOL_VERSION: u32 = 41;
+pub const PROTOCOL_VERSION: u32 = 42;
 /// Source identity injected by the release builder. Development builds say so
 /// explicitly instead of pretending to belong to an arbitrary checkout.
 pub const BUILD_COMMIT: &str = match option_env!("SAYFLEX_BUILD_COMMIT") {
@@ -1483,6 +1484,9 @@ pub enum TranslationWorkerCommand {
         /// Whether the local translation route is enabled and may occupy
         /// memory. Cloud-only operation still retains the selected tier.
         prepare_local_model: bool,
+        /// Defer local model preparation during initialization.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        defer_local_prepare: bool,
     },
     EnsureModel {
         catalog_id: String,
@@ -1746,10 +1750,18 @@ pub enum TranslationWorkerEvent {
         selected_tier: Option<TranslationTier>,
         models: Vec<TranslationModelSummary>,
     },
+    ModelPreparationStarted {
+        operation_id: u64,
+    },
     ModelDownloadProgress {
         catalog_id: String,
         downloaded_bytes: u64,
         total_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preparation_id: Option<u64>,
+    },
+    ModelPreparationFinished {
+        operation_id: u64,
     },
     ModelInstalled {
         catalog_id: String,
@@ -2105,6 +2117,74 @@ mod tests {
     {
         let json = serde_json::to_string(&value).unwrap();
         assert_eq!(serde_json::from_str::<T>(&json).unwrap(), value);
+    }
+
+    #[test]
+    fn translation_model_preparation_round_trips() {
+        let initialize = serde_json::json!({
+            "type": "initialize",
+            "payload": {
+                "selected_tier": null,
+                "keep_warm": false,
+                "history_enabled": false,
+                "prepare_local_model": true
+            }
+        });
+        let mut deferred_initialize = initialize.clone();
+        deferred_initialize["payload"]["defer_local_prepare"] = true.into();
+        for (wire, defer_local_prepare) in [(initialize, false), (deferred_initialize, true)] {
+            let command = serde_json::from_value::<TranslationWorkerCommand>(wire.clone()).unwrap();
+            assert!(matches!(
+                &command,
+                TranslationWorkerCommand::Initialize {
+                    defer_local_prepare: actual,
+                    ..
+                } if *actual == defer_local_prepare
+            ));
+            assert_eq!(serde_json::to_value(&command).unwrap(), wire);
+            round_trip(command);
+        }
+
+        let progress = serde_json::json!({
+            "type": "model_download_progress",
+            "payload": {
+                "catalog_id": "model",
+                "downloaded_bytes": 1,
+                "total_bytes": 2
+            }
+        });
+        let mut preparation_progress = progress.clone();
+        preparation_progress["payload"]["preparation_id"] = 7_u64.into();
+        for (wire, preparation_id) in [(progress, None), (preparation_progress, Some(7))] {
+            let event = serde_json::from_value::<TranslationWorkerEvent>(wire.clone()).unwrap();
+            assert!(matches!(
+                &event,
+                TranslationWorkerEvent::ModelDownloadProgress {
+                    preparation_id: actual,
+                    ..
+                } if *actual == preparation_id
+            ));
+            assert_eq!(serde_json::to_value(&event).unwrap(), wire);
+            round_trip(event);
+        }
+
+        for (event, name) in [
+            (
+                TranslationWorkerEvent::ModelPreparationStarted { operation_id: 7 },
+                "model_preparation_started",
+            ),
+            (
+                TranslationWorkerEvent::ModelPreparationFinished { operation_id: 7 },
+                "model_preparation_finished",
+            ),
+        ] {
+            assert_eq!(super::translation_event_name(&event), name);
+            assert_eq!(
+                serde_json::to_value(&event).unwrap(),
+                serde_json::json!({"type": name, "payload": {"operation_id": 7}})
+            );
+            round_trip(event);
+        }
     }
 
     #[test]
@@ -2750,7 +2830,9 @@ mod tests {
 pub fn translation_event_name(event: &TranslationWorkerEvent) -> &'static str {
     match event {
         TranslationWorkerEvent::Ready { .. } => "ready",
+        TranslationWorkerEvent::ModelPreparationStarted { .. } => "model_preparation_started",
         TranslationWorkerEvent::ModelDownloadProgress { .. } => "model_download_progress",
+        TranslationWorkerEvent::ModelPreparationFinished { .. } => "model_preparation_finished",
         TranslationWorkerEvent::ModelInstalled { .. } => "model_installed",
         TranslationWorkerEvent::ModelReady { .. } => "model_ready",
         TranslationWorkerEvent::ModelSelected { .. } => "model_selected",
@@ -2936,8 +3018,8 @@ mod wire_schema_tests {
     #[test]
     fn the_wire_shape_belongs_to_this_version() {
         assert_eq!(
-            PROTOCOL_VERSION, 41,
-            "the wire schema below belongs to protocol 41: if a shape \
+            PROTOCOL_VERSION, 42,
+            "the wire schema below belongs to protocol 42: if a shape \
              changes, this number changes with it"
         );
     }
@@ -3002,11 +3084,14 @@ mod wire_schema_tests {
                 selected_tier: Some(TranslationTier::Tiny),
                 models: Vec::new(),
             },
+            TranslationWorkerEvent::ModelPreparationStarted { operation_id: 7 },
             TranslationWorkerEvent::ModelDownloadProgress {
                 catalog_id: String::new(),
                 downloaded_bytes: 0,
                 total_bytes: 0,
+                preparation_id: Some(7),
             },
+            TranslationWorkerEvent::ModelPreparationFinished { operation_id: 7 },
             TranslationWorkerEvent::ModelInstalled {
                 catalog_id: String::new(),
                 tier: TranslationTier::Tiny,
@@ -3144,8 +3229,10 @@ entry.source_phrase:string,entry.target_language:string,entry.updated_unix_ms:nu
 operation_id:string)",
                 "history(entries[])",
                 "model_download_progress(catalog_id:string,downloaded_bytes:number,\
-total_bytes:number)",
+preparation_id:number,total_bytes:number)",
                 "model_installed(catalog_id:string,path:string,tier:string)",
+                "model_preparation_finished(operation_id:number)",
+                "model_preparation_started(operation_id:number)",
                 "model_ready(catalog_id:string,load_duration_ms:number,tier:string)",
                 "model_selected(catalog_id:string,tier:string)",
                 "partial(chunk_count:number,chunk_index:number,first_token_duration_ms:number,\
@@ -3670,6 +3757,7 @@ mod complete_wire_schema_tests {
                 keep_warm: true,
                 history_enabled: true,
                 prepare_local_model: true,
+                defer_local_prepare: true,
             },
             TranslationWorkerCommand::EnsureModel {
                 catalog_id: "qwen35-4b-q4".to_owned(),
@@ -3797,11 +3885,14 @@ mod complete_wire_schema_tests {
                 selected_tier: Some(TranslationTier::Tiny),
                 models: vec![translation_model()],
             },
+            TranslationWorkerEvent::ModelPreparationStarted { operation_id: 7 },
             TranslationWorkerEvent::ModelDownloadProgress {
                 catalog_id: "model".to_owned(),
                 downloaded_bytes: 1,
                 total_bytes: 2,
+                preparation_id: Some(7),
             },
+            TranslationWorkerEvent::ModelPreparationFinished { operation_id: 7 },
             TranslationWorkerEvent::ModelInstalled {
                 catalog_id: "model".to_owned(),
                 tier: TranslationTier::Tiny,
@@ -4136,7 +4227,9 @@ mod complete_wire_schema_tests {
         TranslationWorkerEvent::Completed { .. } => 14, TranslationWorkerEvent::Cancelled { .. } => 15,
         TranslationWorkerEvent::History { .. } => 16, TranslationWorkerEvent::TranslationProviders { .. } => 17,
         TranslationWorkerEvent::CredentialSaved { .. } => 18, TranslationWorkerEvent::RequestFailed { .. } => 19,
-        TranslationWorkerEvent::Failed { .. } => 20, TranslationWorkerEvent::HistoryCleared { .. } => 21
+        TranslationWorkerEvent::Failed { .. } => 20, TranslationWorkerEvent::HistoryCleared { .. } => 21,
+        TranslationWorkerEvent::ModelPreparationStarted { .. } => 22,
+        TranslationWorkerEvent::ModelPreparationFinished { .. } => 23
     );
     index_fn!(speech_command_index, SpeechWorkerCommand,
         SpeechWorkerCommand::Initialize { .. } => 0, SpeechWorkerCommand::Begin { .. } => 1,
@@ -4252,7 +4345,7 @@ mod complete_wire_schema_tests {
         assert_complete(&ocr_commands, ocr_command_index, 3);
         assert_complete(&ocr_events, ocr_event_index, 4);
         assert_complete(&translation_commands, translation_command_index, 20);
-        assert_complete(&translation_events, translation_event_index, 22);
+        assert_complete(&translation_events, translation_event_index, 24);
         assert_complete(&speech_commands, speech_command_index, 19);
         assert_complete(&speech_events, speech_event_index, 25);
 
@@ -4267,9 +4360,17 @@ mod complete_wire_schema_tests {
         append("speech.event", &speech_events, &mut schema);
         schema.sort();
 
-        // Verify the additions in protocols 37 through 40 and retain the protocol
-        // 36 fingerprint for the rest of the contract.
+        // Verify the newer wire shapes and retain the protocol 36 fingerprint
+        // for the rest of the contract.
         for (prefix, expected) in [
+            (
+                "translation.event.model_preparation_started(",
+                "translation.event.model_preparation_started(operation_id:number)",
+            ),
+            (
+                "translation.event.model_preparation_finished(",
+                "translation.event.model_preparation_finished(operation_id:number)",
+            ),
             (
                 "speech.event.model_inventory(",
                 "speech.event.model_inventory(models[].catalog_id:string,models[].description:string,models[].display_name:string,models[].installed:bool,models[].recommended:bool,models[].selected:bool,models[].size_bytes:number,models[].supports_speech_translation:bool)",
@@ -4302,8 +4403,24 @@ mod complete_wire_schema_tests {
             let event = schema
                 .iter()
                 .position(|shape| shape.starts_with(prefix))
-                .expect("the new speech event is present");
+                .expect("the new worker event is present");
             assert_eq!(schema.remove(event), expected);
+        }
+        for (updated, previous) in [
+            (
+                "translation.command.initialize(defer_local_prepare:bool,history_enabled:bool,keep_warm:bool,prepare_local_model:bool,selected_catalog_id:string,selected_tier:string)",
+                "translation.command.initialize(history_enabled:bool,keep_warm:bool,prepare_local_model:bool,selected_catalog_id:string,selected_tier:string)",
+            ),
+            (
+                "translation.event.model_download_progress(catalog_id:string,downloaded_bytes:number,preparation_id:number,total_bytes:number)",
+                "translation.event.model_download_progress(catalog_id:string,downloaded_bytes:number,total_bytes:number)",
+            ),
+        ] {
+            let shape = schema
+                .iter_mut()
+                .find(|shape| shape.as_str() == updated)
+                .expect("the updated wire shape is present");
+            *shape = previous.to_owned();
         }
         assert_eq!(
             stable_hash(&schema),

@@ -30,6 +30,7 @@ use rust_app_core::worker_stream::JsonWriter;
 use rust_platform_windows::screen_capture::RgbaFrame;
 use rust_protocol::{
     InputHostCommand, SpeechWorkerCommand, SpeechWorkerEvent, TranslationWorkerCommand,
+    TranslationWorkerEvent,
 };
 #[cfg(feature = "screen-translation")]
 use rust_protocol::{OcrLanguagePolicy, OcrWorkerCommand, OcrWorkerEvent, RequestId};
@@ -79,6 +80,7 @@ pub(crate) const WORKER_STARTUP_STABILITY: Duration = Duration::from_secs(2);
 // when verification receipts are missing or stale.
 const WORKER_STARTUP_DEADLINE: Duration = Duration::from_secs(300);
 const SPEECH_MODEL_PREPARE_DEADLINE: Duration = Duration::from_secs(300);
+pub(crate) const TRANSLATION_MODEL_PREPARE_DEADLINE: Duration = Duration::from_secs(300);
 
 pub(crate) static NEXT_WORKER_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
@@ -87,6 +89,7 @@ pub(crate) struct WorkerProcess {
     pub(crate) instance_id: u64,
     startup: Option<WorkerStartup>,
     speech_model_prepare: SpeechModelPrepareWatchdog,
+    translation_model_prepare: TranslationModelPrepareWatchdog,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -184,6 +187,106 @@ impl SpeechModelPrepareWatchdog {
 
     fn is_expired(&self, now: Instant) -> bool {
         matches!(self, Self::Waiting { deadline, .. } if now >= *deadline)
+    }
+}
+
+#[derive(Debug, Default)]
+struct TranslationModelPrepareWatchdog {
+    latest_operation_id: Option<u64>,
+    ready_seen: bool,
+    finished_at: Option<Instant>,
+    state: TranslationModelPrepareState,
+}
+
+#[derive(Debug, Default)]
+enum TranslationModelPrepareState {
+    #[default]
+    Idle,
+    Waiting {
+        deadline: Instant,
+        received_bytes: HashMap<(String, u64), u64>,
+    },
+    TimedOut,
+}
+
+impl TranslationModelPrepareWatchdog {
+    fn observe(&mut self, event: &TranslationWorkerEvent, now: Instant) -> bool {
+        if matches!(self.state, TranslationModelPrepareState::TimedOut) {
+            return false;
+        }
+        if let TranslationWorkerEvent::ModelPreparationFinished { operation_id } = event
+            && self.latest_operation_id == Some(*operation_id)
+        {
+            // The UI can receive a terminal event just before its next timer
+            // tick. Once the operation has ended there is nothing to stop.
+            self.state = TranslationModelPrepareState::Idle;
+            self.finished_at = Some(now);
+            return false;
+        }
+        // An event delivered after expiration must not reopen an operation
+        // before the supervisor's next watchdog tick.
+        if self.is_expired(now) {
+            return false;
+        }
+        match event {
+            TranslationWorkerEvent::ModelPreparationStarted { operation_id }
+                if self
+                    .latest_operation_id
+                    .is_none_or(|latest| *operation_id > latest) =>
+            {
+                self.latest_operation_id = Some(*operation_id);
+                self.state = TranslationModelPrepareState::Waiting {
+                    deadline: now + TRANSLATION_MODEL_PREPARE_DEADLINE,
+                    received_bytes: HashMap::new(),
+                };
+            }
+            TranslationWorkerEvent::ModelDownloadProgress {
+                catalog_id,
+                downloaded_bytes,
+                total_bytes,
+                preparation_id: Some(operation_id),
+            } if self.latest_operation_id == Some(*operation_id) && *downloaded_bytes > 0 => {
+                if let TranslationModelPrepareState::Waiting {
+                    deadline,
+                    received_bytes,
+                } = &mut self.state
+                {
+                    // A retry or a phase handing over at the same byte count
+                    // does not show that the installer is still making progress.
+                    let highest = received_bytes
+                        .entry((catalog_id.clone(), *total_bytes))
+                        .or_default();
+                    if *downloaded_bytes > *highest {
+                        *highest = *downloaded_bytes;
+                        *deadline = now + TRANSLATION_MODEL_PREPARE_DEADLINE;
+                        return true;
+                    }
+                }
+            }
+            TranslationWorkerEvent::Ready {
+                protocol_version, ..
+            } if *protocol_version == rust_protocol::PROTOCOL_VERSION && !self.ready_seen => {
+                self.ready_seen = true;
+                if let TranslationModelPrepareState::Waiting { deadline, .. } = &mut self.state {
+                    // The initial inventory can take time before local model
+                    // preparation begins. This boundary can renew once.
+                    *deadline = now + TRANSLATION_MODEL_PREPARE_DEADLINE;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn is_expired(&self, now: Instant) -> bool {
+        matches!(self.state, TranslationModelPrepareState::Waiting { deadline, .. } if now >= deadline)
+    }
+
+    fn blocks_request_watchdog(&self, now: Instant) -> bool {
+        !matches!(self.state, TranslationModelPrepareState::Idle)
+            || self.finished_at.is_some_and(|finished| {
+                now.saturating_duration_since(finished) < crate::TRANSLATION_DEADLINE
+            })
     }
 }
 
@@ -486,6 +589,37 @@ impl Workers {
         }
     }
 
+    pub(crate) fn observe_translation_model_prepare(
+        &self,
+        instance_id: u64,
+        event: &TranslationWorkerEvent,
+    ) -> bool {
+        let mut process = self.translation_child.borrow_mut();
+        process.instance_id == instance_id
+            && process
+                .translation_model_prepare
+                .observe(event, Instant::now())
+    }
+
+    pub(crate) fn translation_prepare_interrupted(&self, instance_id: u64) -> bool {
+        let process = self.translation_child.borrow();
+        process.instance_id == instance_id
+            && !matches!(
+                process.translation_model_prepare.state,
+                TranslationModelPrepareState::Idle
+            )
+    }
+
+    pub(crate) fn translation_preparation_in_progress(&self) -> bool {
+        !matches!(
+            self.translation_child
+                .borrow()
+                .translation_model_prepare
+                .state,
+            TranslationModelPrepareState::Idle
+        )
+    }
+
     pub(crate) fn terminate_stalled_process(
         &self,
         kind: WorkerKind,
@@ -508,7 +642,16 @@ impl Workers {
         let speech_model_stalled = kind == WorkerKind::Speech
             && speech_model_can_recover
             && process.speech_model_prepare.is_expired(now);
-        if (startup_stalled || request_stalled || speech_model_stalled)
+        let translation_model_stalled =
+            kind == WorkerKind::Translation && process.translation_model_prepare.is_expired(now);
+        // A request can be waiting behind a model operation in the worker.
+        // Give it time to finish after the operation frees the shared state.
+        let request_stalled = request_stalled
+            && (kind != WorkerKind::Translation
+                || !process
+                    .translation_model_prepare
+                    .blocks_request_watchdog(now));
+        if (startup_stalled || request_stalled || speech_model_stalled || translation_model_stalled)
             && process
                 .child
                 .try_wait()
@@ -522,6 +665,9 @@ impl Workers {
             let stage = if speech_model_stalled {
                 process.speech_model_prepare = SpeechModelPrepareWatchdog::TimedOut;
                 "speech_model_prepare"
+            } else if translation_model_stalled {
+                process.translation_model_prepare.state = TranslationModelPrepareState::TimedOut;
+                "translation_model_prepare"
             } else if startup_stalled {
                 "startup"
             } else {
@@ -1493,6 +1639,7 @@ where
             startup: matches!(kind, WorkerKind::Speech | WorkerKind::Translation)
                 .then(WorkerStartup::default),
             speech_model_prepare: SpeechModelPrepareWatchdog::default(),
+            translation_model_prepare: TranslationModelPrepareWatchdog::default(),
         },
         JsonWriter::start(stdin, executable)?,
     ))
@@ -2138,6 +2285,160 @@ mod worker_lifecycle_tests {
 
         assert_eq!(decision, RestartPolicyDecision::Stale);
         assert_eq!(attempts.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod translation_model_prepare_tests {
+    use super::{
+        TRANSLATION_MODEL_PREPARE_DEADLINE, TranslationModelPrepareState,
+        TranslationModelPrepareWatchdog,
+    };
+    use rust_protocol::{PROTOCOL_VERSION, TranslationWorkerEvent};
+    use std::time::{Duration, Instant};
+
+    fn start(operation_id: u64) -> TranslationWorkerEvent {
+        TranslationWorkerEvent::ModelPreparationStarted { operation_id }
+    }
+
+    fn finish(operation_id: u64) -> TranslationWorkerEvent {
+        TranslationWorkerEvent::ModelPreparationFinished { operation_id }
+    }
+
+    fn progress(
+        preparation_id: Option<u64>,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+    ) -> TranslationWorkerEvent {
+        TranslationWorkerEvent::ModelDownloadProgress {
+            preparation_id,
+            catalog_id: "text-model".to_owned(),
+            downloaded_bytes,
+            total_bytes,
+        }
+    }
+
+    fn ready(protocol_version: u32) -> TranslationWorkerEvent {
+        TranslationWorkerEvent::Ready {
+            protocol_version,
+            selected_catalog_id: None,
+            selected_tier: None,
+            models: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn translation_prepare_needs_new_positive_correlated_bytes() {
+        let now = Instant::now();
+        let mut watch = TranslationModelPrepareWatchdog::default();
+        assert!(!watch.is_expired(now + TRANSLATION_MODEL_PREPARE_DEADLINE));
+        watch.observe(&start(7), now);
+        let advance = now + Duration::from_secs(30);
+        assert!(watch.observe(&progress(Some(7), 12, 100), advance));
+        assert!(!watch.is_expired(now + TRANSLATION_MODEL_PREPARE_DEADLINE));
+
+        let original_deadline = advance + TRANSLATION_MODEL_PREPARE_DEADLINE;
+        for event in [
+            progress(None, 90, 100),
+            progress(Some(6), 91, 100),
+            progress(Some(8), 92, 100),
+            progress(Some(7), 12, 100),
+            progress(Some(7), 10, 100),
+            progress(Some(7), 0, 200),
+        ] {
+            assert!(!watch.observe(&event, original_deadline - Duration::from_secs(1)));
+            assert!(watch.is_expired(original_deadline));
+        }
+    }
+
+    #[test]
+    fn translation_prepare_keeps_the_highest_progress_of_each_download() {
+        let now = Instant::now();
+        let mut watch = TranslationModelPrepareWatchdog::default();
+        watch.observe(&start(7), now);
+        watch.observe(&progress(Some(7), 90, 100), now + Duration::from_secs(10));
+        let next_download = now + TRANSLATION_MODEL_PREPARE_DEADLINE;
+        watch.observe(&progress(Some(7), 1, 200), next_download);
+        let deadline = next_download + TRANSLATION_MODEL_PREPARE_DEADLINE;
+        assert!(!watch.is_expired(deadline - Duration::from_secs(1)));
+        watch.observe(
+            &progress(Some(7), 88, 100),
+            deadline - Duration::from_secs(1),
+        );
+        assert!(watch.is_expired(deadline));
+    }
+
+    #[test]
+    fn translation_prepare_renews_on_the_first_compatible_ready_only() {
+        let now = Instant::now();
+        let mut watch = TranslationModelPrepareWatchdog::default();
+        watch.observe(&start(7), now);
+        watch.observe(&ready(PROTOCOL_VERSION + 1), now + Duration::from_secs(10));
+        let inventory_finished = now + Duration::from_secs(100);
+        watch.observe(&ready(PROTOCOL_VERSION), inventory_finished);
+        let deadline = inventory_finished + TRANSLATION_MODEL_PREPARE_DEADLINE;
+        assert!(!watch.is_expired(deadline - Duration::from_secs(1)));
+        watch.observe(&ready(PROTOCOL_VERSION), deadline - Duration::from_secs(1));
+        assert!(watch.is_expired(deadline));
+    }
+
+    #[test]
+    fn translation_prepare_completes_only_the_current_operation() {
+        let now = Instant::now();
+        let mut watch = TranslationModelPrepareWatchdog::default();
+        watch.observe(&start(7), now);
+        let replacement = now + Duration::from_secs(10);
+        watch.observe(&start(8), replacement);
+        watch.observe(&finish(7), replacement + Duration::from_secs(1));
+        let terminal = replacement + Duration::from_secs(2);
+        watch.observe(&start(7), terminal);
+        assert!(watch.is_expired(replacement + TRANSLATION_MODEL_PREPARE_DEADLINE));
+
+        watch.observe(&finish(8), terminal);
+        watch.observe(&start(8), terminal);
+        assert!(!watch.is_expired(terminal + TRANSLATION_MODEL_PREPARE_DEADLINE));
+
+        watch.observe(&start(9), terminal);
+        assert!(watch.is_expired(terminal + TRANSLATION_MODEL_PREPARE_DEADLINE));
+    }
+
+    #[test]
+    fn late_progress_does_not_extend_but_matching_finish_disarms_an_expired_operation() {
+        let now = Instant::now();
+        let mut watch = TranslationModelPrepareWatchdog::default();
+        watch.observe(&start(7), now);
+        let deadline = now + TRANSLATION_MODEL_PREPARE_DEADLINE;
+        watch.observe(&progress(Some(7), 1, 100), deadline);
+        watch.observe(&ready(PROTOCOL_VERSION), deadline);
+        watch.observe(&start(8), deadline);
+        assert!(watch.is_expired(deadline));
+        watch.observe(&finish(7), deadline);
+        assert!(!watch.is_expired(deadline));
+
+        watch.observe(&start(8), deadline);
+        assert!(watch.is_expired(deadline + TRANSLATION_MODEL_PREPARE_DEADLINE));
+
+        watch.state = TranslationModelPrepareState::TimedOut;
+        watch.observe(&finish(8), deadline);
+        watch.observe(&start(9), deadline);
+        assert!(!watch.is_expired(deadline + TRANSLATION_MODEL_PREPARE_DEADLINE));
+        assert!(matches!(
+            watch.state,
+            TranslationModelPrepareState::TimedOut
+        ));
+    }
+
+    #[test]
+    fn a_request_blocked_by_model_preparation_has_time_to_finish_afterward() {
+        let started = Instant::now();
+        let mut watch = TranslationModelPrepareWatchdog::default();
+        assert!(!watch.blocks_request_watchdog(started));
+        watch.observe(&start(7), started);
+        let finished = started + crate::TRANSLATION_DEADLINE;
+        assert!(watch.blocks_request_watchdog(finished));
+        watch.observe(&finish(7), finished);
+        assert!(watch.blocks_request_watchdog(finished));
+        assert!(!watch.blocks_request_watchdog(finished + crate::TRANSLATION_DEADLINE));
     }
 }
 

@@ -113,6 +113,36 @@ impl EventWriter {
     }
 }
 
+static NEXT_MODEL_PREPARATION: AtomicU64 = AtomicU64::new(1);
+
+/// A model operation holding the shared worker state. Drop sends the terminal
+/// event before another thread can acquire that state and announce new work.
+struct ModelPreparation<'a> {
+    writer: &'a EventWriter,
+    operation_id: u64,
+}
+
+impl<'a> ModelPreparation<'a> {
+    fn begin(writer: &'a EventWriter) -> Self {
+        let operation_id = NEXT_MODEL_PREPARATION.fetch_add(1, Ordering::Relaxed);
+        let _ = writer.send(&TranslationWorkerEvent::ModelPreparationStarted { operation_id });
+        Self {
+            writer,
+            operation_id,
+        }
+    }
+}
+
+impl Drop for ModelPreparation<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .writer
+            .send(&TranslationWorkerEvent::ModelPreparationFinished {
+                operation_id: self.operation_id,
+            });
+    }
+}
+
 /// Installation commands, run on their own thread.
 ///
 /// Installing a pack downloads the llama.cpp runtime and several gigabytes of
@@ -219,20 +249,24 @@ impl InstallActor {
             .name("translation-model-installer".to_owned())
             .spawn(move || {
                 for request in requests {
+                    if matches!(request.command, InstallCommand::Shutdown) {
+                        break;
+                    }
+                    let mut state = recover_lock(&state);
                     let Some(command) = request.begin(&worker_cancellation, || {
                         worker_cancels.load(Ordering::Acquire)
                     }) else {
                         continue;
                     };
-                    if matches!(command, InstallCommand::Shutdown) {
-                        break;
-                    }
+                    let preparation = ModelPreparation::begin(&writer);
                     // Read before the command is consumed: a failure has to say
                     // which row it belongs to, and after this the command is
                     // gone.
                     let installing = installing_catalog_id(&command);
                     let failure_code = install_failure_code(&command);
-                    if let Err(error) = run_install(command, &state, &writer) {
+                    if let Err(error) =
+                        run_install(command, &mut state, &writer, preparation.operation_id)
+                    {
                         let cancelled = error
                             .downcast_ref::<ModelInstallError>()
                             .is_some_and(|error| matches!(error, ModelInstallError::Cancelled));
@@ -650,14 +684,40 @@ impl WorkerState {
             .collect()
     }
 
-    fn ensure_runtime(&self, writer: &EventWriter, catalog_id: &str) -> Result<()> {
-        self.runtime.ensure_installed(&self.fetcher, |progress| {
+    fn ensure_runtime(
+        &self,
+        writer: &EventWriter,
+        catalog_id: &str,
+        preparation_id: u64,
+    ) -> Result<()> {
+        self.fetch_runtime(&self.fetcher, writer, catalog_id, preparation_id, || true)
+    }
+
+    fn fetch_runtime(
+        &self,
+        fetcher: &HttpFetcher,
+        writer: &EventWriter,
+        catalog_id: &str,
+        preparation_id: u64,
+        is_current: impl Fn() -> bool,
+    ) -> Result<()> {
+        let cancellation = fetcher.cancellation();
+        let result = self.runtime.ensure_installed(fetcher, |progress| {
+            if !is_current() {
+                cancellation.cancel();
+                return;
+            }
             let _ = writer.send(&TranslationWorkerEvent::ModelDownloadProgress {
                 catalog_id: catalog_id.to_owned(),
                 downloaded_bytes: progress.bytes_received,
                 total_bytes: RUNTIME_DOWNLOAD_BYTES,
+                preparation_id: Some(preparation_id),
             });
-        })?;
+        });
+        if !is_current() {
+            return Err(TranslationCancelled.into());
+        }
+        result?;
         Ok(())
     }
 
@@ -837,7 +897,9 @@ impl WorkerState {
             target,
             |candidate| self.model_installed(candidate),
         )?;
-        let tier = self.pack(&catalog_id)?.tier;
+        let pack = self.pack(&catalog_id)?;
+        let tier = pack.tier;
+        let needs_runtime = pack.backend.requires_llama_runtime();
         if self.selected_catalog_id.as_deref() != Some(catalog_id.as_str()) {
             self.selected_catalog_id = Some(catalog_id.clone());
             writer.send(&TranslationWorkerEvent::ModelSelected {
@@ -850,6 +912,19 @@ impl WorkerState {
             .as_ref()
             .is_none_or(|engine| engine.catalog_id() != catalog_id)
         {
+            if needs_runtime && !self.runtime.is_installed() {
+                let preparation = ModelPreparation::begin(writer);
+                let fetcher = HttpFetcher::https_only("translation")?;
+                // A request owns its cancellation token. A pending install may
+                // have a separate cancellation while it waits for this state.
+                self.fetch_runtime(
+                    &fetcher,
+                    writer,
+                    &catalog_id,
+                    preparation.operation_id,
+                    is_current,
+                )?;
+            }
             let (catalog_id, load_duration_ms) = self.load_engine(writer, &catalog_id, false)?;
             writer.send(&TranslationWorkerEvent::ModelReady {
                 catalog_id: catalog_id.clone(),
@@ -1011,6 +1086,7 @@ fn handle_command(
             keep_warm,
             history_enabled,
             prepare_local_model,
+            defer_local_prepare,
         } => {
             coordinator.cancel_all();
             history.set_enabled(history_enabled);
@@ -1019,7 +1095,7 @@ fn handle_command(
                 selected_tier,
                 keep_warm,
                 prepare_local_model,
-                skip_local_prepare: false,
+                skip_local_prepare: defer_local_prepare,
             });
         }
         TranslationWorkerCommand::EnsureModel { catalog_id } => {
@@ -1220,8 +1296,9 @@ fn installing_catalog_id(command: &InstallCommand) -> Option<String> {
 
 fn run_install(
     command: InstallCommand,
-    state: &Arc<Mutex<WorkerState>>,
+    state: &mut WorkerState,
     writer: &EventWriter,
+    preparation_id: u64,
 ) -> Result<()> {
     match command {
         InstallCommand::Initialize {
@@ -1231,7 +1308,6 @@ fn run_install(
             prepare_local_model,
             skip_local_prepare,
         } => {
-            let mut state = recover_lock(state);
             state.keep_warm = keep_warm;
             state.clear_compact_pivot(writer)?;
             state.local_model_enabled = prepare_local_model;
@@ -1250,7 +1326,7 @@ fn run_install(
             {
                 let tier = state.pack(&catalog_id)?.tier;
                 if state.pack(&catalog_id)?.backend.requires_llama_runtime() {
-                    state.ensure_runtime(writer, &catalog_id)?;
+                    state.ensure_runtime(writer, &catalog_id, preparation_id)?;
                 }
                 let (catalog_id, load_duration_ms) =
                     state.load_engine(writer, &catalog_id, keep_warm)?;
@@ -1275,7 +1351,6 @@ fn run_install(
             }
         }
         InstallCommand::EnsureModel { catalog_id } => {
-            let mut state = recover_lock(state);
             let pack = state.pack(&catalog_id)?.clone();
             // The install may repair a mapped leg and selects a model on success.
             state.clear_compact_pivot(writer)?;
@@ -1295,6 +1370,7 @@ fn run_install(
                         catalog_id: pack.id.clone(),
                         downloaded_bytes: progress.bytes_received.min(runtime_download),
                         total_bytes: combined_total,
+                        preparation_id: Some(preparation_id),
                     });
                 })?;
             }
@@ -1305,6 +1381,7 @@ fn run_install(
                         catalog_id: pack.id.clone(),
                         downloaded_bytes: runtime_download.saturating_add(progress.bytes_received),
                         total_bytes: combined_total,
+                        preparation_id: Some(preparation_id),
                     });
                 })?;
             writer.send(&TranslationWorkerEvent::ModelInstalled {
@@ -1336,7 +1413,6 @@ fn run_install(
             }
         }
         InstallCommand::RemoveModel { catalog_id } => {
-            let mut state = recover_lock(state);
             let pack = state.pack(&catalog_id)?.clone();
             let tier = pack.tier;
             if state.selected_catalog_id.as_deref() == Some(pack.id.as_str())
@@ -1385,7 +1461,6 @@ fn run_install(
             catalog_id,
             keep_warm,
         } => {
-            let mut state = recover_lock(state);
             if !state.model_installed(&catalog_id) {
                 return Err(anyhow!("translation model is not installed"));
             }
@@ -1401,7 +1476,7 @@ fn run_install(
             })?;
             if state.local_model_enabled {
                 if pack.backend.requires_llama_runtime() {
-                    state.ensure_runtime(writer, &pack.id)?;
+                    state.ensure_runtime(writer, &pack.id, preparation_id)?;
                 }
                 let (catalog_id, load_duration_ms) =
                     state.load_engine(writer, &pack.id, keep_warm)?;
@@ -1419,7 +1494,6 @@ fn run_install(
             }
         }
         InstallCommand::SetLocalEnabled { enabled } => {
-            let mut state = recover_lock(state);
             if state.local_model_enabled == enabled {
                 writer.send(&TranslationWorkerEvent::LocalModelState {
                     catalog_id: if state.engine.is_some() {
@@ -1451,7 +1525,7 @@ fn run_install(
             } else if let Some(catalog_id) = state.selected_catalog_id.clone() {
                 let tier = state.pack(&catalog_id)?.tier;
                 if state.pack(&catalog_id)?.backend.requires_llama_runtime() {
-                    state.ensure_runtime(writer, &catalog_id)?;
+                    state.ensure_runtime(writer, &catalog_id, preparation_id)?;
                 }
                 let keep_warm = state.keep_warm;
                 let (catalog_id, load_duration_ms) =
@@ -1470,7 +1544,6 @@ fn run_install(
             }
         }
         InstallCommand::UnloadResident => {
-            let mut state = recover_lock(state);
             state.clear_compact_pivot(writer)?;
             state.engine_last_used = None;
             let catalog_id = state
@@ -3162,8 +3235,9 @@ mod screen_progress_tests {
                 catalog_id: "uninstalled-test-model".into(),
                 keep_warm: false,
             },
-            &worker,
+            &mut recover_lock(&worker),
             &writer,
+            1,
         );
         assert!(missing.is_err());
         {
@@ -3172,7 +3246,13 @@ mod screen_progress_tests {
             assert!(state.compact_pivot.is_some());
         }
 
-        run_install(InstallCommand::UnloadResident, &worker, &writer).unwrap();
+        run_install(
+            InstallCommand::UnloadResident,
+            &mut recover_lock(&worker),
+            &writer,
+            2,
+        )
+        .unwrap();
         {
             let mut state = recover_lock(&worker);
             assert!(state.compact_pivot.is_none());
@@ -5616,6 +5696,29 @@ mod local_model_policy_tests {
         let command = queued.begin(&cancellation, || panic!("shutdown has no generation gate"));
         assert!(matches!(command, Some(InstallCommand::Shutdown)));
         assert!(cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn a_failed_preparation_still_emits_its_terminal_marker() {
+        use super::{EventWriter, ModelPreparation};
+        use rust_protocol::TranslationWorkerEvent;
+
+        let (events, received) = std::sync::mpsc::channel();
+        let writer = EventWriter { events };
+        let result = (|| -> anyhow::Result<()> {
+            let _preparation = ModelPreparation::begin(&writer);
+            anyhow::bail!("native load failed");
+        })();
+        assert!(result.is_err());
+        let TranslationWorkerEvent::ModelPreparationStarted { operation_id } =
+            received.try_recv().unwrap()
+        else {
+            panic!("expected model preparation start");
+        };
+        assert_eq!(
+            received.try_recv().unwrap(),
+            TranslationWorkerEvent::ModelPreparationFinished { operation_id }
+        );
     }
 
     #[test]

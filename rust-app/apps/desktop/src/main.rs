@@ -952,10 +952,10 @@ struct WaitingForModel<T> {
 }
 
 impl<T> WaitingForModel<T> {
-    fn new(request: T) -> Self {
+    fn new(request: T, budget: std::time::Duration) -> Self {
         Self {
             request,
-            deadline: Instant::now() + TRANSLATION_DEADLINE,
+            deadline: Instant::now() + budget,
         }
     }
 }
@@ -1108,6 +1108,10 @@ struct AppState {
     translation_worker_ready: bool,
     translation_ready: bool,
     translation_reload_on_next_use: bool,
+    /// Recovery skipped the automatic load. A local request must select the
+    /// model explicitly so any interrupted runtime installation can resume.
+    translation_prepare_deferred: bool,
+    translation_preparation_download: Option<(u64, String)>,
     translation_unloading: bool,
     translation_enabled: bool,
     layout_enabled: bool,
@@ -1250,6 +1254,8 @@ impl AppState {
             translation_worker_ready: false,
             translation_ready: false,
             translation_reload_on_next_use: false,
+            translation_prepare_deferred: false,
+            translation_preparation_download: None,
             translation_unloading: false,
             translation_enabled: saved_settings.translation_enabled,
             layout_enabled: saved_settings.layout_enabled,
@@ -1497,6 +1503,7 @@ impl AppState {
         local_route
             && self.translation_worker_ready
             && self.translation_reload_on_next_use
+            && !self.translation_prepare_deferred
             && !self.translation_unloading
     }
 
@@ -1509,6 +1516,52 @@ impl AppState {
         {
             Some(status) => status.id == "local" && !self.translation_ready,
             None => self.translation_providers.is_empty() && !self.translation_ready,
+        }
+    }
+
+    fn extend_deferred_translation_wait(&mut self, catalog_id: &str, now: Instant) {
+        if !self.translation_prepare_deferred
+            || self.selected_translation_model_id.as_deref() != Some(catalog_id)
+        {
+            return;
+        }
+        let deadline = now + self.translation_model_wait_budget();
+        if let Some(wait) = self.queued_selection_translation.as_mut() {
+            wait.deadline = wait.deadline.max(deadline);
+        }
+        #[cfg(feature = "screen-translation")]
+        if let Some(wait) = self.queued_screen_translation.as_mut() {
+            wait.deadline = wait.deadline.max(deadline);
+        }
+        if let Some(wait) = self.queued_model_translation.as_mut()
+            && wait.catalog_id == catalog_id
+            && let Some(previous) = wait.model_wait_deadline.as_mut()
+        {
+            *previous = (*previous).max(deadline);
+        }
+    }
+
+    fn translation_model_wait_budget(&self) -> std::time::Duration {
+        if self.translation_prepare_deferred {
+            worker_supervisor::TRANSLATION_MODEL_PREPARE_DEADLINE
+        } else {
+            TRANSLATION_DEADLINE
+        }
+    }
+
+    fn rearm_deferred_translation_if_no_waiters(&mut self) {
+        #[cfg(feature = "screen-translation")]
+        if self.queued_screen_translation.is_some() {
+            return;
+        }
+        if self.translation_prepare_deferred
+            && self.queued_selection_translation.is_none()
+            && self
+                .queued_model_translation
+                .as_ref()
+                .is_none_or(|wait| wait.model_wait_deadline.is_none())
+        {
+            self.translation_reload_on_next_use = true;
         }
     }
 
@@ -2044,7 +2097,7 @@ fn run_desktop() -> Result<(), Box<dyn Error>> {
     sync_action_settings(&settings.as_weak(), &state);
 
     initialize_speech_worker(&workers, &state.borrow())?;
-    initialize_translation_worker(&workers, &state.borrow())?;
+    initialize_translation_worker(&workers, &state.borrow(), false)?;
 
     // A key save that never gets an answer is released with a reason rather
     // than left holding what the user typed. Checked on a slow timer, because
@@ -3489,6 +3542,17 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
                 instance_id,
                 compatible_ready,
             ) {
+                let download_advanced = runtime
+                    .workers
+                    .observe_translation_model_prepare(instance_id, &event);
+                if download_advanced
+                    && let TranslationWorkerEvent::ModelDownloadProgress { catalog_id, .. } = &event
+                {
+                    runtime
+                        .state
+                        .borrow_mut()
+                        .extend_deferred_translation_wait(catalog_id, Instant::now());
+                }
                 handle_translation_event(event, runtime);
             }
         }
@@ -3893,6 +3957,12 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
         }
         RuntimeEvent::TranslationModelWaitWatchdog => {
             fail_waiting_for_translation_model(runtime, ModelWaitFailure::Timeout(Instant::now()));
+            if !runtime.workers.translation_preparation_in_progress() {
+                runtime
+                    .state
+                    .borrow_mut()
+                    .rearm_deferred_translation_if_no_waiters();
+            }
         }
         RuntimeEvent::SessionEnd(event) => {
             handle_session_end(event, runtime);
@@ -5170,11 +5240,14 @@ fn apply_local_translation_model_state(
     loaded: bool,
 ) {
     app.translation_loaded_model_id = loaded.then_some(catalog_id).flatten();
-    let loads_on_demand = !app.translation_keep_warm && app.translation_worker_ready;
+    let loads_on_demand = !app.translation_keep_warm
+        && app.translation_worker_ready
+        && !app.translation_prepare_deferred;
     app.translation_ready = (loaded || loads_on_demand) && app.local_translation_enabled();
     app.translation_unloading = false;
-    if loaded {
+    if loaded || !app.local_translation_enabled() {
         app.translation_reload_on_next_use = false;
+        app.translation_prepare_deferred = false;
     }
 }
 
@@ -5484,6 +5557,9 @@ fn handle_worker_exit(
     // speech model's own task — so its exit must leave a recording, its
     // overlay and the healthy speech worker alone.
     let affects_dictation = worker_exit_affects_dictation(kind);
+    let defer_translation_prepare = kind == WorkerKind::Translation
+        && (runtime.workers.translation_prepare_interrupted(instance_id)
+            || runtime.state.borrow().translation_prepare_deferred);
     let failed_model_wait = kind == WorkerKind::Translation
         && fail_waiting_for_translation_model(runtime, ModelWaitFailure::WorkerExit);
 
@@ -5534,7 +5610,21 @@ fn handle_worker_exit(
                 state.translation_loaded_model_id = None;
                 state.translation_compact_pivot_loaded = false;
                 state.translation_reload_on_next_use = false;
+                state.translation_prepare_deferred = false;
+                if let Some((_, catalog_id)) = state.translation_preparation_download.take() {
+                    state.downloads.remove(&catalog_id);
+                }
                 state.translation_unloading = false;
+                let AppState {
+                    translation_models,
+                    downloads,
+                    removing_models,
+                    ..
+                } = &mut *state;
+                for model in translation_models {
+                    downloads.remove(&model.catalog_id);
+                    removing_models.remove(&model.catalog_id);
+                }
                 orphaned = state.pending_translations.drain().collect::<Vec<_>>();
             }
             #[cfg(feature = "screen-translation")]
@@ -5554,6 +5644,9 @@ fn handle_worker_exit(
         };
         (active, orphaned)
     };
+    if kind == WorkerKind::Translation {
+        sync_translation_models(&runtime.settings, &runtime.state);
+    }
     let history_owner = match kind {
         WorkerKind::Speech => Some(HistoryOwner::Speech),
         WorkerKind::Translation => Some(HistoryOwner::Translation),
@@ -5666,7 +5759,16 @@ fn handle_worker_exit(
                     initialize_speech_worker(&runtime.workers, &runtime.state.borrow())
                 }
                 WorkerKind::Translation => {
-                    initialize_translation_worker(&runtime.workers, &runtime.state.borrow())
+                    let mut state = runtime.state.borrow_mut();
+                    if defer_translation_prepare && state.local_translation_enabled() {
+                        state.translation_prepare_deferred = true;
+                        state.translation_reload_on_next_use = true;
+                    }
+                    initialize_translation_worker(
+                        &runtime.workers,
+                        &state,
+                        defer_translation_prepare,
+                    )
                 }
                 #[cfg(feature = "screen-translation")]
                 WorkerKind::Ocr => Ok(()),
@@ -6366,22 +6468,20 @@ fn begin_screen_translation(request: ScreenTranslationRequest, runtime: &Runtime
         return false;
     }
     if !path_ready {
-        state.borrow_mut().queued_screen_translation =
-            Some(WaitingForModel::new(ScreenTranslationRequest {
+        let wait_budget = state.borrow().translation_model_wait_budget();
+        state.borrow_mut().queued_screen_translation = Some(WaitingForModel::new(
+            ScreenTranslationRequest {
                 request_id,
                 anchor,
                 request_started_unix_ms,
                 source_language,
                 target_language,
-            }));
+            },
+            wait_budget,
+        ));
         if reload_on_next_use
             && let Some(catalog_id) = selected_catalog_id
-            && let Err(error) = workers
-                .translation
-                .send(&TranslationWorkerCommand::SelectModel {
-                    catalog_id,
-                    keep_warm,
-                })
+            && let Err(error) = select_translation_model(workers, state, catalog_id, keep_warm)
         {
             state.borrow_mut().queued_screen_translation = None;
             screen_translation.borrow_mut().complete(request_id);
@@ -7682,8 +7782,9 @@ reason=translation_disabled"
         return;
     }
     if !path_ready {
-        state.borrow_mut().queued_selection_translation =
-            Some(WaitingForModel::new(SelectionTranslationRequest {
+        let wait_budget = state.borrow().translation_model_wait_budget();
+        state.borrow_mut().queued_selection_translation = Some(WaitingForModel::new(
+            SelectionTranslationRequest {
                 request_id,
                 target,
                 text,
@@ -7691,15 +7792,12 @@ reason=translation_disabled"
                 request_started_unix_ms,
                 source_language,
                 target_language,
-            }));
+            },
+            wait_budget,
+        ));
         if reload_on_next_use
             && let Some(catalog_id) = selected_catalog_id
-            && let Err(error) = workers
-                .translation
-                .send(&TranslationWorkerCommand::SelectModel {
-                    catalog_id,
-                    keep_warm,
-                })
+            && let Err(error) = select_translation_model(workers, state, catalog_id, keep_warm)
         {
             state.borrow_mut().queued_selection_translation = None;
             state
@@ -8609,6 +8707,7 @@ fn initialize_speech_worker(
 fn initialize_translation_worker(
     workers: &Workers,
     state: &AppState,
+    defer_local_prepare: bool,
 ) -> Result<(), rust_app_core::worker_stream::SendError> {
     workers.begin_worker_startup(WorkerKind::Translation);
     workers
@@ -8619,6 +8718,7 @@ fn initialize_translation_worker(
             keep_warm: state.translation_keep_warm,
             history_enabled: state.history_enabled,
             prepare_local_model: state.local_translation_enabled(),
+            defer_local_prepare,
         })?;
     if !state.translation_chain.is_empty() {
         workers
@@ -8630,6 +8730,25 @@ fn initialize_translation_worker(
     workers
         .translation
         .send(&TranslationWorkerCommand::GetTranslationProviders)
+}
+
+fn select_translation_model(
+    workers: &Workers,
+    state: &Rc<RefCell<AppState>>,
+    catalog_id: String,
+    keep_warm: bool,
+) -> Result<(), rust_app_core::worker_stream::SendError> {
+    workers
+        .translation
+        .send(&TranslationWorkerCommand::SelectModel {
+            catalog_id,
+            keep_warm,
+        })?;
+    let mut state = state.borrow_mut();
+    if state.translation_prepare_deferred {
+        state.translation_reload_on_next_use = false;
+    }
+    Ok(())
 }
 
 fn fallback_and_initialize_speech(
@@ -9520,6 +9639,10 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
                 state.selected_translation_model_id = selected_catalog_id.clone();
                 state.selected_translation_tier = selected_tier;
                 state.translation_ready = false;
+                if state.translation_prepare_deferred && selected_catalog_id.is_none() {
+                    state.translation_prepare_deferred = false;
+                    state.translation_reload_on_next_use = false;
+                }
                 previous != (selected_catalog_id.clone(), selected_tier)
                     && selected_catalog_id.is_some()
             };
@@ -9552,18 +9675,25 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
             catalog_id,
             downloaded_bytes,
             total_bytes,
+            preparation_id,
         } => {
             let percent = downloaded_bytes
                 .saturating_mul(100)
                 .checked_div(total_bytes)
                 .unwrap_or(0);
-            state.borrow_mut().downloads.insert(
-                catalog_id.clone(),
-                settings_projection::Download {
-                    downloaded_bytes,
-                    total_bytes,
-                },
-            );
+            {
+                let mut app = state.borrow_mut();
+                if let Some(operation_id) = preparation_id {
+                    app.translation_preparation_download = Some((operation_id, catalog_id.clone()));
+                }
+                app.downloads.insert(
+                    catalog_id.clone(),
+                    settings_projection::Download {
+                        downloaded_bytes,
+                        total_bytes,
+                    },
+                );
+            }
             sync_translation_models(settings, state);
             let percent_text = percent.to_string();
             set_indicator_status(
@@ -9582,6 +9712,23 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
                     &[("percent", &percent_text)],
                 ),
             );
+        }
+        TranslationWorkerEvent::ModelPreparationStarted { .. } => {}
+        TranslationWorkerEvent::ModelPreparationFinished { operation_id } => {
+            let finished_download = state
+                .borrow_mut()
+                .translation_preparation_download
+                .take_if(|(download_id, _)| *download_id == operation_id);
+            if let Some((_, catalog_id)) = finished_download
+                && finish_download(state, &catalog_id)
+            {
+                sync_translation_models(settings, state);
+            }
+            if !workers.translation_preparation_in_progress() {
+                state
+                    .borrow_mut()
+                    .rearm_deferred_translation_if_no_waiters();
+            }
         }
         TranslationWorkerEvent::ModelInstalled {
             catalog_id, tier, ..
@@ -9688,6 +9835,7 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
                 state.selected_translation_tier = Some(tier);
                 state.translation_ready = true;
                 state.translation_reload_on_next_use = false;
+                state.translation_prepare_deferred = false;
                 state.translation_unloading = false;
                 for model in &mut state.translation_models {
                     model.selected = model.catalog_id == catalog_id;
@@ -10572,6 +10720,22 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
             message,
             ..
         } => {
+            if request_id.is_none()
+                && matches!(
+                    code.as_str(),
+                    "translation_worker" | "model_install_cancelled"
+                )
+            {
+                let mut app = state.borrow_mut();
+                if app.translation_prepare_deferred
+                    && app.local_translation_enabled()
+                    && catalog_id.as_deref().is_none_or(|failed_id| {
+                        app.selected_translation_model_id.as_deref() == Some(failed_id)
+                    })
+                {
+                    app.translation_reload_on_next_use = true;
+                }
+            }
             if matches!(
                 code.as_str(),
                 "model_remove" | "model_busy" | "model_in_use"
@@ -11639,7 +11803,9 @@ mod provider_path_readiness_tests {
         assert!(!state.translation_path_ready());
 
         state.translation_worker_ready = true;
+        state.translation_prepare_deferred = true;
         assert!(state.translation_path_ready());
+        assert!(state.translation_path_can_start());
         assert!(!state.translation_waits_for_local());
     }
 
@@ -13761,6 +13927,34 @@ mod local_translation_model_state_tests {
 
         assert_eq!(app.translation_loaded_model_id, None);
         assert!(!app.translation_ready);
+    }
+
+    #[test]
+    fn recovered_local_model_waits_for_explicit_preparation_even_without_keep_warm() {
+        let mut app = state(false);
+        app.translation_ready = false;
+        app.translation_prepare_deferred = true;
+        app.translation_reload_on_next_use = true;
+
+        apply_local_translation_model_state(&mut app, None, false);
+
+        assert!(app.translation_waits_for_local());
+        assert!(!app.translation_path_can_start());
+        assert!(app.translation_reload_on_next_use);
+        assert_eq!(
+            app.translation_model_wait_budget(),
+            std::time::Duration::from_secs(300)
+        );
+
+        apply_local_translation_model_state(&mut app, Some("qwen35-9b-q4".to_owned()), true);
+
+        assert!(app.translation_path_can_start());
+        assert!(!app.translation_prepare_deferred);
+        assert!(!app.translation_reload_on_next_use);
+        assert_eq!(
+            app.translation_model_wait_budget(),
+            super::TRANSLATION_DEADLINE
+        );
     }
 
     #[test]
