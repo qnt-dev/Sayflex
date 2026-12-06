@@ -121,6 +121,54 @@ function Resolve-ReleaseRustCompiler {
     }
 }
 
+function Resolve-ReleaseCudaToolkit {
+    [CmdletBinding()]
+    param(
+        [string]$ExplicitPath = $env:CUDA_PATH,
+        [string]$DefaultRoot = (Join-Path $env:ProgramFiles 'NVIDIA GPU Computing Toolkit\CUDA'),
+        [switch]$RequireCompiler
+    )
+
+    $explicit = -not [string]::IsNullOrWhiteSpace($ExplicitPath)
+    $candidates = if ($explicit) {
+        @($ExplicitPath)
+    } else {
+        Get-ChildItem -LiteralPath $DefaultRoot -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            Select-Object -ExpandProperty FullName
+    }
+
+    $requiredDlls = 'cublas64_13.dll', 'cublasLt64_13.dll', 'cudart64_13.dll'
+    foreach ($candidate in $candidates) {
+        if (-not (Test-Path -LiteralPath $candidate -PathType Container)) { continue }
+        $root = (Get-Item -LiteralPath $candidate).FullName
+        $compiler = Join-Path $root 'bin\nvcc.exe'
+        # An explicit path must identify a toolkit, not a downloaded runtime
+        # directory. Standalone validation may still use the standard root.
+        if (($explicit -or $RequireCompiler) -and -not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
+            continue
+        }
+        foreach ($layout in 'bin\x64', 'bin') {
+            $runtime = Join-Path $root $layout
+            $missing = $requiredDlls | Where-Object {
+                -not (Test-Path -LiteralPath (Join-Path $runtime $_) -PathType Leaf)
+            }
+            if (-not $missing) {
+                return [pscustomobject]@{
+                    Root = $root
+                    CompilerPath = $compiler
+                    RuntimeDirectory = $runtime
+                }
+            }
+        }
+    }
+
+    if ($explicit) {
+        throw "The explicit CUDA Toolkit path lacks nvcc.exe or the x64 CUDA 13 runtime DLLs: $ExplicitPath"
+    }
+    throw 'A CUDA 13 Toolkit with the runtime DLLs required for release validation was not found.'
+}
+
 function Resolve-ReleaseInnoCompiler {
     Resolve-ReleaseToolPath 'Inno Setup 6' $env:SAYFLEX_ISCC @(
         (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
@@ -190,4 +238,4 @@ function Get-ReleaseInnoInputHash([string]$CompilerDirectory, [string]$Installer
 
 Export-ModuleMember -Function Resolve-ReleaseToolPath, ConvertFrom-ReleaseToolchainPins, Assert-ReleaseToolchainPins,
     Get-ReleaseVisualStudioEnvironment, Get-ReleaseToolVersionOutput, Resolve-ReleaseRustCompiler,
-    Resolve-ReleaseInnoCompiler, Get-ReleaseInnoToolchain
+    Resolve-ReleaseCudaToolkit, Resolve-ReleaseInnoCompiler, Get-ReleaseInnoToolchain

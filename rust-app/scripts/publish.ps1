@@ -13,7 +13,8 @@ param(
     [string]$InstallerCompilerSha256,
     [string]$InstallerCompilerEngineSha256,
     [string]$InstallerCompilerInputsSha256,
-    [switch]$PublicRelease
+    [switch]$PublicRelease,
+    [string]$CudaToolkitRoot = $env:CUDA_PATH
 )
 
 $ErrorActionPreference = 'Stop'
@@ -137,13 +138,9 @@ $cmake = Resolve-ReleaseToolPath CMake $configuredCMake @(
     (Join-Path $visualStudioInstance 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe')
 )
 $libclang = Resolve-ReleaseToolPath 'LLVM libclang' $env:LIBCLANG_PATH @('C:\Program Files\LLVM\bin') @('libclang.dll')
-$defaultCuda = if (-not $env:CUDA_PATH) {
-    Get-ChildItem 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA' -Directory -ErrorAction SilentlyContinue |
-        Sort-Object Name -Descending |
-        Select-Object -ExpandProperty FullName
-}
-$cudaRoot = Resolve-ReleaseToolPath 'CUDA Toolkit' $env:CUDA_PATH $defaultCuda @('bin\nvcc.exe')
-$nvcc = Join-Path $cudaRoot 'bin\nvcc.exe'
+$cudaToolkit = Resolve-ReleaseCudaToolkit -ExplicitPath $CudaToolkitRoot -RequireCompiler
+$cudaRoot = $cudaToolkit.Root
+$nvcc = $cudaToolkit.CompilerPath
 
 $defaultVulkan = if (-not $env:VULKAN_SDK) {
     Get-ChildItem 'C:\VulkanSDK' -Directory -ErrorAction SilentlyContinue |
@@ -727,6 +724,7 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
             Set-Content -LiteralPath (Join-Path $output 'build-manifest.json') -Encoding utf8
 
         & (Join-Path $PSScriptRoot 'validate-release.ps1') `
+            -CudaToolkitRoot $cudaRoot `
             -AppDirectory $output `
             -BuildPathRoots @($sourcePaths | ForEach-Object { $_.Path }) `
             -TestNvidia:$TestNvidia

@@ -49,12 +49,15 @@ try {
     }
     Assert-ReleaseToolchainPins $installerPins $compilerToolchain
 
+    $cudaToolkitRoot = $env:CUDA_PATH
     if (-not $SkipPublish) {
+        $cudaToolkitRoot = (Resolve-ReleaseCudaToolkit -RequireCompiler).Root
         & (Join-Path $PSScriptRoot 'publish.ps1') `
             -Configuration Release `
             -SigningThumbprint $SigningThumbprint `
             -RequireSignature:$RequireSignature `
             -VulkanTarget $VulkanTarget `
+            -CudaToolkitRoot $cudaToolkitRoot `
             -InstallerCompilerVersion $compilerToolchain.inno_setup `
             -InstallerCompilerSha256 $compilerToolchain.inno_setup_sha256 `
             -InstallerCompilerEngineSha256 $compilerToolchain.inno_setup_engine_sha256 `
@@ -86,7 +89,8 @@ try {
     }
     if ($SkipPublish -or $TestNvidia) {
         # Check a reused payload before Inno writes or signs a new installer.
-        & (Join-Path $PSScriptRoot 'validate-release.ps1') -AppDirectory $appDirectory -TestNvidia:$TestNvidia
+        & (Join-Path $PSScriptRoot 'validate-release.ps1') -AppDirectory $appDirectory `
+            -CudaToolkitRoot $cudaToolkitRoot -TestNvidia:$TestNvidia
     }
 
     $compilerArguments = @("/DAppVersion=$Version", "/DAppSourceDir=$appDirectory")
@@ -121,6 +125,7 @@ try {
     & (Join-Path $PSScriptRoot 'validate-release.ps1') `
         -AppDirectory $appDirectory `
         -InstallerPath $installer `
+        -CudaToolkitRoot $cudaToolkitRoot `
         -RequireSignature:$RequireSignature `
         -TestNvidia:$TestNvidia
     if ($LASTEXITCODE -ne 0) {

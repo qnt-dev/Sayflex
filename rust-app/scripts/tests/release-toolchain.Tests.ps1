@@ -75,6 +75,61 @@ Describe 'Release toolchain selection' {
     }
 }
 
+Describe 'Release CUDA Toolkit identity' {
+    BeforeEach {
+        $base = Join-Path $TestDrive ([Guid]::NewGuid().ToString('N'))
+        $defaultRoot = Join-Path $base 'installed'
+        $defaultToolkit = Join-Path $defaultRoot 'v13.0'
+        $customToolkit = Join-Path $base 'toolkit outside Program Files'
+        $runtimeNames = 'cublas64_13.dll', 'cublasLt64_13.dll', 'cudart64_13.dll'
+        foreach ($toolkit in $defaultToolkit, $customToolkit) {
+            $runtime = Join-Path $toolkit 'bin\x64'
+            New-Item -ItemType Directory -Path $runtime -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $toolkit 'bin\nvcc.exe') -Value 'not executed'
+            foreach ($name in $runtimeNames) {
+                Set-Content -LiteralPath (Join-Path $runtime $name) -Value 'not loaded'
+            }
+        }
+    }
+
+    It 'uses the configured SDK for the compiler and identity runtime even when a default exists' {
+        $toolkit = Resolve-ReleaseCudaToolkit -ExplicitPath $customToolkit -DefaultRoot $defaultRoot -RequireCompiler
+        $toolkit.Root | Should Be $customToolkit
+        $toolkit.CompilerPath | Should Be (Join-Path $customToolkit 'bin\nvcc.exe')
+        $toolkit.RuntimeDirectory | Should Be (Join-Path $customToolkit 'bin\x64')
+    }
+
+    It 'rejects incomplete explicitly selected SDKs without replacing them with the default' {
+        $runtimeFile = Join-Path $customToolkit 'bin\x64\cudart64_13.dll'
+        Remove-Item -LiteralPath $runtimeFile
+        { Resolve-ReleaseCudaToolkit -ExplicitPath $customToolkit -DefaultRoot $defaultRoot } |
+            Should Throw 'explicit CUDA Toolkit'
+        Set-Content -LiteralPath $runtimeFile -Value 'not loaded'
+        Remove-Item -LiteralPath (Join-Path $customToolkit 'bin\nvcc.exe')
+        { Resolve-ReleaseCudaToolkit -ExplicitPath $customToolkit -DefaultRoot $defaultRoot } |
+            Should Throw 'explicit CUDA Toolkit'
+    }
+
+    It 'keeps default runtime discovery available for standalone validation' {
+        Remove-Item -LiteralPath (Join-Path $defaultToolkit 'bin\nvcc.exe')
+        $runtime = Resolve-ReleaseCudaToolkit -ExplicitPath '' -DefaultRoot $defaultRoot
+        $runtime.RuntimeDirectory | Should Be (Join-Path $defaultToolkit 'bin\x64')
+        { Resolve-ReleaseCudaToolkit -ExplicitPath '' -DefaultRoot $defaultRoot -RequireCompiler } |
+            Should Throw 'A CUDA 13 Toolkit'
+    }
+
+    It 'binds fresh installer staging and both validators to the selected toolkit' {
+        $scripts = Split-Path -Parent $PSScriptRoot
+        $package = Get-Content -LiteralPath (Join-Path $scripts 'build-installer.ps1') -Raw
+        $publish = Get-Content -LiteralPath (Join-Path $scripts 'publish.ps1') -Raw
+        $validate = Get-Content -LiteralPath (Join-Path $scripts 'validate-release.ps1') -Raw
+
+        ([regex]::Matches($package, '-CudaToolkitRoot \$cudaToolkitRoot')).Count | Should Be 3
+        $publish | Should Match '-CudaToolkitRoot \$cudaRoot'
+        $validate | Should Match 'Resolve-ReleaseCudaToolkit -ExplicitPath \$CudaToolkitRoot'
+    }
+}
+
 Describe 'Release Rust compiler identity' {
     It 'resolves a bare RUSTC, a workspace-relative Cargo override, and the default sibling' {
         $workspace = (New-Item -ItemType Directory -Path (Join-Path $TestDrive 'rust-workspace')).FullName

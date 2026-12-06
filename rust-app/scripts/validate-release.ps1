@@ -20,7 +20,8 @@ param(
     [string]$MsixPublisher,
     [switch]$TestNvidia,
     # Known absolute roots from this packaging invocation, kept out of artifacts.
-    [string[]]$BuildPathRoots = @()
+    [string[]]$BuildPathRoots = @(),
+    [string]$CudaToolkitRoot = $env:CUDA_PATH
 )
 
 $ErrorActionPreference = 'Stop'
@@ -28,6 +29,7 @@ if ($TestNvidia -and ($RequireSignature -or -not [string]::IsNullOrWhiteSpace($M
     throw 'The local test validator cannot validate a public signed or Store release.'
 }
 Import-Module (Join-Path $PSScriptRoot 'release-validation.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'release-toolchain.psm1') -Force
 if ([string]::IsNullOrWhiteSpace($AppDirectory)) {
     $relative = if ($TestNvidia) { '..\dist\test-nvidia\app' } else { '..\dist\app' }
     $AppDirectory = Join-Path $PSScriptRoot $relative
@@ -182,18 +184,7 @@ function Invoke-ReleaseProbe([string]$Path, [string]$Argument) {
             # though no package contains NVIDIA DLLs. Use
             # only the developer's trusted Toolkit, never a user data cache.
             # This checks build identity, not managed-runtime installation.
-            $toolkits = Join-Path $env:ProgramFiles 'NVIDIA GPU Computing Toolkit\CUDA'
-            $probeRuntime = Get-ChildItem -LiteralPath $toolkits -Directory -ErrorAction SilentlyContinue |
-                Sort-Object Name -Descending |
-                ForEach-Object { Join-Path $_.FullName 'bin\x64' } |
-                Where-Object {
-                    (Test-Path -LiteralPath (Join-Path $_ 'cublas64_13.dll')) -and
-                    (Test-Path -LiteralPath (Join-Path $_ 'cublasLt64_13.dll')) -and
-                    (Test-Path -LiteralPath (Join-Path $_ 'cudart64_13.dll'))
-                } | Select-Object -First 1
-            if (-not $probeRuntime) {
-                throw 'The CUDA identity probe requires the trusted build-machine CUDA 13 Toolkit.'
-            }
+            $probeRuntime = (Resolve-ReleaseCudaToolkit -ExplicitPath $CudaToolkitRoot).RuntimeDirectory
             $env:PATH = "$probeRuntime;$previousPath"
         }
         $run = Start-Process -FilePath $Path -ArgumentList $Argument `
