@@ -1,4 +1,7 @@
-use std::{io::Write, path::Path};
+use std::{
+    io::{Cursor, Write},
+    path::Path,
+};
 
 use anyhow::{Context, Result, ensure};
 use image::RgbaImage;
@@ -76,6 +79,31 @@ fn open_shipped_worker(args: &Args) -> Result<WorkerSession> {
     WorkerSession::spawn(&worker, &bundle)
 }
 
+fn read_fixture_image(path: &Path, expected_sha256: Option<&str>) -> Result<(RgbaImage, String)> {
+    // Hash and decode the same bytes, including for the packaging gate.
+    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    if let Some(expected_sha256) = expected_sha256 {
+        ensure!(
+            expected_sha256.eq_ignore_ascii_case(&sha256),
+            "OCR fixture hash mismatch: {}",
+            path.display()
+        );
+    }
+    let mut reader = image::ImageReader::new(Cursor::new(bytes));
+    if let Some(format) = path
+        .extension()
+        .and_then(image::ImageFormat::from_extension)
+    {
+        reader.set_format(format);
+    }
+    let image = reader
+        .decode()
+        .with_context(|| format!("decode {}", path.display()))?
+        .to_rgba8();
+    Ok((image, sha256))
+}
+
 pub(super) fn measure(
     args: &Args,
     fixtures: &[Fixture],
@@ -91,29 +119,7 @@ pub(super) fn measure(
     let mut session = open_shipped_worker(args)?;
     for fixture in fixtures {
         let path = root.join(&fixture.file);
-        // Validate the same bytes we decode, so a receipt cannot identify a
-        // different revision of the fixture than the one the worker saw.
-        let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-        let sha256 = format!("{:x}", Sha256::digest(&bytes));
-        if let Some(expected) = &fixture.sha256 {
-            ensure!(
-                expected.eq_ignore_ascii_case(&sha256),
-                "OCR quality fixture hash mismatch: {}",
-                path.display()
-            );
-        }
-        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes.as_slice()));
-        if let Some(format) = path
-            .extension()
-            .and_then(image::ImageFormat::from_extension)
-        {
-            reader.set_format(format);
-        }
-        let image = reader
-            .decode()
-            .with_context(|| format!("decode {}", path.display()))?
-            .to_rgba8();
-        drop(bytes);
+        let (image, sha256) = read_fixture_image(&path, fixture.sha256.as_deref())?;
         let policy = if fixture.language == "auto" {
             OcrLanguagePolicy::Auto
         } else {
@@ -223,8 +229,7 @@ pub(super) fn run(
                 .find(|fixture| fixture.file == case.file)
                 .with_context(|| format!("missing fixture {} in manifest", case.file))?;
             let path = root.join(&case.file);
-            ensure!(sha256_file(&path)? == case.sha256, "fixture hash mismatch");
-            let image = image::open(path)?.to_rgba8();
+            let (image, sha256) = read_fixture_image(&path, Some(&case.sha256))?;
             let (id, event, time) = session.read_image(&image, policy)?;
             let (lines, elapsed) = worker_lines(id, event, time)?;
             let rows = check(
@@ -240,7 +245,7 @@ pub(super) fn run(
                 check_horizontal_orientation(&lines, orientation)?;
             }
             Ok(
-                json!({"fixture":case.file, "policy":policy_name, "sha256":case.sha256, "passed":true,
+                json!({"fixture":case.file, "policy":policy_name, "sha256":sha256, "passed":true,
                 "elapsed_ms":elapsed, "rows":rows}),
             )
         })();
