@@ -1724,8 +1724,8 @@ msgstr "선택한 블록이 없음"
 msgid "No translated blocks"
 msgstr "번역된 블록이 없음"
 
-msgid "{} of {} blocks translated"
-msgstr "{}개 번역됨 (전체 {}개)"
+msgid "Translated blocks · {} / {}"
+msgstr "번역된 블록 · {} / {}"
 
 msgid "Copy failed"
 msgstr "복사 실패"

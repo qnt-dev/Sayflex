@@ -1724,8 +1724,8 @@ msgstr "Блок не вибрано"
 msgid "No translated blocks"
 msgstr "Немає перекладених блоків"
 
-msgid "{} of {} blocks translated"
-msgstr "Перекладено {} з {} блоків"
+msgid "Translated blocks · {} / {}"
+msgstr "Перекладено блоків · {} з {}"
 
 msgid "Copy failed"
 msgstr "Не вдалося скопіювати"

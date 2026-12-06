@@ -1023,7 +1023,7 @@ export component ScreenImageResult inherits Rectangle {
         options: [
             { value: "original", label: @tr("Save original image"), note: "", reason: "", danger: false, separator: false },
             { value: "translated", label: @tr("Save translated image"),
-              note: root.failed-blocks > 0 ? @tr("{} of {} blocks translated", root.copy-ready-blocks, root.blocks.length) : "",
+              note: root.failed-blocks > 0 ? @tr("Translated blocks · {} / {}", root.copy-ready-blocks, root.blocks.length) : "",
               reason: root.translating ? @tr("Translating…") : !root.can-save-translated ? @tr("No translated text is visible on the image.") : "",
               danger: false, separator: false },
         ];
@@ -1049,7 +1049,7 @@ export component ScreenImageResult inherits Rectangle {
         property <string> selection-kind: !self.has-selection ? ""
             : root.blocks[root.selected-block].copy-ready ? @tr("Translation") : @tr("Original text");
         property <string> readiness: root.source-retained ? @tr("The original text was kept.")
-            : @tr("{} of {} blocks translated", root.copy-ready-blocks, root.blocks.length);
+            : @tr("Translated blocks · {} / {}", root.copy-ready-blocks, root.blocks.length);
         options: [
             { value: "selected", label: @tr("Selected block"), note: self.selection-kind,
               reason: self.has-selection ? "" : @tr("No block selected"), danger: false, separator: false },
