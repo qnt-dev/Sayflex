@@ -166,12 +166,10 @@ pub(crate) fn fragment_edit(
     repairs(source, target)
         .filter(|rule| rule.scope == MatchScope::UniqueFragment)
         .find_map(|rule| {
-            let start = unique_match(decoded, &rule.rejected)?;
-            unique_match(source_text, &rule.source)?;
-            Some((
-                start..start + rule.rejected.len(),
-                rule.replacement.as_str(),
-            ))
+            let source_range = unique_phrase(source_text, &rule.source)?;
+            let target_range = unique_phrase(decoded, &rule.rejected)?;
+            aligned_fragment(source_text, source_range, decoded, &target_range)
+                .then_some((target_range, rule.replacement.as_str()))
         })
 }
 
@@ -179,6 +177,49 @@ fn unique_match(text: &str, phrase: &str) -> Option<usize> {
     let mut matches = text.match_indices(phrase);
     let (start, _) = matches.next()?;
     matches.next().is_none().then_some(start)
+}
+
+fn unique_phrase(text: &str, phrase: &str) -> Option<Range<usize>> {
+    let start = unique_match(text, phrase)?;
+    let end = start + phrase.len();
+    let word_character = |character: char| character.is_alphanumeric() || character == '_';
+    if (phrase.starts_with(word_character) && text[..start].ends_with(word_character))
+        || (phrase.ends_with(word_character) && text[end..].starts_with(word_character))
+    {
+        return None;
+    }
+    Some(start..end)
+}
+
+fn aligned_fragment(
+    source: &str,
+    source_range: Range<usize>,
+    target: &str,
+    target_range: &Range<usize>,
+) -> bool {
+    // A source rule may use earlier sentences as context. Its final
+    // non-whitespace byte identifies the sentence whose output may change.
+    let source_anchor = source_range.start
+        + source[source_range.start..source_range.end]
+            .trim_end()
+            .len()
+        - 1;
+    let target_anchor = target_range.start
+        + target[target_range.start..target_range.end]
+            .trim_end()
+            .len()
+        - 1;
+    crate::compact_aligned_sentence_ranges(source, target)
+        .into_iter()
+        .any(|(source_span, target_span)| {
+            (source_span.start..source_span.end).contains(&source_anchor)
+                && target_span.start <= target_range.start
+                && target_anchor < target_span.end
+                && crate::protected_values::protected_values_match(
+                    &source[source_span],
+                    &target[target_span],
+                )
+        })
 }
 
 pub(crate) fn wired_model_part(

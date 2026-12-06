@@ -345,17 +345,46 @@ fn normalize_named_date_input(text: &str, source: TranslationLanguage) -> Cow<'_
 pub fn compact_sentence_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
     use fxtranslate::segment::{IcuSegmenter, Segmenter};
     let protected = crate::protected_values::protected_value_spans(text);
-    let inside_value = |offset| {
-        protected
-            .iter()
-            .any(|&(start, end)| start < offset && offset < end)
-    };
     IcuSegmenter::new()
         .sentences(text)
         .into_iter()
-        .filter(|span| !inside_value(span.start) && !inside_value(span.end))
+        .filter(|span| clear_sentence_bounds(&protected, span.start, span.end))
         .map(|span| span.start..span.end)
         .collect()
+}
+
+/// Corresponding whole sentences eligible for a Compact correction. Pair the
+/// original positions before dropping unsafe ranges, so removing one range
+/// cannot shift later source and target sentences onto each other.
+pub fn compact_aligned_sentence_ranges(
+    source: &str,
+    target: &str,
+) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    use fxtranslate::segment::{IcuSegmenter, Segmenter};
+
+    let segmenter = IcuSegmenter::new();
+    let sources = segmenter.sentences(source);
+    let targets = segmenter.sentences(target);
+    if sources.len() != targets.len() {
+        return Vec::new();
+    }
+    let source_values = crate::protected_values::protected_value_spans(source);
+    let target_values = crate::protected_values::protected_value_spans(target);
+    sources
+        .into_iter()
+        .zip(targets)
+        .filter(|(source, target)| {
+            clear_sentence_bounds(&source_values, source.start, source.end)
+                && clear_sentence_bounds(&target_values, target.start, target.end)
+        })
+        .map(|(source, target)| (source.start..source.end, target.start..target.end))
+        .collect()
+}
+
+fn clear_sentence_bounds(values: &[(usize, usize)], start: usize, end: usize) -> bool {
+    !values
+        .iter()
+        .any(|&(left, right)| (left < start && start < right) || (left < end && end < right))
 }
 
 fn paragraph_units(text: &str) -> Vec<(&str, &str)> {

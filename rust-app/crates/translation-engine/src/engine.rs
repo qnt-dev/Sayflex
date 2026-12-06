@@ -3604,11 +3604,24 @@ fn compact_model_input(text: &str, source: TranslationLanguage) -> Cow<'_, str> 
 
 fn compact_literal_spans(text: &str) -> Vec<(usize, usize)> {
     let mut spans = crate::protected_values::protected_value_spans(text);
+    spans.extend(compact_quoted_spans(text));
+    spans
+}
+
+/// Quote ranges in Compact source or model output, in byte order. A quote
+/// clipped before its closing delimiter extends to the end of the text.
+pub fn compact_quoted_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
     // Titles, labels and quoted filenames can contain spaces or an unlisted extension.
     let mut opening = None;
+    let mut escaped = false;
     for (index, character) in text.char_indices() {
         if let Some((start, closing)) = opening {
-            if character == closing {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' && matches!(closing, '"' | '\'' | '`') {
+                escaped = true;
+            } else if character == closing {
                 spans.push((start, index));
                 opening = None;
             }
@@ -3624,6 +3637,7 @@ fn compact_literal_spans(text: &str) -> Vec<(usize, usize)> {
                 }
                 '‘' => '’',
                 '«' => '»',
+                '「' => '」',
                 '\'' if text[..index]
                     .chars()
                     .next_back()
@@ -3635,6 +3649,10 @@ fn compact_literal_spans(text: &str) -> Vec<(usize, usize)> {
             };
             opening = Some((index, closing));
         }
+    }
+    if let Some((start, _)) = opening {
+        // A selected screenshot or line can end before the closing quote.
+        spans.push((start, text.len()));
     }
     spans
 }
@@ -4738,6 +4756,41 @@ mod tests {
     }
 
     #[test]
+    fn compact_screen_fragment_requires_matching_sentence_and_facts() {
+        use TranslationLanguage::{English, Russian};
+
+        for (source, decoded) in [
+            (
+                "Use the presets. Customize operations such as zoom, track navigation and volume to get started.",
+                "Настройте такие операции, как зум, отслеживайте навигацию и объем, чтобы начать. Используйте профили.",
+            ),
+            (
+                "ReCustomize operations such as zoom, track navigation and volume to get started.",
+                "Настройте такие операции, как зум, отслеживайте навигацию и объем, чтобы начать.",
+            ),
+            (
+                "Create 4 profiles. Customize operations such as zoom, track navigation and volume to finish 12 tasks.",
+                "Создайте 12 профилей. Настройте такие операции, как зум, отслеживайте навигацию и объем, чтобы выполнить 4 задачи.",
+            ),
+        ] {
+            assert_eq!(
+                super::compact_screen_russian_forms(source, decoded.into(), English, Russian),
+                decoded
+            );
+        }
+
+        assert_eq!(
+            super::compact_screen_russian_forms(
+                "Create 4 profiles. Customize operations such as zoom, track navigation and volume to finish 12 tasks.",
+                "Создайте 4 профиля. Настройте такие операции, как зум, отслеживайте навигацию и объем, чтобы выполнить 12 задач.".into(),
+                English,
+                Russian,
+            ),
+            "Создайте 4 профиля. Настройте, например, зум, навигацию по трекам и громкость, чтобы выполнить 12 задач.",
+        );
+    }
+
+    #[test]
     fn compact_screen_rotary_controls_preserve_the_count_directions_and_press_purpose() {
         use TranslationLanguage::{English, Russian};
 
@@ -5017,6 +5070,10 @@ mod tests {
             "The USB3 keyboard is excellent. Read REVIEW.pdf for 25% off."
         );
         assert_eq!(
+            super::compact_model_input(r"Open «C:\Tools\». This is AMAZING!", english),
+            r"Open «C:\Tools\». This is amazing!"
+        );
+        assert_eq!(
             super::compact_model_input(
                 "This product is CUSTOMIZABLE. I ABSOLUTELY love it! It works PERFECTLY.",
                 english
@@ -5034,6 +5091,10 @@ mod tests {
             "The series is SHAMELESS. The band is PERFECT.",
             r#"It is AMAZING.exe, AWESOME_1, or C:\AMAZING\file. Open "this is AMAZING data.pdf"."#,
             r#"Open "this is AMAZING footage.mov" and the page titled “This is AMAZING! and more”."#,
+            r#"Open the page titled "this is AMAZING!"#,
+            r#"Open "the label says \"this is AMAZING! every time"."#,
+            "The caption is 「this is AMAZING! and more」.",
+            "The caption is «this is AMAZING!",
             "It is AMAZING-brand. See https://test.example/AMAZING or amazing@example.test.",
             "Use the {this is AMAZING option} variable. It is `AMAZING`.",
             "It already looks amazing. The file still opens.",

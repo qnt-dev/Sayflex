@@ -15,18 +15,15 @@ pub(super) fn repair_screen_translation(
     let price = repair_price_emphasis(original, translated, source, target, original_block);
     let cursor =
         repair_cursor_translation(original, price.as_deref().unwrap_or(translated)).or(price);
-    let assignment =
-        keyboard_assignment_translation(original, cursor.as_deref().unwrap_or(translated))
-            .or(cursor);
-    let launch =
-        repair_program_launch(original, assignment.as_deref().unwrap_or(translated)).or(assignment);
+    let actions =
+        repair_review_actions(original, cursor.as_deref().unwrap_or(translated)).or(cursor);
     rotary_translation(
         original,
-        launch.as_deref().unwrap_or(translated),
+        actions.as_deref().unwrap_or(translated),
         source,
         target,
     )
-    .or(launch)
+    .or(actions)
 }
 
 fn repair_price_emphasis(
@@ -44,17 +41,15 @@ fn repair_price_emphasis(
             context, russian, source, target,
         )?;
     let originals = rust_translation_engine::compact_sentence_ranges(spanish);
-    let translations = rust_translation_engine::compact_sentence_ranges(russian);
-    if originals.len() != translations.len() {
-        return None;
-    }
-    let index = originals
-        .iter()
-        .position(|span| &spanish[span.clone()] == source_phrase)?;
-    let target = &translations[index];
-    if &russian[target.clone()] != calque || inside_quote(&russian[..target.start]) {
-        return None;
-    }
+    let target = rust_translation_engine::compact_aligned_sentence_ranges(spanish, russian)
+        .into_iter()
+        .find_map(|(source, target)| {
+            (&spanish[source.clone()] == source_phrase
+                && &russian[target.clone()] == calque
+                && !inside_quote(&spanish[..source.start])
+                && !inside_quote(&russian[..target.start]))
+            .then_some(target)
+        })?;
     let context_sentences = original_block.map(rust_translation_engine::compact_sentence_ranges);
     let context_sentences = context_sentences.as_deref().unwrap_or(&originals);
     let context_index = context_sentences
@@ -63,7 +58,11 @@ fn repair_price_emphasis(
     if inside_quote(&context[..context_sentences[context_index].start]) {
         return None;
     }
-    if originals.len() > 1 || context_index > 0 {
+    if originals.len() > 1
+        || !context[..context_sentences[context_index].start]
+            .trim()
+            .is_empty()
+    {
         // After a quantity, “más” can refer to additional items. Require a short
         // appraisal when the surrounding sentences are available.
         let previous = context_sentences.get(context_index.checked_sub(1)?)?;
@@ -77,66 +76,206 @@ fn repair_price_emphasis(
         }
     }
     let mut corrected = russian.to_owned();
-    corrected.replace_range(target.clone(), replacement);
+    corrected.replace_range(target, replacement);
     protected_values_match(russian, &corrected).then_some(corrected)
 }
 
-// The local pivot can render a command to run an executable as the noun
-// "Бег". Require the same literal file immediately after both expressions.
-fn repair_program_launch(spanish: &str, russian: &str) -> Option<String> {
-    fn leading_executable<'a>(sentence: &'a str, instruction: &str) -> Option<&'a str> {
-        let (start, end) = rust_app_core::text_values::technical_literal_spans(sentence)
+// A command in one clause does not explain another clause, even if they
+// mention the same file or both contain a key assignment.
+fn repair_review_actions(spanish: &str, russian: &str) -> Option<String> {
+    if !spanish.contains("tecla por tecla") && !russian.contains("Бег") {
+        return None;
+    }
+    let source_literals = rust_app_core::text_values::technical_literal_spans(spanish);
+    let target_literals = rust_app_core::text_values::technical_literal_spans(russian);
+    let source_quotes = rust_translation_engine::compact_quoted_spans(spanish);
+    let target_quotes = rust_translation_engine::compact_quoted_spans(russian);
+    let mut edits = Vec::new();
+    for (source, target) in
+        rust_translation_engine::compact_aligned_sentence_ranges(spanish, russian)
+    {
+        let sources = action_clauses(
+            spanish,
+            source,
+            &source_literals,
+            &source_quotes,
+            &[" y ", " o "],
+        );
+        let targets = action_clauses(
+            russian,
+            target,
+            &target_literals,
+            &target_quotes,
+            &[" и ", " или "],
+        );
+        if !sources
+            .iter()
+            .map(|(_, boundary)| boundary)
+            .eq(targets.iter().map(|(_, boundary)| boundary))
+        {
+            continue;
+        }
+        for ((source, _), (target, _)) in sources.into_iter().zip(targets) {
+            if span_contains(&source_quotes, source.start)
+                || span_contains(&target_quotes, target.start)
+            {
+                continue;
+            }
+            let source_clause = &spanish[source];
+            let target_clause = &russian[target.clone()];
+            let edit = program_launch_edit(source_clause, target_clause)
+                .or_else(|| keyboard_assignment_edit(source_clause, target_clause));
+            if let Some((span, replacement)) = edit
+                && protected_values_match(source_clause, target_clause)
+                && same_literal_sequence(source_clause, target_clause)
+            {
+                edits.push((
+                    target.start + span.start..target.start + span.end,
+                    replacement,
+                ));
+            }
+        }
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    let mut result = russian.to_owned();
+    for (span, replacement) in edits.into_iter().rev() {
+        result.replace_range(span, replacement);
+    }
+    protected_values_match(russian, &result).then_some(result)
+}
+
+#[derive(PartialEq, Eq)]
+enum ClauseBoundary {
+    Punctuation(char),
+    Conjunction,
+    End,
+}
+
+fn action_clauses(
+    text: &str,
+    sentence: Range<usize>,
+    literals: &[(usize, usize)],
+    quotes: &[(usize, usize)],
+    conjunctions: &[&str],
+) -> Vec<(Range<usize>, ClauseBoundary)> {
+    fn push_clause(
+        text: &str,
+        range: Range<usize>,
+        boundary: ClauseBoundary,
+        clauses: &mut Vec<(Range<usize>, ClauseBoundary)>,
+    ) {
+        let untrimmed = &text[range.clone()];
+        let left_trimmed = untrimmed.trim_start();
+        let start = range.start + untrimmed.len() - left_trimmed.len();
+        let end = start + left_trimmed.trim_end().len();
+        if start < end {
+            clauses.push((start..end, boundary));
+        }
+    }
+
+    let mut clauses = Vec::new();
+    let mut start = sentence.start;
+    let mut nesting = 0_u32;
+    for (offset, ch) in text[sentence.clone()].char_indices() {
+        let index = sentence.start + offset;
+        if index < start {
+            continue;
+        }
+        let separator = match ch {
+            ',' if !comma_between_digits(text, index) => Some((1, ClauseBoundary::Punctuation(ch))),
+            ';' | ':' => Some((1, ClauseBoundary::Punctuation(ch))),
+            ' ' => conjunctions
+                .iter()
+                .find(|token| text[index..sentence.end].starts_with(**token))
+                .map(|token| (token.len(), ClauseBoundary::Conjunction)),
+            _ => None,
+        };
+        if (separator.is_none() && !matches!(ch, '(' | '[' | '{' | ')' | ']' | '}'))
+            || span_contains(literals, index)
+            || span_contains(quotes, index)
+        {
+            continue;
+        }
+        match ch {
+            '(' | '[' | '{' => nesting = nesting.saturating_add(1),
+            ')' | ']' | '}' => nesting = nesting.saturating_sub(1),
+            _ => {
+                if nesting == 0
+                    && let Some((width, boundary)) = separator
+                {
+                    push_clause(text, start..index, boundary, &mut clauses);
+                    start = index + width;
+                }
+            }
+        }
+    }
+    push_clause(text, start..sentence.end, ClauseBoundary::End, &mut clauses);
+    clauses
+}
+
+fn span_contains(spans: &[(usize, usize)], index: usize) -> bool {
+    let before_or_at = spans.partition_point(|&(start, _)| start <= index);
+    before_or_at > 0 && index < spans[before_or_at - 1].1
+}
+
+fn comma_between_digits(text: &str, index: usize) -> bool {
+    use rust_app_core::text_values::decimal_digit;
+
+    text[..index]
+        .chars()
+        .next_back()
+        .and_then(decimal_digit)
+        .is_some()
+        && text[index + 1..]
+            .chars()
+            .next()
+            .and_then(decimal_digit)
+            .is_some()
+}
+
+fn same_literal_sequence(source: &str, target: &str) -> bool {
+    use rust_app_core::text_values::technical_literal_spans;
+
+    technical_literal_spans(source)
+        .into_iter()
+        .map(|(start, end)| &source[start..end])
+        .eq(technical_literal_spans(target)
+            .into_iter()
+            .map(|(start, end)| &target[start..end]))
+}
+
+fn program_launch_edit(spanish: &str, russian: &str) -> Option<(Range<usize>, &'static str)> {
+    fn leading_executable<'a>(clause: &'a str, instruction: &str) -> Option<&'a str> {
+        let (start, end) = rust_app_core::text_values::technical_literal_spans(clause)
             .into_iter()
             .next()?;
-        let prefix = sentence[..start]
-            .trim_end_matches(['"', '«', '“'])
-            .trim_end();
-        let filename = &sentence[start..end];
+        let prefix = clause[..start].trim_end_matches(['"', '«', '“']).trim_end();
+        let filename = &clause[start..end];
         (prefix.eq_ignore_ascii_case(instruction)
             && filename.to_ascii_lowercase().ends_with(".exe"))
         .then_some(filename)
     }
 
-    let files: Vec<_> = rust_translation_engine::compact_sentence_ranges(spanish)
-        .into_iter()
-        .filter_map(|span| leading_executable(&spanish[span], "ejecutar"))
-        .collect();
-    if files.is_empty() {
-        return None;
-    }
     const NOUN: &str = "Бег";
-    let mut result = None;
-    for span in rust_translation_engine::compact_sentence_ranges(russian)
-        .into_iter()
-        .rev()
-    {
-        if let Some(file) = leading_executable(&russian[span.clone()], NOUN)
-            && files.contains(&file)
-        {
-            result
-                .get_or_insert_with(|| russian.to_owned())
-                .replace_range(span.start..span.start + NOUN.len(), "Запустить");
-        }
-    }
-    result.filter(|candidate| protected_values_match(russian, candidate))
+    let executable = leading_executable(spanish, "ejecutar")?;
+    (russian.starts_with(NOUN) && leading_executable(russian, NOUN) == Some(executable))
+        .then_some((0..NOUN.len(), "Запустить"))
 }
 
-// Correct only the known erroneous phrase in the result. Changing the English
-// model input can change the wording of the neighboring program instructions.
-fn keyboard_assignment_translation(spanish: &str, russian: &str) -> Option<String> {
+// Keep the correction scoped to the bad phrase in the decoded clause. A
+// different English input can change the neighboring program instructions.
+fn keyboard_assignment_edit(spanish: &str, russian: &str) -> Option<(Range<usize>, &'static str)> {
     unquoted_assignment(spanish, &["asignar", "asigna"], "tecla por tecla")?;
     let verbs = ["назначить", "назначьте", "назначите"];
     let keys = unquoted_assignment(russian, &verbs, "клавишу по ключу").or_else(|| {
         unquoted_assignment(russian, &verbs, "клавишу").filter(|span| {
             let after = russian[span.end..].trim_start();
-            after.is_empty()
-                || after.starts_with(['.', ',', ';', '!', '?'])
-                || after.starts_with("и ")
+            after.is_empty() || after.starts_with(['.', ',', ';', '!', '?'])
         })
     })?;
-    let mut corrected = russian.to_owned();
-    corrected.replace_range(keys, "каждую клавишу отдельно");
-    protected_values_match(russian, &corrected).then_some(corrected)
+    Some((keys, "каждую клавишу отдельно"))
 }
 
 fn unquoted_assignment(text: &str, verbs: &[&str], repeated: &str) -> Option<Range<usize>> {
@@ -166,11 +305,9 @@ fn unquoted_assignment(text: &str, verbs: &[&str], repeated: &str) -> Option<Ran
 }
 
 fn inside_quote(before: &str) -> bool {
-    ['"', '\'', '`']
-        .iter()
-        .any(|&mark| before.matches(mark).count() % 2 != 0)
-        || before.rfind('«') > before.rfind('»')
-        || before.rfind('“') > before.rfind('”')
+    rust_translation_engine::compact_quoted_spans(before)
+        .last()
+        .is_some_and(|&(_, end)| end == before.len())
 }
 
 pub(super) fn screen_model_input(
@@ -281,14 +418,15 @@ fn repair_cursor_translation(original: &str, russian: &str) -> Option<String> {
     if !original.contains(CURSOR_DIRECTION) {
         return None;
     }
-    let originals = rust_translation_engine::compact_sentence_ranges(original);
-    let translations = rust_translation_engine::compact_sentence_ranges(russian);
-    if originals.len() != translations.len() {
-        return None;
-    }
     let mut result = None;
-    for (source, target) in originals.into_iter().zip(translations).rev() {
+    for (source, target) in
+        rust_translation_engine::compact_aligned_sentence_ranges(original, russian)
+            .into_iter()
+            .rev()
+    {
         if inside_quote(&original[..source.start])
+            || inside_quote(&russian[..target.start])
+            || !protected_values_match(&original[source.clone()], &russian[target.clone()])
             || !cursor_directive(original[source].trim()).is_some_and(|rule| rule.moves_pointer)
         {
             continue;
@@ -639,14 +777,6 @@ mod tests {
             .as_deref(),
             Some("Чтобы настроить клавиатуру, выберите слой и назначите каждую клавишу отдельно.")
         );
-        let instruction =
-            r#"Запустить "Tools.exe" в \Release, назначить клавишу по ключу и Download."#;
-        assert_eq!(
-            repair_screen_translation(source, instruction, Spanish, Russian, None).as_deref(),
-            Some(
-                r#"Запустить "Tools.exe" в \Release, назначить каждую клавишу отдельно и Download."#
-            )
-        );
         for (source, russian) in [
             ("Asignar llave por llave.", bad_target),
             ("La app reasigna tecla por tecla.", bad_target),
@@ -664,12 +794,52 @@ mod tests {
             (source, "Назначить клавишу F5."),
             (source, "Назначить клавишу и назначить клавишу."),
             (source, "Назначить каждую клавишу отдельно."),
+            (
+                "Primero, asigna tecla por tecla. Luego, asigna una tecla.",
+                "Сначала настройте всё по отдельности. Затем назначьте клавишу.",
+            ),
+            (
+                "Asigna tecla por tecla y asigna una tecla.",
+                "Настройте всё по отдельности и назначьте клавишу.",
+            ),
+            (
+                "Asigna tecla por tecla; asigna una tecla.",
+                "Настройте всё по отдельности; назначьте клавишу.",
+            ),
+            (
+                r#"Asigna tecla por tecla para "MAIN.exe"."#,
+                r#"Назначьте клавишу для "OTHER.exe"."#,
+            ),
         ] {
             assert!(
                 repair_screen_translation(source, russian, Spanish, Russian, None).is_none(),
                 "{source} / {russian}"
             );
         }
+    }
+
+    #[test]
+    fn spanish_review_repairs_only_aligned_executable_and_assignment_clauses() {
+        let source = r#"Descargar del enlace del Drive, ejecutar "MINI KeyBoard.exe" en \Release, asignar tecla por tecla y Download (bajar al teclado)."#;
+        let raw = r#"Загрузите с ссылки на диск, Бег "MINI KeyBoard.exe" в \Release, назначить клавишу по ключу и Download (передать на клавиатуру)."#;
+        let expected = r#"Загрузите с ссылки на диск, Запустить "MINI KeyBoard.exe" в \Release, назначить каждую клавишу отдельно и Download (передать на клавиатуру)."#;
+        assert_eq!(
+            repair_screen_translation(source, raw, Spanish, Russian, None).as_deref(),
+            Some(expected)
+        );
+        assert!(protected_values_match(source, expected));
+    }
+
+    #[test]
+    fn spanish_review_preserves_assignment_quoted_with_commas_and_conjunctions() {
+        let source =
+            "Asigna tecla por tecla. Lea 「Ahora, asigna tecla por tecla y confirme aquí」.";
+        let raw = "Назначьте клавишу по ключу. Читайте 「Теперь, назначьте клавишу по ключу и подтвердите здесь」.";
+        let expected = "Назначьте каждую клавишу отдельно. Читайте 「Теперь, назначьте клавишу по ключу и подтвердите здесь」.";
+        assert_eq!(
+            repair_screen_translation(source, raw, Spanish, Russian, None).as_deref(),
+            Some(expected)
+        );
     }
 
     #[test]
@@ -729,6 +899,18 @@ mod tests {
             repair_screen_translation(source, translated, Spanish, Russian, None).as_deref(),
             Some(r#"Хотя ПО ограничено. Запустить "Tools 2.exe" в \Release."#)
         );
+        for (original, output) in [
+            (
+                r#"Ejecutar "Tools 2.exe". El título para "Tools 2.exe" dice Carrera."#,
+                r#"Запустить "Tools 2.exe". Бег "Tools 2.exe"."#,
+            ),
+            (
+                r#"Ejecutar "Tools 2.exe"; el título para "Tools 2.exe" dice Carrera."#,
+                r#"Запустить "Tools 2.exe"; Бег "Tools 2.exe"."#,
+            ),
+        ] {
+            assert!(repair_screen_translation(original, output, Spanish, Russian, None).is_none());
+        }
         for other in [
             r#"Describir el archivo "Tools 2.exe" en \Release."#,
             r#"Ejecutar "Other.exe" en \Release."#,
