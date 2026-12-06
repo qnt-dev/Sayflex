@@ -17,7 +17,9 @@ param(
     [string]$MsixPath,
     [string]$MsixIdentityName,
     [string]$MsixPublisher,
-    [switch]$TestNvidia
+    [switch]$TestNvidia,
+    # Known absolute roots from this packaging invocation, kept out of artifacts.
+    [string[]]$BuildPathRoots = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -106,6 +108,11 @@ $files | Format-Table -AutoSize
 $failures = New-Object System.Collections.Generic.List[string]
 Get-DesktopInferenceImportFailures -DesktopPath (Join-Path $appRoot 'SayFlex.exe') |
     ForEach-Object { $failures.Add($_) }
+if (-not $TestNvidia) {
+    $buildRoots = $BuildPathRoots + @((Split-Path -Parent $rustRoot), $env:USERPROFILE, $env:CARGO_HOME)
+    Get-SayFlexBuildPathFailures -AppDirectory $appRoot -BuildRoots $buildRoots |
+        ForEach-Object { $failures.Add($_) }
+}
 
 # Compact translation choices are downloaded language packages, not another
 # bundled execution stack. Validate every curated English pair embedded into
@@ -452,6 +459,7 @@ if ($failures.Count -gt 0) {
 
 $checked = @('file set', 'build manifest', 'binary build identity', 'Cargo.lock', 'backend manifest', 'versions', 'Control Flow Guard', "protocol $protocol")
 if ($TestNvidia) { $checked += 'isolated test marker, source snapshot and no bundled NVIDIA DLLs' }
+else { $checked += 'embedded build paths' }
 if ($installerChecked) { $checked += 'installer checksum' }
 if ($msixChecked) { $checked += 'MSIX identity, checksum and payload' }
 if ($RequireSignature) { $checked += 'Authenticode signatures' }

@@ -3,6 +3,38 @@ $ErrorActionPreference = 'Stop'
 $module = Join-Path $PSScriptRoot '..\release-validation.psm1'
 Import-Module $module -Force
 
+Describe 'SayFlex staged binary build paths' {
+    It 'reports only categories and payload paths for mixed separators and encodings' {
+        $app = Join-Path $TestDrive 'build-path-scan'
+        New-Item -ItemType Directory -Path (Join-Path $app 'runtime') -Force | Out-Null
+        $buildName = "Developer $([char]0x00e9)"
+        $knownRoot = "R:\Build\$buildName"
+        $utf8 = [Text.Encoding]::UTF8.GetBytes("r:/build\$buildName/crate.rs`0")
+        $wideProfile = [Text.Encoding]::Unicode.GetBytes("T:/Users\Example/project\main.rs`0")
+        $wideNative = [Text.Encoding]::BigEndianUnicode.GetBytes("U:\source/whisper.cpp\ggml/src\ggml-cuda.cu`0")
+        [IO.File]::WriteAllBytes((Join-Path $app 'desktop.exe'), [byte[]]([byte[]]::new(131071) + $utf8))
+        [IO.File]::WriteAllBytes((Join-Path $app 'runtime/worker.dll'), [byte[]](@(1) + $wideProfile + @(2) + $wideNative))
+        $clean = [Text.Encoding]::UTF8.GetBytes(
+            "R:\Build\${buildName}-other\crate.rs`0/cargo/whisper.cpp/src/whisper.cpp`0" +
+            "https://example.invalid/whisper.cpp/src/whisper.cpp`0" +
+            "T:/Users/Example/Desktop/README.md`0U:/ggml/src/ggml.c`0"
+        )
+        [IO.File]::WriteAllBytes((Join-Path $app 'clean.exe'), $clean)
+        [IO.File]::WriteAllBytes((Join-Path $app 'ignored.txt'), $utf8)
+
+        $matches = @(Get-SayFlexBuildPathFailures -AppDirectory $app -BuildRoots @($knownRoot))
+        $matches.Count | Should -Be 3
+        $matches | Should -Contain 'build-root: desktop.exe'
+        $matches | Should -Contain 'user-profile-source: runtime/worker.dll'
+        $matches | Should -Contain 'whisper-native-source: runtime/worker.dll'
+    }
+
+    It 'reports an unavailable payload without echoing its filesystem path' {
+        $missing = Join-Path $TestDrive 'missing-build-path-scan'
+        Get-SayFlexBuildPathFailures -AppDirectory $missing | Should -Be 'binary-scan-unavailable: .'
+    }
+}
+
 Describe 'SayFlex public release source' {
     BeforeEach {
         $fixture = Join-Path $TestDrive ([Guid]::NewGuid().ToString('N'))

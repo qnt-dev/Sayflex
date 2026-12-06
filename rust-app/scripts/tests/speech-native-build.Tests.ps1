@@ -1,6 +1,49 @@
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot '..\speech-native-build.psm1') -Force
 
+Describe 'Whisper native diagnostic source labels' {
+    $cmake = Get-Command cmake -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    It 'labels only the private native sources and leaves an existing label intact' -Skip:(-not $cmake) {
+        $out = Join-Path $TestDrive 'whisper-rs-sys-abc123\out'
+        $source = Join-Path $out 'whisper.cpp'
+        $build = Join-Path $out 'build'
+        foreach ($directory in @('ggml\src', 'examples')) {
+            New-Item -ItemType Directory -Force -Path (Join-Path $source $directory) | Out-Null
+        }
+        New-Item -ItemType Directory -Force -Path $build | Out-Null
+        $cudaSource = Join-Path $source 'ggml\src\fixture.cu'
+        $example = Join-Path $source 'examples\fixture.cpp'
+        $original = 'const char * name = __FILE__;'
+        [IO.File]::WriteAllText($cudaSource, $original, [Text.UTF8Encoding]::new($true))
+        [IO.File]::WriteAllText($example, $original)
+        $driver = Join-Path $TestDrive 'apply-whisper-labels.cmake'
+        @'
+cmake_minimum_required(VERSION 3.17)
+set(CMAKE_CURRENT_SOURCE_DIR "${fixture_source}")
+set(CMAKE_BINARY_DIR "${fixture_build}")
+include("${hook}")
+'@ | Set-Content -LiteralPath $driver -Encoding ascii
+        $hook = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\whisper-source-paths.cmake'))
+        $arguments = @("-Dfixture_source=$source", "-Dfixture_build=$build", "-Dhook=$hook", '-P', $driver)
+        $previousOut = $env:OUT_DIR
+        try {
+            $env:OUT_DIR = $out
+            & $cmake.Source @arguments
+            $LASTEXITCODE | Should Be 0
+            $firstResult = [IO.File]::ReadAllText($cudaSource).Replace("`r`n", "`n")
+            $firstResult | Should Be ('#line 1 "whisper.cpp/ggml/src/fixture.cu"' + "`n" + $original)
+            [IO.File]::ReadAllBytes($cudaSource)[0] | Should Be 239
+            [IO.File]::ReadAllText($example) | Should Be $original
+            $timestamp = [IO.File]::GetLastWriteTimeUtc($cudaSource)
+            & $cmake.Source @arguments
+            $LASTEXITCODE | Should Be 0
+            [IO.File]::GetLastWriteTimeUtc($cudaSource) | Should Be $timestamp
+        } finally {
+            $env:OUT_DIR = $previousOut
+        }
+    }
+}
+
 function New-SpeechBuildFixture {
     param([string]$Directory, [string]$Backend)
 

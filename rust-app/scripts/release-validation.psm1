@@ -639,6 +639,207 @@ function Get-InstalledPayloadFilePaths {
         Sort-Object
 }
 
+function Get-SayFlexBuildPathFailures {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$AppDirectory,
+        [string[]]$BuildRoots = @()
+    )
+
+    try {
+        $root = (Get-Item -LiteralPath $AppDirectory -ErrorAction Stop).FullName
+        $paths = Get-InstalledPayloadFilePaths -AppDirectory $root -ErrorAction Stop
+        if (-not ('SayFlex.Release.BuildPathScanner' -as [type])) {
+            Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
+
+namespace SayFlex.Release
+{
+    public sealed class BuildPathScanner
+    {
+        private const int BlockSize = 128 * 1024;
+        // A Windows long path can contain up to 32767 UTF-16 code units.
+        private const int Lookahead = 32768 * 4;
+        private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
+        private static readonly Encoding Utf16LE = new UnicodeEncoding(false, false, true);
+        private static readonly Encoding Utf16BE = new UnicodeEncoding(true, false, true);
+        private static readonly string[] NativeExtensions =
+            { ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".cu", ".cuh" };
+        private readonly string[] roots;
+
+        public BuildPathScanner(string[] buildRoots)
+        {
+            roots = Array.ConvertAll(buildRoots, root =>
+                Normalize((root ?? String.Empty).Trim()).TrimEnd('/'));
+        }
+
+        public int Scan(string filePath)
+        {
+            using (var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                // Keep two bytes of lookbehind for a UNC root, and preserve the
+                // complete candidate window for paths spanning a read boundary.
+                var bytes = new byte[2 + BlockSize + Lookahead];
+                int start = 0;
+                int count = 0;
+                int hits = 0;
+                while (true)
+                {
+                    bool endOfFile = false;
+                    while (count < bytes.Length)
+                    {
+                        int read = stream.Read(bytes, count, bytes.Length - count);
+                        if (read == 0) { endOfFile = true; break; }
+                        count += read;
+                    }
+                    int end = endOfFile ? count : start + BlockSize;
+                    for (int i = start; i < end; i++)
+                    {
+                        hits |= ScanAt(bytes, count, i, 1, false, Utf8);
+                        hits |= ScanAt(bytes, count, i, 2, false, Utf16LE);
+                        hits |= ScanAt(bytes, count, i, 2, true, Utf16BE);
+                        if (hits == 7) { return hits; }
+                    }
+                    if (endOfFile) { return hits; }
+                    count -= end - 2;
+                    Buffer.BlockCopy(bytes, end - 2, bytes, 0, count);
+                    start = 2;
+                }
+            }
+        }
+
+        private int ScanAt(byte[] bytes, int count, int start, int unit, bool bigEndian, Encoding encoding)
+        {
+            if (count - start < 3 * unit) { return 0; }
+            int first = ReadUnit(bytes, start, unit, bigEndian);
+            if (!IsAsciiLetter(first) && !IsSlash(first)) { return 0; }
+            int second = ReadUnit(bytes, start + unit, unit, bigEndian);
+            int third = ReadUnit(bytes, start + 2 * unit, unit, bigEndian);
+            bool drive = IsAsciiLetter(first) && second == ':' && IsSlash(third);
+            // The final letter of a URL scheme also precedes a colon and slash.
+            if (drive && start >= unit && third == '/' && count - start >= 4 * unit
+                && ReadUnit(bytes, start + 3 * unit, unit, bigEndian) == '/'
+                && IsAsciiLetter(ReadUnit(bytes, start - unit, unit, bigEndian)))
+            {
+                return 0;
+            }
+            bool unc = IsSlash(first) && IsSlash(second) && !IsSlash(third)
+                && (start < unit || IsUncBoundary(ReadUnit(bytes, start - unit, unit, bigEndian)));
+            if (!drive && !unc) { return 0; }
+
+            int end = start + (drive ? 3 : 2) * unit;
+            int limit = Math.Min(count, start + Lookahead);
+            while (end <= limit - unit)
+            {
+                int character = ReadUnit(bytes, end, unit, bigEndian);
+                if (character < 32 || character == '"' || character == '<' || character == '>'
+                    || character == '|' || character == '?' || character == '*' || character == ':')
+                {
+                    break;
+                }
+                end += unit;
+            }
+
+            try
+            {
+                return Classify(Normalize(encoding.GetString(bytes, start, end - start).TrimEnd()), drive);
+            }
+            catch (DecoderFallbackException)
+            {
+                return 0;
+            }
+        }
+
+        private int Classify(string path, bool drive)
+        {
+            int hits = 0;
+            foreach (string root in roots)
+            {
+                if (root.Length > 0 && path.StartsWith(root, StringComparison.OrdinalIgnoreCase)
+                    && (path.Length == root.Length || path[root.Length] == '/'))
+                {
+                    hits |= 1;
+                    break;
+                }
+            }
+            bool native = Array.Exists(NativeExtensions,
+                suffix => path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase));
+            if (drive && path.IndexOf("/users/", 2, StringComparison.OrdinalIgnoreCase) == 2
+                && path.IndexOf('/', 9) > 9
+                && (native || path.EndsWith(".rs", StringComparison.OrdinalIgnoreCase)))
+            {
+                hits |= 2;
+            }
+            if (native && (HasComponent(path, "/whisper.cpp/src/")
+                || HasComponent(path, "/whisper.cpp/include/")
+                || HasComponent(path, "/whisper.cpp/ggml/")
+                || (HasComponent(path, "/whisper-rs-sys-") && HasComponent(path, "/ggml/src/"))))
+            {
+                hits |= 4;
+            }
+            return hits;
+        }
+
+        private static bool HasComponent(string path, string component)
+        {
+            return path.IndexOf(component, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static string Normalize(string path)
+        {
+            var result = new StringBuilder(path.Length);
+            foreach (char character in path)
+            {
+                if (IsSlash(character))
+                {
+                    if (result.Length == 0 || result[result.Length - 1] != '/') { result.Append('/'); }
+                }
+                else { result.Append(character); }
+            }
+            return result.ToString();
+        }
+
+        private static int ReadUnit(byte[] bytes, int index, int unit, bool bigEndian)
+        {
+            if (unit == 1) { return bytes[index]; }
+            return bigEndian ? (bytes[index] << 8) | bytes[index + 1]
+                             : bytes[index] | (bytes[index + 1] << 8);
+        }
+
+        private static bool IsAsciiLetter(int character)
+        {
+            return (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z');
+        }
+
+        private static bool IsSlash(int character) { return character == '/' || character == '\\'; }
+        private static bool IsUncBoundary(int character) { return character != ':' && !IsSlash(character); }
+    }
+}
+'@
+        }
+        $scanner = [SayFlex.Release.BuildPathScanner]::new($BuildRoots)
+    } catch {
+        'binary-scan-unavailable: .'
+        return
+    }
+
+    $categories = @('build-root', 'user-profile-source', 'whisper-native-source')
+    foreach ($path in $paths) {
+        if ([IO.Path]::GetExtension($path) -notin @('.exe', '.dll')) { continue }
+        try {
+            $hits = $scanner.Scan((Join-Path $root $path))
+        } catch {
+            "binary-scan-unavailable: $path"
+            continue
+        }
+        for ($index = 0; $index -lt $categories.Count; $index++) {
+            if ($hits -band (1 -shl $index)) { "$($categories[$index]): $path" }
+        }
+    }
+}
+
 function Get-DesktopInferenceImportFailures {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$DesktopPath)
@@ -843,4 +1044,4 @@ function Assert-SayFlexControlFlowGuard {
     }
 }
 
-Export-ModuleMember -Function Assert-SayFlexPublicReleaseSource, Assert-SayFlexControlFlowGuard, Assert-SayFlexDebugSymbols, Get-SayFlexInteractiveSmokeCheckIds, Get-SayFlexAutomatedSmokeCheckIds, Get-InstallerArtifactFailures, Get-SmokeEvidenceFailures, Get-DelayedClipboardImageReceiptFailures, Get-MsixLayoutFailures, Get-MsixArtifactFailures, Get-DesktopInferenceImportFailures, Get-InstalledPayloadFilePaths, Get-RetiredCompanionPayloadFailures
+Export-ModuleMember -Function Assert-SayFlexPublicReleaseSource, Assert-SayFlexControlFlowGuard, Assert-SayFlexDebugSymbols, Get-SayFlexInteractiveSmokeCheckIds, Get-SayFlexAutomatedSmokeCheckIds, Get-InstallerArtifactFailures, Get-SmokeEvidenceFailures, Get-DelayedClipboardImageReceiptFailures, Get-MsixLayoutFailures, Get-MsixArtifactFailures, Get-DesktopInferenceImportFailures, Get-InstalledPayloadFilePaths, Get-RetiredCompanionPayloadFailures, Get-SayFlexBuildPathFailures

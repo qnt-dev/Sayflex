@@ -245,6 +245,12 @@ try {
     $vsEnvironment.CudaToolkitDir = $cudaRoot
     $vsEnvironment.VULKAN_SDK = $vulkanRoot
     $vsEnvironment.CUDACXX = $nvcc
+    if (-not $TestNvidia) {
+        # Standard packaging uses fresh private Cargo targets. Leave the local
+        # test channel's shared development targets as they are.
+        $vsEnvironment['CMAKE_PROJECT_whisper.cpp_INCLUDE_BEFORE'] =
+            Join-Path $PSScriptRoot 'whisper-source-paths.cmake'
+    }
     foreach ($name in $vsEnvironment.Keys) {
         $previousValue = [Environment]::GetEnvironmentVariable($name)
         if ($previousValue -ceq $vsEnvironment[$name]) { continue }
@@ -723,6 +729,7 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
 
         & (Join-Path $PSScriptRoot 'validate-release.ps1') `
             -AppDirectory $output `
+            -BuildPathRoots @($sourcePaths | ForEach-Object { $_.Path }) `
             -TestNvidia:$TestNvidia
         if ($LASTEXITCODE -ne 0) { throw 'Release validation failed.' }
         $publishSucceeded = $true
