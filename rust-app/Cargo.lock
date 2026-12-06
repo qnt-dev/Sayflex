@@ -5792,6 +5792,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "image",
+ "oar-ocr-core",
  "rust-app-core",
  "rust-model-manager",
  "rust-ocr-engine",

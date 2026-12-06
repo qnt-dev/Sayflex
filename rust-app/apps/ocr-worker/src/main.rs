@@ -15,6 +15,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
+#[cfg(feature = "screen-translation")]
+use oar_ocr_core::core::OrtGlobalThreadPoolOptions;
 use rust_ocr_engine::{CancellationToken, OcrEngine, OcrError, decode_rgba_request};
 #[cfg(feature = "screen-translation")]
 use rust_ocr_engine::{PpOcrAdapter, PpOcrModelPaths};
@@ -452,6 +454,16 @@ fn configured_engine() -> (Option<OcrEngine>, &'static str) {
     }) else {
         return (None, "ppocrv5-cpu-unavailable");
     };
+    // The worker runs one inference job at a time. Share the default-sized
+    // ONNX Runtime pools across the detector, orientation model and recognizers.
+    match OrtGlobalThreadPoolOptions::new().commit() {
+        Ok(true) => {}
+        Ok(false) => eprintln!("ocr startup: keeping the existing ONNX Runtime configuration"),
+        Err(error) => {
+            eprintln!("ocr startup: could not configure shared ONNX Runtime pools: {error}")
+        }
+    }
+
     let paths = PpOcrModelPaths::from_bundle_root(root);
     match PpOcrAdapter::load(&paths) {
         Ok(adapter) => (Some(OcrEngine::new(Arc::new(adapter))), "ppocrv5-cpu"),
