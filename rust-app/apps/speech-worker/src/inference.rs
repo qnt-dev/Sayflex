@@ -366,6 +366,9 @@ fn inference_loop(
                 reload_target = Some((catalog_id.clone(), path.clone()));
                 let previously_loaded = loaded_catalog_id.take();
                 engine.set_language(selected_language.locale());
+                let _ = events.send(SpeechWorkerEvent::ModelPrepareStarted {
+                    catalog_id: catalog_id.clone(),
+                });
                 match engine.prepare(&path) {
                     Ok(prepared) => {
                         let _ = events.send(SpeechWorkerEvent::ModelReady {
@@ -407,6 +410,9 @@ fn inference_loop(
                 };
                 stable_prefix = None;
                 engine.set_language(selected_language.locale());
+                let _ = events.send(SpeechWorkerEvent::ModelPrepareStarted {
+                    catalog_id: catalog_id.clone(),
+                });
                 match engine.prepare(&path) {
                     Ok(prepared) => {
                         let _ = events.send(SpeechWorkerEvent::ModelReady {

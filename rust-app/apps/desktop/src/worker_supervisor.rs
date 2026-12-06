@@ -78,6 +78,7 @@ pub(crate) const WORKER_STARTUP_STABILITY: Duration = Duration::from_secs(2);
 // The Ready reply includes a disk inventory that can rehash several gigabytes
 // when verification receipts are missing or stale.
 const WORKER_STARTUP_DEADLINE: Duration = Duration::from_secs(300);
+const SPEECH_MODEL_PREPARE_DEADLINE: Duration = Duration::from_secs(300);
 
 pub(crate) static NEXT_WORKER_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
@@ -85,6 +86,7 @@ pub(crate) struct WorkerProcess {
     pub(crate) child: Child,
     pub(crate) instance_id: u64,
     startup: Option<WorkerStartup>,
+    speech_model_prepare: SpeechModelPrepareWatchdog,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -140,6 +142,48 @@ impl WorkerStartup {
 
     fn inherit_retry(&mut self, previous: Option<Self>) {
         self.is_retry = previous.is_some_and(|startup| !startup.has_replied());
+    }
+}
+
+#[derive(Debug, Default)]
+enum SpeechModelPrepareWatchdog {
+    #[default]
+    Idle,
+    Waiting {
+        catalog_id: String,
+        deadline: Instant,
+    },
+    TimedOut,
+}
+
+impl SpeechModelPrepareWatchdog {
+    fn observe(&mut self, event: &SpeechWorkerEvent, now: Instant) {
+        match event {
+            SpeechWorkerEvent::ModelPrepareStarted { catalog_id } => {
+                *self = Self::Waiting {
+                    catalog_id: catalog_id.clone(),
+                    deadline: now + SPEECH_MODEL_PREPARE_DEADLINE,
+                };
+            }
+            SpeechWorkerEvent::ModelReady { catalog_id, .. } if matches!(&*self, Self::Waiting { catalog_id: waiting, .. } if waiting == catalog_id) =>
+            {
+                *self = Self::Idle;
+            }
+            SpeechWorkerEvent::Failed {
+                session_id: None,
+                code,
+                ..
+            } if code == "model_prepare" && matches!(self, Self::Waiting { .. }) => {
+                // Both prepare paths emit this error from the same serial
+                // inference actor that announces the start.
+                *self = Self::Idle;
+            }
+            _ => {}
+        }
+    }
+
+    fn is_expired(&self, now: Instant) -> bool {
+        matches!(self, Self::Waiting { deadline, .. } if now >= *deadline)
     }
 }
 
@@ -435,11 +479,19 @@ impl Workers {
                 .is_none_or(|startup| startup.admit_event(compatible_ready, Instant::now()))
     }
 
+    pub(crate) fn observe_speech_model_prepare(&self, instance_id: u64, event: &SpeechWorkerEvent) {
+        let mut process = self.speech_child.borrow_mut();
+        if process.instance_id == instance_id {
+            process.speech_model_prepare.observe(event, Instant::now());
+        }
+    }
+
     pub(crate) fn terminate_stalled_process(
         &self,
         kind: WorkerKind,
         now: Instant,
         request_stalled: bool,
+        speech_model_can_recover: bool,
     ) -> Result<(), String> {
         if self.lifecycle.get() != WorkerLifecycle::Running
             || rust_platform_windows::session_is_ending()
@@ -453,7 +505,10 @@ impl Workers {
         let startup_stalled = process
             .startup
             .is_some_and(|startup| startup.is_expired(now));
-        if (startup_stalled || request_stalled)
+        let speech_model_stalled = kind == WorkerKind::Speech
+            && speech_model_can_recover
+            && process.speech_model_prepare.is_expired(now);
+        if (startup_stalled || request_stalled || speech_model_stalled)
             && process
                 .child
                 .try_wait()
@@ -464,7 +519,10 @@ impl Workers {
             if let Some(startup) = process.startup.as_mut() {
                 startup.close();
             }
-            let stage = if startup_stalled {
+            let stage = if speech_model_stalled {
+                process.speech_model_prepare = SpeechModelPrepareWatchdog::TimedOut;
+                "speech_model_prepare"
+            } else if startup_stalled {
                 "startup"
             } else {
                 "request"
@@ -857,6 +915,15 @@ impl Workers {
                 }
                 WorkerLifecycle::Stopping => return Ok(WorkerRecovery::Stopping),
                 WorkerLifecycle::Running => {}
+            }
+            if matches!(
+                &self.speech_child.borrow().speech_model_prepare,
+                SpeechModelPrepareWatchdog::TimedOut
+            ) {
+                // The worker replied to Initialize, so the handshake retry
+                // budget cannot cap repeated native preparation stalls.
+                self.fallback_speech_backend("model_prepare_timed_out")?;
+                return Ok(WorkerRecovery::Restarted);
             }
             let decision = decide_worker_restart(
                 lifecycle,
@@ -1425,6 +1492,7 @@ where
             instance_id,
             startup: matches!(kind, WorkerKind::Speech | WorkerKind::Translation)
                 .then(WorkerStartup::default),
+            speech_model_prepare: SpeechModelPrepareWatchdog::default(),
         },
         JsonWriter::start(stdin, executable)?,
     ))
@@ -1906,6 +1974,77 @@ mod worker_lifecycle_tests {
         let later = now + WORKER_STARTUP_DEADLINE * 2;
         assert!(!startup.is_expired(later));
         assert!(startup.admit_event(false, later));
+    }
+
+    #[test]
+    fn speech_model_prepare_arms_only_for_native_work_and_clears_on_its_terminal() {
+        use rust_protocol::SpeechWorkerEvent;
+
+        use super::{SPEECH_MODEL_PREPARE_DEADLINE, SpeechModelPrepareWatchdog};
+
+        let now = Instant::now();
+        let deadline = now + SPEECH_MODEL_PREPARE_DEADLINE;
+        let mut watch = SpeechModelPrepareWatchdog::default();
+        watch.observe(
+            &SpeechWorkerEvent::ModelInstalled {
+                catalog_id: "selected".to_owned(),
+                path: String::new(),
+            },
+            now,
+        );
+        assert!(!watch.is_expired(deadline));
+
+        watch.observe(
+            &SpeechWorkerEvent::ModelPrepareStarted {
+                catalog_id: "selected".to_owned(),
+            },
+            now,
+        );
+        assert!(!watch.is_expired(deadline - Duration::from_millis(1)));
+        assert!(watch.is_expired(deadline));
+        for code in ["model_install", "model_busy"] {
+            watch.observe(
+                &SpeechWorkerEvent::Failed {
+                    session_id: None,
+                    code: code.to_owned(),
+                    message: String::new(),
+                    retryable: true,
+                },
+                deadline,
+            );
+        }
+        assert!(watch.is_expired(deadline));
+
+        for catalog_id in ["previous", "selected"] {
+            watch.observe(
+                &SpeechWorkerEvent::ModelReady {
+                    catalog_id: catalog_id.to_owned(),
+                    path: String::new(),
+                    backend: "cpu".to_owned(),
+                    load_duration_ms: 10,
+                    warmup_duration_ms: 0,
+                },
+                deadline,
+            );
+            assert_eq!(watch.is_expired(deadline), catalog_id == "previous");
+        }
+
+        watch.observe(
+            &SpeechWorkerEvent::ModelPrepareStarted {
+                catalog_id: "next".to_owned(),
+            },
+            deadline,
+        );
+        watch.observe(
+            &SpeechWorkerEvent::Failed {
+                session_id: None,
+                code: "model_prepare".to_owned(),
+                message: String::new(),
+                retryable: true,
+            },
+            deadline,
+        );
+        assert!(!watch.is_expired(deadline + SPEECH_MODEL_PREPARE_DEADLINE));
     }
 
     #[test]

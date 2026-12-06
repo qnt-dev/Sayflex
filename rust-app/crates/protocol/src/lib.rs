@@ -11,6 +11,7 @@ use uuid::Uuid;
 // Version 30 adds contextual screen blocks, explicit block completion, and
 // personal-glossary commands/events without changing the legacy text path.
 // Version 36 carries OCR reading disagreements from recognized lines to screen blocks.
+// Version 38 announces the start of native speech model preparation.
 // All packaged processes must agree on this schema before exchanging commands.
 /// The shape of every message in this file, as one number.
 ///
@@ -21,7 +22,7 @@ use uuid::Uuid;
 /// happily. A desktop and a worker from those two builds would have agreed they
 /// understood each other and then quietly disagreed about where a translation
 /// came from.
-pub const PROTOCOL_VERSION: u32 = 37;
+pub const PROTOCOL_VERSION: u32 = 38;
 /// Source identity injected by the release builder. Development builds say so
 /// explicitly instead of pretending to belong to an arbitrary checkout.
 pub const BUILD_COMMIT: &str = match option_env!("SAYFLEX_BUILD_COMMIT") {
@@ -1957,6 +1958,10 @@ pub enum SpeechWorkerEvent {
         catalog_id: String,
         path: String,
     },
+    /// The inference actor is about to load or warm up the installed model.
+    ModelPrepareStarted {
+        catalog_id: String,
+    },
     ModelReady {
         catalog_id: String,
         path: String,
@@ -2741,6 +2746,7 @@ pub fn speech_event_name(event: &SpeechWorkerEvent) -> &'static str {
         SpeechWorkerEvent::Ready { .. } => "ready",
         SpeechWorkerEvent::ModelDownloadProgress { .. } => "model_download_progress",
         SpeechWorkerEvent::ModelInstalled { .. } => "model_installed",
+        SpeechWorkerEvent::ModelPrepareStarted { .. } => "model_prepare_started",
         SpeechWorkerEvent::ModelReady { .. } => "model_ready",
         SpeechWorkerEvent::ModelSelected { .. } => "model_selected",
         SpeechWorkerEvent::LocalModelState { .. } => "local_model_state",
@@ -2891,8 +2897,8 @@ mod wire_schema_tests {
     #[test]
     fn the_wire_shape_belongs_to_this_version() {
         assert_eq!(
-            PROTOCOL_VERSION, 37,
-            "the wire schema below belongs to protocol 37: if a shape \
+            PROTOCOL_VERSION, 38,
+            "the wire schema below belongs to protocol 38: if a shape \
              changes, this number changes with it"
         );
     }
@@ -3934,6 +3940,9 @@ mod complete_wire_schema_tests {
                 catalog_id: "model".to_owned(),
                 path: "path".to_owned(),
             },
+            SpeechWorkerEvent::ModelPrepareStarted {
+                catalog_id: "model".to_owned(),
+            },
             SpeechWorkerEvent::ModelReady {
                 catalog_id: "model".to_owned(),
                 path: "path".to_owned(),
@@ -4081,7 +4090,8 @@ mod complete_wire_schema_tests {
         SpeechWorkerEvent::CredentialSaved { .. } => 14, SpeechWorkerEvent::TranscribedRemotely { .. } => 15,
         SpeechWorkerEvent::Failed { .. } => 16, SpeechWorkerEvent::HistoryCleared { .. } => 17,
         SpeechWorkerEvent::RecordingLimitReached { .. } => 18,
-        SpeechWorkerEvent::RecordingInterrupted { .. } => 19
+        SpeechWorkerEvent::RecordingInterrupted { .. } => 19,
+        SpeechWorkerEvent::ModelPrepareStarted { .. } => 20
     );
 
     fn assert_complete<T>(values: &[T], index: fn(&T) -> usize, count: usize) {
@@ -4171,7 +4181,7 @@ mod complete_wire_schema_tests {
         assert_complete(&translation_commands, translation_command_index, 20);
         assert_complete(&translation_events, translation_event_index, 22);
         assert_complete(&speech_commands, speech_command_index, 19);
-        assert_complete(&speech_events, speech_event_index, 20);
+        assert_complete(&speech_events, speech_event_index, 21);
 
         let mut schema = Vec::new();
         append("input.event", &input_events, &mut schema);
@@ -4184,9 +4194,13 @@ mod complete_wire_schema_tests {
         append("speech.event", &speech_events, &mut schema);
         schema.sort();
 
-        // Protocol 37 adds two early capture events. Verify their complete shapes
-        // and retain the protocol 36 fingerprint for the rest of the contract.
+        // Verify the additions in protocols 37 and 38 and retain the protocol
+        // 36 fingerprint for the rest of the contract.
         for (prefix, expected) in [
+            (
+                "speech.event.model_prepare_started(",
+                "speech.event.model_prepare_started(catalog_id:string)",
+            ),
             (
                 "speech.event.recording_limit_reached(",
                 "speech.event.recording_limit_reached(session_id:string)",
@@ -4199,7 +4213,7 @@ mod complete_wire_schema_tests {
             let event = schema
                 .iter()
                 .position(|shape| shape.starts_with(prefix))
-                .expect("the early capture event is present");
+                .expect("the new speech event is present");
             assert_eq!(schema.remove(event), expected);
         }
         assert_eq!(

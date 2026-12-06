@@ -927,6 +927,20 @@ struct ScreenTranslationRequest {
 }
 
 const TRANSLATION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(180);
+const SPEECH_CAPTURE_REPLY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpeechCaptureReply {
+    Listening,
+    Processing,
+}
+
+#[derive(Clone, Copy)]
+struct SpeechCaptureWait {
+    session_id: SessionId,
+    expected: SpeechCaptureReply,
+    deadline: Instant,
+}
 
 struct WaitingForModel<T> {
     request: T,
@@ -1021,6 +1035,7 @@ struct AppState {
     speech_reload_on_next_use: bool,
     speech_unloading: bool,
     indicator_session: Option<SessionId>,
+    speech_capture_wait: Option<SpeechCaptureWait>,
     active_visualizer_style: Option<VisualizerStyle>,
     release_started: HashMap<SessionId, Instant>,
     pending_insert_last: Option<PendingInsertLast>,
@@ -1161,6 +1176,7 @@ impl AppState {
             speech_reload_on_next_use: false,
             speech_unloading: false,
             indicator_session: None,
+            speech_capture_wait: None,
             active_visualizer_style: None,
             release_started: HashMap::new(),
             pending_insert_last: None,
@@ -1279,21 +1295,75 @@ impl AppState {
         if self.speech_path_ready() {
             return true;
         }
-        let local_route = match self.first_transcription_provider() {
-            Some(status) => status.id == "local",
-            None => self.transcription_providers.is_empty(),
-        };
-        local_route
+        self.speech_route_prefers_local()
             && self.speech_worker_ready
             && self.speech_reload_on_next_use
             && !self.speech_unloading
     }
 
-    fn speech_waits_for_local(&self) -> bool {
+    fn speech_route_prefers_local(&self) -> bool {
         match self.first_transcription_provider() {
-            Some(status) => status.id == "local" && !self.speech_ready,
-            None => self.transcription_providers.is_empty() && !self.speech_ready,
+            Some(status) => status.id == "local",
+            None => self.transcription_providers.is_empty(),
         }
+    }
+
+    fn speech_waits_for_local(&self) -> bool {
+        self.speech_route_prefers_local() && !self.speech_ready
+    }
+
+    fn expect_speech_capture_reply(
+        &mut self,
+        session_id: SessionId,
+        expected: SpeechCaptureReply,
+        now: Instant,
+    ) {
+        // A release can be sent before the microphone acknowledged Begin.
+        // Keep the original deadline while waiting for the later reply.
+        let deadline = self
+            .speech_capture_wait
+            .filter(|wait| wait.session_id == session_id)
+            .map_or(now + SPEECH_CAPTURE_REPLY_DEADLINE, |wait| wait.deadline);
+        self.speech_capture_wait = Some(SpeechCaptureWait {
+            session_id,
+            expected,
+            deadline,
+        });
+    }
+
+    fn acknowledge_speech_capture_reply(
+        &mut self,
+        session_id: SessionId,
+        reply: SpeechCaptureReply,
+    ) {
+        let _ = self
+            .speech_capture_wait
+            .take_if(|wait| wait.session_id == session_id && wait.expected == reply);
+    }
+
+    fn stalled_speech_capture(&self, now: Instant) -> Option<SessionId> {
+        self.speech_capture_wait
+            .filter(|wait| self.indicator_session == Some(wait.session_id) && now >= wait.deadline)
+            .map(|wait| wait.session_id)
+    }
+
+    fn speech_model_recovery_allowed(&self) -> bool {
+        self.local_speech_enabled()
+            && self.speech_route_prefers_local()
+            && self.registry.active_session().is_none()
+            && self.indicator_session.is_none()
+            && !self
+                .release_started
+                .keys()
+                .any(|id| self.registry.phase(*id) == Some(SessionPhase::Processing))
+            && self
+                .models
+                .iter()
+                .any(|model| model.catalog_id == self.selected_model_id && model.installed)
+            && !self
+                .models
+                .iter()
+                .any(|model| self.downloads.contains_key(&model.catalog_id))
     }
 
     /// Whether the first translation row that can actually run is ready now.
@@ -2014,19 +2084,34 @@ fn run_desktop() -> Result<(), Box<dyn Error>> {
             move || {
                 const SPEECH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
                 let now = Instant::now();
-                let (stall_speech, stall_text, model_wait_timed_out) = {
+                let (stall_speech, stall_text, model_wait_timed_out, speech_model_can_recover) = {
                     let state = state.borrow();
-                    let speech = state.registry.active_session().is_none()
+                    let stalled_capture = state.stalled_speech_capture(now);
+                    let stalled_processing = (state.registry.active_session().is_none()
+                        || stalled_capture.is_some())
                         && state.release_started.iter().any(|(id, started)| {
-                            state.registry.phase(*id)
-                                == Some(rust_app_core::SessionPhase::Processing)
-                                && started.elapsed() >= SPEECH_DEADLINE
+                            state.registry.phase(*id) == Some(SessionPhase::Processing)
+                                && now.saturating_duration_since(*started) >= SPEECH_DEADLINE
+                        });
+                    let speech = stalled_processing
+                        || stalled_capture.is_some_and(|session_id| {
+                            // Let an older released transcription finish on this
+                            // worker before recovering the microphone.
+                            !state.release_started.keys().any(|id| {
+                                *id != session_id
+                                    && state.registry.phase(*id) == Some(SessionPhase::Processing)
+                            })
                         });
                     let text = state
                         .pending_translations
                         .values()
                         .any(|pending| pending.started.elapsed() >= TRANSLATION_DEADLINE);
-                    (speech, text, state.model_wait_has_timed_out(now))
+                    (
+                        speech,
+                        text,
+                        state.model_wait_has_timed_out(now),
+                        state.speech_model_recovery_allowed(),
+                    )
                 };
                 if model_wait_timed_out {
                     dispatch_runtime_event(RuntimeEvent::TranslationModelWaitWatchdog);
@@ -2038,7 +2123,12 @@ fn run_desktop() -> Result<(), Box<dyn Error>> {
                     (WorkerKind::Speech, stall_speech),
                     (WorkerKind::Translation, stall_text || stall_screen),
                 ] {
-                    if let Err(error) = workers.terminate_stalled_process(kind, now, stalled) {
+                    if let Err(error) = workers.terminate_stalled_process(
+                        kind,
+                        now,
+                        stalled,
+                        speech_model_can_recover,
+                    ) {
                         rust_app_core::diagnostics::log_line(&format!(
                             "worker kind={kind:?} watchdog=termination_failed error={error}"
                         ));
@@ -3246,6 +3336,9 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
             ) {
                 return;
             }
+            runtime
+                .workers
+                .observe_speech_model_prepare(instance_id, &event);
             handle_speech_event(
                 event,
                 &runtime.settings,
@@ -5294,6 +5387,10 @@ fn handle_worker_exit(
             WorkerKind::Speech => {
                 state.speech_worker_ready = false;
                 state.speech_ready = false;
+                state.speech_loaded_model_id = None;
+                state.speech_reload_on_next_use = false;
+                state.speech_unloading = false;
+                state.speech_capture_wait = None;
                 // A failed worker cannot finish older recordings that have
                 // already yielded their indicator to another session.
                 let orphaned: Vec<_> = state
@@ -6702,6 +6799,11 @@ fn handle_input_event(event: InputHostEvent, runtime: &RuntimeUi) {
                 set_status_problem(settings, &message);
                 return;
             }
+            state.borrow_mut().expect_speech_capture_reply(
+                session_id,
+                SpeechCaptureReply::Listening,
+                Instant::now(),
+            );
             let active_style = state.borrow().active_visualizer_style.unwrap_or_default();
             indicator_animation.borrow_mut().set_style(active_style);
             if active_style == VisualizerStyle::Off {
@@ -6758,6 +6860,11 @@ fn handle_input_event(event: InputHostEvent, runtime: &RuntimeUi) {
                     set_status_problem(settings, &message);
                     return;
                 }
+                state.borrow_mut().expect_speech_capture_reply(
+                    session_id,
+                    SpeechCaptureReply::Processing,
+                    Instant::now(),
+                );
                 if state.borrow().active_visualizer_style != Some(VisualizerStyle::Off) {
                     indicator_animation.borrow_mut().begin_processing();
                 }
@@ -8606,6 +8713,7 @@ fn handle_speech_event(
                 &state_message(state, UiText::ModelFilesRemoved, &[("size", &size)]),
             );
         }
+        SpeechWorkerEvent::ModelPrepareStarted { .. } => {}
         SpeechWorkerEvent::ModelReady {
             catalog_id,
             backend,
@@ -8728,7 +8836,11 @@ fn handle_speech_event(
                 set_indicator_status(settings, state_text(state, UiText::SpeechModelSelected));
             }
         }
-        SpeechWorkerEvent::Listening { session_id: _ } => {}
+        SpeechWorkerEvent::Listening { session_id } => {
+            state
+                .borrow_mut()
+                .acknowledge_speech_capture_reply(session_id, SpeechCaptureReply::Listening);
+        }
         SpeechWorkerEvent::AudioLevel {
             session_id,
             peak,
@@ -8763,6 +8875,9 @@ fn handle_speech_event(
             }
         }
         SpeechWorkerEvent::Processing { session_id } => {
+            state
+                .borrow_mut()
+                .acknowledge_speech_capture_reply(session_id, SpeechCaptureReply::Processing);
             if state.borrow().indicator_session != Some(session_id) {
                 return;
             }
@@ -11212,6 +11327,46 @@ mod provider_path_readiness_tests {
             model: None,
             account: None,
         }
+    }
+
+    #[test]
+    fn a_released_shortcut_still_expects_audio_finalization_after_listening() {
+        let now = std::time::Instant::now();
+        let session = rust_protocol::SessionId::new();
+        let mut state = state();
+        state.indicator_session = Some(session);
+        state.expect_speech_capture_reply(session, super::SpeechCaptureReply::Listening, now);
+        state.expect_speech_capture_reply(
+            session,
+            super::SpeechCaptureReply::Processing,
+            now + std::time::Duration::from_secs(3),
+        );
+
+        state.acknowledge_speech_capture_reply(session, super::SpeechCaptureReply::Listening);
+        let deadline = now + super::SPEECH_CAPTURE_REPLY_DEADLINE;
+        assert_eq!(state.stalled_speech_capture(deadline), Some(session));
+
+        state.acknowledge_speech_capture_reply(session, super::SpeechCaptureReply::Processing);
+        assert!(state.stalled_speech_capture(deadline).is_none());
+    }
+
+    #[test]
+    fn a_stale_capture_acknowledgement_cannot_disarm_the_current_deadline() {
+        let now = std::time::Instant::now();
+        let session = rust_protocol::SessionId::new();
+        let mut state = state();
+        state.indicator_session = Some(session);
+        state.expect_speech_capture_reply(session, super::SpeechCaptureReply::Listening, now);
+
+        state.acknowledge_speech_capture_reply(
+            rust_protocol::SessionId::new(),
+            super::SpeechCaptureReply::Listening,
+        );
+        let deadline = now + super::SPEECH_CAPTURE_REPLY_DEADLINE;
+        assert_eq!(state.stalled_speech_capture(deadline), Some(session));
+
+        state.acknowledge_speech_capture_reply(session, super::SpeechCaptureReply::Listening);
+        assert!(state.stalled_speech_capture(deadline).is_none());
     }
 
     #[test]
