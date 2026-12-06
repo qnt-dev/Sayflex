@@ -26,7 +26,7 @@ use uuid::Uuid;
 /// happily. A desktop and a worker from those two builds would have agreed they
 /// understood each other and then quietly disagreed about where a translation
 /// came from.
-pub const PROTOCOL_VERSION: u32 = 42;
+pub const PROTOCOL_VERSION: u32 = 43;
 /// Source identity injected by the release builder. Development builds say so
 /// explicitly instead of pretending to belong to an arbitrary checkout.
 pub const BUILD_COMMIT: &str = match option_env!("SAYFLEX_BUILD_COMMIT") {
@@ -124,6 +124,9 @@ pub struct TargetSnapshot {
     pub process_id: u32,
     pub thread_id: u32,
     pub keyboard_layout: u64,
+    /// Native child that owned focus when the input command was accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_window_handle: Option<u64>,
     /// Selection geometry captured while the target still owned focus. UIA
     /// providers report physical screen coordinates. Older peers omit it.
     #[serde(default)]
@@ -3018,8 +3021,8 @@ mod wire_schema_tests {
     #[test]
     fn the_wire_shape_belongs_to_this_version() {
         assert_eq!(
-            PROTOCOL_VERSION, 42,
-            "the wire schema below belongs to protocol 42: if a shape \
+            PROTOCOL_VERSION, 43,
+            "the wire schema below belongs to protocol 43: if a shape \
              changes, this number changes with it"
         );
     }
@@ -3374,6 +3377,7 @@ mod complete_wire_schema_tests {
             process_id: 2,
             thread_id: 3,
             keyboard_layout: 4,
+            focused_window_handle: Some(12),
             selection_rect: Some(ScreenRect {
                 left: 5,
                 top: 6,
@@ -4422,11 +4426,32 @@ mod complete_wire_schema_tests {
                 .expect("the updated wire shape is present");
             *shape = previous.to_owned();
         }
+        for shape in &mut schema {
+            if shape.contains("target.keyboard_layout:number") {
+                let focus = "target.focused_window_handle:number,";
+                assert_eq!(shape.matches(focus).count(), 1, "{shape}");
+                *shape = shape.replace(focus, "");
+            }
+        }
         assert_eq!(
             stable_hash(&schema),
             0xe59f_874b_e4c2_d0e9,
             "protocol {PROTOCOL_VERSION} wire schema changed:\n{}",
             schema.join("\n")
+        );
+    }
+
+    #[test]
+    fn older_target_snapshots_leave_the_initial_child_unknown() {
+        let expected = TargetSnapshot {
+            focused_window_handle: None,
+            ..target()
+        };
+        let json = serde_json::to_value(expected).unwrap();
+        assert!(json.get("focused_window_handle").is_none());
+        assert_eq!(
+            serde_json::from_value::<TargetSnapshot>(json).unwrap(),
+            expected
         );
     }
 }

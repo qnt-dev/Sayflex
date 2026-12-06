@@ -55,7 +55,7 @@ const INPUT_RELEASE_STABILITY: Duration = Duration::from_millis(30);
 const ASYNC_RECONCILIATION_DELAY: Duration = Duration::from_millis(75);
 const COMMAND_RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 
-static ACTIONS: OnceLock<Sender<HookAction>> = OnceLock::new();
+static ACTIONS: OnceLock<Sender<QueuedHookAction>> = OnceLock::new();
 static PHYSICAL_INPUT: AtomicU32 = AtomicU32::new(0);
 static MONOTONIC_ORIGIN: OnceLock<Instant> = OnceLock::new();
 static LAST_PHYSICAL_CHANGE_US: AtomicU64 = AtomicU64::new(0);
@@ -105,6 +105,28 @@ enum HookAction {
     ScreenCaptureRequested,
     ScreenCaptureCancelled { request_id: RequestId },
     PauseToggled,
+}
+
+struct QueuedHookAction {
+    action: HookAction,
+    target: Option<TargetSnapshot>,
+}
+
+impl QueuedHookAction {
+    fn capture(action: HookAction, capture_target: impl FnOnce() -> TargetSnapshot) -> Self {
+        let target = matches!(
+            action,
+            HookAction::DictationStarted { .. }
+                | HookAction::InsertLastRequested
+                | HookAction::SelectionRequested { .. }
+        )
+        .then(capture_target);
+        Self { action, target }
+    }
+
+    fn text_target(&self) -> Result<TargetSnapshot, inject::InjectionError> {
+        target::capture_text_target_from(self.target.unwrap_or_default())
+    }
 }
 
 #[derive(Debug)]
@@ -347,9 +369,12 @@ fn dispatch_hook_action(action: HookAction) -> bool {
         return true;
     }
 
-    let sent = ACTIONS
-        .get()
-        .is_some_and(|actions| actions.send(action).is_ok());
+    let sent = ACTIONS.get().is_some_and(|actions| {
+        // Pin focus to the hotkey edge. Protection checks still run on the dispatcher.
+        actions
+            .send(QueuedHookAction::capture(action, target::capture_target))
+            .is_ok()
+    });
     if !sent && matches!(action, HookAction::SelectionRequested { .. }) {
         SELECTION_BUSY.store(false, Ordering::Release);
     }
@@ -731,21 +756,40 @@ fn registered_hotkey_action(id: i32) -> Option<HookAction> {
     })
 }
 
-fn dispatch_actions(actions: mpsc::Receiver<HookAction>, events: Sender<InputHostEvent>) {
+fn text_target_failure(
+    error: inject::InjectionError,
+    protected_message: &'static str,
+) -> (&'static str, &'static str) {
+    match error {
+        inject::InjectionError::TargetChanged => (
+            "target_changed",
+            "Focus changed before the shortcut could run.",
+        ),
+        _ => ("protected_field", protected_message),
+    }
+}
+
+fn dispatch_actions(actions: mpsc::Receiver<QueuedHookAction>, events: Sender<InputHostEvent>) {
     let mut sessions: HashMap<u64, (SessionId, TargetSnapshot)> = HashMap::new();
-    while let Ok(action) = actions.recv() {
-        match action {
+    while let Ok(queued) = actions.recv() {
+        match queued.action {
             HookAction::DictationStarted { gesture_id } => {
                 let session_id = SessionId::new();
-                let Some(target) = target::capture_text_target() else {
-                    let _ = events.send(InputHostEvent::Failed {
-                        session_id: None,
-                        request_id: None,
-                        code: "protected_field".to_owned(),
-                        message: "Dictation is disabled in password or protected fields."
-                            .to_owned(),
-                    });
-                    continue;
+                let target = match queued.text_target() {
+                    Ok(target) => target,
+                    Err(error) => {
+                        let (code, message) = text_target_failure(
+                            error,
+                            "Dictation is disabled in password or protected fields.",
+                        );
+                        let _ = events.send(InputHostEvent::Failed {
+                            session_id: None,
+                            request_id: None,
+                            code: code.to_owned(),
+                            message: message.to_owned(),
+                        });
+                        continue;
+                    }
                 };
                 sessions.insert(gesture_id, (session_id, target));
                 if events
@@ -773,15 +817,21 @@ fn dispatch_actions(actions: mpsc::Receiver<HookAction>, events: Sender<InputHos
                 }
             }
             HookAction::InsertLastRequested => {
-                let Some(target) = target::capture_text_target() else {
-                    let _ = events.send(InputHostEvent::Failed {
-                        session_id: None,
-                        request_id: None,
-                        code: "protected_field".to_owned(),
-                        message: "Text insertion is disabled in password or protected fields."
-                            .to_owned(),
-                    });
-                    continue;
+                let target = match queued.text_target() {
+                    Ok(target) => target,
+                    Err(error) => {
+                        let (code, message) = text_target_failure(
+                            error,
+                            "Text insertion is disabled in password or protected fields.",
+                        );
+                        let _ = events.send(InputHostEvent::Failed {
+                            session_id: None,
+                            request_id: None,
+                            code: code.to_owned(),
+                            message: message.to_owned(),
+                        });
+                        continue;
+                    }
                 };
                 crate::diagnostic_line(&format!(
                     "hotkey action=insert_last target_pid={} target_hwnd={}",
@@ -795,14 +845,20 @@ fn dispatch_actions(actions: mpsc::Receiver<HookAction>, events: Sender<InputHos
                 }
             }
             HookAction::SelectionRequested { intent } => {
-                let Some(target) = target::capture_text_target() else {
-                    SELECTION_BUSY.store(false, Ordering::Release);
-                    let _ = events.send(InputHostEvent::SelectionCaptureFailed {
-                        request_id: RequestId::new(),
-                        message: "Selected-text actions are disabled in protected fields."
-                            .to_owned(),
-                    });
-                    continue;
+                let target = match queued.text_target() {
+                    Ok(target) => target,
+                    Err(error) => {
+                        SELECTION_BUSY.store(false, Ordering::Release);
+                        let (_, message) = text_target_failure(
+                            error,
+                            "Selected-text actions are disabled in protected fields.",
+                        );
+                        let _ = events.send(InputHostEvent::SelectionCaptureFailed {
+                            request_id: RequestId::new(),
+                            message: message.to_owned(),
+                        });
+                        continue;
+                    }
                 };
                 crate::diagnostic_line(&format!(
                     "hotkey action=selection intent={intent:?} target_pid={} target_hwnd={}",
@@ -1702,6 +1758,46 @@ mod tests {
     struct FakeRegistrationBackend {
         active: Rc<RefCell<HashMap<i32, HotkeySpec>>>,
         fail_spec: Rc<Cell<Option<HotkeySpec>>>,
+    }
+
+    #[test]
+    fn queued_text_actions_keep_their_target_when_focus_changes() {
+        let original = rust_protocol::TargetSnapshot {
+            window_handle: 100,
+            process_id: 200,
+            thread_id: 300,
+            focused_window_handle: Some(3010),
+            ..Default::default()
+        };
+        let other = rust_protocol::TargetSnapshot {
+            window_handle: 101,
+            process_id: 201,
+            thread_id: 301,
+            focused_window_handle: Some(3011),
+            ..Default::default()
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let foreground = Cell::new(original);
+        for action in [
+            HookAction::SelectionRequested {
+                intent: TextActionIntent::Translate,
+            },
+            HookAction::DictationStarted { gesture_id: 1 },
+            HookAction::InsertLastRequested,
+        ] {
+            let queued = super::QueuedHookAction::capture(action, || foreground.get());
+            assert!(sender.send(queued).is_ok());
+        }
+        foreground.set(other);
+        for _ in 0..3 {
+            let queued = receiver.recv().unwrap();
+            assert_eq!(queued.target, Some(original));
+            assert_ne!(queued.target, Some(foreground.get()));
+        }
+        let queued = super::QueuedHookAction::capture(HookAction::PauseToggled, || {
+            panic!("pausing does not require a foreground target")
+        });
+        assert!(queued.target.is_none());
     }
 
     #[test]

@@ -54,9 +54,7 @@ pub fn await_uia_capture(
     target: TargetSnapshot,
     pending_uia: Result<PendingSelection, SelectionError>,
 ) -> Result<UiaCapture, CaptureError> {
-    if !inject::is_foreground(target) {
-        return Err(clipboard::ClipboardError::TargetChanged.into());
-    }
+    verify_capture_focus(target)?;
 
     let had_pending_uia = pending_uia.is_ok();
     let uia_attempt = match pending_uia {
@@ -72,9 +70,7 @@ pub fn await_uia_capture(
             text,
             selection_rect,
         }) if !text.is_empty() => {
-            if !inject::is_foreground(target) {
-                return Err(clipboard::ClipboardError::TargetChanged.into());
-            }
+            verify_capture_focus(target)?;
             crate::diagnostic_line(&format!(
                 "uia_selection target_pid={} result=success chars={} elapsed_ms={}",
                 target.process_id,
@@ -117,22 +113,18 @@ pub fn capture_clipboard_after_release(
     target: TargetSnapshot,
     uia_ms: Option<u64>,
 ) -> Result<CapturedSelection, CaptureError> {
-    if !inject::is_foreground(target) {
-        return Err(clipboard::ClipboardError::TargetChanged.into());
-    }
+    verify_capture_focus(target)?;
     let shortcut = target::selection_copy_shortcut(target);
     let clipboard_started = Instant::now();
     let captured = clipboard::capture_selection(
         target,
-        || inject::copy_message(target).map_err(|_| clipboard::ClipboardError::InvalidData),
+        || inject::copy_message(target).map_err(copy_error),
         || {
             let shortcut = shortcut.ok_or(clipboard::ClipboardError::NoText)?;
-            inject::copy_shortcut(target, shortcut).map_err(|error| match error {
-                inject::InjectionError::TargetChanged => clipboard::ClipboardError::TargetChanged,
-                _ => clipboard::ClipboardError::InvalidData,
-            })
+            inject::copy_shortcut(target, shortcut).map_err(copy_error)
         },
     )?;
+    verify_capture_focus(target)?;
     let clipboard_ms = clipboard_started
         .elapsed()
         .as_millis()
@@ -151,4 +143,20 @@ pub fn capture_clipboard_after_release(
         uia_ms,
         clipboard_ms: Some(clipboard_ms),
     })
+}
+
+fn verify_capture_focus(target: TargetSnapshot) -> Result<(), CaptureError> {
+    match target::checked_text_focus(target) {
+        Ok(_) => Ok(()),
+        Err(inject::InjectionError::Protected) => Err(CaptureError::Protected),
+        Err(_) => Err(clipboard::ClipboardError::TargetChanged.into()),
+    }
+}
+
+fn copy_error(error: inject::InjectionError) -> clipboard::ClipboardError {
+    match error {
+        inject::InjectionError::TargetChanged => clipboard::ClipboardError::TargetChanged,
+        inject::InjectionError::Protected => clipboard::ClipboardError::Protected,
+        _ => clipboard::ClipboardError::InvalidData,
+    }
 }

@@ -16,6 +16,8 @@ use windows_sys::Win32::{
     },
 };
 
+use crate::inject::{self, InjectionError};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionCopyShortcut {
     ControlC,
@@ -55,45 +57,71 @@ fn capture_window(top_level: *mut c_void) -> TargetSnapshot {
         process_id,
         thread_id,
         keyboard_layout: layout as usize as u64,
+        focused_window_handle: native_focus_in_window(top_level, thread_id)
+            .map(|window| window as usize as u64),
         selection_rect: None,
         pointer: captured_pointer(),
     }
 }
 
 pub fn capture_text_target() -> Option<TargetSnapshot> {
-    let target = capture_target();
-    if target.window_handle == 0 || target.process_id == 0 || focused_control_is_password(target) {
-        None
-    } else {
-        Some(target)
-    }
+    capture_text_target_from(capture_target()).ok()
 }
 
-fn focused_control_is_password(target: TargetSnapshot) -> bool {
+pub(crate) fn capture_text_target_from(
+    target: TargetSnapshot,
+) -> Result<TargetSnapshot, InjectionError> {
+    checked_text_focus(target).map(|_| target)
+}
+
+pub(crate) fn checked_text_focus(
+    target: TargetSnapshot,
+) -> Result<Option<*mut c_void>, InjectionError> {
+    if target.window_handle == 0 || target.process_id == 0 {
+        return Err(InjectionError::TargetUnavailable);
+    }
+    if !inject::is_foreground(target) {
+        return Err(InjectionError::TargetChanged);
+    }
+    let focus = native_focus_in_window(
+        target.window_handle as usize as *mut c_void,
+        target.thread_id,
+    );
+    inject::verify_known_focus(
+        target.focused_window_handle.unwrap_or_default(),
+        focus.map_or(0, |window| window as usize as u64),
+    )?;
+    if focus.is_some_and(focused_control_is_password) {
+        return Err(InjectionError::Protected);
+    }
+    if !inject::is_foreground(target) {
+        return Err(InjectionError::TargetChanged);
+    }
+    Ok(focus)
+}
+
+fn native_focus_in_window(top_level: *mut c_void, thread_id: u32) -> Option<*mut c_void> {
+    if top_level.is_null() || thread_id == 0 {
+        return None;
+    }
     let mut information = GUITHREADINFO {
         cbSize: mem::size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
-    if unsafe { GetGUIThreadInfo(target.thread_id, &mut information) } == 0
-        || information.hwndFocus.is_null()
-    {
-        return false;
-    }
+    let focus = (unsafe { GetGUIThreadInfo(thread_id, &mut information) } != 0)
+        .then_some(information.hwndFocus)?;
+    (!focus.is_null() && unsafe { GetAncestor(focus, GA_ROOT) } == top_level).then_some(focus)
+}
+
+fn focused_control_is_password(window: *mut c_void) -> bool {
     let mut class_name = [0_u16; 128];
-    let copied = unsafe {
-        GetClassNameW(
-            information.hwndFocus,
-            class_name.as_mut_ptr(),
-            class_name.len() as i32,
-        )
-    };
+    let copied = unsafe { GetClassNameW(window, class_name.as_mut_ptr(), class_name.len() as i32) };
     if copied <= 0 {
         return false;
     }
-    let class_name = String::from_utf16_lossy(&class_name[..copied as usize]).to_ascii_lowercase();
-    let is_edit = class_name == "edit" || class_name.contains("richedit");
-    let style = unsafe { GetWindowLongPtrW(information.hwndFocus, GWL_STYLE) };
-    is_edit && style & ES_PASSWORD as isize != 0
+    let class_name = String::from_utf16_lossy(&class_name[..copied as usize]);
+    inject::is_native_edit_class(&class_name)
+        && (unsafe { GetWindowLongPtrW(window, GWL_STYLE) } & ES_PASSWORD as isize != 0)
 }
 
 pub fn selection_copy_shortcut(target: TargetSnapshot) -> Option<SelectionCopyShortcut> {
@@ -249,6 +277,7 @@ pub fn capture_focused_target() -> TargetSnapshot {
         process_id,
         thread_id,
         keyboard_layout: layout as usize as u64,
+        focused_window_handle: None,
         selection_rect: None,
         pointer: captured_pointer(),
     }

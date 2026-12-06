@@ -12,10 +12,9 @@ use windows_sys::Win32::{
             VK_SHIFT, VK_V,
         },
         WindowsAndMessaging::{
-            ES_PASSWORD, ES_READONLY, GA_ROOT, GUITHREADINFO, GWL_STYLE, GetAncestor,
-            GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW,
-            GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT,
-            SendMessageTimeoutW, WM_COPY, WM_NULL,
+            ES_PASSWORD, ES_READONLY, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW,
+            GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, SMTO_ABORTIFHUNG,
+            SMTO_BLOCK, SMTO_ERRORONEXIT, SendMessageTimeoutW, WM_COPY, WM_NULL,
         },
     },
 };
@@ -63,24 +62,15 @@ pub fn insert_native_edit(
     add_trailing_space: bool,
 ) -> Result<bool, InjectionError> {
     ensure_injection_safe()?;
-    if !is_foreground(target) {
-        return Err(InjectionError::TargetChanged);
-    }
-    let mut information = GUITHREADINFO {
-        cbSize: mem::size_of::<GUITHREADINFO>() as u32,
-        ..Default::default()
-    };
-    if unsafe { GetGUIThreadInfo(target.thread_id, &mut information) } == 0
-        || information.hwndFocus.is_null()
-    {
+    let Some(focus_window) = crate::target::checked_text_focus(target)? else {
         verify_known_focus(expected_focus, 0)?;
         return Ok(false);
-    }
-    let focused = information.hwndFocus as usize as u64;
+    };
+    let focused = focus_window as usize as u64;
     verify_known_focus(expected_focus, focused)?;
     let mut focused_process_id = 0;
     unsafe {
-        GetWindowThreadProcessId(information.hwndFocus, &mut focused_process_id);
+        GetWindowThreadProcessId(focus_window, &mut focused_process_id);
     }
     if focused_process_id != target.process_id {
         return Ok(false);
@@ -88,7 +78,7 @@ pub fn insert_native_edit(
     let mut class_name = [0_u16; 128];
     let copied = unsafe {
         GetClassNameW(
-            information.hwndFocus,
+            focus_window,
             class_name.as_mut_ptr(),
             class_name.len() as i32,
         )
@@ -96,7 +86,7 @@ pub fn insert_native_edit(
     if copied <= 0 {
         return Ok(false);
     }
-    let style = unsafe { GetWindowLongPtrW(information.hwndFocus, GWL_STYLE) };
+    let style = unsafe { GetWindowLongPtrW(focus_window, GWL_STYLE) };
     if !native_edit_supported(
         &String::from_utf16_lossy(&class_name[..copied as usize]),
         style,
@@ -118,7 +108,7 @@ pub fn insert_native_edit(
     // only after the edit control has processed the replacement.
     let delivered = unsafe {
         SendMessageTimeoutW(
-            information.hwndFocus,
+            focus_window,
             EM_REPLACESEL,
             1,
             wide.as_ptr() as isize,
@@ -137,7 +127,7 @@ pub fn insert_native_edit(
     Ok(true)
 }
 
-fn is_native_edit_class(class_name: &str) -> bool {
+pub(crate) fn is_native_edit_class(class_name: &str) -> bool {
     let normalized = class_name.to_ascii_lowercase();
     normalized == "edit"
         || normalized.contains("richedit")
@@ -160,34 +150,25 @@ fn native_edit_supported(class_name: &str, style: isize) -> Result<bool, Injecti
 /// Recheck the current focused native control immediately before delivery.
 /// An unknown provider stays eligible; a positive password bit never does.
 pub fn ensure_target_not_protected(target: TargetSnapshot) -> Result<u64, InjectionError> {
-    if !is_foreground(target) {
-        return Err(InjectionError::TargetChanged);
-    }
-    let mut information = GUITHREADINFO {
-        cbSize: mem::size_of::<GUITHREADINFO>() as u32,
-        ..Default::default()
-    };
-    if unsafe { GetGUIThreadInfo(target.thread_id, &mut information) } == 0
-        || information.hwndFocus.is_null()
-    {
+    let Some(focus_window) = crate::target::checked_text_focus(target)? else {
         return Ok(0);
-    }
+    };
     let mut class_name = [0_u16; 128];
     let copied = unsafe {
         GetClassNameW(
-            information.hwndFocus,
+            focus_window,
             class_name.as_mut_ptr(),
             class_name.len() as i32,
         )
     };
     if copied > 0 {
-        let style = unsafe { GetWindowLongPtrW(information.hwndFocus, GWL_STYLE) };
+        let style = unsafe { GetWindowLongPtrW(focus_window, GWL_STYLE) };
         native_edit_supported(
             &String::from_utf16_lossy(&class_name[..copied as usize]),
             style,
         )?;
     }
-    Ok(information.hwndFocus as usize as u64)
+    Ok(focus_window as usize as u64)
 }
 
 pub fn copy_shortcut(
@@ -195,11 +176,15 @@ pub fn copy_shortcut(
     shortcut: SelectionCopyShortcut,
 ) -> Result<(), InjectionError> {
     let layout = foreground_shortcut_layout(target)?;
+    let dispatch = |inputs: &[INPUT]| {
+        let _ = crate::target::checked_text_focus(target)?;
+        send(inputs)
+    };
     match shortcut {
-        SelectionCopyShortcut::ControlC => send_control_shortcut(layout, VK_C, false, send),
-        SelectionCopyShortcut::ControlShiftC => send_control_shortcut(layout, VK_C, true, send),
+        SelectionCopyShortcut::ControlC => send_control_shortcut(layout, VK_C, false, dispatch),
+        SelectionCopyShortcut::ControlShiftC => send_control_shortcut(layout, VK_C, true, dispatch),
         SelectionCopyShortcut::ControlInsert => {
-            send_control_shortcut(layout, VK_INSERT, false, send)
+            send_control_shortcut(layout, VK_INSERT, false, dispatch)
         }
     }
 }
@@ -295,27 +280,16 @@ pub(crate) fn verify_known_focus(expected: u64, actual: u64) -> Result<(), Injec
 }
 
 pub fn copy_message(target: TargetSnapshot) -> Result<(), InjectionError> {
-    if !is_foreground(target) {
+    let Some(focus_window) = crate::target::checked_text_focus(target)? else {
         return Err(InjectionError::TargetChanged);
-    }
-    let mut information = GUITHREADINFO {
-        cbSize: mem::size_of::<GUITHREADINFO>() as u32,
-        ..Default::default()
     };
-    // SAFETY: information has the required cbSize and target.thread_id came
-    // from the captured foreground window.
-    if unsafe { GetGUIThreadInfo(target.thread_id, &mut information) } == 0
-        || information.hwndFocus.is_null()
-    {
-        return Err(InjectionError::TargetChanged);
-    }
     let mut ignored = 0_usize;
     // SAFETY: hwndFocus is the focused target-thread window returned above.
     // WM_COPY carries no pointer payload, and SendMessageTimeout bounds a hung
     // target to 100 ms.
     let result = unsafe {
         SendMessageTimeoutW(
-            information.hwndFocus,
+            focus_window,
             WM_COPY,
             0,
             0,
@@ -345,10 +319,9 @@ pub fn is_foreground(target: TargetSnapshot) -> bool {
         return false;
     }
     let mut process_id = 0;
-    unsafe {
-        GetWindowThreadProcessId(target.window_handle as usize as HWND, &mut process_id);
-    }
-    process_id == target.process_id
+    let thread_id =
+        unsafe { GetWindowThreadProcessId(target.window_handle as usize as HWND, &mut process_id) };
+    process_id == target.process_id && (target.thread_id == 0 || thread_id == target.thread_id)
 }
 
 pub fn foreground_window_handle() -> u64 {

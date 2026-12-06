@@ -114,10 +114,14 @@ impl ClipboardCaptureOwner {
     }
 
     fn settled_sequence(&self) -> Result<u32, ClipboardError> {
+        self.settled_sequence_with_attempts(CLIPBOARD_OPEN_ATTEMPTS)
+    }
+
+    fn settled_sequence_with_attempts(&self, attempts: usize) -> Result<u32, ClipboardError> {
         // Closing a write can synthesize additional text formats. Reopen to
         // observe the settled token, but only while this exact window still
         // owns the clipboard; a foreign or anonymous publisher is never ours.
-        with_open_clipboard_owner(self.hwnd, || {
+        with_open_clipboard_attempts(self.hwnd, attempts, || {
             settled_capture_sequence(
                 self.hwnd as usize as u64,
                 unsafe { GetClipboardOwner() } as usize as u64,
@@ -156,6 +160,8 @@ const RESTORE_RETRY_TIMER: usize = 1;
 const RESTORE_RETRY_PERIOD_MS: u32 = 250;
 const RESTORE_IDLE_ATTEMPTS: u8 = 8;
 const CLIPBOARD_OPEN_ATTEMPTS: usize = 12;
+const CAPTURE_RESTORE_RETRIES: usize = 2;
+const CAPTURE_RESTORE_OPEN_ATTEMPTS: usize = 2;
 const RENDER_WINDOW_CLASS: &[u16] = &[
     b'S' as u16,
     b'a' as u16,
@@ -490,17 +496,7 @@ fn restore_snapshot_if_owned(
                     Ok(())
                 }
             },
-            |format| {
-                if format.handle.is_null() {
-                    return Ok(());
-                }
-                let accepted = unsafe { SetClipboardData(format.format, format.handle) };
-                if accepted.is_null() {
-                    return Err(ClipboardError::Allocation);
-                }
-                format.release_to_clipboard();
-                Ok(())
-            },
+            ClipboardFormatSnapshot::restore_to_clipboard,
         )
     })
 }
@@ -1080,7 +1076,7 @@ pub fn capture_selection(
     send_shortcut_copy: impl FnOnce() -> Result<(), ClipboardError>,
 ) -> Result<ClipboardCapture, ClipboardError> {
     let _transaction = begin_clipboard_transaction()?;
-    let target_still_focused = || crate::inject::is_foreground(target);
+    let target_still_focused = || crate::target::checked_text_focus(target).is_ok();
     let _apartment = ClipboardApartment::initialize()?;
     let owner = ClipboardCaptureOwner::create()?;
     let (snapshot, original_sequence) = ClipboardSnapshot::capture_consistent()?;
@@ -1092,7 +1088,11 @@ pub fn capture_selection(
         return Err(ClipboardError::Superseded);
     }
     let mut retry_sequence = original_sequence;
-    let _ = send_direct_copy();
+    if let Err(error @ (ClipboardError::TargetChanged | ClipboardError::Protected)) =
+        send_direct_copy()
+    {
+        return Err(error);
+    }
 
     // WM_COPY is synchronous, so an unchanged sequence can fall through
     // immediately. A changed-but-unreadable clipboard is also not a terminal
@@ -1151,7 +1151,7 @@ fn finish_copy_attempt(
     retry_sequence: &mut u32,
 ) -> Result<ClipboardCapture, ClipboardError> {
     let deadline = Instant::now() + change_timeout;
-    let target_still_focused = || crate::inject::is_foreground(target);
+    let target_still_focused = || crate::target::checked_text_focus(target).is_ok();
     loop {
         let current = unsafe { GetClipboardSequenceNumber() };
         if current != original_sequence {
@@ -1208,7 +1208,7 @@ fn claim_copied_text(
     private_sequence: &mut Option<u32>,
 ) -> Result<String, ClipboardError> {
     claim_copied_text_using(
-        &|| crate::inject::is_foreground(target),
+        &|| crate::target::checked_text_focus(target).is_ok(),
         stable_for,
         timeout,
         private_sequence,
@@ -1249,6 +1249,12 @@ fn claim_copied_text_using(
                 return Err(error);
             }
         };
+        if !target_still_focused() {
+            // The read can wait for delayed rendering. With focus gone we
+            // cannot distinguish this candidate from the user's newer Copy.
+            *private_sequence = None;
+            return Err(ClipboardError::TargetChanged);
+        }
 
         // A foreign Copy command cannot attach the Windows privacy formats.
         // Re-own the same payload when possible, but never discard an already
@@ -1552,6 +1558,18 @@ impl ClipboardFormatSnapshot {
     fn release_to_clipboard(&mut self) {
         self.handle = ptr::null_mut();
     }
+
+    fn restore_to_clipboard(&mut self) -> Result<(), ClipboardError> {
+        if self.handle.is_null() {
+            return Ok(());
+        }
+        let accepted = unsafe { SetClipboardData(self.format, self.handle) };
+        if accepted.is_null() {
+            return Err(ClipboardError::Allocation);
+        }
+        self.release_to_clipboard();
+        Ok(())
+    }
 }
 
 impl Drop for ClipboardFormatSnapshot {
@@ -1604,6 +1622,23 @@ fn restore_preserved_formats_if_current<T>(
         return Ok(false);
     }
     empty_clipboard()?;
+    restore_formats(formats, restore_format)?;
+    Ok(true)
+}
+
+fn retry_capture_restore_if_current<T>(
+    formats: &mut [T],
+    expected_sequence: u32,
+    owner_window: u64,
+    observed_owner: u64,
+    current_sequence: u32,
+    restore_format: impl FnMut(&mut T) -> Result<(), ClipboardError>,
+) -> Result<bool, ClipboardError> {
+    if settled_capture_sequence(owner_window, observed_owner, current_sequence)
+        != Ok(expected_sequence)
+    {
+        return Ok(false);
+    }
     restore_formats(formats, restore_format)?;
     Ok(true)
 }
@@ -1740,7 +1775,8 @@ impl ClipboardSnapshot {
         expected_sequence: u32,
     ) -> Result<Option<u32>, ClipboardError> {
         let mut formats = self.prepare_restore()?;
-        let restored = with_open_clipboard_owner(owner.hwnd, || {
+        let mut cleared = false;
+        let mut restored = with_open_clipboard_owner(owner.hwnd, || {
             let current_sequence = unsafe { GetClipboardSequenceNumber() };
             restore_preserved_formats_if_current(
                 &mut formats,
@@ -1748,22 +1784,41 @@ impl ClipboardSnapshot {
                 current_sequence,
                 || {
                     if unsafe { EmptyClipboard() } == 0 {
-                        Err(ClipboardError::Busy)
-                    } else {
-                        Ok(())
+                        return Err(ClipboardError::Busy);
                     }
-                },
-                |format| {
-                    let accepted = unsafe { SetClipboardData(format.format, format.handle) };
-                    if accepted.is_null() {
-                        return Err(ClipboardError::Allocation);
-                    }
-                    format.release_to_clipboard();
+                    cleared = true;
                     Ok(())
                 },
+                ClipboardFormatSnapshot::restore_to_clipboard,
             )
-        })?;
-        if !restored {
+        });
+        if cleared {
+            for _ in 0..CAPTURE_RESTORE_RETRIES {
+                if restored.is_ok() {
+                    break;
+                }
+                let sequence =
+                    match owner.settled_sequence_with_attempts(CAPTURE_RESTORE_OPEN_ATTEMPTS) {
+                        Ok(sequence) => sequence,
+                        Err(ClipboardError::Superseded) => return Ok(None),
+                        Err(_) => continue,
+                    };
+                // The previous attempt already transferred its successful
+                // handles. Keep them visible and retry the remaining formats.
+                restored =
+                    with_open_clipboard_attempts(owner.hwnd, CAPTURE_RESTORE_OPEN_ATTEMPTS, || {
+                        retry_capture_restore_if_current(
+                            &mut formats,
+                            sequence,
+                            owner.hwnd as usize as u64,
+                            unsafe { GetClipboardOwner() } as usize as u64,
+                            unsafe { GetClipboardSequenceNumber() },
+                            ClipboardFormatSnapshot::restore_to_clipboard,
+                        )
+                    });
+            }
+        }
+        if !restored? {
             return Ok(None);
         }
         // Restoration writes all saved formats directly; it does not hand
@@ -2007,6 +2062,27 @@ mod tests {
     }
 
     #[test]
+    fn focus_lost_during_read_leaves_the_new_clipboard_data_alone() {
+        let focused = Cell::new(true);
+        let mut owned = None;
+        let result = claim_copied_text_using(
+            &|| focused.get(),
+            Duration::ZERO,
+            Duration::from_millis(100),
+            &mut owned,
+            |token| {
+                focused.set(false);
+                *token = Some(41);
+                Ok(("copy with uncertain origin".to_owned(), 41))
+            },
+            |_, _, _| panic!("the changed target must not claim this copy"),
+            || 41,
+        );
+        assert_eq!(result, Err(ClipboardError::TargetChanged));
+        assert_eq!(owned, None);
+    }
+
+    #[test]
     fn a_new_copy_after_publication_is_never_recaptured_or_restored() {
         let reads = Cell::new(0);
         let mut owned = None;
@@ -2183,6 +2259,60 @@ mod tests {
 
         assert_eq!(result, Err(ClipboardError::Allocation));
         assert_eq!(restored, [13, 17]);
+    }
+
+    #[test]
+    fn capture_restore_retries_only_the_missing_format_while_owner_and_sequence_match() {
+        let mut pending = [Some(13), Some(8), Some(17)];
+        let mut writes = Vec::new();
+        let mut empty_calls = 0;
+        let mut fail_image_once = true;
+        let mut write_format = |slot: &mut Option<u32>| {
+            if let Some(format) = *slot {
+                writes.push(format);
+                if format == 8 && std::mem::take(&mut fail_image_once) {
+                    return Err(ClipboardError::Allocation);
+                }
+                *slot = None;
+            }
+            Ok(())
+        };
+
+        assert_eq!(
+            restore_preserved_formats_if_current(
+                &mut pending,
+                41,
+                41,
+                || {
+                    empty_calls += 1;
+                    Ok(())
+                },
+                &mut write_format,
+            ),
+            Err(ClipboardError::Allocation)
+        );
+        assert_eq!(pending, [None, Some(8), None]);
+
+        for (observed_owner, sequence) in [(7, 43), (9, 42)] {
+            assert_eq!(
+                super::retry_capture_restore_if_current(
+                    &mut pending,
+                    42,
+                    7,
+                    observed_owner,
+                    sequence,
+                    &mut write_format,
+                ),
+                Ok(false)
+            );
+        }
+        assert_eq!(
+            super::retry_capture_restore_if_current(&mut pending, 42, 7, 7, 42, write_format),
+            Ok(true)
+        );
+        assert_eq!(pending, [None, None, None]);
+        assert_eq!(writes, [13, 8, 17, 8]);
+        assert_eq!(empty_calls, 1);
     }
 
     #[test]
