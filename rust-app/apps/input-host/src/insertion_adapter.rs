@@ -1,4 +1,4 @@
-use rust_protocol::{InsertionDelivery, InsertionMethod, TargetSnapshot};
+use rust_protocol::{InsertionDelivery, InsertionMethod, TargetSnapshot, UiaFocusSnapshot};
 
 use std::time::{Duration, Instant};
 
@@ -369,11 +369,33 @@ fn check_insertion_focus(
     target: TargetSnapshot,
     known_focus: &mut u64,
 ) -> Result<InsertionFocus, inject::InjectionError> {
-    ensure_insertion_allowed_using(
+    let expected = match target.uia_focus {
+        Some(UiaFocusSnapshot::Changed) => return Err(inject::InjectionError::TargetChanged),
+        Some(UiaFocusSnapshot::Protected) => return Err(inject::InjectionError::Protected),
+        Some(UiaFocusSnapshot::Element(fingerprint)) => Some(fingerprint),
+        None => None,
+    };
+    let focus = ensure_insertion_allowed_using(
         known_focus,
         || inject::ensure_target_not_protected(target),
         || uia_selection::focused_text(target),
-    )
+    )?;
+    verify_recorded_uia_focus(expected, focus.uia.runtime_id.as_deref())?;
+    Ok(focus)
+}
+
+fn verify_recorded_uia_focus(
+    expected: Option<[u8; 16]>,
+    observed: Option<&[i32]>,
+) -> Result<(), inject::InjectionError> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let observed = observed.ok_or(inject::InjectionError::TargetUnavailable)?;
+    if uia_selection::focus_fingerprint(observed) != expected {
+        return Err(inject::InjectionError::TargetChanged);
+    }
+    Ok(())
 }
 
 fn ensure_insertion_allowed_using(
@@ -609,6 +631,43 @@ mod tests {
         assert!(super::validate_uia_dispatch_focus(Some(&[1]), Some(&[1])).is_ok());
         assert!(super::validate_uia_dispatch_focus(Some(&[1]), None).is_ok());
         assert!(super::validate_uia_dispatch_focus(None, Some(&[2])).is_ok());
+    }
+
+    #[test]
+    fn dictation_checks_the_recorded_element_even_with_the_same_native_window() {
+        let original = [42, 17, 1];
+        let fingerprint = Some(crate::uia_selection::focus_fingerprint(&original));
+        assert!(super::verify_recorded_uia_focus(fingerprint, Some(&original)).is_ok());
+        assert!(matches!(
+            super::verify_recorded_uia_focus(fingerprint, Some(&[42, 17, 2])),
+            Err(InjectionError::TargetChanged)
+        ));
+        assert!(matches!(
+            super::verify_recorded_uia_focus(fingerprint, None),
+            Err(InjectionError::TargetUnavailable)
+        ));
+        assert!(super::verify_recorded_uia_focus(None, Some(&[42, 17, 2])).is_ok());
+        assert!(super::verify_recorded_uia_focus(None, None).is_ok());
+    }
+
+    #[test]
+    fn an_initial_uia_denial_is_kept_until_insertion() {
+        let changed = rust_protocol::TargetSnapshot {
+            uia_focus: Some(rust_protocol::UiaFocusSnapshot::Changed),
+            ..Default::default()
+        };
+        assert!(matches!(
+            super::check_insertion_focus(changed, &mut 0),
+            Err(InjectionError::TargetChanged)
+        ));
+        let protected = rust_protocol::TargetSnapshot {
+            uia_focus: Some(rust_protocol::UiaFocusSnapshot::Protected),
+            ..Default::default()
+        };
+        assert!(matches!(
+            super::check_insertion_focus(protected, &mut 0),
+            Err(InjectionError::Protected)
+        ));
     }
 
     #[test]

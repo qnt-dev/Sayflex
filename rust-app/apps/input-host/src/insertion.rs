@@ -338,11 +338,15 @@ fn insert_transcript(
     let started = Instant::now();
     let session = InsertionSession::new(session_id, target_snapshot, text, add_trailing_space);
     crate::diagnostic_line(&format!(
-        "insertion action=insert state=prepared session={} target_pid={} chars={} payload_sha256={}",
+        "insertion action=insert state=prepared session={} target_pid={} chars={} payload_sha256={} uia_focus_pinned={}",
         session.session_id,
         session.target.process_id,
         session.chars,
         payload_fingerprint(&session.payload),
+        matches!(
+            session.target.uia_focus,
+            Some(rust_protocol::UiaFocusSnapshot::Element(_))
+        ),
     ));
     if !hotkeys::wait_until_injection_safe(INJECTION_IDLE_TIMEOUT) {
         return Err(InsertFailure {

@@ -7061,14 +7061,23 @@ fn handle_input_event(event: InputHostEvent, runtime: &RuntimeUi) {
             }
             set_indicator_status(settings, state_text(state, UiText::Listening));
         }
-        InputHostEvent::DictationEnd {
-            session_id,
-            target: _,
-        } => {
+        InputHostEvent::DictationEnd { session_id, target } => {
             let disposition = {
                 let mut state = state.borrow_mut();
                 let disposition = state.registry.end(session_id);
                 if disposition == Ok(EndDisposition::StartProcessing) {
+                    // The initial accessibility probe ran in parallel with recording.
+                    // A release can attach its proof to the original target only.
+                    if let Some(focus) = target.uia_focus
+                        && let Some(original) = state.targets.get_mut(&session_id)
+                        && *original
+                            == (TargetSnapshot {
+                                uia_focus: None,
+                                ..target
+                            })
+                    {
+                        original.uia_focus = Some(focus);
+                    }
                     state.release_started.insert(session_id, Instant::now());
                 }
                 disposition

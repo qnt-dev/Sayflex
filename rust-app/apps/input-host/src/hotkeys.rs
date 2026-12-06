@@ -13,7 +13,7 @@ use std::{
 
 use rust_protocol::{
     HotkeyAction, HotkeyBindings, HotkeyRejection, HotkeySpec, InputHostEvent, RequestId,
-    SelectionCaptureTiming, SessionId, TargetSnapshot, TextActionIntent,
+    SelectionCaptureTiming, SessionId, TargetSnapshot, TextActionIntent, UiaFocusSnapshot,
 };
 use windows_sys::Win32::{
     Foundation::{ERROR_HOTKEY_ALREADY_REGISTERED, GetLastError, LPARAM, LRESULT, WPARAM},
@@ -31,7 +31,7 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::{inject, selection_capture, target};
+use crate::{inject, selection_capture, target, uia_selection};
 
 const INPUT_CONTROL: u32 = 1 << 0;
 const INPUT_ALT: u32 = 1 << 1;
@@ -769,8 +769,14 @@ fn text_target_failure(
     }
 }
 
+struct ActiveDictation {
+    session_id: SessionId,
+    target: TargetSnapshot,
+    focus_probe: Option<uia_selection::PendingFocusProbe>,
+}
+
 fn dispatch_actions(actions: mpsc::Receiver<QueuedHookAction>, events: Sender<InputHostEvent>) {
-    let mut sessions: HashMap<u64, (SessionId, TargetSnapshot)> = HashMap::new();
+    let mut sessions: HashMap<u64, ActiveDictation> = HashMap::new();
     while let Ok(queued) = actions.recv() {
         match queued.action {
             HookAction::DictationStarted { gesture_id } => {
@@ -791,7 +797,14 @@ fn dispatch_actions(actions: mpsc::Receiver<QueuedHookAction>, events: Sender<In
                         continue;
                     }
                 };
-                sessions.insert(gesture_id, (session_id, target));
+                sessions.insert(
+                    gesture_id,
+                    ActiveDictation {
+                        session_id,
+                        target,
+                        focus_probe: uia_selection::begin_focus_probe(target),
+                    },
+                );
                 if events
                     .send(InputHostEvent::DictationBegin {
                         session_id,
@@ -808,12 +821,35 @@ fn dispatch_actions(actions: mpsc::Receiver<QueuedHookAction>, events: Sender<In
                 gesture_id,
                 reason: _,
             } => {
-                if let Some((session_id, target)) = sessions.remove(&gesture_id)
-                    && events
+                if let Some(ActiveDictation {
+                    session_id,
+                    mut target,
+                    focus_probe,
+                }) = sessions.remove(&gesture_id)
+                {
+                    target.uia_focus = focus_probe
+                        .as_ref()
+                        .and_then(uia_selection::PendingFocusProbe::try_finish)
+                        .and_then(|result| match result {
+                            uia_selection::FocusedTextOutcome::Observed(observation) => observation
+                                .runtime_id
+                                .as_deref()
+                                .map(uia_selection::focus_fingerprint)
+                                .map(UiaFocusSnapshot::Element),
+                            uia_selection::FocusedTextOutcome::TargetChanged => {
+                                Some(UiaFocusSnapshot::Changed)
+                            }
+                            uia_selection::FocusedTextOutcome::Protected => {
+                                Some(UiaFocusSnapshot::Protected)
+                            }
+                            uia_selection::FocusedTextOutcome::Unavailable => None,
+                        });
+                    if events
                         .send(InputHostEvent::DictationEnd { session_id, target })
                         .is_err()
-                {
-                    break;
+                    {
+                        break;
+                    }
                 }
             }
             HookAction::InsertLastRequested => {

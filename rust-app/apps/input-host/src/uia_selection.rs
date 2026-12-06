@@ -8,6 +8,7 @@ use std::{
 };
 
 use rust_protocol::{ScreenRect, TargetSnapshot};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use windows::{
     Win32::{
@@ -39,6 +40,7 @@ const MAX_RUNTIME_ID_LENGTH: usize = 64;
 const CONNECTION_TIMEOUT_MS: u32 = 120;
 const TRANSACTION_TIMEOUT_MS: u32 = 220;
 const ACTOR_RESPONSE_TIMEOUT: Duration = Duration::from_millis(450);
+const FOCUS_PROBE_FRESHNESS: Duration = Duration::from_millis(150);
 
 static ACTOR: OnceLock<Result<UiAutomationActor, String>> = OnceLock::new();
 static TEXT_ACTOR: OnceLock<Result<TextAutomationActor, String>> = OnceLock::new();
@@ -106,6 +108,51 @@ pub fn focused_text(target: TargetSnapshot) -> Result<FocusedTextOutcome, Select
     }
 }
 
+pub(crate) fn prewarm_focus_probe() -> Result<(), SelectionError> {
+    match TEXT_ACTOR.get_or_init(TextAutomationActor::start) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(SelectionError::ActorUnavailable(error.clone())),
+    }
+}
+
+pub(crate) struct PendingFocusProbe {
+    response: Receiver<Result<FocusedTextOutcome, SelectionError>>,
+}
+
+impl PendingFocusProbe {
+    pub(crate) fn try_finish(&self) -> Option<FocusedTextOutcome> {
+        self.response.try_recv().ok()?.ok()
+    }
+}
+
+pub(crate) fn begin_focus_probe(target: TargetSnapshot) -> Option<PendingFocusProbe> {
+    // Hotkeys may submit probes, so initialization and provider calls belong
+    // exclusively to the observer thread and its background prewarm.
+    let actor = TEXT_ACTOR.get()?.as_ref().ok()?;
+    let (response, receiver) = mpsc::channel();
+    actor
+        .requests
+        .send(TextRequest {
+            target,
+            kind: TextRequestKind::FocusProbe {
+                deadline: Instant::now() + FOCUS_PROBE_FRESHNESS,
+            },
+            response,
+        })
+        .ok()?;
+    Some(PendingFocusProbe { response: receiver })
+}
+
+pub(crate) fn focus_fingerprint(runtime_id: &[i32]) -> [u8; 16] {
+    let mut hasher = Sha256::new();
+    for part in runtime_id.iter().take(MAX_RUNTIME_ID_LENGTH) {
+        hasher.update(part.to_le_bytes());
+    }
+    let mut fingerprint = [0; 16];
+    fingerprint.copy_from_slice(&hasher.finalize()[..16]);
+    fingerprint
+}
+
 pub struct PendingSelection {
     response: Receiver<TimedSelectionResponse>,
     started: Instant,
@@ -167,7 +214,31 @@ struct TextAutomationActor {
 
 struct TextRequest {
     target: TargetSnapshot,
+    kind: TextRequestKind,
     response: Sender<Result<FocusedTextOutcome, SelectionError>>,
+}
+
+#[derive(Clone, Copy)]
+enum TextRequestKind {
+    FullText,
+    FocusProbe { deadline: Instant },
+}
+
+impl TextRequestKind {
+    fn expired(self, now: Instant) -> bool {
+        matches!(self, Self::FocusProbe { deadline } if now >= deadline)
+    }
+
+    fn observe(
+        self,
+        client: &UiAutomationClient,
+        target: TargetSnapshot,
+    ) -> Result<FocusedTextOutcome, SelectionError> {
+        match self {
+            Self::FullText => client.focused_text(target, true),
+            Self::FocusProbe { .. } => client.focused_identity(target),
+        }
+    }
 }
 
 impl TextAutomationActor {
@@ -187,7 +258,11 @@ impl TextAutomationActor {
     fn focused_text(&self, target: TargetSnapshot) -> Result<FocusedTextOutcome, SelectionError> {
         let (response, receiver) = mpsc::channel();
         self.requests
-            .send(TextRequest { target, response })
+            .send(TextRequest {
+                target,
+                kind: TextRequestKind::FullText,
+                response,
+            })
             .map_err(|error| SelectionError::ActorUnavailable(error.to_string()))?;
         receiver
             .recv_timeout(ACTOR_RESPONSE_TIMEOUT)
@@ -204,13 +279,26 @@ fn reconcile_focused_observation(
     observed: Result<FocusedTextOutcome, SelectionError>,
     protected_now: bool,
     focus_changed: bool,
+    runtime_id: Option<Vec<i32>>,
 ) -> Result<FocusedTextOutcome, SelectionError> {
     if protected_now {
-        Ok(FocusedTextOutcome::Protected)
-    } else if focus_changed {
-        Ok(FocusedTextOutcome::TargetChanged)
-    } else {
-        observed
+        return Ok(FocusedTextOutcome::Protected);
+    }
+    if focus_changed {
+        return Ok(FocusedTextOutcome::TargetChanged);
+    }
+    match (observed, runtime_id) {
+        (Ok(FocusedTextOutcome::Observed(mut observation)), runtime_id) => {
+            observation.runtime_id = runtime_id;
+            Ok(FocusedTextOutcome::Observed(observation))
+        }
+        // A provider can expose a stable element and fail to supply its text.
+        // The text stays unverified, but callers can still compare identity.
+        (Err(_), Some(runtime_id)) => Ok(FocusedTextOutcome::Observed(FocusedTextObservation {
+            runtime_id: Some(runtime_id),
+            text: None,
+        })),
+        (observed, _) => observed,
     }
 }
 
@@ -234,11 +322,18 @@ fn run_text_actor(receiver: Receiver<TextRequest>, ready: mpsc::SyncSender<Resul
     };
 
     for request in receiver {
+        if request.kind.expired(Instant::now()) {
+            continue;
+        }
         let current = match client.as_ref() {
-            Some(client) => client.focused_text(request.target),
+            Some(client) => request.kind.observe(client, request.target),
             None => match UiAutomationClient::new() {
                 Ok(new_client) => {
-                    let result = new_client.focused_text(request.target);
+                    if request.kind.expired(Instant::now()) {
+                        client = Some(new_client);
+                        continue;
+                    }
+                    let result = request.kind.observe(&new_client, request.target);
                     client = Some(new_client);
                     result
                 }
@@ -248,7 +343,9 @@ fn run_text_actor(receiver: Receiver<TextRequest>, ready: mpsc::SyncSender<Resul
         if current.is_err() {
             client = None;
         }
-        let _ = request.response.send(current);
+        if !request.kind.expired(Instant::now()) {
+            let _ = request.response.send(current);
+        }
     }
     drop(apartment);
 }
@@ -409,9 +506,27 @@ impl UiAutomationClient {
         Ok(SelectionOutcome::Unavailable)
     }
 
-    fn focused_text(&self, target: TargetSnapshot) -> Result<FocusedTextOutcome, SelectionError> {
+    fn focused_identity(
+        &self,
+        target: TargetSnapshot,
+    ) -> Result<FocusedTextOutcome, SelectionError> {
+        if let Some(outcome) = probe_target_problem(target) {
+            return Ok(outcome);
+        }
+        let observed = self.focused_text(target, false);
+        if matches!(observed, Ok(FocusedTextOutcome::Protected)) {
+            return observed;
+        }
+        probe_target_problem(target).map_or(observed, Ok)
+    }
+
+    fn focused_text(
+        &self,
+        target: TargetSnapshot,
+        include_text: bool,
+    ) -> Result<FocusedTextOutcome, SelectionError> {
         let before = unsafe { self.automation.GetFocusedElement() }.ok();
-        let observed = self.focused_text_current(target, before.as_ref());
+        let observed = self.focused_text_current(target, before.as_ref(), include_text);
         if matches!(observed, Ok(FocusedTextOutcome::Protected)) {
             return observed;
         }
@@ -427,24 +542,20 @@ impl UiAutomationClient {
             })
             .map(|same| same.as_bool());
         // Keep only an ID from an element that stayed focused for this observation.
-        // Missing identity remains compatible with clipboard and non-UIA targets.
-        let observed = observed.map(|mut outcome| {
-            if !protected
-                && same_element == Some(true)
-                && let FocusedTextOutcome::Observed(observation) = &mut outcome
-            {
-                observation.runtime_id = after.as_ref().and_then(focused_runtime_id);
-            }
-            outcome
-        });
+        let runtime_id = if !protected && same_element == Some(true) {
+            after.as_ref().and_then(focused_runtime_id)
+        } else {
+            None
+        };
         let changed = !inject::is_foreground(target) || same_element == Some(false);
-        reconcile_focused_observation(observed, protected, changed)
+        reconcile_focused_observation(observed, protected, changed, runtime_id)
     }
 
     fn focused_text_current(
         &self,
         target: TargetSnapshot,
         focused: Option<&IUIAutomationElement>,
+        include_text: bool,
     ) -> Result<FocusedTextOutcome, SelectionError> {
         if !inject::is_foreground(target) {
             return Ok(FocusedTextOutcome::Unavailable);
@@ -462,11 +573,24 @@ impl UiAutomationClient {
         }
         // Only the captured focused element can supply text for its own RuntimeId.
         // A provider with text only on a parent leaves delivery unverified by UIA.
-        let text = focused.map(full_text_from_element).transpose()?.flatten();
+        let text = if include_text {
+            focused.map(full_text_from_element).transpose()?.flatten()
+        } else {
+            None
+        };
         Ok(FocusedTextOutcome::Observed(FocusedTextObservation {
             text,
             ..FocusedTextObservation::default()
         }))
+    }
+}
+
+fn probe_target_problem(target: TargetSnapshot) -> Option<FocusedTextOutcome> {
+    match crate::target::checked_text_focus(target) {
+        Ok(_) => None,
+        Err(inject::InjectionError::Protected) => Some(FocusedTextOutcome::Protected),
+        Err(inject::InjectionError::TargetChanged) => Some(FocusedTextOutcome::TargetChanged),
+        Err(_) => Some(FocusedTextOutcome::Unavailable),
     }
 }
 
@@ -712,8 +836,49 @@ impl Drop for ComApartment {
 #[cfg(test)]
 mod focus_tests {
     use super::{
-        FocusedTextObservation, FocusedTextOutcome, SelectionError, reconcile_focused_observation,
+        FOCUS_PROBE_FRESHNESS, FocusedTextObservation, FocusedTextOutcome, PendingFocusProbe,
+        SelectionError, TextRequestKind, focus_fingerprint, reconcile_focused_observation,
     };
+    use std::{sync::mpsc, time::Instant};
+
+    #[test]
+    fn focus_probe_without_a_reply_does_not_wait() {
+        let (response, receiver) = mpsc::channel();
+        let probe = PendingFocusProbe { response: receiver };
+        assert_eq!(probe.try_finish(), None);
+        response
+            .send(Ok(FocusedTextOutcome::Observed(FocusedTextObservation {
+                runtime_id: Some(vec![1, 2]),
+                text: None,
+            })))
+            .unwrap();
+        assert_eq!(
+            probe.try_finish(),
+            Some(FocusedTextOutcome::Observed(FocusedTextObservation {
+                runtime_id: Some(vec![1, 2]),
+                text: None,
+            }))
+        );
+    }
+
+    #[test]
+    fn freshness_deadline_applies_to_probes_only() {
+        let started = Instant::now();
+        let deadline = started + FOCUS_PROBE_FRESHNESS;
+        let probe = TextRequestKind::FocusProbe { deadline };
+        assert!(!probe.expired(started));
+        assert!(probe.expired(deadline));
+        assert!(!TextRequestKind::FullText.expired(deadline));
+    }
+
+    #[test]
+    fn focus_fingerprint_keeps_runtime_id_order() {
+        let runtime_id = [42, -7, 9];
+        let fingerprint = focus_fingerprint(&runtime_id);
+        assert_eq!(fingerprint, focus_fingerprint(&runtime_id));
+        assert_ne!(fingerprint, focus_fingerprint(&[42, 9, -7]));
+        assert_ne!(fingerprint, focus_fingerprint(&[42, -7]));
+    }
 
     #[test]
     fn a_password_focused_during_a_slow_read_blocks_delivery_even_after_provider_error() {
@@ -725,7 +890,7 @@ mod focus_tests {
             Err(SelectionError::Timeout),
         ] {
             assert_eq!(
-                reconcile_focused_observation(observed, true, true),
+                reconcile_focused_observation(observed, true, true, Some(vec![1])),
                 Ok(FocusedTextOutcome::Protected)
             );
         }
@@ -734,8 +899,33 @@ mod focus_tests {
     #[test]
     fn a_different_focused_element_does_not_inherit_permission_from_the_old_editor() {
         assert_eq!(
-            reconcile_focused_observation(Ok(FocusedTextOutcome::Unavailable), false, true),
+            reconcile_focused_observation(
+                Ok(FocusedTextOutcome::Unavailable),
+                false,
+                true,
+                Some(vec![1])
+            ),
             Ok(FocusedTextOutcome::TargetChanged),
+        );
+    }
+
+    #[test]
+    fn optional_text_failure_preserves_only_a_verified_identity() {
+        assert_eq!(
+            reconcile_focused_observation(
+                Err(SelectionError::Timeout),
+                false,
+                false,
+                Some(vec![7])
+            ),
+            Ok(FocusedTextOutcome::Observed(FocusedTextObservation {
+                runtime_id: Some(vec![7]),
+                text: None,
+            }))
+        );
+        assert_eq!(
+            reconcile_focused_observation(Err(SelectionError::Timeout), false, false, None),
+            Err(SelectionError::Timeout)
         );
     }
 }

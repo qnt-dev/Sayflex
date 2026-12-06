@@ -59,6 +59,7 @@ fn capture_window(top_level: *mut c_void) -> TargetSnapshot {
         keyboard_layout: layout as usize as u64,
         focused_window_handle: native_focus_in_window(top_level, thread_id)
             .map(|window| window as usize as u64),
+        uia_focus: None,
         selection_rect: None,
         pointer: captured_pointer(),
     }
@@ -278,6 +279,7 @@ pub fn capture_focused_target() -> TargetSnapshot {
         thread_id,
         keyboard_layout: layout as usize as u64,
         focused_window_handle: None,
+        uia_focus: None,
         selection_rect: None,
         pointer: captured_pointer(),
     }

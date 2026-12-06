@@ -26,7 +26,7 @@ use uuid::Uuid;
 /// happily. A desktop and a worker from those two builds would have agreed they
 /// understood each other and then quietly disagreed about where a translation
 /// came from.
-pub const PROTOCOL_VERSION: u32 = 43;
+pub const PROTOCOL_VERSION: u32 = 44;
 /// Source identity injected by the release builder. Development builds say so
 /// explicitly instead of pretending to belong to an arbitrary checkout.
 pub const BUILD_COMMIT: &str = match option_env!("SAYFLEX_BUILD_COMMIT") {
@@ -118,6 +118,14 @@ pub struct ScreenRect {
     pub bottom: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiaFocusSnapshot {
+    Element([u8; 16]),
+    Changed,
+    Protected,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetSnapshot {
     pub window_handle: u64,
@@ -127,6 +135,9 @@ pub struct TargetSnapshot {
     /// Native child that owned focus when the input command was accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focused_window_handle: Option<u64>,
+    /// Evidence collected by the accessibility probe at dictation start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uia_focus: Option<UiaFocusSnapshot>,
     /// Selection geometry captured while the target still owned focus. UIA
     /// providers report physical screen coordinates. Older peers omit it.
     #[serde(default)]
@@ -3021,8 +3032,8 @@ mod wire_schema_tests {
     #[test]
     fn the_wire_shape_belongs_to_this_version() {
         assert_eq!(
-            PROTOCOL_VERSION, 43,
-            "the wire schema below belongs to protocol 43: if a shape \
+            PROTOCOL_VERSION, 44,
+            "the wire schema below belongs to protocol 44: if a shape \
              changes, this number changes with it"
         );
     }
@@ -3378,6 +3389,7 @@ mod complete_wire_schema_tests {
             thread_id: 3,
             keyboard_layout: 4,
             focused_window_handle: Some(12),
+            uia_focus: Some(UiaFocusSnapshot::Element([13; 16])),
             selection_rect: Some(ScreenRect {
                 left: 5,
                 top: 6,
@@ -4428,9 +4440,13 @@ mod complete_wire_schema_tests {
         }
         for shape in &mut schema {
             if shape.contains("target.keyboard_layout:number") {
-                let focus = "target.focused_window_handle:number,";
-                assert_eq!(shape.matches(focus).count(), 1, "{shape}");
-                *shape = shape.replace(focus, "");
+                for focus in [
+                    "target.focused_window_handle:number,",
+                    "target.uia_focus.element[]:number,",
+                ] {
+                    assert_eq!(shape.matches(focus).count(), 1, "{shape}");
+                    *shape = shape.replace(focus, "");
+                }
             }
         }
         assert_eq!(
@@ -4445,10 +4461,12 @@ mod complete_wire_schema_tests {
     fn older_target_snapshots_leave_the_initial_child_unknown() {
         let expected = TargetSnapshot {
             focused_window_handle: None,
+            uia_focus: None,
             ..target()
         };
         let json = serde_json::to_value(expected).unwrap();
         assert!(json.get("focused_window_handle").is_none());
+        assert!(json.get("uia_focus").is_none());
         assert_eq!(
             serde_json::from_value::<TargetSnapshot>(json).unwrap(),
             expected
