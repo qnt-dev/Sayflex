@@ -3,6 +3,9 @@ use std::ops::Range;
 use image::RgbaImage;
 use rust_protocol::{OcrLine, PhysicalRect};
 
+// Use the OCR engine's 930-milli threshold for confirmed textual readings.
+const CONFIRMED_ELLIPSIS_MIN_CONFIDENCE: u16 = 930;
+
 struct Dots {
     x: Range<u32>,
     y: Range<u32>,
@@ -32,9 +35,29 @@ pub(super) fn omit_confirmed_controls(image: &RgbaImage, lines: &mut Vec<OcrLine
     if candidates.len() < 2 {
         return;
     }
+    let confirmed_ellipses: Vec<_> = candidates
+        .iter()
+        .filter_map(|(index, period, mark)| {
+            let line = &lines[*index];
+            (!*period
+                && line.confidence_milli >= CONFIRMED_ELLIPSIS_MIN_CONFIDENCE
+                && !line.ocr_readings_disagree)
+                .then_some(mark)
+        })
+        .collect();
+    // Protect every matching copy. A second pair of weaker readings must
+    // not override an agreed ellipsis with the same ink.
+    let suppressible: Vec<_> = candidates
+        .iter()
+        .filter(|(_, _, mark)| {
+            !confirmed_ellipses
+                .iter()
+                .any(|confirmed| same_control_ink(image, mark, confirmed))
+        })
+        .collect();
     let mut omit = vec![false; lines.len()];
-    for (i, (index, period, mark)) in candidates.iter().enumerate() {
-        for (other_index, other_period, other) in &candidates[i + 1..] {
+    for (i, (index, period, mark)) in suppressible.iter().copied().enumerate() {
+        for (other_index, other_period, other) in suppressible[i + 1..].iter().copied() {
             if period != other_period && same_control(image, mark, other) {
                 omit[*index] = true;
                 omit[*other_index] = true;
@@ -190,11 +213,14 @@ fn has_centered_heading(image: &RgbaImage, mark: &Dots, line: &OcrLine) -> bool 
 }
 
 fn same_control(image: &RgbaImage, a: &Dots, b: &Dots) -> bool {
+    a.y.start.abs_diff(b.y.start) >= 4 * (a.x.end - a.x.start) && same_control_ink(image, a, b)
+}
+
+fn same_control_ink(image: &RgbaImage, a: &Dots, b: &Dots) -> bool {
     a.x == b.x
         && a.frame_x == b.frame_x
         && a.paper == b.paper
         && a.y.len() == b.y.len()
-        && a.y.start.abs_diff(b.y.start) >= 4 * (a.x.end - a.x.start)
         && a.y.clone().zip(b.y.clone()).all(|(ay, by)| {
             a.x.clone()
                 .all(|x| image.get_pixel(x, ay) == image.get_pixel(x, by))
@@ -266,6 +292,44 @@ mod tests {
             texts,
             ["First title", "Other title", "O", "1", "2", "Wait…", "."]
         );
+    }
+
+    #[test]
+    fn keeps_an_agreed_high_confidence_ellipsis_and_its_paired_period_in_either_order() {
+        for (ellipsis, period) in [(1, 3), (3, 1)] {
+            for notation in ["…", "..."] {
+                let (image, mut lines) = card(false);
+                lines[ellipsis].text = notation.into();
+                lines[ellipsis].confidence_milli = CONFIRMED_ELLIPSIS_MIN_CONFIDENCE;
+                lines[period].text = ".".into();
+                let original = lines.clone();
+                omit_confirmed_controls(&image, &mut lines);
+                assert_eq!(lines, original);
+
+                lines[ellipsis].ocr_readings_disagree = true;
+                omit_confirmed_controls(&image, &mut lines);
+                let texts: Vec<_> = lines.iter().map(|line| line.text.as_str()).collect();
+                assert_eq!(texts, ["First title", "Other title"]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_confirmed_ellipsis_protects_all_copies_of_the_same_ink() {
+        let (pair, mut lines) = card(false);
+        let mut image = RgbaImage::new(200, 180);
+        image::imageops::replace(&mut image, &pair, 0, 0);
+        let third = image::imageops::crop_imm(&pair, 0, 0, 200, 60).to_image();
+        image::imageops::replace(&mut image, &third, 0, 120);
+        let mut third_lines = lines[..2].to_vec();
+        for line in &mut third_lines {
+            line.bounds.y += 120;
+        }
+        lines.extend(third_lines);
+        lines[1].confidence_milli = 998;
+        let original = lines.clone();
+        omit_confirmed_controls(&image, &mut lines);
+        assert_eq!(lines, original);
     }
 
     #[test]
