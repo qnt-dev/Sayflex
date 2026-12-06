@@ -31,6 +31,8 @@ pub enum InjectionError {
     Protected,
     #[error("the target application is no longer focused")]
     TargetChanged,
+    #[error("the clipboard was superseded before dispatch")]
+    ClipboardSuperseded,
     #[error("physical modifier keys are still held")]
     PhysicalModifiersHeld,
     #[error("the focused field is read-only")]
@@ -56,6 +58,7 @@ const EM_REPLACESEL: u32 = 0x00c2;
 /// is not a standard Edit/RichEdit control and another adapter should be used.
 pub fn insert_native_edit(
     target: TargetSnapshot,
+    expected_focus: u64,
     text: &str,
     add_trailing_space: bool,
 ) -> Result<bool, InjectionError> {
@@ -70,8 +73,11 @@ pub fn insert_native_edit(
     if unsafe { GetGUIThreadInfo(target.thread_id, &mut information) } == 0
         || information.hwndFocus.is_null()
     {
+        verify_known_focus(expected_focus, 0)?;
         return Ok(false);
     }
+    let focused = information.hwndFocus as usize as u64;
+    verify_known_focus(expected_focus, focused)?;
     let mut focused_process_id = 0;
     unsafe {
         GetWindowThreadProcessId(information.hwndFocus, &mut focused_process_id);
@@ -104,7 +110,7 @@ pub fn insert_native_edit(
     };
     let wide = complete.encode_utf16().chain([0]).collect::<Vec<_>>();
     let mut ignored = 0_usize;
-    if ensure_target_not_protected(target)? != information.hwndFocus as usize as u64 {
+    if ensure_target_not_protected(target)? != focused {
         return Err(InjectionError::TargetChanged);
     }
     // EM_REPLACESEL is a system-defined message below WM_USER, so Windows
@@ -190,9 +196,11 @@ pub fn copy_shortcut(
 ) -> Result<(), InjectionError> {
     let layout = foreground_shortcut_layout(target)?;
     match shortcut {
-        SelectionCopyShortcut::ControlC => send_control_shortcut(layout, VK_C, false),
-        SelectionCopyShortcut::ControlShiftC => send_control_shortcut(layout, VK_C, true),
-        SelectionCopyShortcut::ControlInsert => send_control_shortcut(layout, VK_INSERT, false),
+        SelectionCopyShortcut::ControlC => send_control_shortcut(layout, VK_C, false, send),
+        SelectionCopyShortcut::ControlShiftC => send_control_shortcut(layout, VK_C, true, send),
+        SelectionCopyShortcut::ControlInsert => {
+            send_control_shortcut(layout, VK_INSERT, false, send)
+        }
     }
 }
 
@@ -200,14 +208,30 @@ pub fn paste_shortcut(
     target: TargetSnapshot,
     shortcut: PasteShortcut,
     paste_focus: u64,
+    dispatch_allowed: impl FnOnce() -> bool,
 ) -> Result<(), InjectionError> {
     let layout = foreground_shortcut_layout(target)?;
     verify_paste_focus(target, paste_focus)?;
+    let dispatch = |inputs: &[INPUT]| {
+        verify_paste_focus(target, paste_focus)?;
+        send_prepared_paste(inputs, dispatch_allowed, send)
+    };
     match shortcut {
-        PasteShortcut::ControlV => send_control_shortcut(layout, VK_V, false),
-        PasteShortcut::ControlShiftV => send_control_shortcut(layout, VK_V, true),
-        PasteShortcut::ShiftInsert => send_shift_shortcut(layout, VK_INSERT),
+        PasteShortcut::ControlV => send_control_shortcut(layout, VK_V, false, dispatch),
+        PasteShortcut::ControlShiftV => send_control_shortcut(layout, VK_V, true, dispatch),
+        PasteShortcut::ShiftInsert => send_shift_shortcut(layout, VK_INSERT, dispatch),
     }
+}
+
+fn send_prepared_paste(
+    inputs: &[INPUT],
+    dispatch_allowed: impl FnOnce() -> bool,
+    send_inputs: impl FnOnce(&[INPUT]) -> Result<(), InjectionError>,
+) -> Result<(), InjectionError> {
+    if !dispatch_allowed() {
+        return Err(InjectionError::ClipboardSuperseded);
+    }
+    send_inputs(inputs)
 }
 
 fn foreground_shortcut_layout(target: TargetSnapshot) -> Result<HKL, InjectionError> {
@@ -225,8 +249,12 @@ fn foreground_shortcut_layout(target: TargetSnapshot) -> Result<HKL, InjectionEr
     Ok(layout)
 }
 
-pub fn check_paste_target_responsive(target: TargetSnapshot) -> Result<u64, InjectionError> {
+pub fn check_paste_target_responsive(
+    target: TargetSnapshot,
+    expected_focus: u64,
+) -> Result<u64, InjectionError> {
     let focused = ensure_target_not_protected(target)?;
+    verify_known_focus(expected_focus, focused)?;
     let window = if focused == 0 {
         target.window_handle
     } else {
@@ -253,6 +281,14 @@ pub fn check_paste_target_responsive(target: TargetSnapshot) -> Result<u64, Inje
 
 pub fn verify_paste_focus(target: TargetSnapshot, expected: u64) -> Result<(), InjectionError> {
     if ensure_target_not_protected(target)? != expected {
+        return Err(InjectionError::TargetChanged);
+    }
+    Ok(())
+}
+
+/// An unknown initial HWND leaves the route's own protection checks in charge.
+pub(crate) fn verify_known_focus(expected: u64, actual: u64) -> Result<(), InjectionError> {
+    if expected != 0 && actual != expected {
         return Err(InjectionError::TargetChanged);
     }
     Ok(())
@@ -332,10 +368,15 @@ const TYPED_BATCH: usize = 24;
 /// Types one line as Unicode keystrokes without activating the target's Enter
 /// shortcut. Multi-line text remains available to copy or insert through an
 /// adapter that supports replacing a native text selection.
-pub fn type_text(target: TargetSnapshot, text: &str) -> Result<(), InjectionError> {
+pub fn type_text(
+    target: TargetSnapshot,
+    expected_focus: u64,
+    text: &str,
+) -> Result<(), InjectionError> {
     ensure_injection_safe()?;
     let units = unicode_typing_units(text)?;
     let focused = ensure_target_not_protected(target)?;
+    verify_known_focus(expected_focus, focused)?;
     let mut typed = 0_u32;
     for batch in units.chunks(TYPED_BATCH) {
         let check_focus = ensure_injection_safe().and_then(|()| {
@@ -444,7 +485,12 @@ pub fn send_e2e_hotkey(trigger: u16) -> Result<(), InjectionError> {
     send(&inputs)
 }
 
-fn send_control_shortcut(layout: HKL, key: u16, with_shift: bool) -> Result<(), InjectionError> {
+fn send_control_shortcut(
+    layout: HKL,
+    key: u16,
+    with_shift: bool,
+    dispatch: impl FnOnce(&[INPUT]) -> Result<(), InjectionError>,
+) -> Result<(), InjectionError> {
     ensure_injection_safe()?;
     let inputs = if with_shift {
         vec![
@@ -463,7 +509,7 @@ fn send_control_shortcut(layout: HKL, key: u16, with_shift: bool) -> Result<(), 
             scan_code_key(layout, VK_CONTROL, true)?,
         ]
     };
-    match send(&inputs) {
+    match dispatch(&inputs) {
         Ok(()) => Ok(()),
         Err(error @ InjectionError::Partial { sent, .. }) => {
             // Recover only events that belong to this exact synthetic batch.
@@ -487,7 +533,11 @@ fn send_control_shortcut(layout: HKL, key: u16, with_shift: bool) -> Result<(), 
     }
 }
 
-fn send_shift_shortcut(layout: HKL, key: u16) -> Result<(), InjectionError> {
+fn send_shift_shortcut(
+    layout: HKL,
+    key: u16,
+    dispatch: impl FnOnce(&[INPUT]) -> Result<(), InjectionError>,
+) -> Result<(), InjectionError> {
     ensure_injection_safe()?;
     let inputs = [
         scan_code_key(layout, VK_SHIFT, false)?,
@@ -495,7 +545,7 @@ fn send_shift_shortcut(layout: HKL, key: u16) -> Result<(), InjectionError> {
         scan_code_key(layout, key, true)?,
         scan_code_key(layout, VK_SHIFT, true)?,
     ];
-    match send(&inputs) {
+    match dispatch(&inputs) {
         Ok(()) => Ok(()),
         Err(error @ InjectionError::Partial { sent, .. }) => {
             if (1..inputs.len() as u32).contains(&sent) {
@@ -558,8 +608,48 @@ fn send(inputs: &[INPUT]) -> Result<(), InjectionError> {
 mod tests {
     use super::{
         ES_PASSWORD, ES_READONLY, InjectionError, is_native_edit_class, native_edit_supported,
-        unicode_typing_units,
+        send_prepared_paste, unicode_key, unicode_typing_units,
     };
+
+    #[test]
+    fn a_superseded_clipboard_blocks_the_prepared_paste() {
+        let inputs = [unicode_key(b'v'.into(), false)];
+        let result = send_prepared_paste(&inputs, || false, |_| panic!("no keys may be sent"));
+        assert!(matches!(result, Err(InjectionError::ClipboardSuperseded)));
+    }
+
+    #[test]
+    fn an_authorized_paste_preserves_the_partial_send_result() {
+        let inputs = [
+            unicode_key(b'v'.into(), false),
+            unicode_key(b'v'.into(), true),
+        ];
+        let authorized = std::cell::Cell::new(false);
+        let result = send_prepared_paste(
+            &inputs,
+            || {
+                authorized.set(true);
+                true
+            },
+            |prepared| {
+                assert!(authorized.get());
+                assert_eq!(prepared.len(), 2);
+                Err(InjectionError::Partial {
+                    sent: 1,
+                    expected: 2,
+                    win32: 0,
+                })
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(InjectionError::Partial {
+                sent: 1,
+                expected: 2,
+                win32: 0
+            })
+        ));
+    }
 
     #[test]
     fn readonly_native_edit_does_not_fall_through_to_another_insertion_adapter() {

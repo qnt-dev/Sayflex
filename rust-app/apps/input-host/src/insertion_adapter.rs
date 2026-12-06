@@ -69,13 +69,12 @@ pub fn deliver(
     // Only the same top-level window counts as the target coming back. A
     // different window of the same program may be a different conversation,
     // so it is never accepted here.
-    let initial_focus_id = ensure_insertion_allowed_with_grace(target_snapshot)
-        .map_err(|error| {
+    let initial_focus =
+        ensure_insertion_allowed_with_grace(target_snapshot, 0).map_err(|error| {
             let mut failure = injection_failure(InsertionMethod::NativeEditMessage, error);
             failure.stage = "precheck";
             failure
-        })?
-        .runtime_id;
+        })?;
     let force_clipboard_transaction =
         std::env::var("SAYFLEX_INSERTION_SMOKE_FORCE_CLIPBOARD_TRANSACTION").as_deref() == Ok("1");
 
@@ -103,7 +102,7 @@ pub fn deliver(
     match if force_clipboard_transaction {
         Ok(false)
     } else {
-        inject::insert_native_edit(target_snapshot, payload, false)
+        inject::insert_native_edit(target_snapshot, initial_focus.native, payload, false)
     } {
         Ok(true) => {
             return Ok(DeliveryReceipt {
@@ -123,7 +122,7 @@ pub fn deliver(
     if !force_clipboard_transaction && avoids_clipboard() {
         // Typed key by key: slower, and an editor's auto-completion may act
         // on it, but no other program can read it from the clipboard.
-        return inject::type_text(target_snapshot, payload)
+        return inject::type_text(target_snapshot, initial_focus.native, payload)
             .map(|()| {
                 on_dispatched();
                 DeliveryReceipt {
@@ -143,11 +142,12 @@ pub fn deliver(
             });
     }
 
-    let paste_focus = inject::check_paste_target_responsive(target_snapshot).map_err(|error| {
-        let mut failure = injection_failure(InsertionMethod::ClipboardTransaction, error);
-        failure.stage = "precheck";
-        failure
-    })?;
+    let paste_focus = inject::check_paste_target_responsive(target_snapshot, initial_focus.native)
+        .map_err(|error| {
+            let mut failure = injection_failure(InsertionMethod::ClipboardTransaction, error);
+            failure.stage = "precheck";
+            failure
+        })?;
     let shortcut = target::paste_shortcut(target_snapshot);
     // UIA text is an optional acknowledgement channel. A positive protected
     // result is a terminal denial independently of that optional text.
@@ -176,14 +176,18 @@ pub fn deliver(
         || {
             // Refresh the witness and protection after the clipboard snapshot.
             // Probe the destination last, since reading UIA can itself take time.
-            let baseline = ensure_insertion_allowed_with_grace(target_snapshot)
+            let refreshed_focus = ensure_insertion_allowed_with_grace(target_snapshot, paste_focus)
                 .map_err(clipboard_precheck_error)?;
+            if refreshed_focus.native != paste_focus {
+                return Err(clipboard::ClipboardError::TargetChanged);
+            }
+            let baseline = refreshed_focus.uia;
             validate_uia_dispatch_focus(
-                initial_focus_id.as_deref(),
+                initial_focus.uia.runtime_id.as_deref(),
                 baseline.runtime_id.as_deref(),
             )
             .map_err(clipboard_precheck_error)?;
-            let checked_focus = inject::check_paste_target_responsive(target_snapshot)
+            let checked_focus = inject::check_paste_target_responsive(target_snapshot, paste_focus)
                 .map_err(clipboard_precheck_error)?;
             if checked_focus != paste_focus {
                 return Err(clipboard::ClipboardError::TargetChanged);
@@ -193,19 +197,21 @@ pub fn deliver(
                 && baseline.text.is_some())
             .then_some(baseline))
         },
-        || {
-            inject::paste_shortcut(target_snapshot, shortcut, paste_focus).map_err(|error| {
-                match error {
+        |dispatch_allowed| {
+            inject::paste_shortcut(target_snapshot, shortcut, paste_focus, dispatch_allowed)
+                .map_err(|error| match error {
                     inject::InjectionError::TargetChanged => {
                         clipboard::ClipboardError::TargetChanged
+                    }
+                    inject::InjectionError::ClipboardSuperseded => {
+                        clipboard::ClipboardError::Superseded
                     }
                     inject::InjectionError::Protected => clipboard::ClipboardError::Protected,
                     inject::InjectionError::Partial { sent, .. } if sent != 0 => {
                         clipboard::ClipboardError::DeliveryUnconfirmed
                     }
                     _ => clipboard::ClipboardError::Paste,
-                }
-            })
+                })
         },
         on_dispatched,
         target_snapshot,
@@ -289,9 +295,10 @@ fn observed_focused_text_result(
 /// even of the same program, never qualifies.
 fn ensure_insertion_allowed_with_grace(
     target: TargetSnapshot,
-) -> Result<uia_selection::FocusedTextObservation, inject::InjectionError> {
+    mut known_focus: u64,
+) -> Result<InsertionFocus, inject::InjectionError> {
     ensure_with_grace(
-        || ensure_insertion_allowed(target),
+        || check_insertion_focus(target, &mut known_focus),
         || inject::is_foreground(target),
         FOREGROUND_RETURN_GRACE,
         FOREGROUND_RETURN_POLL,
@@ -349,23 +356,44 @@ fn ensure_with_grace<T>(
 pub(crate) fn ensure_insertion_allowed(
     target: TargetSnapshot,
 ) -> Result<uia_selection::FocusedTextObservation, inject::InjectionError> {
+    let mut known_focus = 0;
+    check_insertion_focus(target, &mut known_focus).map(|focus| focus.uia)
+}
+
+struct InsertionFocus {
+    native: u64,
+    uia: uia_selection::FocusedTextObservation,
+}
+
+fn check_insertion_focus(
+    target: TargetSnapshot,
+    known_focus: &mut u64,
+) -> Result<InsertionFocus, inject::InjectionError> {
     ensure_insertion_allowed_using(
+        known_focus,
         || inject::ensure_target_not_protected(target),
         || uia_selection::focused_text(target),
     )
 }
 
 fn ensure_insertion_allowed_using(
+    known_focus: &mut u64,
     mut native_focus: impl FnMut() -> Result<u64, inject::InjectionError>,
     observe: impl FnOnce() -> Result<uia_selection::FocusedTextOutcome, uia_selection::SelectionError>,
-) -> Result<uia_selection::FocusedTextObservation, inject::InjectionError> {
+) -> Result<InsertionFocus, inject::InjectionError> {
     let before = native_focus()?;
+    inject::verify_known_focus(*known_focus, before)?;
+    // Keep the first known HWND if the same top-level window must be retried.
+    *known_focus = before;
     let observed = observed_focused_text_result(observe())?;
     let after = native_focus()?;
     if before != after {
         return Err(inject::InjectionError::TargetChanged);
     }
-    Ok(observed)
+    Ok(InsertionFocus {
+        native: after,
+        uia: observed,
+    })
 }
 
 fn injection_failure(method: InsertionMethod, error: inject::InjectionError) -> DeliveryFailure {
@@ -379,7 +407,9 @@ fn injection_failure(method: InsertionMethod, error: inject::InjectionError) -> 
             | inject::InjectionError::TargetUnavailable
             | inject::InjectionError::MultilineTyping
             | inject::InjectionError::ShortcutUnavailable => DeliveryFailureState::NotDelivered,
-            inject::InjectionError::TargetChanged => DeliveryFailureState::Superseded,
+            inject::InjectionError::TargetChanged | inject::InjectionError::ClipboardSuperseded => {
+                DeliveryFailureState::Superseded
+            }
             inject::InjectionError::Partial { .. } => DeliveryFailureState::Ambiguous,
         },
         message: error.to_string(),
@@ -464,6 +494,7 @@ mod tests {
     fn a_native_password_blocks_before_uia_or_any_delivery_adapter() {
         let mut delivered = false;
         let result = ensure_insertion_allowed_using(
+            &mut 0,
             || Err(InjectionError::Protected),
             || panic!("positive native protection must deny immediately"),
         )
@@ -477,6 +508,7 @@ mod tests {
         let mut checks = 0;
         let mut delivered = false;
         let result = ensure_insertion_allowed_using(
+            &mut 0,
             || {
                 checks += 1;
                 if checks == 1 {
@@ -496,6 +528,7 @@ mod tests {
     fn changing_native_focus_during_the_provider_read_cancels_delivery() {
         let mut focus = 10;
         let result = ensure_insertion_allowed_using(
+            &mut 0,
             || {
                 focus += 1;
                 Ok(focus)
@@ -510,6 +543,61 @@ mod tests {
             },
         );
         assert!(matches!(result, Err(InjectionError::TargetChanged)));
+    }
+
+    #[test]
+    fn known_native_focus_survives_the_precheck_without_uia_identity() {
+        let focus = ensure_insertion_allowed_using(
+            &mut 0,
+            || Ok(10),
+            || Ok(FocusedTextOutcome::Unavailable),
+        )
+        .unwrap();
+        assert!(focus.uia.runtime_id.is_none());
+        assert!(crate::inject::verify_known_focus(focus.native, 10).is_ok());
+        for changed in [11, 0] {
+            assert!(matches!(
+                crate::inject::verify_known_focus(focus.native, changed),
+                Err(InjectionError::TargetChanged)
+            ));
+        }
+    }
+
+    #[test]
+    fn unknown_initial_native_focus_leaves_the_route_eligible() {
+        let focus = ensure_insertion_allowed_using(
+            &mut 0,
+            || Ok(0),
+            || Ok(FocusedTextOutcome::Unavailable),
+        )
+        .unwrap();
+        assert!(crate::inject::verify_known_focus(focus.native, 0).is_ok());
+        assert!(crate::inject::verify_known_focus(focus.native, 10).is_ok());
+    }
+
+    #[test]
+    fn focus_retry_cannot_adopt_another_known_native_field() {
+        let mut known_focus = 0;
+        let mut native_reads = [Ok(10), Err(InjectionError::TargetChanged)].into_iter();
+        let first = ensure_insertion_allowed_using(
+            &mut known_focus,
+            || native_reads.next().unwrap(),
+            || Ok(FocusedTextOutcome::Unavailable),
+        );
+        assert!(matches!(first, Err(InjectionError::TargetChanged)));
+        assert_eq!(known_focus, 10);
+        let retry = ensure_insertion_allowed_using(
+            &mut known_focus,
+            || Ok(11),
+            || panic!("a different native field must be rejected before UIA"),
+        );
+        assert!(matches!(retry, Err(InjectionError::TargetChanged)));
+        let retry_original = ensure_insertion_allowed_using(
+            &mut known_focus,
+            || Ok(10),
+            || Ok(FocusedTextOutcome::Unavailable),
+        );
+        assert!(retry_original.is_ok());
     }
 
     #[test]

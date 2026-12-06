@@ -423,9 +423,10 @@ impl ClipboardPasteHost {
     }
 
     fn owns_publication(&self, publication: ClipboardPublication) -> bool {
+        let generation = self.state.borrow().generation;
         publication_still_owned(
             publication,
-            self.state.borrow().generation,
+            generation,
             unsafe { GetClipboardSequenceNumber() },
             unsafe { GetClipboardOwner() } as usize as u64,
             self.hwnd as usize as u64,
@@ -1396,7 +1397,7 @@ pub fn dispatch_paste<Baseline>(
     target_still_focused: impl Fn() -> bool,
     mut target_contains_payload: impl FnMut(&Baseline) -> bool,
     validate_before_publish: impl FnOnce() -> Result<Option<Baseline>, ClipboardError>,
-    send_paste: impl FnOnce() -> Result<(), ClipboardError>,
+    send_paste: impl FnOnce(&dyn Fn() -> bool) -> Result<(), ClipboardError>,
     on_dispatched: &mut dyn FnMut(),
     target: TargetSnapshot,
     paste_focus: u64,
@@ -1440,15 +1441,21 @@ pub fn dispatch_paste<Baseline>(
         let _ = host.finish_publication(snapshot, publication)?;
         return Err(ClipboardError::TargetChanged);
     }
-    let dispatch =
-        if host.shutting_down.load(Ordering::Acquire) || !host.owns_publication(publication) {
-            Err(ClipboardError::Superseded)
-        } else {
-            // Ignore clipboard readers during preparation and focus recovery.
-            // Delayed rendering becomes eligible only at the delivery boundary.
+    let publication_is_current =
+        || !host.shutting_down.load(Ordering::Acquire) && host.owns_publication(publication);
+    let dispatch = if publication_is_current() {
+        send_paste(&|| {
+            if !publication_is_current() {
+                return false;
+            }
+            // Arm rendering after shortcut preparation, just before sending
+            // the keys. The state borrow ends before native dispatch.
             host.state.borrow_mut().accepts_render_requests = true;
-            send_paste()
-        };
+            true
+        })
+    } else {
+        Err(ClipboardError::Superseded)
+    };
     if let Err(error) = dispatch {
         if let Err(restore_error) = host.finish_publication(snapshot, publication) {
             crate::diagnostic_line(&format!(
