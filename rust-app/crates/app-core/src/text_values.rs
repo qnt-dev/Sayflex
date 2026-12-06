@@ -30,6 +30,32 @@ pub fn is_numeric_only_text(text: &str) -> bool {
     has_digit
 }
 
+// English comes first in each row for OCR dates with a comma after the day.
+const MONTH_NAMES: [&str; 12] = [
+    "january января январь січня enero janeiro janvier januar gennaio stycznia ledna ocak",
+    "february февраля февраль лютого febrero fevereiro février februar febbraio lutego února şubat",
+    "march марта март березня marzo março mars märz marca března mart",
+    "april апреля апрель квітня abril avril aprile kwietnia dubna nisan",
+    "may мая май травня mayo maio mai maggio maja května mayıs",
+    "june июня июнь червня junio junho juin juni giugno czerwca června haziran",
+    "july июля июль липня julio julho juillet juli luglio lipca července temmuz",
+    "august августа август серпня agosto août sierpnia srpna ağustos",
+    "september сентября сентябрь вересня septiembre setembro septembre settembre września září eylül",
+    "october октября октябрь жовтня octubre outubro octobre oktober ottobre października října ekim",
+    "november ноября ноябрь листопада noviembre novembro novembre listopada listopadu kasım",
+    "december декабря декабрь грудня diciembre dezembro décembre dezember dicembre grudnia prosince aralık",
+];
+
+/// Calendar month for complete names used in supported textual dates.
+#[must_use]
+pub fn named_month_number(word: &str) -> Option<usize> {
+    let word = word.to_lowercase();
+    MONTH_NAMES
+        .iter()
+        .position(|names| names.split_whitespace().any(|name| name == word))
+        .map(|index| index + 1)
+}
+
 /// Whether an OCR comma separates a named-month date's day and year, as in
 /// `February 10,2026`, rather than joining one numeric value. Only complete
 /// English month names, days 1–31, and four-digit years with a safe boundary
@@ -37,20 +63,6 @@ pub fn is_numeric_only_text(text: &str) -> bool {
 /// Indices are UTF-8 byte offsets; invalid offsets or a non-comma return false.
 #[must_use]
 pub fn named_month_date_comma(text: &str, number_start: usize, comma: usize) -> bool {
-    const MONTHS: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
     let (Some(day), Some(prefix)) = (text.get(number_start..comma), text.get(..number_start))
     else {
         return false;
@@ -66,8 +78,9 @@ pub fn named_month_date_comma(text: &str, number_start: usize, comma: usize) -> 
     let Some(month) = prefix.split_whitespace().next_back() else {
         return false;
     };
-    if !MONTHS
+    if !MONTH_NAMES
         .iter()
+        .filter_map(|names| names.split_whitespace().next())
         .any(|candidate| month.eq_ignore_ascii_case(candidate))
     {
         return false;

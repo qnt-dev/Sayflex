@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::compact_screen_lexicon::PercentageRole;
-use rust_app_core::text_values::decimal_digit;
+use rust_app_core::text_values::{decimal_digit, named_month_number};
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -24,6 +24,11 @@ impl ProtectedValue {
 pub fn protected_values_match(source: &str, translated: &str) -> bool {
     let source_values = scan(source);
     let translated_values = scan(translated);
+    let source_dates = named_dates(source, &source_values);
+    let translated_dates = named_dates(translated, &translated_values);
+    if source_dates.len() == translated_dates.len() && source_dates != translated_dates {
+        return false;
+    }
     let source_roles = roles_by_percentage(source, &source_values);
     let translated_roles = roles_by_percentage(translated, &translated_values);
     if source_roles.iter().any(|(value, roles)| {
@@ -62,6 +67,73 @@ pub fn protected_values_match(source: &str, translated: &str) -> bool {
     match (canonical_values(expected), canonical_values(actual)) {
         (Some(expected), Some(actual)) => expected == actual,
         _ => false,
+    }
+}
+
+// Compare complete dates as units so a translated month or a day borrowed
+// from another quantity cannot evade the separate numeric comparison.
+// If either text uses date forms we do not recognize, keep the numeric check.
+fn named_dates(text: &str, spans: &[(usize, usize, ProtectedValue)]) -> Vec<(u16, usize, u8)> {
+    let mut dates = spans
+        .windows(2)
+        .filter_map(|pair| {
+            let (day_start, day_end, day) = &pair[0];
+            let (year_start, year_end, year) = &pair[1];
+            let day = canonical_digits(day.raw())?;
+            let year = canonical_digits(year.raw())?;
+            if !(1..=2).contains(&day.len())
+                || year.len() != 4
+                || text[*year_end..].starts_with(|ch: char| ch.is_alphanumeric() || ch == '_')
+            {
+                return None;
+            }
+            let day = day
+                .parse::<u8>()
+                .ok()
+                .filter(|day| (1..=31).contains(day))?;
+            let year = year.parse::<u16>().ok()?;
+            let month = month_in_date(&text[..*day_start], text.get(*day_end..*year_start)?)?;
+            Some((year, month, day))
+        })
+        .collect::<Vec<_>>();
+    dates.sort_unstable();
+    dates
+}
+
+fn month_in_date(before_day: &str, between_numbers: &str) -> Option<usize> {
+    if between_numbers
+        .chars()
+        .any(|ch| ch.is_whitespace() && !is_numeric_space(ch))
+    {
+        return None;
+    }
+    let separator = between_numbers.strip_prefix(',').unwrap_or(between_numbers);
+    if !between_numbers.is_empty() && separator.trim_matches(is_numeric_space).is_empty() {
+        // Month Day, Year (including a comma with no OCR-detected space).
+        let before_month_end = before_day.trim_end_matches(is_numeric_space);
+        if before_month_end.len() == before_day.len() {
+            return None;
+        }
+        let month = before_month_end
+            .rsplit(|ch: char| ch.is_whitespace() || matches!(ch, '(' | '[' | '"' | '«' | '“'))
+            .next()?;
+        return named_month_number(month);
+    }
+
+    // Day Month Year, Day. Month Year, or Day de Month de Year.
+    let between = between_numbers.strip_prefix('.').unwrap_or(between_numbers);
+    if !between.starts_with(is_numeric_space) || !between.ends_with(is_numeric_space) {
+        return None;
+    }
+    let mut words = between.split_whitespace();
+    match (words.next()?, words.next(), words.next(), words.next()) {
+        (month, None, None, None) => named_month_number(month),
+        (first, Some(month), Some(last), None)
+            if first.eq_ignore_ascii_case("de") && last.eq_ignore_ascii_case("de") =>
+        {
+            named_month_number(month)
+        }
+        _ => None,
     }
 }
 
@@ -937,6 +1009,49 @@ mod tests {
             assert!(protected_values_match(&compact, &spaced), "{month}");
             assert!(protected_values_match(&spaced, &compact), "{month}");
         }
+    }
+
+    #[test]
+    fn named_dates_keep_the_month_and_bind_the_day_to_its_year() {
+        let source = "February 10,2026. Collect within 30 days.";
+        assert!(protected_values_match(
+            source,
+            "10 февраля 2026. Заберите в течение 30 дней."
+        ));
+        assert!(!protected_values_match(
+            source,
+            "10 марта 2026. Заберите в течение 30 дней."
+        ));
+        assert!(!protected_values_match(
+            source,
+            "30 января 2026. Заберите в течение 10 дней."
+        ));
+        assert!(!protected_values_match(
+            "January 10, 2026. Collect within 30 days.",
+            "30 января 2026. Заберите в течение 10 дней."
+        ));
+
+        let two_dates = "May 10, 2025. June 20, 2026.";
+        assert!(protected_values_match(
+            two_dates,
+            "20 de junio de 2026. 10 de mayo de 2025."
+        ));
+        assert!(!protected_values_match(
+            two_dates,
+            "20 de junio de 2025. 10 de mayo de 2026."
+        ));
+        assert!(!protected_values_match("10. März 2025", "10 квітня 2025"));
+        assert!(protected_values_match("10. März 2025", "10 березня 2025"));
+    }
+
+    #[test]
+    fn incomplete_dates_leave_existing_numeric_checks_in_charge() {
+        assert!(protected_values_match(
+            "On May 10. ID 2026.",
+            "10 июня. Идентификатор 2026."
+        ));
+        assert!(protected_values_match("May 10, 2026.", "१० मई २०२६।"));
+        assert!(!protected_values_match("May 10, 2026.", "११ मई २०२६।"));
     }
 
     #[test]
