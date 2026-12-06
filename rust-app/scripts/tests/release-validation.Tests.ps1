@@ -23,15 +23,20 @@ Describe 'SayFlex staged binary build paths' {
         [IO.File]::WriteAllBytes((Join-Path $app 'ignored.txt'), $utf8)
 
         $matches = @(Get-SayFlexBuildPathFailures -AppDirectory $app -BuildRoots @($knownRoot))
-        $matches.Count | Should -Be 3
-        $matches | Should -Contain 'build-root: desktop.exe'
-        $matches | Should -Contain 'user-profile-source: runtime/worker.dll'
-        $matches | Should -Contain 'whisper-native-source: runtime/worker.dll'
+        $matches.Count | Should Be 3
+        ($matches -contains 'build-root: desktop.exe') | Should Be $true
+        ($matches -contains 'user-profile-source: runtime/worker.dll') | Should Be $true
+        ($matches -contains 'whisper-native-source: runtime/worker.dll') | Should Be $true
+
+        $genericMatches = @(Get-SayFlexBuildPathFailures -AppDirectory $app)
+        $genericMatches.Count | Should Be 2
+        ($genericMatches -contains 'user-profile-source: runtime/worker.dll') | Should Be $true
+        ($genericMatches -contains 'whisper-native-source: runtime/worker.dll') | Should Be $true
     }
 
     It 'reports an unavailable payload without echoing its filesystem path' {
         $missing = Join-Path $TestDrive 'missing-build-path-scan'
-        Get-SayFlexBuildPathFailures -AppDirectory $missing | Should -Be 'binary-scan-unavailable: .'
+        Get-SayFlexBuildPathFailures -AppDirectory $missing | Should Be 'binary-scan-unavailable: .'
     }
 }
 
