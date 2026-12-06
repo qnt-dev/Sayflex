@@ -135,7 +135,7 @@ jobs:
           if (-not $certificate) {
             throw 'The signing PFX did not import a certificate with a private key.'
           }
-          "thumbprint=$($certificate.Thumbprint)" >> $env:GITHUB_OUTPUT
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "thumbprint=$($certificate.Thumbprint)`n")
       - name: Build unsigned developer installer
         if: github.event_name == 'workflow_dispatch'
         run: ./scripts/build-installer.ps1
@@ -158,7 +158,8 @@ jobs:
             $signingOptions.RequireSignature = $true
           }
           ./scripts/build-installer.ps1 @signingOptions
-          "signed=$(([bool]$signingOptions.RequireSignature).ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          $signed = ([bool]$signingOptions.RequireSignature).ToString().ToLowerInvariant()
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "signed=$signed`n")
       # Witness the immutable candidate by hash, including in unsigned mode.
       - name: Upload exact release candidate
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -239,8 +240,8 @@ jobs:
           if ($installer.Count -ne 1 -or $manifest.Count -ne 1) {
             throw 'The candidate artifact must contain exactly one installer and one build manifest.'
           }
-          "SAYFLEX_CANDIDATE_INSTALLER=$($installer[0].FullName)" >> $env:GITHUB_ENV
-          "SAYFLEX_CANDIDATE_STAGED=$($manifest[0].Directory.FullName)" >> $env:GITHUB_ENV
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "SAYFLEX_CANDIDATE_INSTALLER=$($installer[0].FullName)`n")
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "SAYFLEX_CANDIDATE_STAGED=$($manifest[0].Directory.FullName)`n")
       - name: Install exact public candidate
         run: |
           $process = Start-Process -FilePath $env:SAYFLEX_CANDIDATE_INSTALLER `
