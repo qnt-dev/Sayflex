@@ -4885,6 +4885,23 @@ fn apply_local_translation_model_state(
     }
 }
 
+/// An idle release for an old model can arrive during a selection change.
+fn apply_idle_translation_release(app: &mut AppState, catalog_id: Option<String>) {
+    if catalog_id.is_none() || catalog_id != app.translation_loaded_model_id {
+        return;
+    }
+    if catalog_id == app.selected_translation_model_id
+        && app.translation_ready
+        && !app.translation_unloading
+    {
+        apply_local_translation_model_state(app, catalog_id, false);
+        app.translation_reload_on_next_use =
+            app.translation_worker_ready && app.local_translation_enabled();
+    } else {
+        app.translation_loaded_model_id = None;
+    }
+}
+
 /// Which worker answered a "Clear history" request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HistoryOwner {
@@ -9136,8 +9153,16 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
             sync_translation_models(settings, state);
             sync_action_settings(settings, state);
         }
-        TranslationWorkerEvent::LocalModelState { catalog_id, loaded } => {
-            apply_local_translation_model_state(&mut state.borrow_mut(), catalog_id, loaded);
+        TranslationWorkerEvent::LocalModelState {
+            catalog_id,
+            loaded,
+            idle_release,
+        } => {
+            if idle_release && !loaded {
+                apply_idle_translation_release(&mut state.borrow_mut(), catalog_id);
+            } else {
+                apply_local_translation_model_state(&mut state.borrow_mut(), catalog_id, loaded);
+            }
             sync_translation_models(settings, state);
             sync_action_settings(settings, state);
         }
@@ -13224,5 +13249,62 @@ mod local_translation_model_state_tests {
 
         assert_eq!(app.translation_loaded_model_id, None);
         assert!(!app.translation_ready);
+    }
+
+    #[test]
+    fn an_idle_release_keeps_the_selected_model_available_on_demand() {
+        let mut app = state(true);
+        let catalog_id = Some("qwen35-9b-q4".to_owned());
+        app.selected_translation_model_id = catalog_id.clone();
+        apply_local_translation_model_state(&mut app, catalog_id.clone(), true);
+
+        super::apply_idle_translation_release(&mut app, catalog_id.clone());
+
+        assert_eq!(app.translation_loaded_model_id, None);
+        assert!(!app.translation_ready);
+        assert!(app.translation_reload_on_next_use);
+        assert!(app.translation_path_can_start());
+
+        apply_local_translation_model_state(&mut app, catalog_id, true);
+        assert!(app.translation_ready);
+        assert!(!app.translation_reload_on_next_use);
+    }
+
+    #[test]
+    fn an_idle_release_for_the_previous_model_does_not_change_the_replacement_route() {
+        let mut app = state(true);
+        let previous = Some("qwen35-9b-q4".to_owned());
+        let replacement = Some("qwen35-4b-q4".to_owned());
+        app.selected_translation_model_id = replacement.clone();
+        app.translation_loaded_model_id = previous.clone();
+
+        super::apply_idle_translation_release(&mut app, previous.clone());
+
+        assert_eq!(app.translation_loaded_model_id, None);
+        assert!(!app.translation_reload_on_next_use);
+        assert!(!app.translation_path_can_start());
+
+        apply_local_translation_model_state(&mut app, replacement.clone(), true);
+        super::apply_idle_translation_release(&mut app, previous);
+
+        assert_eq!(app.translation_loaded_model_id, replacement);
+        assert!(app.translation_ready);
+        assert!(!app.translation_reload_on_next_use);
+    }
+
+    #[test]
+    fn an_idle_release_during_model_selection_does_not_reload_the_previous_model() {
+        let mut app = state(true);
+        let catalog_id = Some("qwen35-9b-q4".to_owned());
+        app.selected_translation_model_id = catalog_id.clone();
+        apply_local_translation_model_state(&mut app, catalog_id.clone(), true);
+        // The settings command has started, but ModelSelected has not arrived.
+        app.translation_ready = false;
+
+        super::apply_idle_translation_release(&mut app, catalog_id);
+
+        assert_eq!(app.translation_loaded_model_id, None);
+        assert!(!app.translation_reload_on_next_use);
+        assert!(!app.translation_path_can_start());
     }
 }

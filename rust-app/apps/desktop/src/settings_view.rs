@@ -1685,6 +1685,7 @@ fn choose_translation_model(
             ),
         );
     } else {
+        state.borrow_mut().translation_reload_on_next_use = false;
         set_indicator_status(
             settings_weak,
             if model.installed {

@@ -1386,7 +1386,7 @@ pub enum OcrFailureKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
-pub enum OcrWorkerCommand {
+pub enum OcrWireCommand<Pixels> {
     Recognize {
         request_id: RequestId,
         width: u32,
@@ -1394,12 +1394,40 @@ pub enum OcrWorkerCommand {
         stride: u32,
         pixel_format: OcrPixelFormat,
         language_policy: OcrLanguagePolicy,
-        rgba_base64: String,
+        rgba_base64: Pixels,
     },
     Cancel {
         request_id: RequestId,
     },
     Shutdown,
+}
+
+pub type OcrWorkerCommand = OcrWireCommand<String>;
+
+impl<Pixels> OcrWireCommand<Pixels> {
+    pub fn map_pixels<T>(self, map: impl FnOnce(Pixels) -> T) -> OcrWireCommand<T> {
+        match self {
+            Self::Recognize {
+                request_id,
+                width,
+                height,
+                stride,
+                pixel_format,
+                language_policy,
+                rgba_base64,
+            } => OcrWireCommand::Recognize {
+                request_id,
+                width,
+                height,
+                stride,
+                pixel_format,
+                language_policy,
+                rgba_base64: map(rgba_base64),
+            },
+            Self::Cancel { request_id } => OcrWireCommand::Cancel { request_id },
+            Self::Shutdown => OcrWireCommand::Shutdown,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1726,6 +1754,9 @@ pub enum TranslationWorkerEvent {
     LocalModelState {
         catalog_id: Option<String>,
         loaded: bool,
+        /// The worker autonomously unloaded an idle contextual model.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        idle_release: bool,
     },
     ModelRemoved {
         catalog_id: String,
@@ -3642,6 +3673,36 @@ mod complete_wire_schema_tests {
         ]
     }
 
+    #[test]
+    fn translation_idle_release_extends_the_legacy_model_state_payload() {
+        let legacy = serde_json::json!({
+            "type": "local_model_state",
+            "payload": {"catalog_id": "model", "loaded": false}
+        });
+        let regular = TranslationWorkerEvent::LocalModelState {
+            catalog_id: Some("model".to_owned()),
+            loaded: false,
+            idle_release: false,
+        };
+        assert_eq!(
+            serde_json::from_value::<TranslationWorkerEvent>(legacy.clone()).unwrap(),
+            regular
+        );
+        assert_eq!(serde_json::to_value(&regular).unwrap(), legacy);
+
+        let idle = TranslationWorkerEvent::LocalModelState {
+            catalog_id: Some("model".to_owned()),
+            loaded: false,
+            idle_release: true,
+        };
+        let encoded = serde_json::to_value(&idle).unwrap();
+        assert_eq!(encoded["payload"]["idle_release"], serde_json::json!(true));
+        assert_eq!(
+            serde_json::from_value::<TranslationWorkerEvent>(encoded).unwrap(),
+            idle
+        );
+    }
+
     fn translation_events() -> Vec<TranslationWorkerEvent> {
         let request_id = RequestId::new();
         vec![
@@ -3673,6 +3734,7 @@ mod complete_wire_schema_tests {
             TranslationWorkerEvent::LocalModelState {
                 catalog_id: Some("model".to_owned()),
                 loaded: true,
+                idle_release: false,
             },
             TranslationWorkerEvent::ModelRemoved {
                 catalog_id: "model".to_owned(),

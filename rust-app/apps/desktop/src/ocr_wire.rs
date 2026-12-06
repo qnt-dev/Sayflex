@@ -2,46 +2,32 @@ use std::sync::Arc;
 
 use base64::{display::Base64Display, engine::general_purpose::STANDARD};
 use rust_platform_windows::screen_capture::RgbaFrame;
-use rust_protocol::{OcrLanguagePolicy, OcrPixelFormat, RequestId};
+use rust_protocol::{OcrLanguagePolicy, OcrPixelFormat, OcrWireCommand, RequestId};
 use serde::{Serialize, Serializer};
 
-/// Wire-compatible with `OcrWorkerCommand::Recognize`. The pipe writer
-/// encodes bytes directly from the shared frame.
-#[derive(Serialize)]
-#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
-pub(crate) enum OcrCaptureCommand {
-    Recognize {
-        request_id: RequestId,
-        width: u32,
-        height: u32,
-        stride: u32,
-        pixel_format: OcrPixelFormat,
-        language_policy: OcrLanguagePolicy,
-        #[serde(serialize_with = "serialize_pixels")]
-        rgba_base64: Arc<RgbaFrame>,
-    },
-}
+/// The pipe writer encodes directly from the shared frame.
+pub(crate) struct CapturePixels(Arc<RgbaFrame>);
 
-impl OcrCaptureCommand {
-    pub(crate) fn new(
-        request_id: RequestId,
-        language_policy: OcrLanguagePolicy,
-        frame: Arc<RgbaFrame>,
-    ) -> Self {
-        Self::Recognize {
-            request_id,
-            width: frame.rect.width,
-            height: frame.rect.height,
-            stride: frame.stride,
-            pixel_format: OcrPixelFormat::Rgba8,
-            language_policy,
-            rgba_base64: frame,
-        }
+impl Serialize for CapturePixels {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&Base64Display::new(&self.0.pixels, &STANDARD))
     }
 }
 
-fn serialize_pixels<S: Serializer>(frame: &RgbaFrame, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_str(&Base64Display::new(&frame.pixels, &STANDARD))
+pub(crate) fn capture_command(
+    request_id: RequestId,
+    language_policy: OcrLanguagePolicy,
+    frame: Arc<RgbaFrame>,
+) -> OcrWireCommand<CapturePixels> {
+    OcrWireCommand::Recognize {
+        request_id,
+        width: frame.rect.width,
+        height: frame.rect.height,
+        stride: frame.stride,
+        pixel_format: OcrPixelFormat::Rgba8,
+        language_policy,
+        rgba_base64: CapturePixels(frame),
+    }
 }
 
 #[cfg(test)]
@@ -68,7 +54,7 @@ mod tests {
             .unwrap(),
         );
         let language_policy = OcrLanguagePolicy::Prefer(vec!["en".into(), "ru".into()]);
-        let streamed = OcrCaptureCommand::new(request_id, language_policy.clone(), frame.clone());
+        let streamed = capture_command(request_id, language_policy.clone(), frame.clone());
         let mut bytes = Vec::new();
         serde_json::to_writer(&mut bytes, &streamed).unwrap();
         let expected = OcrWorkerCommand::Recognize {

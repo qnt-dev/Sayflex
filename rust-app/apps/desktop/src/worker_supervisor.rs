@@ -36,7 +36,7 @@ use rust_protocol::{OcrLanguagePolicy, OcrWorkerCommand, OcrWorkerEvent, Request
 use serde::de::DeserializeOwned;
 
 #[cfg(feature = "screen-translation")]
-use crate::ocr_wire::OcrCaptureCommand;
+use crate::ocr_wire::capture_command;
 use crate::{
     AudioLevelFrame, RuntimeEvent, WorkerKind, dispatch_runtime_event, record_audio_level,
     speech_backend::{SpeechBackend, SpeechBackendPlan, SpeechBackendPreference},
@@ -625,8 +625,7 @@ impl Workers {
             .as_ref()
             .ok_or_else(|| "OCR worker is unavailable".to_owned())?;
         self.ocr_request.borrow_mut().start(request_id, instance_id);
-        let send_result =
-            writer.send_streamed(OcrCaptureCommand::new(request_id, language_policy, frame));
+        let send_result = writer.send_streamed(capture_command(request_id, language_policy, frame));
         if let Err(error) = send_result {
             self.complete_ocr_request(request_id, instance_id);
             return Err(error.to_string());

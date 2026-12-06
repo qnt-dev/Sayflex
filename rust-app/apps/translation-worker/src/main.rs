@@ -305,7 +305,7 @@ impl WorkerState {
         });
         if idle && contextual {
             self.engine_last_used = None;
-            release_engine_unless_warm(false, &mut self.engine, writer)?;
+            release_engine(&mut self.engine, writer, true)?;
         }
         Ok(())
     }
@@ -634,6 +634,7 @@ impl WorkerState {
                 writer.send(&TranslationWorkerEvent::LocalModelState {
                     catalog_id: released_catalog_id,
                     loaded: false,
+                    idle_release: false,
                 })
             },
             || {
@@ -806,6 +807,7 @@ impl WorkerState {
             writer.send(&TranslationWorkerEvent::LocalModelState {
                 catalog_id: Some(catalog_id),
                 loaded: true,
+                idle_release: false,
             })?;
         }
         Ok(tier)
@@ -1206,11 +1208,13 @@ fn run_install(
                 writer.send(&TranslationWorkerEvent::LocalModelState {
                     catalog_id: Some(catalog_id),
                     loaded: true,
+                    idle_release: false,
                 })?;
             } else {
                 writer.send(&TranslationWorkerEvent::LocalModelState {
                     catalog_id: None,
                     loaded: false,
+                    idle_release: false,
                 })?;
             }
         }
@@ -1272,6 +1276,7 @@ fn run_install(
                 writer.send(&TranslationWorkerEvent::LocalModelState {
                     catalog_id: Some(catalog_id),
                     loaded: true,
+                    idle_release: false,
                 })?;
             }
         }
@@ -1292,6 +1297,7 @@ fn run_install(
                     writer.send(&TranslationWorkerEvent::LocalModelState {
                         catalog_id: Some(pack.id.clone()),
                         loaded: false,
+                        idle_release: false,
                     })?;
                 }
                 state.selected_catalog_id = None;
@@ -1350,6 +1356,7 @@ fn run_install(
                 writer.send(&TranslationWorkerEvent::LocalModelState {
                     catalog_id: Some(catalog_id),
                     loaded: true,
+                    idle_release: false,
                 })?;
             }
         }
@@ -1363,6 +1370,7 @@ fn run_install(
                         None
                     },
                     loaded: state.engine.is_some(),
+                    idle_release: false,
                 })?;
                 return Ok(());
             }
@@ -1378,6 +1386,7 @@ fn run_install(
                 writer.send(&TranslationWorkerEvent::LocalModelState {
                     catalog_id: unloaded,
                     loaded: false,
+                    idle_release: false,
                 })?;
             } else if let Some(catalog_id) = state.selected_catalog_id.clone() {
                 let tier = state.pack(&catalog_id)?.tier;
@@ -1395,6 +1404,7 @@ fn run_install(
                 writer.send(&TranslationWorkerEvent::LocalModelState {
                     catalog_id: Some(catalog_id),
                     loaded: true,
+                    idle_release: false,
                 })?;
             }
         }
@@ -1409,6 +1419,7 @@ fn run_install(
             writer.send(&TranslationWorkerEvent::LocalModelState {
                 catalog_id,
                 loaded: false,
+                idle_release: false,
             })?;
         }
         InstallCommand::Shutdown => {}
@@ -4722,6 +4733,14 @@ fn release_engine_unless_warm(
     if keep_warm {
         return Ok(());
     }
+    release_engine(engine, writer, false)
+}
+
+fn release_engine(
+    engine: &mut Option<TranslationEngine>,
+    writer: &EventWriter,
+    idle_release: bool,
+) -> Result<()> {
     let Some(engine) = engine.take() else {
         return Ok(());
     };
@@ -4730,6 +4749,7 @@ fn release_engine_unless_warm(
     writer.send(&TranslationWorkerEvent::LocalModelState {
         catalog_id: Some(catalog_id),
         loaded: false,
+        idle_release,
     })
 }
 
@@ -5580,7 +5600,11 @@ mod keep_warm_release_tests {
         );
         assert!(received.try_iter().any(|event| matches!(
             event,
-            TranslationWorkerEvent::LocalModelState { loaded: false, .. }
+            TranslationWorkerEvent::LocalModelState {
+                loaded: false,
+                idle_release: true,
+                ..
+            }
         )));
         history.shutdown();
         history_thread.join().unwrap();
@@ -5640,9 +5664,11 @@ mod keep_warm_release_tests {
             TranslationWorkerEvent::LocalModelState {
                 catalog_id: released,
                 loaded,
+                idle_release,
             } => {
                 assert_eq!(released.as_deref(), Some(catalog_id.as_str()));
                 assert!(!loaded);
+                assert!(!idle_release);
             }
             other => panic!("unexpected event {other:?}"),
         }

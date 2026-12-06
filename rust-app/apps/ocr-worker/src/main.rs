@@ -3,6 +3,7 @@
 use std::{
     env,
     io::{self, BufRead, BufReader, BufWriter, Write},
+    ops::Range,
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
@@ -18,7 +19,7 @@ use rust_ocr_engine::{CancellationToken, OcrEngine, OcrError, decode_rgba_reques
 #[cfg(feature = "screen-translation")]
 use rust_ocr_engine::{PpOcrAdapter, PpOcrModelPaths};
 use rust_protocol::{
-    OcrFailureKind, OcrWorkerCommand, OcrWorkerEvent, PROTOCOL_VERSION, RequestId,
+    OcrFailureKind, OcrWireCommand, OcrWorkerCommand, OcrWorkerEvent, PROTOCOL_VERSION, RequestId,
 };
 
 #[derive(Clone)]
@@ -70,8 +71,44 @@ struct RecognitionJob {
     width: u32,
     height: u32,
     stride: u32,
-    rgba_base64: String,
+    rgba_base64: EncodedPixels,
     language_policy: rust_protocol::OcrLanguagePolicy,
+}
+
+enum EncodedPixels {
+    InCommand { line: String, span: Range<usize> },
+    Owned(String),
+}
+
+impl EncodedPixels {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::InCommand { line, span } => &line[span.clone()],
+            Self::Owned(encoded) => encoded,
+        }
+    }
+}
+
+fn parse_command(line: String) -> Result<OcrWireCommand<EncodedPixels>, serde_json::Error> {
+    if let Ok(command) = serde_json::from_str::<OcrWireCommand<&str>>(&line) {
+        // Store an offset, so the input buffer can move to the inference
+        // queue without a second allocation for its large Base64 field.
+        let located = command.map_pixels(|encoded| {
+            let span = (encoded.as_ptr() as usize)
+                .checked_sub(line.as_ptr() as usize)
+                .and_then(|start| start.checked_add(encoded.len()).map(|end| start..end))
+                .filter(|span| line.get(span.clone()).is_some());
+            span.ok_or_else(|| encoded.to_owned())
+        });
+        return Ok(located.map_pixels(|located| match located {
+            Ok(span) => EncodedPixels::InCommand { line, span },
+            Err(encoded) => EncodedPixels::Owned(encoded),
+        }));
+    }
+    // Escaped JSON strings cannot borrow from their source bytes. Accept the
+    // older owned representation for those commands.
+    serde_json::from_str::<OcrWorkerCommand>(&line)
+        .map(|command| command.map_pixels(EncodedPixels::Owned))
 }
 
 #[derive(Default)]
@@ -121,9 +158,9 @@ impl WorkerRuntime {
         Self::new(None, writer)
     }
 
-    fn handle(&self, command: OcrWorkerCommand) -> bool {
+    fn handle(&self, command: OcrWireCommand<EncodedPixels>) -> bool {
         match command {
-            OcrWorkerCommand::Recognize {
+            OcrWireCommand::Recognize {
                 request_id,
                 width,
                 height,
@@ -162,7 +199,7 @@ impl WorkerRuntime {
                 self.inner.queue_changed.notify_one();
                 true
             }
-            OcrWorkerCommand::Cancel { request_id } => {
+            OcrWireCommand::Cancel { request_id } => {
                 let pending_cancelled = {
                     let mut queue = lock(&self.inner.queue);
                     let active_cancelled = queue
@@ -197,7 +234,7 @@ impl WorkerRuntime {
                 }
                 true
             }
-            OcrWorkerCommand::Shutdown => {
+            OcrWireCommand::Shutdown => {
                 self.shutdown();
                 false
             }
@@ -247,12 +284,16 @@ impl WorkerRuntime {
         width: u32,
         height: u32,
         stride: u32,
-        rgba_base64: String,
+        rgba_base64: EncodedPixels,
         language_policy: rust_protocol::OcrLanguagePolicy,
         cancellation: CancellationToken,
     ) {
         let started = Instant::now();
-        let image = decode_rgba_request(width, height, stride, &rgba_base64);
+        let image = if cancellation.is_cancelled() {
+            Err(OcrError::Cancelled)
+        } else {
+            decode_rgba_request(width, height, stride, rgba_base64.as_str())
+        };
         drop(rgba_base64);
         let result = image.and_then(|image| {
             if cancellation.is_cancelled() {
@@ -513,11 +554,10 @@ fn main() -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(command) = serde_json::from_str::<OcrWorkerCommand>(&line) else {
+        let Ok(command) = parse_command(line) else {
             eprintln!("ocr invalid_command");
             continue;
         };
-        drop(line);
         if !runtime.handle(command) {
             break;
         }
@@ -546,11 +586,11 @@ mod tests {
     use image::{Rgba, RgbaImage};
     use rust_ocr_engine::{CancellationToken, InferenceAdapter, OcrDocument, OcrError};
     use rust_protocol::{
-        OcrFailureKind, OcrLanguagePolicy, OcrLine, OcrPixelFormat, OcrWorkerCommand,
-        OcrWorkerEvent, PhysicalRect, RequestId,
+        OcrFailureKind, OcrLanguagePolicy, OcrLine, OcrPixelFormat, OcrWireCommand, OcrWorkerEvent,
+        PhysicalRect, RequestId,
     };
 
-    use super::{EventWriter, WorkerRuntime, ocr_bundle_candidates};
+    use super::{EncodedPixels, EventWriter, WorkerRuntime, ocr_bundle_candidates, parse_command};
 
     struct FixtureAdapter;
 
@@ -648,16 +688,47 @@ mod tests {
         }
     }
 
-    fn request(request_id: RequestId, pixels: &str) -> OcrWorkerCommand {
-        OcrWorkerCommand::Recognize {
+    fn request(request_id: RequestId, pixels: &str) -> OcrWireCommand<EncodedPixels> {
+        OcrWireCommand::Recognize {
             request_id,
             width: 1,
             height: 1,
             stride: 4,
             pixel_format: OcrPixelFormat::Rgba8,
             language_policy: OcrLanguagePolicy::Auto,
-            rgba_base64: pixels.to_owned(),
+            rgba_base64: EncodedPixels::Owned(pixels.to_owned()),
         }
+    }
+
+    #[test]
+    fn unescaped_pixels_keep_the_original_command_allocation() {
+        let original =
+            request(RequestId::new(), "AQID/w==").map_pixels(|pixels| pixels.as_str().to_owned());
+        let line = serde_json::to_string(&original).unwrap();
+        let original_buffer = line.as_ptr();
+        let decoded = parse_command(line).unwrap();
+        let OcrWireCommand::Recognize { rgba_base64, .. } = decoded else {
+            panic!("expected an OCR recognition command");
+        };
+        assert_eq!(rgba_base64.as_str(), "AQID/w==");
+        let EncodedPixels::InCommand { line, .. } = rgba_base64 else {
+            panic!("unescaped pixels should borrow the input line");
+        };
+        assert_eq!(line.as_ptr(), original_buffer);
+    }
+
+    #[test]
+    fn escaped_base64_is_still_accepted() {
+        let original =
+            request(RequestId::new(), "AQID/w==").map_pixels(|pixels| pixels.as_str().to_owned());
+        let line = serde_json::to_string(&original)
+            .unwrap()
+            .replace("AQID/w==", r"\u0041QID\/w==");
+        let decoded = parse_command(line).unwrap();
+        assert_eq!(
+            decoded.map_pixels(|pixels| pixels.as_str().to_owned()),
+            original
+        );
     }
 
     #[test]
@@ -741,7 +812,7 @@ mod tests {
             .unwrap();
         assert!(!timeout.timed_out());
         drop(guard);
-        runtime.handle(OcrWorkerCommand::Cancel { request_id });
+        runtime.handle(OcrWireCommand::Cancel { request_id });
 
         assert!(events.recv_timeout(Duration::from_millis(50)).is_err());
         let (open, changed) = &*gate;
