@@ -234,6 +234,26 @@ pub fn technical_literal_spans(text: &str) -> Vec<(usize, usize)> {
     merged
 }
 
+/// A block with a protected technical literal and no prose needs no translation.
+#[must_use]
+pub fn is_technical_only_text(text: &str) -> bool {
+    if text.len() > rust_protocol::MAX_SCREEN_BLOCK_TEXT_BYTES {
+        return false;
+    }
+    let spans = technical_literal_spans(text);
+    if spans.is_empty() {
+        return false;
+    }
+    let mut cursor = 0;
+    for (start, end) in spans {
+        if text[cursor..start].chars().any(char::is_alphabetic) {
+            return false;
+        }
+        cursor = end;
+    }
+    !text[cursor..].chars().any(char::is_alphabetic)
+}
+
 fn is_url(text: &str) -> bool {
     text.starts_with("https://") || text.starts_with("http://")
 }
@@ -475,6 +495,26 @@ fn is_technical_literal(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::named_month_date_comma;
+
+    #[test]
+    fn technical_only_text_excludes_prose_before_between_and_after_literals() {
+        for text in [
+            "https://example.com/help?item=2",
+            "GET /v1/openFile",
+            r#""MINI KeyBoard.exe"; \Release (25)"#,
+        ] {
+            assert!(super::is_technical_only_text(text), "{text}");
+        }
+        for text in [
+            r#"Open "MINI KeyBoard.exe""#,
+            r#"\Release or \Default"#,
+            "GET /v1/openFile failed",
+            "SAVE",
+            "10 cm",
+        ] {
+            assert!(!super::is_technical_only_text(text), "{text}");
+        }
+    }
 
     #[test]
     fn technical_literals_include_complete_quoted_file_names_and_exclude_numeric_ratios() {

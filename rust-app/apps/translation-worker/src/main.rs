@@ -2260,15 +2260,15 @@ fn translate_blocks_request(
         source_uncertain,
         started,
     };
-    publish_numeric_screen_blocks(
+    publish_language_independent_screen_blocks(
         &plan,
         writer,
         publication_context,
         &mut published,
         &is_current,
     )?;
-    let preserved_numeric_count = published.len();
-    if preserved_numeric_count == plan.blocks.len() {
+    let preserved_independent_count = published.len();
+    if preserved_independent_count == plan.blocks.len() {
         let translated = merge_screen_blocks(&plan, Vec::new(), &published)?;
         return publish_screen_blocks(
             writer,
@@ -2323,7 +2323,7 @@ fn translate_blocks_request(
         }
     }
 
-    let retained_directional_blocks = published.len() > preserved_numeric_count;
+    let retained_directional_blocks = published.len() > preserved_independent_count;
     with_request_engine(state, writer, |state| {
         let failure_kind = if state.selected_tier.is_some() {
             TranslationFailureKind::Internal
@@ -2331,7 +2331,7 @@ fn translate_blocks_request(
             TranslationFailureKind::LocalModelMissing
         };
         // Once a provider or approved translation has been shown, keep its pair.
-        // Copied numeric blocks do not bind the language of a later translation.
+        // Copied numbers and technical literals do not bind the language of a later translation.
         let (source, target) = if retained_directional_blocks {
             (source, target)
         } else {
@@ -2714,7 +2714,7 @@ fn translate_compact_screen_fragment(
     Ok(row)
 }
 
-fn publish_numeric_screen_blocks(
+fn publish_language_independent_screen_blocks(
     plan: &BlockTranslationPlan,
     writer: &EventWriter,
     context: ScreenBlockPublicationContext,
@@ -2729,7 +2729,11 @@ fn publish_numeric_screen_blocks(
             ..context
         },
         published,
-        rust_app_core::text_values::is_numeric_only_text,
+        |text| {
+            use rust_app_core::text_values::{is_numeric_only_text, is_technical_only_text};
+
+            is_numeric_only_text(text) || is_technical_only_text(text)
+        },
         is_current,
     )
 }
@@ -3783,7 +3787,7 @@ mod screen_progress_tests {
     }
 
     #[test]
-    fn numeric_passthrough_finishes_without_model_and_cancellation_publishes_nothing() {
+    fn independent_blocks_finish_without_model_and_cancellation_publishes_nothing() {
         let root = tempfile::tempdir().unwrap();
         let (history, history_thread) =
             TranslationHistoryActor::start(root.path().join("history.json")).unwrap();
@@ -3797,6 +3801,11 @@ mod screen_progress_tests {
         let mut plan = provider_plan();
         plan.blocks[0].source_text = "198-5130".into();
         plan.blocks[1].source_text = "+25 35% 002-03".into();
+        plan.blocks.push(ScreenTextBlock {
+            block_id: ScreenBlockId::from("c"),
+            source_text: "GET /v1/openFile".into(),
+            ..plan.blocks[0].clone()
+        });
         let (events, received) = mpsc::channel();
         let writer = EventWriter { events };
         let result = translate_blocks_request(
@@ -3834,8 +3843,8 @@ mod screen_progress_tests {
         history_thread.join().unwrap();
         result.unwrap();
         assert!(recover_lock(&state).engine.is_none());
-        assert_eq!(emitted.len(), 3, "two partials and final completion only");
-        assert!(emitted[..2].iter().all(|event| matches!(
+        assert_eq!(emitted.len(), 4, "three partials and final completion only");
+        assert!(emitted[..3].iter().all(|event| matches!(
             event,
             TranslationWorkerEvent::ScreenBlockPartial {
                 direction: None,
@@ -3844,7 +3853,7 @@ mod screen_progress_tests {
         )));
         let TranslationWorkerEvent::ScreenBlocksCompleted { blocks, .. } = emitted.last().unwrap()
         else {
-            panic!("numeric request must complete without any backend");
+            panic!("language-independent rows must complete without any backend");
         };
         for (source, translated) in plan.blocks.iter().zip(blocks) {
             assert_eq!(source.block_id, translated.block_id);
@@ -3869,8 +3878,14 @@ mod screen_progress_tests {
             let writer = EventWriter { events };
             let mut published = HashMap::new();
             let mut routed = Vec::new();
-            publish_numeric_screen_blocks(&plan, &writer, context(), &mut published, &|| true)
-                .unwrap();
+            publish_language_independent_screen_blocks(
+                &plan,
+                &writer,
+                context(),
+                &mut published,
+                &|| true,
+            )
+            .unwrap();
             let result = translate_provider_blocks(
                 &plan,
                 &writer,
@@ -4163,7 +4178,7 @@ mod screen_progress_tests {
         );
         let (events, received) = mpsc::channel();
         let mut published = HashMap::new();
-        publish_numeric_screen_blocks(
+        publish_language_independent_screen_blocks(
             &plan,
             &EventWriter { events },
             context(),
