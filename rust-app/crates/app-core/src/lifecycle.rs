@@ -49,7 +49,9 @@ impl RunSession {
             "desktop lifecycle=starting pid={process_id} version={version} instance={instance_id} \
 previous_unexpected={previous_unexpected}"
         ));
-        diagnostics::flush()?;
+        // The run marker is already committed. A diagnostic write failure
+        // must not prevent the desktop from starting.
+        let _ = diagnostics::flush();
 
         Ok(Self {
             marker_path,

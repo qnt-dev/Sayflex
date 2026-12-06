@@ -40,7 +40,7 @@ struct FileLogger {
 
 enum LogCommand {
     Line(String),
-    Flush(SyncSender<()>),
+    Flush(SyncSender<io::Result<()>>),
 }
 
 impl FileLogger {
@@ -82,7 +82,7 @@ impl FileLogger {
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "log writer stopped"))?;
         receiver
             .recv()
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "log writer stopped"))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "log writer stopped"))?
     }
 }
 
@@ -93,8 +93,7 @@ fn run_writer(mut state: LogState, receiver: &Receiver<LogCommand>) {
                 let _ = state.write_line(&line);
             }
             Ok(LogCommand::Flush(acknowledge)) => {
-                let _ = state.flush();
-                let _ = acknowledge.send(());
+                let _ = acknowledge.send(state.flush());
             }
             Err(RecvTimeoutError::Timeout) => {
                 let _ = state.flush();
@@ -107,7 +106,7 @@ fn run_writer(mut state: LogState, receiver: &Receiver<LogCommand>) {
     }
 }
 
-/// Durably drains all diagnostic lines queued before this call.
+/// Waits for queued writes and flushes the diagnostic writer's buffer.
 ///
 /// Lifecycle and panic paths use this explicitly because a process-wide static
 /// logger is not dropped during normal process teardown.
@@ -216,11 +215,28 @@ fn sanitize(message: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{FileLogger, MAX_LOG_BYTES, rotated_path, sanitize};
+    use super::{FileLogger, LogState, MAX_LOG_BYTES, rotated_path, run_writer, sanitize};
 
     #[test]
     fn sanitizes_control_characters_and_newlines() {
         assert_eq!(sanitize("one\r\ntwo\0\u{7}"), "one  two ?");
+    }
+
+    #[test]
+    fn a_failed_flush_is_reported_to_the_caller() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = LogState {
+            path: directory.path().join("unopened.log"),
+            file: None,
+            bytes_written: 0,
+        };
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || run_writer(state, &receiver));
+        let logger = FileLogger { sender };
+
+        assert!(logger.flush().is_err());
+        drop(logger);
+        worker.join().unwrap();
     }
 
     #[test]
