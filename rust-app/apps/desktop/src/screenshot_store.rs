@@ -649,10 +649,16 @@ impl ScreenshotStore {
             if path.extension().is_none_or(|extension| extension != "json") {
                 continue;
             }
-            let metadata = fs::read(path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<ScreenshotMetadata>(&bytes).ok());
-            let Some(metadata) = metadata else {
+            let bytes = match fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    // A locked or otherwise unreadable sidecar may still be valid.
+                    report.error_count += 1;
+                    continue;
+                }
+            };
+            let Ok(metadata) = serde_json::from_slice::<ScreenshotMetadata>(&bytes) else {
                 if remove_if_present(path).is_err() {
                     report.error_count += 1;
                 } else {
@@ -685,8 +691,14 @@ impl ScreenshotStore {
             if path.extension().is_some_and(|extension| extension == "png")
                 && !referenced_images.contains(&path)
             {
-                match remove_if_present(&path) {
-                    Ok(()) => report.removed_orphans += 1,
+                // Metadata and image filenames share a stem. A sidecar may
+                // have been unreadable or missed by the directory listing.
+                match path.with_extension("json").try_exists() {
+                    Ok(true) => {}
+                    Ok(false) => match remove_if_present(&path) {
+                        Ok(()) => report.removed_orphans += 1,
+                        Err(_) => report.error_count += 1,
+                    },
                     Err(_) => report.error_count += 1,
                 }
             }
@@ -1943,6 +1955,42 @@ mod tests {
                 .is_none(),
             "a late persistence task must not resurrect an expired screenshot"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_keeps_the_image_when_its_metadata_cannot_be_read() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let directory = tempdir().unwrap();
+        let store =
+            ScreenshotStore::open_at(directory.path(), ScreenshotRetention::default()).unwrap();
+        let request_id = RequestId::new();
+        store
+            .persist_crop(metadata(request_id, 100, 300), &frame(9))
+            .unwrap();
+        let stem = super::request_stem(request_id);
+        let document = directory.path().join(format!("{stem}.json"));
+        let image = directory.path().join(format!("{stem}.png"));
+        let orphan = directory.path().join("orphan.png");
+        fs::write(&orphan, b"orphan").unwrap();
+
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&document)
+            .unwrap();
+        assert!(fs::read(&document).is_err());
+        let report = store.cleanup(150);
+        assert!(image.is_file());
+        assert!(!orphan.exists());
+        assert_eq!(report.removed_entries, 0);
+        assert_eq!(report.removed_orphans, 1);
+        assert_eq!(report.error_count, 1);
+
+        drop(locked);
+        assert!(store.load_crop(request_id).unwrap().is_some());
+        assert_eq!(store.cleanup(301).removed_request_ids, vec![request_id]);
     }
 
     #[test]
