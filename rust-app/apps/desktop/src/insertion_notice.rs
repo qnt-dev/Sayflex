@@ -52,6 +52,11 @@ pub(crate) fn failure_reason(code: &str) -> Option<UiText> {
 }
 
 impl InsertionNoticeController {
+    #[cfg(feature = "screen-translation")]
+    pub(crate) fn cloak_for_capture(&self) -> Result<(), String> {
+        self.presenter.cloak_for_capture().map(|_| ())
+    }
+
     pub(crate) fn new(workers: &Rc<Workers>) -> Result<Rc<Self>, String> {
         let window = InsertionNotice::new().map_err(|error| error.to_string())?;
         let presenter = OverlayPresenter::install_always_renderable(

@@ -1,4 +1,4 @@
-//! UI-thread ownership of translation overlays while workers sample the desktop.
+//! UI-thread ownership of overlays while workers sample the desktop.
 
 use std::{
     cell::RefCell,
@@ -98,7 +98,8 @@ pub(super) fn defer_reveal(
 #[cfg(test)]
 mod tests {
     use super::super::{
-        OverlayContract, PresentationTicket, reveal_revealable, test_utils::attached_presenter,
+        ContentPolicy, OverlayContract, PresentationTicket, reveal_revealable,
+        test_utils::attached_presenter,
     };
     use super::PhysicalCapture;
 
@@ -132,6 +133,27 @@ mod tests {
         assert!(presenter.state.lock().unwrap().can_reveal(ticket));
         drop(b);
         // A native attempt against this deliberately invalid handle reports its failure.
+        assert!(presenter.is_current_failure(ticket));
+    }
+
+    #[test]
+    fn new_recording_overlay_waits_for_the_physical_capture() {
+        i_slint_backend_testing::init_no_event_loop();
+        let capture = PhysicalCapture::begin();
+        let presenter = attached_presenter(u64::MAX);
+        presenter.state.lock().unwrap().policy = ContentPolicy::AlwaysRenderable;
+        let ticket = ready(&presenter);
+        reveal_revealable(
+            &presenter.state,
+            "capture_gate_test",
+            OverlayContract::ClickThrough,
+            ticket,
+            &None,
+            &presenter.failed_callback,
+            None,
+        );
+        assert!(presenter.state.lock().unwrap().can_reveal(ticket));
+        drop(capture);
         assert!(presenter.is_current_failure(ticket));
     }
 

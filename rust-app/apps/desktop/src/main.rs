@@ -6162,13 +6162,23 @@ fn handle_input_event(event: InputHostEvent, runtime: &RuntimeUi) {
                 return;
             }
             let physical_capture = overlay_presenter::PhysicalCapture::begin();
-            let excluded =
-                cloak_compact_previews_owned(&runtime.translation_previews).and_then(|_| {
-                    runtime
-                        .screen_result_windows
-                        .borrow()
-                        .cloak_presented_for_capture()
-                });
+            let excluded = (|| -> Result<(), String> {
+                for presenter in [
+                    &runtime.recording_overlays.panel.presenter,
+                    &runtime.recording_overlays.transparent.presenter,
+                    &runtime.chooser_presenter,
+                    &runtime.action_palette_presenter,
+                ] {
+                    let _ = presenter.cloak_for_capture()?;
+                }
+                runtime.insertion_notice.cloak_for_capture()?;
+                let _ = cloak_compact_previews_owned(&runtime.translation_previews)?;
+                let _ = runtime
+                    .screen_result_windows
+                    .borrow()
+                    .cloak_presented_for_capture()?;
+                Ok(())
+            })();
             if let Err(error) = excluded {
                 drop(physical_capture);
                 runtime.screen_translation.borrow_mut().complete(request_id);

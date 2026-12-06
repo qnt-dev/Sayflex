@@ -958,45 +958,38 @@ fn reveal_revealable(
     failed_callback: &Arc<Mutex<Option<FailedCallback>>>,
     recovered: Option<&str>,
 ) {
-    let (can_reveal, translation_surface) = {
-        let state = state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (
-            state.can_reveal(ticket),
-            matches!(state.policy, ContentPolicy::RequiresContent),
-        )
-    };
+    let can_reveal = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .can_reveal(ticket);
     if !can_reveal {
         // The content moved while this was queued, so the show is waiting for a
         // new frame. Its timers stay armed: they are the only thing that will
         // get it out if that frame never comes.
         return;
     }
-    if translation_surface
-        && capture_gate::defer_reveal(state, || {
-            let state = Arc::downgrade(state);
-            let callback = callback.clone();
-            let failed_callback = Arc::clone(failed_callback);
-            let recovered = recovered.map(str::to_owned);
-            Box::new(move || {
-                if let Some(state) = state.upgrade() {
-                    reveal_revealable(
-                        &state,
-                        name,
-                        contract,
-                        ticket,
-                        &callback,
-                        &failed_callback,
-                        recovered.as_deref(),
-                    );
-                }
-            })
+    disarm_watchdog(ticket);
+    if capture_gate::defer_reveal(state, || {
+        let state = Arc::downgrade(state);
+        let callback = callback.clone();
+        let failed_callback = Arc::clone(failed_callback);
+        let recovered = recovered.map(str::to_owned);
+        Box::new(move || {
+            if let Some(state) = state.upgrade() {
+                reveal_revealable(
+                    &state,
+                    name,
+                    contract,
+                    ticket,
+                    &callback,
+                    &failed_callback,
+                    recovered.as_deref(),
+                );
+            }
         })
-    {
+    }) {
         return;
     }
-    disarm_watchdog(ticket);
     let result = reconcile_and_verify_contract(contract, ticket.window_handle, true)
         .and_then(|()| rust_platform_windows::reveal_overlay_window(ticket.window_handle))
         .and_then(|()| reconcile_and_verify_contract(contract, ticket.window_handle, false));
