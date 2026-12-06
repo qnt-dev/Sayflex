@@ -1534,8 +1534,8 @@ msgstr "Fechar"
 msgid "Screen capture is unavailable. Try again."
 msgstr "A captura de tela não está disponível. Tente novamente."
 
-msgid "This content is protected and cannot be captured."
-msgstr "Este conteúdo está protegido e não pode ser capturado."
+msgid "Screen capture failed. Windows may have hidden protected content."
+msgstr "Não foi possível capturar a tela. O Windows pode ter ocultado conteúdo protegido."
 
 msgid "Select an area that contains text."
 msgstr "Selecione uma área que contenha texto."

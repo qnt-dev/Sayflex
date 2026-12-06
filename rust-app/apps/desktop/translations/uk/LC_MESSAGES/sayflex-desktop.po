@@ -1534,8 +1534,8 @@ msgstr "Закрити"
 msgid "Screen capture is unavailable. Try again."
 msgstr "Захоплення екрана недоступне. Спробуйте ще раз."
 
-msgid "This content is protected and cannot be captured."
-msgstr "Цей вміст захищено, тому його не можна захопити."
+msgid "Screen capture failed. Windows may have hidden protected content."
+msgstr "Не вдалося отримати знімок. Можливо, Windows приховала захищений вміст."
 
 msgid "Select an area that contains text."
 msgstr "Виділіть область, що містить текст."

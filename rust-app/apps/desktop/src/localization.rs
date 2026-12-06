@@ -912,7 +912,7 @@ mod tests {
     fn screen_translation_outcomes_are_translated_in_every_shipped_locale() {
         let messages = [
             "Screen capture is unavailable. Try again.",
-            "This content is protected and cannot be captured.",
+            "Screen capture failed. Windows may have hidden protected content.",
             "Select an area that contains text.",
             "No readable text. Zoom in on the original text and select the area again.",
             "The local screen-reading model is not installed. Install it in Models.",
@@ -1026,7 +1026,7 @@ mod tests {
                 UiLocale::Russian,
                 ScreenTranslationOutcome::ProtectedContent,
             ),
-            "Защищённое содержимое нельзя захватить."
+            "Не удалось получить снимок. Windows могла скрыть защищённое содержимое."
         );
         assert_eq!(
             screen_translation_outcome_text(UiLocale::Korean, ScreenTranslationOutcome::NoText),
