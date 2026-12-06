@@ -18,6 +18,8 @@ if ($RequireSignature -and [string]::IsNullOrWhiteSpace($SigningThumbprint)) {
     throw '-RequireSignature requires -SigningThumbprint.'
 }
 $rustRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+Import-Module (Join-Path $PSScriptRoot 'release-toolchain.psm1') -Force
+$toolchainPins = ConvertFrom-ReleaseToolchainPins $env:SAYFLEX_TOOLCHAIN_VERSIONS
 $workspaceVersion = (
     Select-String -Path (Join-Path $rustRoot 'Cargo.toml') -Pattern '^version = "(.+)"' |
         Select-Object -First 1
@@ -28,17 +30,16 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     throw "Installer version $Version does not match workspace version $workspaceVersion."
 }
 
-$compilerCandidates = @(
+$compiler = Resolve-ReleaseToolPath 'Inno Setup 6' $env:SAYFLEX_ISCC @(
     (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
     'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
 )
-$compiler = $compilerCandidates |
-    Where-Object { Test-Path -LiteralPath $_ } |
-    Select-Object -First 1
-if (-not $compiler) {
-    throw 'Inno Setup 6 was not found.'
+$compilerToolchain = Get-ReleaseInnoToolchain $compiler
+$installerPins = @{}
+foreach ($key in $toolchainPins.Keys) {
+    if ($key -like 'inno_setup*') { $installerPins[$key] = $toolchainPins[$key] }
 }
-$compilerVersion = (Get-Item -LiteralPath $compiler).VersionInfo.ProductVersion
+Assert-ReleaseToolchainPins $installerPins $compilerToolchain
 
 if (-not $SkipPublish) {
     & (Join-Path $PSScriptRoot 'publish.ps1') `
@@ -46,7 +47,9 @@ if (-not $SkipPublish) {
         -SigningThumbprint $SigningThumbprint `
         -RequireSignature:$RequireSignature `
         -VulkanTarget $VulkanTarget `
-        -InstallerCompilerVersion $compilerVersion `
+        -InstallerCompilerVersion $compilerToolchain.inno_setup `
+        -InstallerCompilerSha256 $compilerToolchain.inno_setup_sha256 `
+        -InstallerCompilerEngineSha256 $compilerToolchain.inno_setup_engine_sha256 `
         -KeepBuildArtifacts:$KeepBuildArtifacts `
         -TestNvidia:$TestNvidia
     if ($LASTEXITCODE -ne 0) {
@@ -56,6 +59,21 @@ if (-not $SkipPublish) {
 
 $appRelative = if ($TestNvidia) { 'dist\test-nvidia\app' } else { 'dist\app' }
 $appDirectory = Join-Path $rustRoot $appRelative
+if ($SkipPublish) {
+    $buildManifest = Get-Content -LiteralPath (Join-Path $appDirectory 'build-manifest.json') -Raw | ConvertFrom-Json
+    $stagedToolchain = $compilerToolchain.Clone()
+    $recordedInstallerTools = @{}
+    foreach ($entry in $buildManifest.toolchain.PSObject.Properties) {
+        if ($entry.Name -like 'inno_setup*') {
+            if ($entry.Name -eq 'inno_setup' -and $entry.Value -match '^0(?:\.0)*$') { continue }
+            $recordedInstallerTools[$entry.Name] = $entry.Value
+        } else {
+            $stagedToolchain[$entry.Name] = $entry.Value
+        }
+    }
+    Assert-ReleaseToolchainPins $toolchainPins $stagedToolchain
+    Assert-ReleaseToolchainPins $recordedInstallerTools $compilerToolchain
+}
 if ($SkipPublish -or $TestNvidia) {
     # Check a reused payload before Inno writes or signs a new installer.
     & (Join-Path $PSScriptRoot 'validate-release.ps1') -AppDirectory $appDirectory -TestNvidia:$TestNvidia
@@ -71,6 +89,7 @@ if ($SigningThumbprint) {
 }
 if ($TestNvidia) { $compilerArguments += '/DTestNvidia' }
 $compilerArguments += (Join-Path $rustRoot 'installer\SayFlex.iss')
+Assert-ReleaseToolchainPins $compilerToolchain (Get-ReleaseInnoToolchain $compiler)
 & $compiler @compilerArguments
 if ($LASTEXITCODE -ne 0) {
     throw 'Inno Setup compilation failed.'

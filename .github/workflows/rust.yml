@@ -68,7 +68,9 @@ jobs:
           Import-Module Pester -RequiredVersion 3.4.0
           Invoke-Pester -Script @(
             './scripts/tests/desktop-packaging.Tests.ps1',
-            './scripts/tests/release-validation.Tests.ps1'
+            './scripts/tests/release-toolchain.Tests.ps1',
+            './scripts/tests/release-validation.Tests.ps1',
+            './scripts/tests/speech-native-build.Tests.ps1'
           ) -EnableExit
 
   package:
@@ -131,6 +133,7 @@ jobs:
         env:
           SAYFLEX_REQUIRE_SIGNATURE: ${{ vars.SAYFLEX_REQUIRE_SIGNATURE }}
           SAYFLEX_SIGNING_THUMBPRINT: ${{ steps.certificate.outputs.thumbprint }}
+          SAYFLEX_TOOLCHAIN_VERSIONS: ${{ vars.SAYFLEX_TOOLCHAIN_VERSIONS }}
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           if ($env:GITHUB_REF_NAME -ne "v$version") {

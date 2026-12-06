@@ -21,6 +21,23 @@ because both builds own the same global shortcuts and tray identity.
 - Record the build tool versions in `build-manifest.json` and archive the
   PDBs for the eight SayFlex programs with the matching installer.
 
+To repeat a toolchain selection, set the `SAYFLEX_TOOLCHAIN_VERSIONS` repository
+variable for a tag build, or the environment variable of the same name locally.
+Use a JSON object with exact values copied from the approved manifest's
+`toolchain` object. You can pin a subset. A pin mismatch stops packaging
+before it changes the staging directory. With no pins the scripts use the runner's
+configured tools or their existing discovery defaults.
+
+For side-by-side installations, select the Visual Studio installation with
+`SAYFLEX_VS_INSTALLATION`, its Ninja with `SAYFLEX_NINJA`, and the Inno compiler
+with `SAYFLEX_ISCC`. Set `CMAKE` to the desired CMake executable and set
+`CUDA_PATH` and `VULKAN_SDK` to their SDK directories. The build uses the selected
+Visual Studio instance's default MSVC toolset. The manifest records the toolset,
+compiler and Windows SDK versions. For Inno Setup, use `inno_setup_sha256` and
+`inno_setup_engine_sha256` when present. Some Inno binaries report no usable
+version. These pins verify toolchain inputs. A separate comparison of output
+hashes is needed to verify byte-for-byte reproduction.
+
 ## Installed interaction matrix
 
 Record every row separately in witnessed smoke evidence. Use `BLOCKED` or

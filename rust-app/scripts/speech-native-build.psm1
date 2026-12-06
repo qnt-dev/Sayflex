@@ -1,5 +1,9 @@
 Set-StrictMode -Version Latest
 
+function Get-SpeechNativeReleaseCompilerFlags {
+    '/MD /O2 /Ob2 /DNDEBUG /guard:cf'
+}
+
 function Get-WhisperBuildOutput {
     param([string]$CargoMessagesPath)
 
@@ -46,12 +50,13 @@ function Assert-SpeechNativeBuild {
     }
 
     $avx = if ($Backend -eq 'cpu-compat') { 'OFF' } else { 'ON' }
+    $releaseCompilerFlags = Get-SpeechNativeReleaseCompilerFlags
     $expected = [ordered]@{
         GGML_NATIVE = 'OFF'; GGML_AVX512 = 'OFF'; GGML_SSE42 = 'ON'
         GGML_AVX = $avx; GGML_AVX2 = $avx; GGML_FMA = $avx; GGML_F16C = $avx; GGML_BMI2 = $avx
         GGML_CUDA = 'OFF'; GGML_VULKAN = 'OFF'
-        CMAKE_C_FLAGS_RELEASE = '/MD /O2 /Ob2 /DNDEBUG'
-        CMAKE_CXX_FLAGS_RELEASE = '/MD /O2 /Ob2 /DNDEBUG'
+        CMAKE_C_FLAGS_RELEASE = $releaseCompilerFlags
+        CMAKE_CXX_FLAGS_RELEASE = $releaseCompilerFlags
     }
     if ($Backend -eq 'cuda') {
         if ([string]::IsNullOrWhiteSpace($CudaArchitectures)) { throw "$origin. Missing expected CUDA architectures." }
@@ -109,4 +114,4 @@ function Assert-SpeechNativeBuild {
     }
 }
 
-Export-ModuleMember -Function Assert-SpeechNativeBuild
+Export-ModuleMember -Function Assert-SpeechNativeBuild, Get-SpeechNativeReleaseCompilerFlags

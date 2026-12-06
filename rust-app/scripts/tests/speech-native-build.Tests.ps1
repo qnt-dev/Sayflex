@@ -11,8 +11,8 @@ function New-SpeechBuildFixture {
     $cuda = if ($Backend -eq 'cuda') { 'ON' } else { 'OFF' }
     $vulkan = if ($Backend -eq 'vulkan') { 'ON' } else { 'OFF' }
     @(
-        'CMAKE_C_FLAGS_RELEASE:STRING=/MD /O2 /Ob2 /DNDEBUG'
-        'CMAKE_CXX_FLAGS_RELEASE:STRING=/MD /O2 /Ob2 /DNDEBUG'
+        'CMAKE_C_FLAGS_RELEASE:STRING=/MD /O2 /Ob2 /DNDEBUG /guard:cf'
+        'CMAKE_CXX_FLAGS_RELEASE:STRING=/MD /O2 /Ob2 /DNDEBUG /guard:cf'
         'GGML_NATIVE:BOOL=OFF'
         'GGML_AVX512:BOOL=OFF'
         "GGML_AVX2:BOOL=$avx"
@@ -67,7 +67,9 @@ Describe 'Speech native build evidence for the active Cargo package' {
     }
 
     It 'rejects <issue> in the selected <backend> CMake cache' -TestCases @(
-        @{ Issue = 'missing C++ optimization'; Backend = 'cpu'; From = 'CMAKE_CXX_FLAGS_RELEASE:STRING=/MD /O2 /Ob2 /DNDEBUG'; To = 'CMAKE_CXX_FLAGS_RELEASE:STRING=/MD /Ob2 /DNDEBUG' }
+        @{ Issue = 'missing C++ optimization'; Backend = 'cpu'; From = 'CMAKE_CXX_FLAGS_RELEASE:STRING=/MD /O2 /Ob2 /DNDEBUG /guard:cf'; To = 'CMAKE_CXX_FLAGS_RELEASE:STRING=/MD /Ob2 /DNDEBUG /guard:cf' }
+        @{ Issue = 'missing C Control Flow Guard'; Backend = 'cpu'; From = 'CMAKE_C_FLAGS_RELEASE:STRING=/MD /O2 /Ob2 /DNDEBUG /guard:cf'; To = 'CMAKE_C_FLAGS_RELEASE:STRING=/MD /O2 /Ob2 /DNDEBUG' }
+        @{ Issue = 'missing C++ Control Flow Guard'; Backend = 'cpu'; From = 'CMAKE_CXX_FLAGS_RELEASE:STRING=/MD /O2 /Ob2 /DNDEBUG /guard:cf'; To = 'CMAKE_CXX_FLAGS_RELEASE:STRING=/MD /O2 /Ob2 /DNDEBUG' }
         @{ Issue = 'disabled FMA'; Backend = 'cpu'; From = 'GGML_FMA:BOOL=ON'; To = 'GGML_FMA:BOOL=OFF' }
         @{ Issue = 'unexpected AVX2'; Backend = 'cpu-compat'; From = 'GGML_AVX2:BOOL=OFF'; To = 'GGML_AVX2:BOOL=ON' }
         @{ Issue = 'missing architecture'; Backend = 'cuda'; From = 'STRING=75;86;120'; To = 'STRING=75;86' }

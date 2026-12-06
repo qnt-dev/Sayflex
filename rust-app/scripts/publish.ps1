@@ -9,7 +9,9 @@ param(
     [string]$InstallerCompilerVersion,
     # An isolated, explicitly unofficial local package. Normal publishing keeps
     # its clean-source gate; this mode never uploads anything.
-    [switch]$TestNvidia
+    [switch]$TestNvidia,
+    [string]$InstallerCompilerSha256,
+    [string]$InstallerCompilerEngineSha256
 )
 
 $ErrorActionPreference = 'Stop'
@@ -21,6 +23,8 @@ if ($RequireSignature -and [string]::IsNullOrWhiteSpace($SigningThumbprint)) {
 }
 $rustRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 Import-Module (Join-Path $PSScriptRoot 'speech-native-build.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'release-toolchain.psm1') -Force
+$toolchainPins = ConvertFrom-ReleaseToolchainPins $env:SAYFLEX_TOOLCHAIN_VERSIONS
 $gitCommit = (& git -C $rustRoot rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0 -or $gitCommit -notmatch '^[0-9a-f]{40}$') {
     throw 'The release source commit could not be identified.'
@@ -29,34 +33,11 @@ $dirty = @(& git -C $rustRoot status --porcelain)
 if ($LASTEXITCODE -ne 0 -or (-not $TestNvidia -and $dirty.Count -ne 0)) {
     throw 'A release must be built from a clean committed worktree.'
 }
-if (-not $TestNvidia) {
-    Push-Location $rustRoot
-    try {
-        & cargo deny --locked check
-        if ($LASTEXITCODE -ne 0) { throw 'Release dependency policy check failed.' }
-    } finally {
-        Pop-Location
-    }
-}
 if ($TestNvidia) {
     Import-Module (Join-Path $PSScriptRoot 'test-nvidia-packaging.psm1') -Force
     $sourceSnapshot = Get-TestNvidiaSourceSnapshot -RepositoryPath $rustRoot
 }
 
-# One publish at a time.
-#
-# A regular publish clears target\publish-cpu, target\publish-cuda, sf-build\v and
-# dist\app before it starts. A second run therefore destroys the first one's
-# work in progress, and both fail — which is exactly what happened, twice, and
-# is not something an operator should have to remember. The mutex is held for
-# the life of the process and released however it exits.
-$publishMutex = New-Object System.Threading.Mutex($false, 'Global\SayFlex.Publish')
-if (-not $publishMutex.WaitOne(0)) {
-    throw (
-        'Another SayFlex publish is already running. ' +
-        'They share their build and staging directories, so a second one would destroy the first.'
-    )
-}
 $outputRelative = if ($TestNvidia) { 'dist\test-nvidia\app' } else { 'dist\app' }
 $output = [System.IO.Path]::GetFullPath((Join-Path $rustRoot $outputRelative))
 $artifactProfileDirectory = $Configuration.ToLowerInvariant()
@@ -95,17 +76,6 @@ function Assert-OwnedBuildTarget([string]$Path) {
     }
 }
 
-# Git for Windows ships a GNU `link` in usr\bin. If this script is started from
-# anything that put that directory on PATH — a Git Bash shell, or a tool that
-# inherited one — rustc finds it instead of the MSVC linker and every build
-# script fails with "extra operand". The CUDA pass survives because cargo is
-# invoked from PowerShell; the Vulkan pass hands PATH through to cmd.exe and
-# does not. Take those entries out once, for the whole script.
-$env:PATH = (
-    $env:PATH -split ';' |
-    Where-Object { $_ -and $_ -notmatch '\\Git\\usr\\bin' -and $_ -notmatch '\\Git\\bin$' }
-) -join ';'
-
 Assert-WorkspaceChild $output
 foreach ($target in $temporaryTargets) {
     Assert-OwnedBuildTarget $target
@@ -130,57 +100,113 @@ $cargoPath = if ($cargo.Source) {
 }
 
 $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
-$visualStudioInstance = if (Test-Path -LiteralPath $vswhere) {
+$defaultVsInstance = if (-not $env:SAYFLEX_VS_INSTALLATION -and (Test-Path -LiteralPath $vswhere)) {
     & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
         -property installationPath
 }
-if (-not $visualStudioInstance) {
-    throw 'Visual Studio 2022 C++ Build Tools were not found.'
+$visualStudioInstance = Resolve-ReleaseToolPath 'Visual Studio C++ Build Tools' $env:SAYFLEX_VS_INSTALLATION `
+    @([string]$defaultVsInstance) @('Common7\Tools\VsDevCmd.bat')
+$vsEnvironment = Get-ReleaseVisualStudioEnvironment $visualStudioInstance
+$msvcCompiler = Get-Item -LiteralPath (Join-Path $vsEnvironment.VCToolsInstallDir 'bin\Hostx64\x64\cl.exe')
+$ninja = Resolve-ReleaseToolPath Ninja $env:SAYFLEX_NINJA @(
+    (Join-Path $visualStudioInstance 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe')
+)
+$configuredCMake = @(
+    [Environment]::GetEnvironmentVariable('CMAKE_x86_64-pc-windows-msvc')
+    $env:CMAKE_x86_64_pc_windows_msvc
+    $env:HOST_CMAKE
+    $env:CMAKE
+) | Where-Object { $_ } | Select-Object -First 1
+if ($configuredCMake -and -not ([IO.Path]::IsPathRooted($configuredCMake))) {
+    $configuredCommand = Get-Command $configuredCMake -CommandType Application -ErrorAction SilentlyContinue
+    if ($configuredCommand) { $configuredCMake = $configuredCommand.Source }
 }
-$visualStudioInstance = [System.IO.Path]::GetFullPath($visualStudioInstance.Trim())
-$vsDevCmd = Join-Path $visualStudioInstance 'Common7\Tools\VsDevCmd.bat'
-$ninja = Join-Path $visualStudioInstance `
-    'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'
-foreach ($tool in @($vsDevCmd, $ninja)) {
-    if (-not (Test-Path -LiteralPath $tool)) {
-        throw "A required Visual Studio build tool is missing: $tool"
+$cmake = Resolve-ReleaseToolPath CMake $configuredCMake @(
+    'C:\Program Files\CMake\bin\cmake.exe'
+    (Get-Command cmake.exe -CommandType Application -ErrorAction SilentlyContinue).Source
+    (Join-Path $visualStudioInstance 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe')
+)
+$libclang = Resolve-ReleaseToolPath 'LLVM libclang' $env:LIBCLANG_PATH @('C:\Program Files\LLVM\bin') @('libclang.dll')
+$defaultCuda = if (-not $env:CUDA_PATH) {
+    Get-ChildItem 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA' -Directory -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending |
+        Select-Object -ExpandProperty FullName
+}
+$cudaRoot = Resolve-ReleaseToolPath 'CUDA Toolkit' $env:CUDA_PATH $defaultCuda @('bin\nvcc.exe')
+$nvcc = Join-Path $cudaRoot 'bin\nvcc.exe'
+
+$defaultVulkan = if (-not $env:VULKAN_SDK) {
+    Get-ChildItem 'C:\VulkanSDK' -Directory -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending |
+        Select-Object -ExpandProperty FullName
+}
+$vulkanRoot = Resolve-ReleaseToolPath 'Vulkan SDK' $env:VULKAN_SDK $defaultVulkan @('Lib\vulkan-1.lib', 'Bin\glslc.exe')
+
+# Only numbered versions: Build Tools also ship a "v143" directory here.
+$crtRoot = Get-ChildItem -LiteralPath (Join-Path $visualStudioInstance 'VC\Redist\MSVC') -Directory |
+    Where-Object { $_.Name -match '^\d+(\.\d+){1,3}$' -and (-not $toolchainPins.vc_redist -or $_.Name -ceq $toolchainPins.vc_redist) } |
+    Sort-Object { [version]$_.Name } -Descending |
+    ForEach-Object { Get-ChildItem -LiteralPath (Join-Path $_.FullName 'x64') -Directory -Filter 'Microsoft.VC14*.CRT' -ErrorAction SilentlyContinue } |
+    Select-Object -First 1
+if (-not $crtRoot) {
+    throw "Visual C++ x64 redistributable files were not found for the selected instance and version '$($toolchainPins.vc_redist)'."
+}
+
+$cudaCompilerVersion = Get-ReleaseToolVersionOutput $nvcc
+$cudaVersionFile = Join-Path $cudaRoot 'version.json'
+$cudaVersion = if (Test-Path -LiteralPath $cudaVersionFile -PathType Leaf) {
+    (Get-Content -LiteralPath $cudaVersionFile -Raw | ConvertFrom-Json).cuda.version
+} else { $cudaCompilerVersion }
+$configuredRustc = if ($env:RUSTC) {
+    $rustcCommand = Get-Command $env:RUSTC -CommandType Application -ErrorAction SilentlyContinue
+    if ($rustcCommand) { $rustcCommand.Source } else { $env:RUSTC }
+}
+$rustc = Resolve-ReleaseToolPath rustc $configuredRustc @(
+    (Join-Path (Split-Path -Parent $cargoPath) 'rustc.exe')
+    (Get-Command rustc.exe -CommandType Application -ErrorAction SilentlyContinue).Source
+)
+Push-Location $rustRoot
+try {
+    $toolchain = [ordered]@{
+        rustc = Get-ReleaseToolVersionOutput $rustc
+        cargo = Get-ReleaseToolVersionOutput $cargoPath
+        msvc = $vsEnvironment.VCToolsVersion
+        msvc_compiler = $msvcCompiler.VersionInfo.ProductVersion
+        windows_sdk = $vsEnvironment.WindowsSDKVersion.TrimEnd('\')
+        vc_redist = $crtRoot.Parent.Parent.Name
+        cuda = [string]$cudaVersion
+        cuda_compiler = $cudaCompilerVersion
+        vulkan_shader_tools = Get-ReleaseToolVersionOutput (Join-Path $vulkanRoot 'Bin\glslc.exe')
+        cmake = (Get-Item -LiteralPath $cmake).VersionInfo.ProductVersion
+        llvm = (Get-Item -LiteralPath (Join-Path $libclang 'libclang.dll')).VersionInfo.ProductVersion
+        ninja = Get-ReleaseToolVersionOutput $ninja
+    }
+} finally {
+    Pop-Location
+}
+if ($InstallerCompilerVersion) { $toolchain.inno_setup = $InstallerCompilerVersion }
+if ($InstallerCompilerSha256) { $toolchain.inno_setup_sha256 = $InstallerCompilerSha256 }
+if ($InstallerCompilerEngineSha256) { $toolchain.inno_setup_engine_sha256 = $InstallerCompilerEngineSha256 }
+Assert-ReleaseToolchainPins $toolchainPins $toolchain
+if (-not $TestNvidia) {
+    Push-Location $rustRoot
+    try {
+        & $cargoPath deny --locked check
+        if ($LASTEXITCODE -ne 0) { throw 'Release dependency policy check failed.' }
+    } finally {
+        Pop-Location
     }
 }
 
-$cmakeDirectory = 'C:\Program Files\CMake\bin'
-if (Test-Path -LiteralPath (Join-Path $cmakeDirectory 'cmake.exe')) {
-    $env:PATH = "$cmakeDirectory;$env:PATH"
+# Publish shares the build and staging directories. Acquire the lock before either can change.
+$publishMutex = New-Object System.Threading.Mutex($false, 'Global\SayFlex.Publish')
+if (-not $publishMutex.WaitOne(0)) {
+    $publishMutex.Dispose()
+    throw 'Another SayFlex publish is already running. They share their build and staging directories.'
 }
 
-$cudaRoot = if ($env:CUDA_PATH -and (Test-Path -LiteralPath (Join-Path $env:CUDA_PATH 'bin\nvcc.exe'))) {
-    [System.IO.Path]::GetFullPath($env:CUDA_PATH)
-} else {
-    Get-ChildItem 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA' -Directory -ErrorAction SilentlyContinue |
-        Sort-Object Name -Descending |
-        Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'bin\nvcc.exe') } |
-        Select-Object -First 1 -ExpandProperty FullName
-}
-if (-not $cudaRoot) {
-    throw 'A complete CUDA Toolkit with nvcc is required to publish the universal installer.'
-}
-
-$vulkanRoot = if ($env:VULKAN_SDK -and (Test-Path -LiteralPath (Join-Path $env:VULKAN_SDK 'Lib\vulkan-1.lib'))) {
-    [System.IO.Path]::GetFullPath($env:VULKAN_SDK)
-} else {
-    Get-ChildItem 'C:\VulkanSDK' -Directory -ErrorAction SilentlyContinue |
-        Sort-Object Name -Descending |
-        Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'Lib\vulkan-1.lib') } |
-        Select-Object -First 1 -ExpandProperty FullName
-}
-if (-not $vulkanRoot) {
-    throw 'The Vulkan SDK is required to publish the universal installer.'
-}
-
-$previousCudaPath = $env:CUDA_PATH
-$previousVulkanSdk = $env:VULKAN_SDK
+$previousToolEnvironment = @{}
 $previousCudaArchitectures = $env:CMAKE_CUDA_ARCHITECTURES
-$previousLibclangPath = $env:LIBCLANG_PATH
-$previousGeneratorInstance = $env:CMAKE_GENERATOR_INSTANCE
 $previousBuildCommit = $env:SAYFLEX_BUILD_COMMIT
 $previousOcrBundle = $env:SAYFLEX_OCR_BUNDLE
 $previousRequireSimd = $env:FXTRANSLATE_REQUIRE_SIMD
@@ -190,16 +216,32 @@ $previousEncodedRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
 $previousGgml = @{}
 $previousCudaRuntimeLibrary = $env:CMAKE_CUDA_RUNTIME_LIBRARY
 $publishSucceeded = $false
+$stagingStarted = $false
 $cargoMessagesPath = Join-Path (Split-Path -Parent $output) ('.speech-build-' + [guid]::NewGuid().ToString('N') + '.jsonl')
 $cargoJson = '--message-format=json,json-render-diagnostics'
 
 try {
-    $libclang = 'C:\Program Files\LLVM\bin\libclang.dll'
-    if (-not (Test-Path -LiteralPath $libclang)) {
-        throw 'LLVM libclang is required to generate Windows whisper bindings.'
+    # Use one x64 developer environment for Cargo and all native backends.
+    # Exclude Git's GNU linker and put the selected CMake ahead of VS's copy.
+    $buildPath = @((Split-Path -Parent $cmake), (Split-Path -Parent $ninja), $libclang)
+    $buildPath += $vsEnvironment.PATH -split ';' |
+        Where-Object { $_ -and $_ -notmatch '\\Git\\usr\\bin' -and $_ -notmatch '\\Git\\bin$' }
+    $vsEnvironment.PATH = $buildPath -join ';'
+    $vsEnvironment.LIBCLANG_PATH = $libclang
+    $vsEnvironment.CMAKE = $cmake
+    $vsEnvironment['CMAKE_x86_64-pc-windows-msvc'] = $cmake
+    $vsEnvironment.CMAKE_GENERATOR_INSTANCE = $visualStudioInstance
+    $vsEnvironment.CUDA_PATH = $cudaRoot
+    # The Visual Studio generator reads this MSBuild property instead of CUDACXX.
+    $vsEnvironment.CudaToolkitDir = $cudaRoot
+    $vsEnvironment.VULKAN_SDK = $vulkanRoot
+    $vsEnvironment.CUDACXX = $nvcc
+    foreach ($name in $vsEnvironment.Keys) {
+        $previousValue = [Environment]::GetEnvironmentVariable($name)
+        if ($previousValue -ceq $vsEnvironment[$name]) { continue }
+        $previousToolEnvironment[$name] = $previousValue
+        [Environment]::SetEnvironmentVariable($name, $vsEnvironment[$name])
     }
-    $env:LIBCLANG_PATH = Split-Path -Parent $libclang
-    $env:CMAKE_GENERATOR_INSTANCE = $visualStudioInstance
     $env:SAYFLEX_BUILD_COMMIT = $gitCommit
     $separator = [char]0x1f
     $rustFlags = @(
@@ -230,8 +272,8 @@ try {
     # cmake-rs 0.1.58 replaces MSVC's Release flags when the generator is
     # implicit, dropping /O2. Pin native optimization for whisper/ggml too;
     # Cargo's --release optimizes Rust but cannot repair these CMake flags.
-    $env:CMAKE_C_FLAGS_RELEASE = '/MD /O2 /Ob2 /DNDEBUG /guard:cf'
-    $env:CMAKE_CXX_FLAGS_RELEASE = '/MD /O2 /Ob2 /DNDEBUG /guard:cf'
+    $env:CMAKE_C_FLAGS_RELEASE = Get-SpeechNativeReleaseCompilerFlags
+    $env:CMAKE_CXX_FLAGS_RELEASE = $env:CMAKE_C_FLAGS_RELEASE
     # whisper-rs-sys passes GGML_* variables to CMake. GGML_NATIVE detected the
     # build machine's instructions, so a build host with AVX-512 shipped
     # AVX-512. Pin the x86-64-v3 level (AVX2, FMA, F16C, BMI2) instead; the
@@ -244,6 +286,7 @@ try {
         $previousGgml[$name] = [Environment]::GetEnvironmentVariable($name)
         [Environment]::SetEnvironmentVariable($name, $ggmlLevel[$name])
     }
+    $stagingStarted = $true
     New-Item -ItemType Directory -Force -Path $output | Out-Null
     Get-ChildItem -LiteralPath $output -Force -ErrorAction SilentlyContinue |
         Remove-Item -Recurse -Force
@@ -439,15 +482,6 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
         # Visual C++ runtime beside the executables (app-local deployment, as
         # the Visual Studio redistribution terms allow). A clean Windows has no
         # VCRUNTIME140.dll, and every SayFlex process imports it.
-        # Only numbered versions: Build Tools also ship a "v143" directory there.
-        $crtRoot = Get-ChildItem -LiteralPath (Join-Path $visualStudioInstance 'VC\Redist\MSVC') -Directory |
-            Where-Object Name -match '^\d+(\.\d+){1,3}$' |
-            Sort-Object { [version]$_.Name } -Descending |
-            ForEach-Object { Get-ChildItem -LiteralPath (Join-Path $_.FullName 'x64') -Directory -Filter 'Microsoft.VC14*.CRT' -ErrorAction SilentlyContinue } |
-            Select-Object -First 1
-        if (-not $crtRoot) {
-            throw 'The Visual C++ x64 redistributable files were not found.'
-        }
         foreach ($dll in @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll')) {
             $source = Join-Path $crtRoot.FullName $dll
             if (-not (Test-Path -LiteralPath $source)) {
@@ -510,7 +544,6 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
         & (Join-Path $PSScriptRoot 'generate-third-party-notices.ps1') `
             -OutputPath (Join-Path $output 'THIRD_PARTY_NOTICES.md') -TestNvidia:$TestNvidia
 
-        $env:CUDA_PATH = $cudaRoot
         $env:CMAKE_CUDA_ARCHITECTURES = $cudaArchitectures
         # cargo hands its job count to whisper.cpp's CMake build as --parallel.
         # At 24 jobs, two dozen nvcc processes compile ggml's heaviest kernels
@@ -532,12 +565,8 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
             -Destination (Join-Path $output 'SayFlex.Speech.Cuda.exe')
 
         # whisper.cpp's nested Vulkan shader generator exceeds MSBuild's legacy
-        # path/tracking constraints. Build this backend with Visual Studio's Ninja.
+        # path/tracking constraints. Build this backend with the selected Ninja.
         $vulkanBuildCommand = @(
-            "call `"$vsDevCmd`" -arch=x64 -host_arch=x64 >nul"
-            "set `"PATH=$cmakeDirectory;$($env:LIBCLANG_PATH);$(Split-Path -Parent $ninja);%PATH%`""
-            "set `"VULKAN_SDK=$vulkanRoot`""
-            "set `"LIBCLANG_PATH=$($env:LIBCLANG_PATH)`""
             'set "CMAKE_GENERATOR=Ninja"'
             "set `"CMAKE_MAKE_PROGRAM=$ninja`""
             'set "CMAKE_GENERATOR_INSTANCE="'
@@ -659,28 +688,6 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
                     }
                 }
         )
-        $cudaVersionFile = Join-Path $cudaRoot 'version.json'
-        $cudaVersion = if (Test-Path -LiteralPath $cudaVersionFile) {
-            (Get-Content -LiteralPath $cudaVersionFile -Raw | ConvertFrom-Json).cuda.version
-        } else {
-            (& (Join-Path $cudaRoot 'bin\nvcc.exe') --version | Select-String 'release').Line
-        }
-        $vulkanVersion = & (Join-Path $vulkanRoot 'Bin\glslc.exe') --version
-        if ($LASTEXITCODE -ne 0) { throw 'Could not identify the Vulkan SDK shader compiler.' }
-        $msvcVersionFile = Join-Path $visualStudioInstance 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt'
-        $toolchain = [ordered]@{
-            rustc = ((& rustc --version) -join ' ')
-            cargo = ((& $cargoPath --version) -join ' ')
-            msvc = (Get-Content -LiteralPath $msvcVersionFile -Raw).Trim()
-            vc_redist = $crtRoot.Parent.Parent.Name
-            cuda = [string]$cudaVersion
-            vulkan_shader_tools = ($vulkanVersion -join ' ').Trim()
-            cmake = (Get-Item -LiteralPath (Get-Command cmake.exe).Source).VersionInfo.ProductVersion
-            llvm = (Get-Item -LiteralPath $libclang).VersionInfo.ProductVersion
-            ninja = ((& $ninja --version) -join ' ')
-        }
-        if ($InstallerCompilerVersion) { $toolchain.inno_setup = $InstallerCompilerVersion }
-
         $buildManifest = [ordered]@{
             schema_version = 1
             product = 'SayFlex'
@@ -715,13 +722,10 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
 }
 finally {
     Remove-Item -LiteralPath $cargoMessagesPath -Force -ErrorAction SilentlyContinue
-    $publishMutex.ReleaseMutex()
-    $publishMutex.Dispose()
-    $env:CUDA_PATH = $previousCudaPath
-    $env:VULKAN_SDK = $previousVulkanSdk
+    foreach ($name in $previousToolEnvironment.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $previousToolEnvironment[$name])
+    }
     $env:CMAKE_CUDA_ARCHITECTURES = $previousCudaArchitectures
-    $env:LIBCLANG_PATH = $previousLibclangPath
-    $env:CMAKE_GENERATOR_INSTANCE = $previousGeneratorInstance
     $env:SAYFLEX_BUILD_COMMIT = $previousBuildCommit
     $env:FXTRANSLATE_REQUIRE_SIMD = $previousRequireSimd
     $env:CMAKE_C_FLAGS_RELEASE = $previousNativeCReleaseFlags
@@ -732,13 +736,18 @@ finally {
         [Environment]::SetEnvironmentVariable($name, $previousGgml[$name])
     }
     $env:SAYFLEX_OCR_BUNDLE = $previousOcrBundle
-    if (-not $KeepBuildArtifacts -and -not $TestNvidia) {
-        foreach ($target in $temporaryTargets) {
-            if (Test-Path -LiteralPath $target) {
-                Assert-OwnedBuildTarget $target
-                Remove-Item -LiteralPath $target -Recurse -Force
+    try {
+        if ($stagingStarted -and -not $KeepBuildArtifacts -and -not $TestNvidia) {
+            foreach ($target in $temporaryTargets) {
+                if (Test-Path -LiteralPath $target) {
+                    Assert-OwnedBuildTarget $target
+                    Remove-Item -LiteralPath $target -Recurse -Force
+                }
             }
         }
+    } finally {
+        $publishMutex.ReleaseMutex()
+        $publishMutex.Dispose()
     }
 }
 
