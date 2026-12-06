@@ -129,19 +129,91 @@ fn byline_scale(lines: &[OcrLine], cx: i32, cy: i32) -> Option<i32> {
             (1..=i64::from(h + h / 2)).contains(&lower)
                 && d.x.abs_diff(b.x) <= b.height / 2
                 && (b.height / 2..=2 * b.height).contains(&d.height)
-                && date.text.chars().any(char::is_alphabetic)
-                && date
-                    .text
-                    .chars()
-                    .filter(char::is_ascii_digit)
-                    .take(4)
-                    .count()
-                    == 4
+                && is_byline_date(&date.text)
         }) {
             return Some((h + date.bounds.height as i32) / 2);
         }
     }
     None
+}
+
+fn is_byline_date(text: &str) -> bool {
+    let text = text.trim();
+    let mut parts = text.split_whitespace();
+    if let (Some(first), Some(second), Some(year), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    {
+        return named_month(second).is_some_and(|month| valid_date(first, month, year))
+            || named_month(first).is_some_and(|month| {
+                valid_date(second.strip_suffix(',').unwrap_or(second), month, year)
+            });
+    }
+
+    if text.len() != 10 || !text.is_ascii() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let numeric_date =
+        |day, month, year| date_number(month).is_some_and(|month| valid_date(day, month, year));
+    if bytes[4] == b'-' && bytes[7] == b'-' {
+        return numeric_date(&text[8..], &text[5..7], &text[..4]);
+    }
+    if !matches!(bytes[2], b'.' | b'/') || bytes[2] != bytes[5] {
+        return false;
+    }
+    let (first, second, year) = (&text[..2], &text[3..5], &text[6..]);
+    numeric_date(first, second, year) || bytes[2] == b'/' && numeric_date(second, first, year)
+}
+
+fn named_month(word: &str) -> Option<u16> {
+    // Named dates in the review bylines use English or Russian month names.
+    const MONTHS: [(&str, &str); 12] = [
+        ("january", "января"),
+        ("february", "февраля"),
+        ("march", "марта"),
+        ("april", "апреля"),
+        ("may", "мая"),
+        ("june", "июня"),
+        ("july", "июля"),
+        ("august", "августа"),
+        ("september", "сентября"),
+        ("october", "октября"),
+        ("november", "ноября"),
+        ("december", "декабря"),
+    ];
+    let word = word.to_lowercase();
+    (1..=12)
+        .zip(MONTHS)
+        .find_map(|(month, (english, russian))| {
+            (word == english || word == russian).then_some(month)
+        })
+}
+
+fn date_number(text: &str) -> Option<u16> {
+    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn valid_date(day: &str, month: u16, year: &str) -> bool {
+    if !(1..=2).contains(&day.len()) || year.len() != 4 {
+        return false;
+    }
+    let (Some(day), Some(year)) = (date_number(day), date_number(year)) else {
+        return false;
+    };
+    if year == 0 {
+        return false;
+    }
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year.is_multiple_of(400) || year.is_multiple_of(4) && !year.is_multiple_of(100) => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days).contains(&day)
 }
 
 fn difference(a: [u8; 4], b: [u8; 4]) -> u8 {
@@ -465,6 +537,45 @@ mod tests {
         let mut alone = vec![face.clone()];
         omit_picture_fragments(&image, &mut alone);
         assert_eq!(alone, [face]);
+    }
+
+    #[test]
+    fn avatar_suppression_requires_a_full_date_beside_the_name() {
+        let image = sample(SMILE, false);
+        let face = line("PE", 42, 43, 9, 7);
+        for date in [
+            "25 June 2025",
+            "25 февраля 2025",
+            "12 марта 2025",
+            "February 29, 2024",
+            "29.02.2024",
+            "2024-02-29",
+            "02/29/2024",
+        ] {
+            let mut lines = byline();
+            lines[1].text = date.to_owned();
+            let expected = lines.clone();
+            lines.push(face.clone());
+            omit_picture_fragments(&image, &mut lines);
+            assert_eq!(lines, expected, "{date}");
+        }
+        for date in [
+            "Version 1.2.3.4",
+            "Order 87319",
+            "ID 2025",
+            "25 reviews 2025",
+            "2025-02-29",
+            "2025-02/01",
+            "1.2.2025",
+            "25 June 20250",
+        ] {
+            let mut lines = byline();
+            lines[1].text = date.to_owned();
+            lines.push(face.clone());
+            let expected = lines.clone();
+            omit_picture_fragments(&image, &mut lines);
+            assert_eq!(lines, expected, "{date}");
+        }
     }
 
     #[test]
