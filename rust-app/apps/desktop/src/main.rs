@@ -9587,6 +9587,19 @@ fn finish_screen_translation_failure(
     Some((anchor, source_text))
 }
 
+#[cfg(feature = "screen-translation")]
+fn finish_cancelled_screen_translation(
+    coordinator: &Rc<RefCell<ScreenTranslationCoordinator>>,
+    request_id: RequestId,
+) -> Option<PhysicalRect> {
+    let mut coordinator = coordinator.borrow_mut();
+    // Explicit dismiss and screen replacement have already cleared this request.
+    if !coordinator.is_active_work_request(request_id) {
+        return None;
+    }
+    coordinator.complete(request_id)
+}
+
 fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) {
     #[cfg(all(windows, feature = "inspect", feature = "screen-translation"))]
     let event = {
@@ -10655,18 +10668,37 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
                 app.selection_release_gates.remove(&request_id);
                 app.pending_translations.remove(&request_id)
             };
+            rust_app_core::diagnostics::log_line(&format!(
+                "translation_pipeline request={} stage=cancelled",
+                request_id
+            ));
+            #[cfg(feature = "screen-translation")]
+            if pending.is_none()
+                && let Some(anchor) =
+                    finish_cancelled_screen_translation(screen_translation, request_id)
+            {
+                let owns_preview = runtime
+                    .screen_result_windows
+                    .borrow()
+                    .slot_for_request(request_id)
+                    .is_some()
+                    || translation_previews
+                        .borrow()
+                        .slot_for_request(request_id)
+                        .is_some();
+                if owns_preview {
+                    let message = screen_translation_outcome_text(
+                        state.borrow().ui_locale,
+                        ScreenTranslationOutcome::Cancelled,
+                    );
+                    show_screen_translation_error(request_id, anchor, message, runtime);
+                }
+                return;
+            }
             if matches!(
                 pending.as_ref().map(|pending| pending.origin),
                 Some(TranslationOrigin::ScreenRegion { .. })
             ) {
-                screen_translation.borrow_mut().close(request_id);
-            }
-            #[cfg(feature = "screen-translation")]
-            if pending.is_none()
-                && screen_translation
-                    .borrow()
-                    .is_active_work_request(request_id)
-            {
                 screen_translation.borrow_mut().close(request_id);
             }
             #[cfg(feature = "screen-translation")]
@@ -10708,10 +10740,6 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
                     translation_previews.borrow_mut().current_request = None;
                 }
             }
-            rust_app_core::diagnostics::log_line(&format!(
-                "translation_pipeline request={} stage=cancelled",
-                request_id
-            ));
         }
         TranslationWorkerEvent::History { entries } => {
             let mut state = state.borrow_mut();
@@ -10731,19 +10759,18 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
             message,
             ..
         } => {
-            if request_id.is_none()
+            let affects_selected_model = request_id.is_none()
+                && catalog_id.as_deref().is_none_or(|failed_id| {
+                    state.borrow().selected_translation_model_id.as_deref() == Some(failed_id)
+                });
+            if affects_selected_model
                 && matches!(
                     code.as_str(),
                     "translation_worker" | "model_install_cancelled"
                 )
             {
                 let mut app = state.borrow_mut();
-                if app.translation_prepare_deferred
-                    && app.local_translation_enabled()
-                    && catalog_id.as_deref().is_none_or(|failed_id| {
-                        app.selected_translation_model_id.as_deref() == Some(failed_id)
-                    })
-                {
+                if app.translation_prepare_deferred && app.local_translation_enabled() {
                     app.translation_reload_on_next_use = true;
                 }
             }
@@ -10792,7 +10819,7 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
                     .selection_release_gates
                     .remove(&queued.request_id);
             }
-            let queued_request_id = if request_id.is_none() {
+            let queued_request_id = if affects_selected_model {
                 state
                     .borrow_mut()
                     .queued_selection_translation
@@ -10808,7 +10835,7 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
                     .remove(&queued_request_id);
             }
             #[cfg(feature = "screen-translation")]
-            let queued_screen = if request_id.is_none() {
+            let queued_screen = if affects_selected_model {
                 state
                     .borrow_mut()
                     .queued_screen_translation
@@ -12481,10 +12508,10 @@ mod translation_failure_transition_tests {
         TranslationPreview, TranslationPreviewRegistry, TranslationPreviewSlot,
         apply_screen_image_snapshot, cloak_compact_previews_owned,
         close_screen_translation_request, completed_screen_result_snapshot,
-        finish_screen_translation_failure, save_screen_translation_edit,
-        screen_translation::ScreenTranslationBegin, show_translation_preview_at,
-        take_pending_translation_install_offer, take_superseded_screen_compact,
-        take_terminal_compact_for_screen_result,
+        finish_cancelled_screen_translation, finish_screen_translation_failure,
+        save_screen_translation_edit, screen_translation::ScreenTranslationBegin,
+        show_translation_preview_at, take_pending_translation_install_offer,
+        take_superseded_screen_compact, take_terminal_compact_for_screen_result,
     };
     use crate::{
         localization::UiLocale,
@@ -13431,6 +13458,57 @@ mod translation_failure_transition_tests {
         );
         assert!(coordinator.borrow().has_active_work());
         assert_eq!(coordinator.borrow().anchor(current_request), Some(anchor));
+    }
+
+    #[test]
+    fn worker_screen_cancellation_preserves_partial_translation_for_retry() {
+        use rust_protocol::{ScreenTranslationDirection, TranslationLanguage};
+
+        let coordinator = Rc::new(RefCell::new(ScreenTranslationCoordinator::default()));
+        let original = RequestId::new();
+        let anchor = recognized_request_with_sources(&coordinator, original, &["Alpha", "Bravo"]);
+        coordinator
+            .borrow_mut()
+            .apply_partial(
+                original,
+                0,
+                "block-1".into(),
+                "Альфа".into(),
+                Some(ScreenTranslationDirection {
+                    source_language: TranslationLanguage::English,
+                    target_language: TranslationLanguage::Russian,
+                }),
+            )
+            .unwrap();
+
+        assert_eq!(
+            finish_cancelled_screen_translation(&coordinator, original),
+            Some(anchor)
+        );
+        let snapshot = coordinator.borrow().finished_snapshot(original).unwrap();
+        assert_eq!(snapshot.blocks[0].copyable_translation(), Some("Альфа"));
+        assert!(coordinator.borrow().can_retry(original));
+        let (retry, _) = coordinator
+            .borrow_mut()
+            .begin_retry(original, snapshot.revision, 1)
+            .unwrap();
+        let (_, retry_input, _) = coordinator.borrow().translation_input(retry).unwrap();
+        assert_eq!(retry_input.len(), 1);
+        assert_eq!(retry_input[0].block_id.as_str(), "block-2");
+
+        let replacement = RequestId::new();
+        recognized_request(&coordinator, replacement);
+        assert_eq!(
+            finish_cancelled_screen_translation(&coordinator, retry),
+            None
+        );
+        assert!(coordinator.borrow().is_active_work_request(replacement));
+
+        close_screen_translation_request(&coordinator, replacement, |_| {});
+        assert_eq!(
+            finish_cancelled_screen_translation(&coordinator, replacement),
+            None
+        );
     }
 
     #[test]

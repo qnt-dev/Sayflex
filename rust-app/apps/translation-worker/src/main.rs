@@ -1295,6 +1295,18 @@ fn installing_catalog_id(command: &InstallCommand) -> Option<String> {
     }
 }
 
+fn commit_installed_model(
+    cancellation: &CancelToken,
+    commit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    // The installer holds WorkerState here, so no newer command can clear the
+    // token. Cancellation after this decision comes after the selection commit.
+    if cancellation.is_cancelled() {
+        return Err(ModelInstallError::Cancelled.into());
+    }
+    commit()
+}
+
 fn run_install(
     command: InstallCommand,
     state: &mut WorkerState,
@@ -1352,6 +1364,10 @@ fn run_install(
             }
         }
         InstallCommand::EnsureModel { catalog_id } => {
+            let cancellation = state.fetcher.cancellation();
+            if cancellation.is_cancelled() {
+                return Err(ModelInstallError::Cancelled.into());
+            }
             let pack = state.pack(&catalog_id)?.clone();
             // The install may repair a mapped leg and selects a model on success.
             state.clear_compact_pivot(writer)?;
@@ -1366,36 +1382,55 @@ fn run_install(
             let model_download = bundle.total_bytes();
             let combined_total = runtime_download.saturating_add(model_download);
             if pack.backend.requires_llama_runtime() {
-                state.runtime.ensure_installed(&state.fetcher, |progress| {
-                    let _ = writer.send(&TranslationWorkerEvent::ModelDownloadProgress {
-                        catalog_id: pack.id.clone(),
-                        downloaded_bytes: progress.bytes_received.min(runtime_download),
-                        total_bytes: combined_total,
-                        preparation_id: Some(preparation_id),
-                    });
-                })?;
+                let runtime = state.runtime.ensure_installed(&state.fetcher, |progress| {
+                    if !cancellation.is_cancelled() {
+                        let _ = writer.send(&TranslationWorkerEvent::ModelDownloadProgress {
+                            catalog_id: pack.id.clone(),
+                            downloaded_bytes: progress.bytes_received.min(runtime_download),
+                            total_bytes: combined_total,
+                            preparation_id: Some(preparation_id),
+                        });
+                    }
+                });
+                if cancellation.is_cancelled() {
+                    return Err(ModelInstallError::Cancelled.into());
+                }
+                runtime?;
             }
-            let path = state
+            let installed = state
                 .installer
                 .ensure_installed(&bundle, &state.fetcher, |progress| {
-                    let _ = writer.send(&TranslationWorkerEvent::ModelDownloadProgress {
-                        catalog_id: pack.id.clone(),
-                        downloaded_bytes: runtime_download.saturating_add(progress.bytes_received),
-                        total_bytes: combined_total,
-                        preparation_id: Some(preparation_id),
-                    });
+                    if !cancellation.is_cancelled() {
+                        let _ = writer.send(&TranslationWorkerEvent::ModelDownloadProgress {
+                            catalog_id: pack.id.clone(),
+                            downloaded_bytes: runtime_download
+                                .saturating_add(progress.bytes_received),
+                            total_bytes: combined_total,
+                            preparation_id: Some(preparation_id),
+                        });
+                    }
+                });
+            if cancellation.is_cancelled() {
+                // A verified bundle may already be on disk. Keep it available
+                // for the next inventory refresh, without selecting the model.
+                return Err(ModelInstallError::Cancelled.into());
+            }
+            let path = installed?;
+
+            commit_installed_model(&cancellation, || {
+                writer.send(&TranslationWorkerEvent::ModelInstalled {
+                    catalog_id: pack.id.clone(),
+                    tier,
+                    path: path.to_string_lossy().into_owned(),
                 })?;
-            writer.send(&TranslationWorkerEvent::ModelInstalled {
-                catalog_id: pack.id.clone(),
-                tier,
-                path: path.to_string_lossy().into_owned(),
+                state.selected_catalog_id = Some(pack.id.clone());
+                state.selected_tier = Some(tier);
+                writer.send(&TranslationWorkerEvent::ModelSelected {
+                    catalog_id: pack.id.clone(),
+                    tier,
+                })
             })?;
-            state.selected_catalog_id = Some(pack.id.clone());
-            state.selected_tier = Some(tier);
-            writer.send(&TranslationWorkerEvent::ModelSelected {
-                catalog_id: pack.id.clone(),
-                tier,
-            })?;
+
             if state.local_model_enabled {
                 let keep_warm = state.keep_warm;
                 let (catalog_id, load_duration_ms) =
@@ -5791,6 +5826,36 @@ mod local_model_policy_tests {
             }),
             "translation_worker"
         );
+    }
+
+    #[test]
+    fn cancellation_after_bundle_preparation_prevents_the_selection_commit() {
+        let cancellation = CancelToken::default();
+        let mut selected = false;
+
+        // A final download and verification can succeed after cancellation.
+        cancellation.cancel();
+        let result = super::commit_installed_model(&cancellation, || {
+            selected = true;
+            Ok(())
+        });
+        assert!(matches!(
+            result
+                .unwrap_err()
+                .downcast_ref::<rust_model_manager::ModelInstallError>(),
+            Some(rust_model_manager::ModelInstallError::Cancelled)
+        ));
+        assert!(!selected);
+
+        cancellation.reset();
+        super::commit_installed_model(&cancellation, || {
+            // Cancellation after the decision does not interrupt publication.
+            cancellation.cancel();
+            selected = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(selected);
     }
 
     #[test]
