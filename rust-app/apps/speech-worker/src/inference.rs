@@ -714,24 +714,42 @@ fn finalize_from_stable_prefix(
         return engine.transcribe(recording, output_mode, Some(abort));
     }
     let prompt = context_prompt(&prefix.text);
-    match engine.transcribe_with_prompt(
+    let tail_result = engine.transcribe_with_prompt(
         &tail,
         output_mode,
         Some(&prompt),
         prefix.source_language,
         Some(abort.clone()),
-    ) {
+    );
+    finish_segmented_tail(recording, prefix, tail_result, || {
+        engine.transcribe(recording, output_mode, Some(abort))
+    })
+}
+
+fn finish_segmented_tail(
+    recording: &RecordedAudio,
+    prefix: &EngineTranscript,
+    tail_result: anyhow::Result<EngineTranscript>,
+    transcribe_full: impl FnOnce() -> anyhow::Result<EngineTranscript>,
+) -> anyhow::Result<EngineTranscript> {
+    match tail_result {
         Ok(segment) => Ok(merge_engine_transcripts(prefix, segment)),
-        Err(error) if error.is::<crate::vad::NoSpeech>() => Ok(EngineTranscript {
-            audio_duration_ms: recording.duration_ms,
-            source_sample_count: recording.source_total_samples,
-            ..prefix.clone()
-        }),
+        // The isolated tail can have too little detected speech for decoding.
+        Err(error)
+            if error.is::<crate::vad::NoSpeech>()
+                && !tail_contains_speech(recording, prefix.source_sample_count) =>
+        {
+            Ok(EngineTranscript {
+                audio_duration_ms: recording.duration_ms,
+                source_sample_count: recording.source_total_samples,
+                ..prefix.clone()
+            })
+        }
         Err(error) => {
             eprintln!(
                 "segmented final tail was not usable; falling back to authoritative pass: {error:#}"
             );
-            engine.transcribe(recording, output_mode, Some(abort))
+            transcribe_full()
         }
     }
 }
@@ -868,8 +886,8 @@ mod tests {
     use rust_protocol::{SessionId, SpeechWorkerEvent};
 
     use super::{
-        InferenceHandle, advance_stable_prefix, context_prompt, has_trailing_silence,
-        join_transcript_text, publish_terminal_if_current, quiet_tail_after,
+        InferenceHandle, advance_stable_prefix, context_prompt, finish_segmented_tail,
+        has_trailing_silence, join_transcript_text, publish_terminal_if_current, quiet_tail_after,
         retained_reload_target,
     };
     use crate::{
@@ -1017,6 +1035,30 @@ mod tests {
         samples.extend(vec![0.07; 2_000]);
         let audio = recording(samples, 16_000);
         assert!(!quiet_tail_after(&audio, 16_000));
+    }
+
+    #[test]
+    fn unrecognized_tail_reuses_the_prefix_only_when_quiet() {
+        let prefix = transcript("Готовая фраза.", 16_000, Vec::new());
+        let mut samples = vec![0.08; 16_000];
+        samples.resize(20_000, 0.0);
+        let quiet = recording(samples.clone(), 16_000);
+        let result =
+            finish_segmented_tail(&quiet, &prefix, Err(crate::vad::NoSpeech.into()), || {
+                panic!("a quiet tail should not require decoding the recording again");
+            })
+            .unwrap();
+        assert_eq!(result.text, prefix.text);
+        assert_eq!(result.source_sample_count, 20_000);
+
+        samples[16_000..17_280].fill(0.07);
+        let sounding = recording(samples, 16_000);
+        let result =
+            finish_segmented_tail(&sounding, &prefix, Err(crate::vad::NoSpeech.into()), || {
+                Ok(transcript("Готовая фраза. Да.", 20_000, Vec::new()))
+            })
+            .unwrap();
+        assert_eq!(result.text, "Готовая фраза. Да.");
     }
 
     #[test]
