@@ -26,7 +26,7 @@ pub fn protected_values_match(source: &str, translated: &str) -> bool {
     let translated_values = scan(translated);
     let source_dates = named_dates(source, &source_values);
     let translated_dates = named_dates(translated, &translated_values);
-    if source_dates.len() == translated_dates.len() && source_dates != translated_dates {
+    if !named_dates_match(&source_dates, &translated_dates) {
         return false;
     }
     let source_roles = roles_by_percentage(source, &source_values);
@@ -68,6 +68,41 @@ pub fn protected_values_match(source: &str, translated: &str) -> bool {
         (Some(expected), Some(actual)) => expected == actual,
         _ => false,
     }
+}
+
+fn named_dates_match(source: &[(u16, usize, u8)], translated: &[(u16, usize, u8)]) -> bool {
+    if source.len() == translated.len() {
+        return source == translated;
+    }
+
+    let months_by_day = |dates: &[(u16, usize, u8)]| {
+        let mut months = BTreeMap::<(u16, u8), Vec<usize>>::new();
+        for &(year, month, day) in dates {
+            months.entry((year, day)).or_default().push(month);
+        }
+        months
+    };
+    let translated = months_by_day(translated);
+    months_by_day(source)
+        .into_iter()
+        .all(|(date, source_months)| {
+            let Some(translated_months) = translated.get(&date) else {
+                return true;
+            };
+            // Compare known months for every matching day and year. Dates in an
+            // unknown format still fall back to the separate numeric check.
+            let (shorter, longer) = if source_months.len() <= translated_months.len() {
+                (&source_months, translated_months)
+            } else {
+                (translated_months, &source_months)
+            };
+            // The dates are originally sorted by year, month and day, so the
+            // months for a given day are sorted and each occurrence is used once.
+            let mut remaining = longer.iter();
+            shorter
+                .iter()
+                .all(|month| remaining.any(|candidate| candidate == month))
+        })
 }
 
 // Compare complete dates as units so a translated month or a day borrowed
@@ -1052,6 +1087,20 @@ mod tests {
         ));
         assert!(protected_values_match("May 10, 2026.", "१० मई २०२६।"));
         assert!(!protected_values_match("May 10, 2026.", "११ मई २०२६।"));
+    }
+
+    #[test]
+    fn an_unrecognized_date_does_not_hide_a_changed_month_in_another_date() {
+        let source = "Dispatch April 8, 2031. Review June 17, 2031.";
+        let correct = "Отправка 8 апреля 2031. Проверка 17 जून 2031.";
+        let changed = "Отправка 8 мая 2031. Проверка 17 जून 2031.";
+        assert!(protected_values_match(source, correct));
+        assert!(!protected_values_match(source, changed));
+        assert!(!protected_values_match(changed, source));
+        assert!(!protected_values_match(
+            "April 8, 2031. May 8, 2031. June 17, 2031.",
+            "8 апреля 2031. 8 апреля 2031. 17 जून 2031."
+        ));
     }
 
     #[test]
