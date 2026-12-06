@@ -429,7 +429,9 @@ impl CapturePipeline {
             .recv()
             .context("audio capture worker did not acknowledge begin")?
             .map_err(anyhow::Error::msg)?;
-        if let Err(error) = recover_stream(&self.stream).play() {
+        // Release the stream lock before cancel(), which pauses the same stream.
+        let play_result = recover_stream(&self.stream).play();
+        if let Err(error) = play_result {
             self.counters.faulted.store(true, Ordering::Release);
             let _ = self.cancel(session_id);
             return Err(error).context("could not start microphone capture");

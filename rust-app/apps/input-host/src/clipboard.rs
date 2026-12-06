@@ -13,7 +13,10 @@ use std::{
 use rust_protocol::TargetSnapshot;
 use thiserror::Error;
 use windows_sys::Win32::{
-    Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{
+        ERROR_SUCCESS, GetLastError, GlobalFree, HANDLE, HWND, LPARAM, LRESULT, SetLastError,
+        WPARAM,
+    },
     Globalization::{CP_ACP, GetACP, WideCharToMultiByte},
     System::{
         Com::{STGMEDIUM, STGMEDIUM_0, TYMED_ENHMF, TYMED_GDI, TYMED_HGLOBAL, TYMED_MFPICT},
@@ -1555,15 +1558,13 @@ fn restore_preserved_formats_if_current<T>(
     expected_sequence: u32,
     current_sequence: u32,
     mut empty_clipboard: impl FnMut() -> Result<(), ClipboardError>,
-    mut restore_format: impl FnMut(&mut T) -> Result<(), ClipboardError>,
+    restore_format: impl FnMut(&mut T) -> Result<(), ClipboardError>,
 ) -> Result<bool, ClipboardError> {
     if !clipboard_sequence_still_owned(expected_sequence, current_sequence) {
         return Ok(false);
     }
     empty_clipboard()?;
-    for format in formats {
-        restore_format(format)?;
-    }
+    restore_formats(formats, restore_format)?;
     Ok(true)
 }
 
@@ -1576,7 +1577,7 @@ fn restore_preserved_formats_if_publication_owned<T>(
     current_owner_window: u64,
     host_window: u64,
     mut empty_clipboard: impl FnMut() -> Result<(), ClipboardError>,
-    mut restore_format: impl FnMut(&mut T) -> Result<(), ClipboardError>,
+    restore_format: impl FnMut(&mut T) -> Result<(), ClipboardError>,
 ) -> Result<bool, ClipboardError> {
     if !publication_still_owned(
         publication,
@@ -1588,10 +1589,23 @@ fn restore_preserved_formats_if_publication_owned<T>(
         return Ok(false);
     }
     empty_clipboard()?;
-    for format in formats {
-        restore_format(format)?;
-    }
+    restore_formats(formats, restore_format)?;
     Ok(true)
+}
+
+fn restore_formats<T>(
+    formats: &mut [T],
+    mut restore_format: impl FnMut(&mut T) -> Result<(), ClipboardError>,
+) -> Result<(), ClipboardError> {
+    let mut first_failure = None;
+    for format in formats {
+        // The previous clipboard has been emptied. Restore every available
+        // format even when an individual write fails.
+        if let Err(error) = restore_format(format) {
+            first_failure.get_or_insert(error);
+        }
+    }
+    first_failure.map_or(Ok(()), Err)
 }
 
 impl ClipboardSnapshot {
@@ -1612,8 +1626,18 @@ impl ClipboardSnapshot {
             let mut advertised_formats = Vec::new();
             let mut previous = 0;
             loop {
-                let format = unsafe { EnumClipboardFormats(previous) };
+                let format = unsafe {
+                    SetLastError(ERROR_SUCCESS);
+                    EnumClipboardFormats(previous)
+                };
                 if format == 0 {
+                    let error = unsafe { GetLastError() };
+                    if error != ERROR_SUCCESS {
+                        crate::diagnostic_line(&format!(
+                            "clipboard_snapshot result=failed reason=format_enumeration error={error}"
+                        ));
+                        return Err(ClipboardError::InvalidData);
+                    }
                     break;
                 }
                 advertised_formats.push(format);
@@ -2063,6 +2087,29 @@ mod tests {
         assert!(restored_snapshot);
         assert!(clipboard_was_emptied);
         assert_eq!(restored, vec![13, 8]);
+    }
+
+    #[test]
+    fn a_failed_format_does_not_prevent_later_formats_from_being_restored() {
+        let mut formats = [13, 49_858, 17];
+        let mut restored = Vec::new();
+
+        let result = restore_preserved_formats_if_current(
+            &mut formats,
+            41,
+            41,
+            || Ok(()),
+            |format| {
+                if *format == 49_858 {
+                    return Err(ClipboardError::Allocation);
+                }
+                restored.push(*format);
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Err(ClipboardError::Allocation));
+        assert_eq!(restored, [13, 17]);
     }
 
     #[test]

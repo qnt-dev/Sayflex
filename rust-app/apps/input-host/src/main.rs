@@ -177,9 +177,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         hook = replacement;
                         diagnostic_line("input_host keyboard_hook=reinstalled");
                     }
-                    Err(error) => diagnostic_line(&format!(
-                        "input_host keyboard_hook_reinstall=failed error={error}"
-                    )),
+                    Err(error) => {
+                        // A failed install must not disable later attempts while
+                        // the same unobserved hotkey is still held.
+                        unobserved_hotkey_ticks = 0;
+                        diagnostic_line(&format!(
+                            "input_host keyboard_hook_reinstall=failed error={error}"
+                        ));
+                    }
                 }
             }
             continue;
