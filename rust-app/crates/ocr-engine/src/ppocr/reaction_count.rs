@@ -4,10 +4,16 @@ use rust_protocol::{OcrLine, PhysicalRect};
 /// Propose a crop for an independent reread. The geometry alone never
 /// supplies a digit or changes the OCR result.
 pub(super) fn count_bounds(image: &RgbaImage, line: &OcrLine) -> Option<PhysicalRect> {
-    count_area(image, line.bounds, line.text.trim().strip_prefix('1')?)
+    reaction_areas(image, line.bounds, line.text.trim().strip_prefix('1')?)
+        .map(|areas| areas.count_crop)
 }
 
-fn count_area(image: &RgbaImage, bounds: PhysicalRect, suffix: &str) -> Option<PhysicalRect> {
+struct ReactionAreas {
+    thumb_ink: PhysicalRect,
+    count_crop: PhysicalRect,
+}
+
+fn reaction_areas(image: &RgbaImage, bounds: PhysicalRect, suffix: &str) -> Option<ReactionAreas> {
     if suffix.is_empty() || suffix.len() > 4 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -50,12 +56,13 @@ fn count_area(image: &RgbaImage, bounds: PhysicalRect, suffix: &str) -> Option<P
     let number = space + columns[space..=last].iter().position(|&bits| bits != 0)?;
     let icon_peak = *peaks[first..space].iter().max()?;
     let number_peak = *peaks[number..=last].iter().max()?;
-    if number_peak < 120
-        || number_peak.saturating_sub(icon_peak) < 32
-        || !is_thumb(&columns[first..space])
-        || columns[number..=last]
-            .windows(gap)
-            .any(|xs| xs.iter().all(|&x| x == 0))
+    if number_peak < 120 || number_peak.saturating_sub(icon_peak) < 32 {
+        return None;
+    }
+    let (thumb_top, thumb_bottom) = thumb_ink_rows(&columns[first..space])?;
+    if columns[number..=last]
+        .windows(gap)
+        .any(|xs| xs.iter().all(|&x| x == 0))
         || !has_button_outline(image, bounds, x + ((space + number) / 2) as u32, paper)
     {
         return None;
@@ -78,11 +85,19 @@ fn count_area(image: &RgbaImage, bounds: PhysicalRect, suffix: &str) -> Option<P
     let right = (last as u32 + 1 + pad).min(width);
     let crop_top = top.saturating_sub(pad);
     let crop_bottom = (bottom + pad).min(height);
-    Some(PhysicalRect {
-        x: (x + left).try_into().ok()?,
-        y: (y + crop_top).try_into().ok()?,
-        width: right - left,
-        height: crop_bottom - crop_top,
+    Some(ReactionAreas {
+        thumb_ink: PhysicalRect {
+            x: (x + first as u32).try_into().ok()?,
+            y: (y + thumb_top).try_into().ok()?,
+            width: (space - first) as u32,
+            height: thumb_bottom - thumb_top,
+        },
+        count_crop: PhysicalRect {
+            x: (x + left).try_into().ok()?,
+            y: (y + crop_top).try_into().ok()?,
+            width: right - left,
+            height: crop_bottom - crop_top,
+        },
     })
 }
 
@@ -142,14 +157,28 @@ fn separate_icon(image: &RgbaImage, icon: &OcrLine, count: &OcrLine) -> bool {
         width,
         height,
     };
-    count_area(image, bounds, count.text.trim()).is_some_and(|area| {
+    reaction_areas(image, bounds, count.text.trim()).is_some_and(|areas| {
+        let area = areas.count_crop;
         let center_x = i64::from(area.x) + i64::from(area.width / 2);
         let center_y = i64::from(area.y) + i64::from(area.height / 2);
-        center_x >= i64::from(right.x)
+        owns_thumb(left, areas.thumb_ink)
+            && center_x >= i64::from(right.x)
             && center_x < i64::from(right.x) + i64::from(right.width)
             && center_y >= i64::from(right.y)
             && center_y < right_bottom
     })
+}
+
+fn owns_thumb(owner: PhysicalRect, ink: PhysicalRect) -> bool {
+    let overlap = |start: i32, span: u32, ink_start: i32, ink_span: u32| {
+        let (start, ink_start) = (i64::from(start), i64::from(ink_start));
+        ((start + i64::from(span)).min(ink_start + i64::from(ink_span)) - start.max(ink_start))
+            .max(0)
+    };
+    let width = overlap(owner.x, owner.width, ink.x, ink.width);
+    let height = overlap(owner.y, owner.height, ink.y, ink.height);
+    // A neighbouring text box may include a sliver of the thumb as padding.
+    2 * width * height >= i64::from(ink.width) * i64::from(ink.height)
 }
 
 fn distance(a: [u8; 4], b: [u8; 4]) -> u8 {
@@ -158,7 +187,7 @@ fn distance(a: [u8; 4], b: [u8; 4]) -> u8 {
         .max(a[2].abs_diff(b[2]))
 }
 
-fn is_thumb(columns: &[u64]) -> bool {
+fn thumb_ink_rows(columns: &[u64]) -> Option<(u32, u32)> {
     // Raised thumb, broad palm, separate rectangular cuff on the lower left.
     const SHAPE: [&[u8; 9]; 9] = [
         b".....#...",
@@ -180,7 +209,7 @@ fn is_thumb(columns: &[u64]) -> bool {
         || height * 4 < width * 3
         || !columns[1..width / 2].contains(&0)
     {
-        return false;
+        return None;
     }
     let mut both = 0;
     let mut either = 0;
@@ -193,7 +222,7 @@ fn is_thumb(columns: &[u64]) -> bool {
             either += usize::from(ink || thumb);
         }
     }
-    both * 100 >= either * 85
+    (both * 100 >= either * 85).then_some((top as u32, (top + height) as u32))
 }
 
 fn has_button_outline(image: &RgbaImage, rect: PhysicalRect, gap_x: u32, paper: [u8; 4]) -> bool {
@@ -419,6 +448,68 @@ mod tests {
             let mut rows = vec![icon.clone(), count.clone()];
             super::suppress_separated_icons(&printed, &mut rows);
             assert_eq!(rows, vec![icon, count]);
+        }
+    }
+
+    #[test]
+    fn keeps_visible_text_outside_the_thumb_even_if_its_box_touches_the_ink() {
+        let mut image = fixture();
+        for y in 16..24 {
+            for x in 9..11 {
+                image.put_pixel(x, y, Rgba([214, 214, 214, 255]));
+            }
+        }
+        let count = OcrLine {
+            bounds: PhysicalRect {
+                x: 34,
+                y: 10,
+                width: 14,
+                height: 21,
+            },
+            confidence_milli: 995,
+            ..line("2")
+        };
+        let button = PhysicalRect {
+            x: 6,
+            y: 8,
+            width: 44,
+            height: 25,
+        };
+        let areas = super::reaction_areas(&image, button, "2").expect("visible reaction button");
+        assert_eq!(
+            areas.thumb_ink,
+            PhysicalRect {
+                x: 13,
+                y: 15,
+                width: 13,
+                height: 13
+            }
+        );
+        assert_eq!(
+            areas.count_crop,
+            PhysicalRect {
+                x: 31,
+                y: 10,
+                width: 18,
+                height: 20
+            }
+        );
+        // The printed stroke is distinct from the real thumb starting at x=13.
+        // The second box gets one column of thumb ink as detector padding.
+        for width in [5, 6] {
+            let text = OcrLine {
+                bounds: PhysicalRect {
+                    x: 8,
+                    y: 10,
+                    width,
+                    height: 21,
+                },
+                confidence_milli: 410,
+                ..line("I")
+            };
+            let mut rows = vec![text.clone(), count.clone()];
+            super::suppress_separated_icons(&image, &mut rows);
+            assert_eq!(rows, vec![text, count.clone()]);
         }
     }
 
