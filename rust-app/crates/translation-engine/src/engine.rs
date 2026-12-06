@@ -1820,7 +1820,7 @@ impl LlamaRuntime {
             .ok_or_else(|| anyhow!("local translation runtime returned no result"))?;
         validate_finish_reason(choice.finish_reason.as_deref())?;
         let content = choice.message.content;
-        let content = strip_reasoning(&content);
+        let content = strip_reasoning(&content, text.trim_start().starts_with(REASONING_START));
         if content.is_empty() {
             bail!("local translation runtime returned an empty result");
         }
@@ -1895,7 +1895,7 @@ impl LlamaRuntime {
                 anyhow!("local structured translation runtime returned no result")
             })?;
             validate_finish_reason(choice.finish_reason.as_deref())?;
-            let content = strip_reasoning(&choice.message.content).trim();
+            let content = strip_reasoning(&choice.message.content, false);
             if content.is_empty() {
                 bail!("local structured translation runtime returned an empty result");
             }
@@ -2028,6 +2028,7 @@ impl LlamaRuntime {
             .header(AUTHORIZATION, &self.authorization)
             .header(CONTENT_TYPE, "application/json")
             .json(&request);
+        let literal_opening_tag = text.trim_start().starts_with(REASONING_START);
         let content = self.async_runtime.block_on(async {
             let mut response = tokio::select! {
                 response = request.send() => response
@@ -2067,6 +2068,7 @@ impl LlamaRuntime {
                         &mut content,
                         started,
                         &mut saw_finish_reason,
+                        literal_opening_tag,
                         &mut on_partial,
                     )? {
                         done = true;
@@ -2082,6 +2084,7 @@ impl LlamaRuntime {
                     &mut content,
                     started,
                     &mut saw_finish_reason,
+                    literal_opening_tag,
                     &mut on_partial,
                 )?;
             }
@@ -2091,7 +2094,7 @@ impl LlamaRuntime {
             Ok::<String, anyhow::Error>(content)
         })?;
 
-        let content = strip_reasoning(&content).trim().to_owned();
+        let content = strip_reasoning(&content, literal_opening_tag).to_owned();
         if content.is_empty() {
             bail!("local translation runtime returned an empty streamed result");
         }
@@ -2234,6 +2237,7 @@ fn process_stream_line(
     content: &mut String,
     started: Instant,
     saw_finish_reason: &mut bool,
+    literal_opening_tag: bool,
     on_partial: &mut impl FnMut(&str, u64) -> bool,
 ) -> Result<bool> {
     let line = line.trim();
@@ -2268,7 +2272,11 @@ fn process_stream_line(
         }
         content.push_str(&delta);
         let elapsed_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-        let visible = strip_reasoning(content);
+        // The opening tag may span several deltas.
+        if !literal_opening_tag && REASONING_START.starts_with(content.trim_start()) {
+            continue;
+        }
+        let visible = strip_reasoning(content, literal_opening_tag);
         if !visible.is_empty() && !on_partial(visible, elapsed_ms) {
             return Err(TranslationCancelled.into());
         }
@@ -3977,11 +3985,16 @@ fn translation_user_message(
     .to_string()
 }
 
-fn strip_reasoning(text: &str) -> &str {
+const REASONING_START: &str = "<think>";
+
+fn strip_reasoning(text: &str, literal_opening_tag: bool) -> &str {
     let trimmed = text.trim();
+    if !literal_opening_tag && let Some(reasoning) = trimmed.strip_prefix(REASONING_START) {
+        return reasoning
+            .split_once("</think>")
+            .map_or("", |(_, translation)| translation.trim());
+    }
     trimmed
-        .rfind("</think>")
-        .map_or(trimmed, |end| trimmed[end + "</think>".len()..].trim())
 }
 
 struct PlannedTranslation {
@@ -6552,8 +6565,60 @@ mod tests {
 
     #[test]
     fn reasoning_is_never_exposed_as_translation() {
-        assert_eq!(strip_reasoning("<think>hidden</think>\nПеревод"), "Перевод");
-        assert_eq!(strip_reasoning("Перевод"), "Перевод");
+        assert_eq!(
+            strip_reasoning("<think>hidden</think>\nПеревод", false),
+            "Перевод"
+        );
+        assert_eq!(strip_reasoning("Перевод", false), "Перевод");
+        assert_eq!(strip_reasoning("<think>неполный блок", false), "");
+        assert_eq!(
+            strip_reasoning("<think>hidden</think>Сохраните `</think>`.", false),
+            "Сохраните `</think>`."
+        );
+    }
+
+    #[test]
+    fn translation_keeps_literal_reasoning_tags() {
+        for (text, literal_opening_tag) in [
+            ("Покажите </think> как текст.", false),
+            ("<think>Это разметка</think>", true),
+            ("<think> — открывающий тег.", true),
+            ("`<think>код</think>`", false),
+            ("```html\n<think>код</think>\n```", false),
+        ] {
+            assert_eq!(strip_reasoning(text, literal_opening_tag), text);
+        }
+    }
+
+    #[test]
+    fn split_reasoning_tag_is_hidden_until_translation_arrives() {
+        let started = std::time::Instant::now();
+        let mut content = String::new();
+        let mut finished = false;
+        let mut partials = Vec::new();
+        for piece in ["<th", "ink>hidden", "</think>", "Перевод `</think>`."] {
+            let line = format!(
+                "data: {}",
+                serde_json::json!({
+                    "choices": [{"delta": {"content": piece}}]
+                })
+            );
+            assert!(
+                !super::process_stream_line(
+                    &line,
+                    &mut content,
+                    started,
+                    &mut finished,
+                    false,
+                    &mut |visible, _| {
+                        partials.push(visible.to_owned());
+                        true
+                    },
+                )
+                .unwrap()
+            );
+        }
+        assert_eq!(partials, ["Перевод `</think>`."]);
     }
 
     #[test]

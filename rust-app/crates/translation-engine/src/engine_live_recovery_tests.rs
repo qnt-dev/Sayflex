@@ -572,7 +572,7 @@ fn translate_prompt_probe(
             .next()
             .ok_or_else(|| anyhow!("prompt probe returned no result"))?;
         validate_finish_reason(choice.finish_reason.as_deref())?;
-        let content = strip_reasoning(&choice.message.content).trim();
+        let content = strip_reasoning(&choice.message.content, false);
         if content.is_empty() {
             bail!("prompt probe returned an empty result");
         }

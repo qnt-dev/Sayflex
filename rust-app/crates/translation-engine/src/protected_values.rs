@@ -239,8 +239,12 @@ fn canonical_number(raw: &str) -> Option<String> {
         let right = right.trim_matches(is_numeric_space);
         // Ratios retain the two integers in order. A date with three parts or
         // an identifier with a slash keeps the original spelling.
-        return (percent.is_empty() && is_digits(left) && is_digits(right))
-            .then(|| format!("{sign}{left}/{right}"));
+        if !percent.is_empty() {
+            return None;
+        }
+        let left = canonical_digits(left)?;
+        let right = canonical_digits(right)?;
+        return Some(format!("{sign}{left}/{right}"));
     }
     if let Some((lower, upper)) = unsigned.split_once(is_range_separator) {
         let lower = canonical_decimal(lower.trim_matches(is_numeric_space))?;
@@ -252,18 +256,35 @@ fn canonical_number(raw: &str) -> Option<String> {
 }
 
 fn canonical_decimal(number: &str) -> Option<String> {
-    if is_digits(number) {
-        return Some(number.to_owned());
+    if let Some(digits) = canonical_digits(number) {
+        return Some(digits);
     }
     let (integer, fraction) = number.split_once(['.', ','])?;
     // Longer fractional groups may be thousands groups. Preserve ambiguous
     // values byte for byte, along with all digits in recognized decimals.
-    (is_digits(integer) && (1..=2).contains(&fraction.len()) && is_digits(fraction))
+    let integer = canonical_digits(integer)?;
+    let fraction = canonical_digits(fraction)?;
+    (1..=2)
+        .contains(&fraction.len())
         .then(|| format!("{integer}.{fraction}"))
 }
 
-fn is_digits(text: &str) -> bool {
-    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+fn canonical_digits(text: &str) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    text.chars().map(decimal_digit).collect()
+}
+
+fn decimal_digit(character: char) -> Option<char> {
+    let zero = match character {
+        '0'..='9' => return Some(character),
+        '٠'..='٩' => '٠',
+        '۰'..='۹' => '۰',
+        '०'..='९' => '०',
+        _ => return None,
+    };
+    char::from_u32(u32::from('0') + u32::from(character) - u32::from(zero))
 }
 
 fn is_numeric_space(character: char) -> bool {
@@ -362,9 +383,10 @@ fn scan(text: &str) -> Vec<(usize, usize, ProtectedValue)> {
         let signed_number = is_numeric_sign(character)
             && characters
                 .get(first_digit)
-                .is_some_and(|(_, next)| next.is_ascii_digit());
-        if character.is_ascii_digit() || signed_number {
-            let mut end = characters[first_digit].0 + 1;
+                .is_some_and(|&(_, next)| decimal_digit(next).is_some());
+        if decimal_digit(character).is_some() || signed_number {
+            let (digit_start, digit) = characters[first_digit];
+            let mut end = digit_start + digit.len_utf8();
             index = first_digit + 1;
             while index < characters.len() {
                 let glue = next_nonspace(&characters, index);
@@ -378,22 +400,25 @@ fn scan(text: &str) -> Vec<(usize, usize, ProtectedValue)> {
                 };
                 let numeric_separator = (next == '/'
                     || is_range_separator(next)
-                    || (glue == index && matches!(next, '.' | ',' | ':')))
+                    // Keep Arabic decimal and grouping punctuation inside the
+                    // same span. Those spellings are still compared exactly.
+                    || (glue == index && matches!(next, '.' | ',' | ':' | '٫' | '٬')))
                     && characters
                         .get(digits_after_glue)
-                        .is_some_and(|(_, following)| following.is_ascii_digit())
+                        .is_some_and(|&(_, following)| decimal_digit(following).is_some())
                     && !(next == ','
                         && rust_app_core::text_values::named_month_date_comma(
                             text, byte, next_byte,
                         ));
                 if numeric_separator {
-                    end = characters[digits_after_glue].0 + 1;
+                    let (digit_start, digit) = characters[digits_after_glue];
+                    end = digit_start + digit.len_utf8();
                     index = digits_after_glue + 1;
-                } else if glue == index && next.is_ascii_digit() {
-                    end = next_byte + 1;
+                } else if glue == index && decimal_digit(next).is_some() {
+                    end = next_byte + next.len_utf8();
                     index += 1;
-                } else if next == '%' {
-                    end = next_byte + 1;
+                } else if matches!(next, '%' | '٪') {
+                    end = next_byte + next.len_utf8();
                     index = glue + 1;
                     break;
                 } else {
@@ -439,6 +464,55 @@ fn scan(text: &str) -> Vec<(usize, usize, ProtectedValue)> {
 #[cfg(test)]
 mod tests {
     use super::{protected_value_spans, protected_values_match};
+
+    #[test]
+    fn standalone_numbers_match_across_supported_digit_scripts() {
+        for (one_two, one_three) in [("١٢", "١٣"), ("۱۲", "۱۳"), ("१२", "१३")] {
+            assert!(protected_values_match(
+                &format!("Total: {one_two}"),
+                &format!("Всего {one_two}")
+            ));
+            assert!(protected_values_match(
+                &format!("Total: {one_two}"),
+                "Всего 12"
+            ));
+            assert!(!protected_values_match(
+                &format!("Total: {one_two}"),
+                &format!("Всего {one_three}")
+            ));
+        }
+    }
+
+    #[test]
+    fn localized_digits_preserve_multiplicity_and_order_within_values() {
+        assert!(protected_values_match(
+            "Counts: ١٢ and ३० and ۱۲",
+            "Counts: 30 and 12 and 12"
+        ));
+        assert!(!protected_values_match(
+            "Counts: ١٢ and ३० and ۱۲",
+            "Counts: 30 and 12 and 30"
+        ));
+        assert!(protected_values_match("Ratio १२/३०", "Ratio 12 / 30"));
+        assert!(!protected_values_match("Ratio १२/३०", "Ratio 30 / 12"));
+        assert!(!protected_values_match("Range ١٢–٣٠", "Range 30–12"));
+    }
+
+    #[test]
+    fn digit_script_normalization_keeps_identifiers_and_ambiguous_values_exact() {
+        assert!(!protected_values_match("Version A١٢", "Version A12"));
+        assert!(!protected_values_match(
+            "Open https://example.net/parts/१२",
+            "Open https://example.net/parts/12"
+        ));
+        assert!(!protected_values_match(
+            "Date १२/०३/२०२६",
+            "Date 12/03/2026"
+        ));
+        assert!(protected_values_match("Total ١٢٫٣٤", "Total ١٢٫٣٤"));
+        assert!(!protected_values_match("Total ١٢٫٣٤", "Total ٣٤٫١٢"));
+        assert!(!protected_values_match("Total ١٢٬٣٤٥", "Total ٣٤٥٬١٢"));
+    }
 
     #[test]
     fn keyboard_note_allows_localized_ranges_without_changing_either_bound() {
