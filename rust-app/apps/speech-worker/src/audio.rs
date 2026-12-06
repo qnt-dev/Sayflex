@@ -25,6 +25,7 @@ const MAX_CAPTURE_SECONDS: usize = 5 * 60;
 pub(crate) const MIN_AUDIO_MS: u64 = 180;
 const LEVEL_INTERVAL: Duration = Duration::from_millis(32);
 const CAPTURE_DRAIN_INTERVAL: Duration = Duration::from_millis(10);
+const CAPTURE_CALLBACK_STALL: Duration = Duration::from_secs(3);
 const SPECTRUM_WINDOW_SAMPLES: usize = 1_024;
 const SPECTRUM_MIN_FREQUENCY_HZ: f32 = 80.0;
 const SPECTRUM_MAX_FREQUENCY_HZ: f32 = 8_000.0;
@@ -112,6 +113,22 @@ struct ActiveCapture {
     spectrum: SpectrumAnalyzer,
     last_level_report: Instant,
     peak_since_report: f32,
+    callback_progress: Option<CallbackProgress>,
+}
+
+struct CallbackProgress {
+    samples: u64,
+    last_advance: Instant,
+}
+
+impl CallbackProgress {
+    fn is_stalled(&mut self, samples: u64, now: Instant) -> bool {
+        if samples != self.samples {
+            self.samples = samples;
+            self.last_advance = now;
+        }
+        now.saturating_duration_since(self.last_advance) >= CAPTURE_CALLBACK_STALL
+    }
 }
 
 impl ActiveCapture {
@@ -240,6 +257,9 @@ enum CaptureCommand {
     Begin {
         session_id: SessionId,
         reply: mpsc::SyncSender<Result<(), String>>,
+    },
+    Started {
+        session_id: SessionId,
     },
     End {
         session_id: SessionId,
@@ -436,6 +456,11 @@ impl CapturePipeline {
             let _ = self.cancel(session_id);
             return Err(error).context("could not start microphone capture");
         }
+        if let Err(error) = self.commands.send(CaptureCommand::Started { session_id }) {
+            self.counters.faulted.store(true, Ordering::Release);
+            let _ = recover_stream(&self.stream).pause();
+            return Err(error).context("audio capture worker stopped");
+        }
         Ok(())
     }
 
@@ -596,10 +621,28 @@ fn capture_loop(
             CaptureDrainOutcome::LimitReached { recording } => {
                 Some((recording, RecordingStop::Limit))
             }
-            CaptureDrainOutcome::Active if counters.faulted.load(Ordering::Acquire) => active
-                .take()
-                .map(|capture| (capture.finish(sample_rate_hz), RecordingStop::Interrupted)),
-            CaptureDrainOutcome::Active => None,
+            CaptureDrainOutcome::Active => {
+                let callbacks_stalled = active
+                    .as_mut()
+                    .and_then(|capture| capture.callback_progress.as_mut())
+                    .is_some_and(|progress| {
+                        progress.is_stalled(
+                            counters.callback_samples.load(Ordering::Acquire),
+                            Instant::now(),
+                        )
+                    });
+                if callbacks_stalled {
+                    counters.faulted.store(true, Ordering::Release);
+                    eprintln!("microphone stream stopped delivering audio samples");
+                }
+                if counters.faulted.load(Ordering::Acquire) {
+                    active
+                        .take()
+                        .map(|capture| (capture.finish(sample_rate_hz), RecordingStop::Interrupted))
+                } else {
+                    None
+                }
+            }
         };
         if let Some((recording, reason)) = finished {
             // Release this pipeline before publishing its session's captured audio.
@@ -630,8 +673,20 @@ fn capture_loop(
                     spectrum: SpectrumAnalyzer::new(),
                     last_level_report: Instant::now() - LEVEL_INTERVAL,
                     peak_since_report: 0.0,
+                    callback_progress: None,
                 });
                 let _ = reply.send(Ok(()));
+            }
+            Ok(CaptureCommand::Started { session_id }) => {
+                if let Some(capture) = active
+                    .as_mut()
+                    .filter(|capture| capture.session_id == session_id)
+                {
+                    capture.callback_progress = Some(CallbackProgress {
+                        samples: counters.callback_samples.load(Ordering::Acquire),
+                        last_advance: Instant::now(),
+                    });
+                }
             }
             Ok(CaptureCommand::End { session_id, reply }) => {
                 let result = if automatically_finished == Some(session_id) {
@@ -912,6 +967,23 @@ mod tests {
     }
 
     #[test]
+    fn missing_callbacks_expire_but_advancing_silent_frames_reset_the_timer() {
+        let start = std::time::Instant::now();
+        let limit = super::CAPTURE_CALLBACK_STALL;
+        let mut progress = super::CallbackProgress {
+            samples: 0,
+            last_advance: start,
+        };
+        let almost_expired = start + limit - std::time::Duration::from_millis(1);
+        assert!(!progress.is_stalled(0, almost_expired));
+        assert!(progress.is_stalled(0, start + limit));
+
+        // The worker counts every delivered frame, including digital silence.
+        assert!(!progress.is_stalled(480, start + limit));
+        assert!(progress.is_stalled(480, start + limit * 2));
+    }
+
+    #[test]
     fn reaching_the_recording_limit_preserves_the_first_five_minutes() {
         let session_id = SessionId::new();
         let (mut producer, mut consumer) = RingBuffer::new(302);
@@ -924,6 +996,7 @@ mod tests {
             spectrum: SpectrumAnalyzer::new(),
             last_level_report: std::time::Instant::now(),
             peak_since_report: 0.0,
+            callback_progress: None,
         });
         let (events, _received_events) = mpsc::channel();
 
@@ -1009,6 +1082,7 @@ mod tests {
             spectrum: SpectrumAnalyzer::new(),
             last_level_report: std::time::Instant::now(),
             peak_since_report: 0.0,
+            callback_progress: None,
         };
 
         assert!(snapshot_audio(&capture, 1_000, 5_000, 12_000).is_none());
