@@ -80,6 +80,7 @@ jobs:
     runs-on: [self-hosted, windows, x64, sayflex-release]
     needs: [quality, supply-chain]
     outputs:
+      candidate_artifact_id: ${{ steps.candidate.outputs.artifact-id }}
       signed: ${{ steps.public-installer.outputs.signed }}
     defaults:
       run:
@@ -163,9 +164,10 @@ jobs:
           [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "signed=$signed`n")
       # Witness the immutable candidate by hash, including in unsigned mode.
       - name: Upload exact release candidate
+        id: candidate
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: SayFlex-${{ github.sha }}
+          name: SayFlex-${{ github.sha }}-attempt-${{ github.run_attempt }}
           if-no-files-found: error
           path: |
             rust-app/dist/SayFlex-*-win-x64-setup.exe
@@ -175,7 +177,7 @@ jobs:
       - name: Archive debug symbols for the exact release candidate
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: SayFlex-${{ github.sha }}-symbols
+          name: SayFlex-${{ github.sha }}-attempt-${{ github.run_attempt }}-symbols
           if-no-files-found: error
           path: rust-app/dist/symbols/**/*.pdb
       - name: Install developer candidate silently
@@ -199,7 +201,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: SayFlex-${{ github.sha }}-developer-smoke
+          name: SayFlex-${{ github.sha }}-attempt-${{ github.run_attempt }}-developer-smoke
           if-no-files-found: error
           path: rust-app/dist/smoke-receipt.json
       - name: Remove imported signing certificate
@@ -220,6 +222,9 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: [self-hosted, windows, x64, sayflex-release]
     needs: package
+    permissions:
+      actions: read
+      contents: read
     # Configure this environment with required reviewers. While the job waits,
     # download the candidate from the package job, test that exact installer,
     # and upload the witnessed evidence and delayed-image receipt as secrets.
@@ -230,10 +235,14 @@ jobs:
         working-directory: rust-app
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # A verifier-only retry keeps the original package job's artifact ID.
       - name: Download immutable candidate
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: SayFlex-${{ github.sha }}
+          artifact-ids: ${{ needs.package.outputs.candidate_artifact_id || 'missing-package-artifact-id' }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.run_id }}
+          merge-multiple: true
           path: candidate
       - name: Verify the exact candidate before installation
         env:
@@ -317,6 +326,6 @@ jobs:
       - name: Upload verified public receipt
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: SayFlex-${{ github.sha }}-verified-receipt
+          name: SayFlex-${{ github.sha }}-attempt-${{ github.run_attempt }}-verified-receipt
           if-no-files-found: error
           path: rust-app/public-smoke-receipt.json
