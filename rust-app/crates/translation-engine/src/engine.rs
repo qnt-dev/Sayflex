@@ -622,17 +622,11 @@ impl TranslationEngine {
             if !should_continue() {
                 return Err(TranslationCancelled.into());
             }
-            let ready_text = if rust_app_core::text_values::is_numeric_only_text(&block.source_text)
-            {
-                Some(block.source_text.as_str())
-            } else {
-                compact_screen_action(&block.source_text, source, target)
-            };
-            if let Some(text) = ready_text {
+            if rust_app_core::text_values::is_numeric_only_text(&block.source_text) {
                 check_operation(deadline, should_continue)?;
                 let completed = TranslatedScreenBlock {
                     block_id: block.block_id.clone(),
-                    translated_text: text.to_owned(),
+                    translated_text: block.source_text.clone(),
                     completion: BlockCompletion::Completed,
                     failure_message: None,
                 };
@@ -3085,15 +3079,6 @@ fn is_english_modifier_in_context(word: &str, previous: &str, subject: &str) -> 
                 .any(|ending| word.ends_with(ending)))
 }
 
-fn compact_screen_action(
-    text: &str,
-    source: TranslationLanguage,
-    target: TranslationLanguage,
-) -> Option<&'static str> {
-    // A standalone uppercase control can be misread as a noun by Compact.
-    crate::compact_screen_lexicon::control_label(text.trim(), source, target)
-}
-
 fn validate_protected_values(
     source: &str,
     translated: &str,
@@ -4340,45 +4325,15 @@ mod tests {
     }
 
     #[test]
-    fn compact_screen_spanish_actions_require_a_whole_uppercase_english_label() {
-        use TranslationLanguage::{English, Russian, Spanish};
-
-        for (text, expected) in [
-            (" SAVE ", "Guardar"),
-            ("START", "Iniciar"),
-            ("COPY", "Copiar"),
-        ] {
-            assert_eq!(
-                super::compact_screen_action(text, English, Spanish),
-                Some(expected)
-            );
-            assert_eq!(super::compact_screen_action(text, Spanish, English), None);
-            assert_eq!(super::compact_screen_action(text, Russian, Spanish), None);
-        }
-        for text in [
-            "The START of the race was delayed.",
-            "Please keep a COPY of the letter.",
-            "SAVE the child.",
-            "Save",
-            "copy",
-            "START!",
-            "SAVE.exe",
-            "/START",
-            "`COPY`",
-            "USB3",
-        ] {
-            assert_eq!(
-                super::compact_screen_action(text, English, Spanish),
-                None,
-                "{text}"
-            );
-        }
-    }
-
-    #[test]
     fn compact_normalizes_only_standalone_english_actions() {
         let english = TranslationLanguage::English;
-        for (source, expected) in [("PLAY", "play"), ("EXIT", "exit"), (" SAVE ", " save ")] {
+        for (source, expected) in [
+            ("PLAY", "play"),
+            ("EXIT", "exit"),
+            (" SAVE ", " save "),
+            ("START", "start"),
+            ("COPY", "copy"),
+        ] {
             assert_eq!(super::compact_model_input(source, english), expected);
         }
         for source in ["PLAY USB3", "USB3", "PDF", "SAYFLEX"] {
@@ -4457,46 +4412,56 @@ mod tests {
     }
 
     #[test]
-    fn compact_sends_uppercase_actions_to_the_model_and_keeps_technical_codes() {
+    fn compact_requires_a_model_for_ambiguous_labels_but_preserves_numbers_and_codes() {
         let root = tempfile::tempdir().unwrap();
-        let pack = crate::TranslationCatalog::load()
-            .unwrap()
-            .by_id("firefox-ru-en-v3.1")
-            .unwrap()
-            .clone();
-        let mut engine = super::TranslationEngine::new(
-            pack,
-            root.path().join("missing-model"),
-            root.path().join("unused-runtime"),
-        );
-        let blocks = ["PLAY", "USB3", "EXIT", "SAVE", "START", "COPY", "COPY FILE"].map(|text| {
-            let mut block = recovery_test_blocks().remove(0);
-            block.block_id = text.to_owned().into();
-            block.source_text = text.to_owned();
-            block
-        });
-        let output = engine
-            .translate_blocks(
-                &blocks,
-                &SourceContext::default(),
-                &[],
-                Some(TranslationLanguage::English),
-                Some(TranslationLanguage::Russian),
-                &|| true,
-            )
-            .unwrap();
-        for index in [0, 2, 6] {
-            let block = &output.blocks[index];
-            assert_eq!(block.completion, BlockCompletion::Failed, "{block:?}");
-            assert!(block.translated_text.is_empty());
-        }
-        assert_eq!(output.blocks[1].completion, BlockCompletion::Completed);
-        assert_eq!(output.blocks[1].translated_text, "USB3");
-        for (index, expected) in [(3, "Сохранить"), (4, "Начать"), (5, "Копировать")]
-        {
-            let block = &output.blocks[index];
-            assert_eq!(block.completion, BlockCompletion::Completed);
-            assert_eq!(block.translated_text, expected);
+        let catalog = crate::TranslationCatalog::load().unwrap();
+        let labels = ["PLAY", "EXIT", "SAVE", "START", "COPY", "COPY FILE"];
+        let preserved = ["USB3", "42"];
+        let blocks: Vec<_> = labels
+            .into_iter()
+            .chain(preserved)
+            .map(|text| {
+                let mut block = recovery_test_blocks().remove(0);
+                block.block_id = text.to_owned().into();
+                block.source_text = text.to_owned();
+                block
+            })
+            .collect();
+        for (pack_id, target) in [
+            ("firefox-ru-en-v3.1", TranslationLanguage::Russian),
+            ("firefox-es-en-v3", TranslationLanguage::Spanish),
+        ] {
+            let mut engine = super::TranslationEngine::new(
+                catalog.by_id(pack_id).unwrap().clone(),
+                root.path().join("missing-model"),
+                root.path().join("unused-runtime"),
+            );
+            let mut partials = Vec::new();
+            let output = engine
+                .translate_blocks_streaming(
+                    &blocks,
+                    &SourceContext::default(),
+                    &[],
+                    Some(TranslationLanguage::English),
+                    Some(target),
+                    &|| true,
+                    |row| {
+                        partials.push(row.translated_text.clone());
+                        true
+                    },
+                )
+                .unwrap();
+            assert_eq!(output.blocks.len(), blocks.len(), "{pack_id}");
+            for block in &output.blocks[..labels.len()] {
+                assert_eq!(block.completion, BlockCompletion::Failed, "{block:?}");
+                assert!(block.translated_text.is_empty());
+                assert!(block.failure_message.is_some());
+            }
+            for (block, expected) in output.blocks[labels.len()..].iter().zip(preserved) {
+                assert_eq!(block.completion, BlockCompletion::Completed);
+                assert_eq!(block.translated_text, expected);
+            }
+            assert_eq!(partials, preserved.map(str::to_owned), "{pack_id}");
         }
     }
 

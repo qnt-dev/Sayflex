@@ -91,44 +91,6 @@
       "replacement": "Особенно за такую цену."
     }
   ],
-  "control_labels": [
-    {
-      "source_language": "english",
-      "target_language": "russian",
-      "source": "SAVE",
-      "translation": "Сохранить"
-    },
-    {
-      "source_language": "english",
-      "target_language": "russian",
-      "source": "START",
-      "translation": "Начать"
-    },
-    {
-      "source_language": "english",
-      "target_language": "russian",
-      "source": "COPY",
-      "translation": "Копировать"
-    },
-    {
-      "source_language": "english",
-      "target_language": "spanish",
-      "source": "SAVE",
-      "translation": "Guardar"
-    },
-    {
-      "source_language": "english",
-      "target_language": "spanish",
-      "source": "START",
-      "translation": "Iniciar"
-    },
-    {
-      "source_language": "english",
-      "target_language": "spanish",
-      "source": "COPY",
-      "translation": "Copiar"
-    }
-  ],
   "percentage_roles": {
     "damage": [
       "damage",

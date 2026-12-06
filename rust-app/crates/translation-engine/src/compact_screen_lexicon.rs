@@ -16,7 +16,6 @@ const BUILT_IN_LEXICON: &str = include_str!("../models/compact-screen-lexicon.js
 #[serde(deny_unknown_fields)]
 struct CompactScreenLexicon {
     repairs: Vec<Repair>,
-    control_labels: Vec<ControlLabel>,
     percentage_roles: BTreeMap<PercentageRole, Vec<String>>,
 }
 
@@ -41,15 +40,6 @@ enum MatchScope {
     UniqueFragment,
     WiredPart,
     AppraisalSentence,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ControlLabel {
-    source_language: TranslationLanguage,
-    target_language: TranslationLanguage,
-    source: String,
-    translation: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
@@ -85,16 +75,6 @@ fn parse_lexicon() -> Result<CompactScreenLexicon, String> {
         {
             return Err(format!("invalid or duplicate repair {}", rule.id));
         }
-    }
-    let mut controls = HashSet::new();
-    if lexicon.control_labels.iter().any(|label| {
-        label.source.is_empty()
-            || !label.source.bytes().all(|byte| byte.is_ascii_uppercase())
-            || label.translation.trim().is_empty()
-            || label.source_language == label.target_language
-            || !controls.insert((label.source_language, label.target_language, &label.source))
-    }) {
-        return Err("invalid or duplicate control label".into());
     }
     let mut aliases = HashSet::new();
     if lexicon.percentage_roles.values().flatten().any(|label| {
@@ -256,22 +236,6 @@ pub fn compact_screen_appraisal_candidate(
                 rule.replacement.as_str(),
             ))
         })
-}
-
-pub(crate) fn control_label(
-    source_text: &str,
-    source: TranslationLanguage,
-    target: TranslationLanguage,
-) -> Option<&'static str> {
-    lexicon()?
-        .control_labels
-        .iter()
-        .find(|label| {
-            label.source_language == source
-                && label.target_language == target
-                && label.source.as_str() == source_text
-        })
-        .map(|label| label.translation.as_str())
 }
 
 pub(crate) fn percentage_role(label: &str) -> Option<PercentageRole> {
