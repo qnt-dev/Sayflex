@@ -209,6 +209,7 @@ struct ClipboardRenderState {
 struct PendingRestore {
     snapshot: ClipboardSnapshot,
     publication: ClipboardPublication,
+    cleared_temporary_payload: bool,
     remaining_idle_attempts: u8,
 }
 
@@ -390,19 +391,16 @@ impl ClipboardPasteHost {
         // own the previous, already materialized formats after EmptyClipboard.
         self.state.borrow_mut().retire_payload();
         let generation = self.state.borrow().generation;
-        let restored = restore_snapshot_if_owned(
-            self.hwnd,
-            generation,
-            &snapshot,
+        let mut pending = PendingRestore {
+            snapshot,
             publication,
-            CLIPBOARD_OPEN_ATTEMPTS,
-        );
+            cleared_temporary_payload: false,
+            remaining_idle_attempts: RESTORE_IDLE_ATTEMPTS,
+        };
+        let restored =
+            restore_snapshot_if_owned(self.hwnd, generation, &mut pending, CLIPBOARD_OPEN_ATTEMPTS);
         if restored.is_err() {
-            self.state.borrow_mut().pending_restore = Some(PendingRestore {
-                snapshot,
-                publication,
-                remaining_idle_attempts: RESTORE_IDLE_ATTEMPTS,
-            });
+            self.state.borrow_mut().pending_restore = Some(pending);
             // Retry on the existing message-pumped STA without touching a
             // clipboard owned by another capture/insertion transaction.
             if unsafe {
@@ -461,11 +459,11 @@ impl ClipboardPasteHost {
 fn restore_snapshot_if_owned(
     hwnd: HWND,
     active_generation: u64,
-    snapshot: &ClipboardSnapshot,
-    publication: ClipboardPublication,
+    pending: &mut PendingRestore,
     open_attempts: usize,
 ) -> Result<bool, ClipboardError> {
     let host_window = hwnd as usize as u64;
+    let publication = pending.publication;
     if !publication_still_owned(
         publication,
         active_generation,
@@ -475,10 +473,10 @@ fn restore_snapshot_if_owned(
     ) {
         return Ok(false);
     }
-    let mut formats = snapshot.prepare_restore()?;
     with_open_clipboard_attempts(hwnd, open_attempts, || {
         restore_preserved_formats_if_publication_owned(
-            &mut formats,
+            &mut pending.snapshot.formats,
+            &mut pending.cleared_temporary_payload,
             publication,
             active_generation,
             unsafe { GetClipboardSequenceNumber() },
@@ -492,6 +490,9 @@ fn restore_snapshot_if_owned(
                 }
             },
             |format| {
+                if format.handle.is_null() {
+                    return Ok(());
+                }
                 let accepted = unsafe { SetClipboardData(format.format, format.handle) };
                 if accepted.is_null() {
                     return Err(ClipboardError::Allocation);
@@ -526,8 +527,7 @@ fn retry_pending_restore(
     let result = restore_snapshot_if_owned(
         hwnd,
         active_generation,
-        &pending.snapshot,
-        pending.publication,
+        &mut pending,
         if idle { 1 } else { CLIPBOARD_OPEN_ATTEMPTS },
     );
     match result {
@@ -1580,6 +1580,7 @@ fn restore_preserved_formats_if_current<T>(
 #[allow(clippy::too_many_arguments)]
 fn restore_preserved_formats_if_publication_owned<T>(
     formats: &mut [T],
+    cleared_temporary_payload: &mut bool,
     publication: ClipboardPublication,
     active_generation: u64,
     current_sequence: u32,
@@ -1597,7 +1598,12 @@ fn restore_preserved_formats_if_publication_owned<T>(
     ) {
         return Ok(false);
     }
-    empty_clipboard()?;
+    // Keep successfully restored formats visible while retrying the rest.
+    // The host still owns the clipboard and can publish the remaining handles.
+    if !*cleared_temporary_payload {
+        empty_clipboard()?;
+        *cleared_temporary_payload = true;
+    }
     restore_formats(formats, restore_format)?;
     Ok(true)
 }
@@ -2007,8 +2013,10 @@ mod tests {
 
         let mut formats = vec![13];
         let mut clipboard_was_emptied = false;
+        let mut cleared_temporary_payload = false;
         let restored = restore_preserved_formats_if_publication_owned(
             &mut formats,
+            &mut cleared_temporary_payload,
             publication,
             7,
             42,
@@ -2037,8 +2045,10 @@ mod tests {
 
         let mut formats = vec![13];
         let mut clipboard_was_emptied = false;
+        let mut cleared_temporary_payload = false;
         let restored = restore_preserved_formats_if_publication_owned(
             &mut formats,
+            &mut cleared_temporary_payload,
             publication,
             7,
             43,
@@ -2195,6 +2205,55 @@ mod tests {
         assert!(request_is_from_target(42, 42, 0, 100));
         assert!(request_is_from_target(7, 42, 100, 100));
         assert!(!request_is_from_target(7, 42, 200, 100));
+    }
+
+    #[test]
+    fn a_partial_restore_retries_only_the_unsent_formats_without_emptying_again() {
+        let publication = ClipboardPublication {
+            generation: 7,
+            replacement_sequence: 41,
+        };
+        let mut formats = [Some(13), Some(49_858), Some(17)];
+        let mut cleared_temporary_payload = false;
+        let mut clears = 0;
+        let mut transfers = Vec::new();
+
+        for retry in [false, true] {
+            let result = restore_preserved_formats_if_publication_owned(
+                &mut formats,
+                &mut cleared_temporary_payload,
+                publication,
+                7,
+                42,
+                100,
+                100,
+                || {
+                    clears += 1;
+                    Ok(())
+                },
+                |format| {
+                    let Some(id) = *format else {
+                        return Ok(());
+                    };
+                    if id == 49_858 && !retry {
+                        return Err(ClipboardError::Allocation);
+                    }
+                    transfers.push(id);
+                    *format = None;
+                    Ok(())
+                },
+            );
+            if retry {
+                assert_eq!(result, Ok(true));
+            } else {
+                assert_eq!(result, Err(ClipboardError::Allocation));
+            }
+        }
+
+        assert!(cleared_temporary_payload);
+        assert_eq!(clears, 1);
+        assert_eq!(transfers, [13, 17, 49_858]);
+        assert_eq!(formats, [None; 3]);
     }
 
     #[test]
