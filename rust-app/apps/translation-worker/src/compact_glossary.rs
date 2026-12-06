@@ -323,71 +323,23 @@ pub(super) fn prepare_row_for_pair<'a>(
     })
 }
 
-fn glossary_term<'a>(
+fn glossary_spans<'a>(
     source: &str,
-    entries: &[&'a GlossaryEntry],
-) -> Option<(Range<usize>, &'a str)> {
-    let mut term = None;
-    for &entry in entries {
-        // Only these indeclinable abbreviations can be inserted verbatim inside
-        // a machine-translated sentence. Other terms still own overlapping text.
-        let can_insert = entry.target_language == TranslationLanguage::Russian
-            && matches!(
-                entry.approved_translation.as_str(),
-                "ПО" | "ОЗУ" | "ПЗУ" | "МФУ" | "ЧПУ" | "ЭБУ"
-            )
-            && entry
-                .source_phrase
-                .chars()
-                .all(|c| c.is_alphabetic() || c == ' ');
-        if !can_insert {
-            continue;
-        }
-        for span in phrase_ranges(source, &entry.source_phrase) {
-            if term.replace((span, entry)).is_some() {
-                return None;
-            }
-        }
-    }
-    let (span, entry) = term?;
-    let overlaps = entries
-        .iter()
-        .filter(|other| other.source_phrase != entry.source_phrase)
-        .any(|other| {
-            phrase_ranges(source, &other.source_phrase)
-                .take_while(|matched| matched.start < span.end)
-                .any(|matched| span.start < matched.end)
-        });
-    if overlaps
-        || rust_app_core::text_values::technical_literal_spans(source)
-            .iter()
-            .any(|&(start, end)| span.start < end && start < span.end)
-    {
-        return None;
-    }
-    let mut probe = source.to_owned();
-    probe.replace_range(span.clone(), &entry.approved_translation);
-    if !protected_values_match(source, &probe) {
-        return None;
-    }
-    Some((span, entry.approved_translation.as_str()))
-}
-
-/// Text selections have no OCR layout or application scope. Reuse the same
-/// inline glossary rules, without applying screen-specific command repairs.
-pub(super) fn mask_selection(source: &str, entries: &[GlossaryEntry]) -> Option<MaskedTerm> {
+    entries: impl IntoIterator<Item = &'a GlossaryEntry>,
+    can_insert: impl Fn(&GlossaryEntry) -> bool,
+) -> Vec<(Range<usize>, &'a str)> {
     // Overlapping entries own their ranges even when they cannot be inserted
     // verbatim. Bound the total number of placeholders and overlap checks.
     const MAX_MATCHES: usize = 128;
     let mut claims = entries
-        .iter()
+        .into_iter()
         .flat_map(|entry| {
             phrase_ranges(source, &entry.source_phrase).map(move |span| (span, entry))
         })
         .take(MAX_MATCHES + 1)
         .collect::<Vec<_>>();
     if claims.is_empty() || claims.len() > MAX_MATCHES {
-        return None;
+        return Vec::new();
     }
     claims.sort_unstable_by_key(|(span, _)| span.start);
     let literals = rust_app_core::text_values::technical_literal_spans(source);
@@ -399,11 +351,8 @@ pub(super) fn mask_selection(source: &str, entries: &[GlossaryEntry]) -> Option<
                 .get(index + 1)
                 .is_some_and(|(next, _)| next.start < span.end);
         previous_end = previous_end.max(span.end);
-        let target = entry.approved_translation.as_str();
-        let is_abbreviation =
-            (2..=10).contains(&target.chars().count()) && target.chars().all(char::is_uppercase);
         if !overlaps
-            && is_abbreviation
+            && can_insert(entry)
             && entry
                 .source_phrase
                 .chars()
@@ -412,20 +361,46 @@ pub(super) fn mask_selection(source: &str, entries: &[GlossaryEntry]) -> Option<
                 .iter()
                 .any(|&(start, end)| span.start < end && start < span.end)
         {
-            spans.push((span.clone(), target));
+            spans.push((span.clone(), entry.approved_translation.as_str()));
         }
     }
+    spans
+}
+
+/// Text selections have no OCR layout or application scope. Reuse the same
+/// inline glossary rules, without applying screen-specific command repairs.
+pub(super) fn mask_selection(source: &str, entries: &[GlossaryEntry]) -> Option<MaskedTerm> {
+    let spans = glossary_spans(source, entries, |entry| {
+        let target = entry.approved_translation.as_str();
+        (2..=10).contains(&target.chars().count()) && target.chars().all(char::is_uppercase)
+    });
     let mask = make_mask(source, spans, None, None)?;
     // Reject a change to protected source values before sending it to a model.
     mask.restore_text(mask.input.clone()).map(|_| mask)
 }
-
 fn mask_for(
     source: &str,
     entries: &[&GlossaryEntry],
     label_source: Option<TranslationLanguage>,
 ) -> Option<MaskedTerm> {
-    let mut spans: Vec<_> = glossary_term(source, entries).into_iter().collect();
+    // Only confirmed indeclinable Russian abbreviations can be inserted
+    // verbatim inside a machine-translated screen sentence.
+    let mut spans = glossary_spans(source, entries.iter().copied(), |entry| {
+        entry.target_language == TranslationLanguage::Russian
+            && matches!(
+                entry.approved_translation.as_str(),
+                "ПО" | "ОЗУ" | "ПЗУ" | "МФУ" | "ЧПУ" | "ЭБУ"
+            )
+    });
+    if !spans.is_empty() {
+        let mut probe = source.to_owned();
+        for (span, target) in spans.iter().rev() {
+            probe.replace_range(span.clone(), target);
+        }
+        if !protected_values_match(source, &probe) {
+            spans.clear();
+        }
+    }
     let key_press = label_source
         .and_then(|lang| key_press::KeyPress::recognize(source, lang))
         .filter(|press| {
@@ -902,7 +877,6 @@ mod tests {
         let overlap = store
             .save(draft("soft", "программа", "keyboard"), 3)
             .unwrap();
-        let second = store.save(draft("archivo", "ПЗУ", "other"), 4).unwrap();
         let source = row("Use el soft para abrir el archivo con 25%.");
         for candidates in [[&term, &unrelated], [&unrelated, &term]] {
             let CompactRow::Masked(mask) = prepare_row(&source, candidates) else {
@@ -915,12 +889,53 @@ mod tests {
                 "Используйте ПО, чтобы открыть файл с 25%."
             );
         }
-        for candidates in [[&term, &overlap], [&term, &second]] {
-            assert!(matches!(
-                prepare_row(&source, candidates),
-                CompactRow::Plain
-            ));
+        assert!(matches!(
+            prepare_row(&source, [&term, &overlap]),
+            CompactRow::Plain
+        ));
+    }
+
+    #[test]
+    fn screen_glossary_restores_each_disjoint_occurrence_and_rejects_lost_markers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = GlossaryStore::empty(tmp.path().join("glossary.json"));
+        let software = store.save(draft("el soft", "ПО", "keyboard"), 1).unwrap();
+        let memory = store.save(draft("memoria", "ОЗУ", "keyboard"), 2).unwrap();
+        let overlap = store
+            .save(draft("soft", "программа", "keyboard"), 3)
+            .unwrap();
+        let block = row("Consulte el soft, memoria y el soft con {0} al 25%.");
+
+        let CompactRow::Masked(mask) = prepare_row(&block, [&memory, &software]) else {
+            panic!("disjoint glossary matches should not suppress each other");
+        };
+        assert_eq!(mask.input, "Consulte {1}, {2} y {3} con {0} al 25%.");
+        assert_eq!(
+            mask.restore(completed("Смотрите {1}, {2} и {3} с {0} при 25%."))
+                .translated_text,
+            "Смотрите ПО, ОЗУ и ПО с {0} при 25%."
+        );
+        for broken in [
+            "Смотрите {1}, {2} с {0} при 25%.",
+            "Смотрите {1}, {2}, {3} и {3} с {0} при 25%.",
+            "Смотрите {1}, {2} и {3} с {0} при 50%.",
+        ] {
+            let rejected = mask.restore(completed(broken));
+            assert_eq!(rejected.completion, BlockCompletion::Failed);
+            assert!(rejected.translated_text.is_empty());
+            assert_eq!(
+                rejected.failure_message.as_deref(),
+                Some("protected_values_changed")
+            );
         }
+
+        let CompactRow::Masked(mask) = prepare_row(&block, [&software, &memory, &overlap]) else {
+            panic!("only the overlapping terms should be excluded");
+        };
+        assert_eq!(
+            mask.input,
+            "Consulte el soft, {1} y el soft con {0} al 25%."
+        );
     }
 
     #[test]
@@ -939,13 +954,7 @@ mod tests {
                 .translated_text,
             "Используйте ПО на {0}"
         );
-        for text in [
-            "Microsoft",
-            "soft.exe",
-            "Read /soft/setup",
-            "soft and soft",
-            "Use {soft}",
-        ] {
+        for text in ["Microsoft", "soft.exe", "Read /soft/setup", "Use {soft}"] {
             assert!(
                 matches!(
                     prepare_row(&row(text), std::slice::from_ref(&term)),
