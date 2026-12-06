@@ -368,6 +368,8 @@ CudaCancelled|Download cancelled. You can try again.
 CudaFailed|NVIDIA components could not be installed. You can retry.
 CudaDownloadSize|Optional download: {size} MB from NVIDIA.
 CudaActionFailed|Could not complete this action: {error}
+CudaActivationBusy|Wait for recording, processing and model downloads to finish, then activate CUDA again.
+CudaActivationFallback|CUDA could not start. SayFlex continues using Vulkan or CPU. Check your GPU compatibility and NVIDIA driver.
 CudaAcceptDownload|Accept and download
 CudaRetryDownload|Retry download
 CudaGpuDetected|Detected GPU: {gpu}. Compatibility is checked when you activate.

@@ -1996,3 +1996,8 @@ msgstr "Il testo originale è stato mantenuto."
 
 msgid "Some translations are shown below the image."
 msgstr "Parte della traduzione è visualizzata sotto l’immagine."
+msgid "Wait for recording, processing and model downloads to finish, then activate CUDA again."
+msgstr "Attendi che terminino la registrazione, l’elaborazione e il download dei modelli. Poi attiva di nuovo CUDA."
+
+msgid "CUDA could not start. SayFlex continues using Vulkan or CPU. Check your GPU compatibility and NVIDIA driver."
+msgstr "Impossibile avviare CUDA. SayFlex continua a usare Vulkan o la CPU. Verifica la compatibilità della scheda video e il driver NVIDIA."
