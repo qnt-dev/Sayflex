@@ -70,7 +70,8 @@ jobs:
             './scripts/tests/desktop-packaging.Tests.ps1',
             './scripts/tests/release-toolchain.Tests.ps1',
             './scripts/tests/release-validation.Tests.ps1',
-            './scripts/tests/speech-native-build.Tests.ps1'
+            './scripts/tests/speech-native-build.Tests.ps1',
+            './scripts/tests/ui-translations.Tests.ps1'
           ) -EnableExit
 
   package:
@@ -234,7 +235,9 @@ jobs:
         with:
           name: SayFlex-${{ github.sha }}
           path: candidate
-      - name: Resolve exact candidate paths
+      - name: Verify the exact candidate before installation
+        env:
+          SAYFLEX_REQUIRE_SIGNATURE: ${{ needs.package.outputs.signed }}
         run: |
           $candidate = Join-Path $env:GITHUB_WORKSPACE 'candidate'
           $installer = @(
@@ -246,6 +249,32 @@ jobs:
           if ($installer.Count -ne 1 -or $manifest.Count -ne 1) {
             throw 'The candidate artifact must contain exactly one installer and one build manifest.'
           }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match workspace version $version."
+          }
+          $expectedCommit = (& git rev-parse --verify HEAD) -join ''
+          if ($LASTEXITCODE -ne 0 -or $expectedCommit -cnotmatch '^[0-9a-f]{40}$') {
+            throw 'The verification checkout commit could not be identified.'
+          }
+          $build = Get-Content -LiteralPath $manifest[0].FullName -Raw | ConvertFrom-Json
+          if ($build.schema_version -ne 1 -or $build.product -cne 'SayFlex' -or
+              $build.version -cne $version -or $build.git_commit -cne $expectedCommit) {
+            throw 'The candidate build manifest does not match the SayFlex version and source commit of this workflow.'
+          }
+          if ($installer[0].Name -cne "SayFlex-$version-win-x64-setup.exe") {
+            throw "The downloaded installer does not have the exact SayFlex $version filename."
+          }
+          if ($env:SAYFLEX_REQUIRE_SIGNATURE -cnotin @('true', 'false')) {
+            throw 'The package job did not report whether the candidate requires a signature.'
+          }
+
+          Import-Module ./scripts/release-validation.psm1 -Force
+          $failures = @(Get-InstallerArtifactFailures `
+            -InstallerPath $installer[0].FullName `
+            -ExpectedVersion $version `
+            -RequireSignature:($env:SAYFLEX_REQUIRE_SIGNATURE -ceq 'true'))
+          if ($failures.Count -gt 0) { throw ($failures -join "`n") }
           [System.IO.File]::AppendAllText($env:GITHUB_ENV, "SAYFLEX_CANDIDATE_INSTALLER=$($installer[0].FullName)`n")
           [System.IO.File]::AppendAllText($env:GITHUB_ENV, "SAYFLEX_CANDIDATE_STAGED=$($manifest[0].Directory.FullName)`n")
       - name: Install exact public candidate
