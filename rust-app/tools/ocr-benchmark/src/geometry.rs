@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use anyhow::{Result, ensure};
 use rust_protocol::PhysicalRect;
 use serde_json::{Value, json};
@@ -43,26 +45,44 @@ pub(super) fn measure_row_geometry(
         }
     }
 
-    // A broad or duplicate prediction can account for at most one reference row.
+    // Start with the strongest overlaps and repair matches that would otherwise
+    // leave a matchable row unmatched. Each box can still match only once.
     candidates.sort_by(|first, second| second.0.total_cmp(&first.0));
+    let mut alternatives = vec![Vec::new(); reference.len()];
     let mut matched_reference = vec![None; reference.len()];
-    let mut matched_observed = vec![false; observed.len()];
-    let mut matched = 0;
-    let mut overlap_sum = 0.0;
+    let mut matched_observed = vec![None; observed.len()];
     for (score, reference_index, observed_index) in candidates {
-        if matched_reference[reference_index].is_none() && !matched_observed[observed_index] {
+        alternatives[reference_index].push((observed_index, score));
+        if matched_reference[reference_index].is_none()
+            && matched_observed[observed_index].is_none()
+        {
             matched_reference[reference_index] = Some(observed_index);
-            matched_observed[observed_index] = true;
-            matched += 1;
-            overlap_sum += score;
+            matched_observed[observed_index] = Some((reference_index, score));
+        }
+    }
+    for reference_index in 0..reference.len() {
+        if matched_reference[reference_index].is_none() {
+            find_augmenting_match(
+                reference_index,
+                &alternatives,
+                &mut matched_reference,
+                &mut matched_observed,
+            );
         }
     }
     let ordered_indices: Vec<_> = matched_reference.into_iter().flatten().collect();
+    let matched = ordered_indices.len();
+    let overlap_sum: f64 = matched_observed
+        .iter()
+        .flatten()
+        .map(|(_, score)| score)
+        .sum();
     let order_preserved =
         (matched >= 2).then(|| ordered_indices.windows(2).all(|pair| pair[0] < pair[1]));
 
     Ok(json!({
         "status": "measured",
+        "matching": "maximum_cardinality",
         "match_iou_threshold": MIN_ROW_IOU,
         "reference_rows": reference.len(),
         "observed_rows": observed.len(),
@@ -75,6 +95,38 @@ pub(super) fn measure_row_geometry(
         "mean_matched_iou": (matched > 0).then(|| overlap_sum / matched as f64),
         "reference_order_preserved": order_preserved
     }))
+}
+
+fn find_augmenting_match(
+    unmatched: usize,
+    alternatives: &[Vec<(usize, f64)>],
+    matched_reference: &mut [Option<usize>],
+    matched_observed: &mut [Option<(usize, f64)>],
+) {
+    let mut pending = VecDeque::from([unmatched]);
+    let mut reached_from = vec![None; matched_observed.len()];
+    while let Some(reference) = pending.pop_front() {
+        for &(observed, score) in &alternatives[reference] {
+            if reached_from[observed].is_some() {
+                continue;
+            }
+            reached_from[observed] = Some((reference, score));
+            if let Some((owner, _)) = matched_observed[observed] {
+                pending.push_back(owner);
+                continue;
+            }
+            // Reassign along the path back to the original unmatched row.
+            let mut vacant = observed;
+            while let Some((row, overlap)) = reached_from[vacant] {
+                matched_observed[vacant] = Some((row, overlap));
+                let Some(previous) = matched_reference[row].replace(vacant) else {
+                    break;
+                };
+                vacant = previous;
+            }
+            return;
+        }
+    }
 }
 
 fn normalized_bounds(bounds: PhysicalRect, image_size: (u32, u32)) -> Option<NormalizedBounds> {
@@ -155,5 +207,21 @@ mod tests {
         let report = measure_row_geometry(None, [observed(1, 1, 5, 5)], (10, 10)).unwrap();
         assert_eq!(report["status"], "not_annotated");
         assert!(report.get("row_recall").is_none());
+    }
+
+    #[test]
+    fn a_wide_box_does_not_hide_a_second_matchable_row() {
+        let expected = [[0.1, 0.1, 0.5, 0.2], [0.1, 0.2, 0.5, 0.3]];
+        // The tall box overlaps the first row more than its narrow box does,
+        // but the tall box is also the only one that can match the second row.
+        let report = measure_row_geometry(
+            Some(&expected),
+            [observed(10, 10, 40, 5), observed(10, 10, 40, 17)],
+            (100, 100),
+        )
+        .unwrap();
+        assert_eq!(report["matched_rows"], 2);
+        assert_eq!(report["row_recall"], 1.0);
+        assert_eq!(report["reference_order_preserved"], true);
     }
 }
