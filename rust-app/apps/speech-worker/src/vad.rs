@@ -43,19 +43,47 @@ const LOW_AVERAGE_LOG_PROBABILITY: f32 = -1.0;
 #[error("no speech was recognized")]
 pub struct NoSpeech;
 
+pub(crate) struct SpeechExtent {
+    pub(crate) duration_ms: u64,
+    last_speech_sample: usize,
+}
+
+impl SpeechExtent {
+    pub(crate) fn padded_end(&self, sample_count: usize) -> usize {
+        const TAIL_PADDING_SAMPLES: usize = 4_000; // 250 ms at 16 kHz.
+        self.last_speech_sample
+            .saturating_add(TAIL_PADDING_SAMPLES)
+            .min(sample_count)
+    }
+}
+
 pub struct SpeechGate {
     context: WhisperVadContext,
 }
 
 impl SpeechGate {
     /// The bundled model next to the running executable, if it is installed.
-    pub fn bundled_model_path() -> Option<PathBuf> {
+    fn bundled_model_path() -> Option<PathBuf> {
         let path = std::env::current_exe()
             .ok()?
             .parent()?
             .join(VAD_MODEL_DIRECTORY)
             .join(VAD_MODEL_FILE);
         path.is_file().then_some(path)
+    }
+
+    pub(crate) fn load_bundled() -> Option<Self> {
+        match Self::bundled_model_path().map(|path| Self::load(&path)) {
+            Some(Ok(gate)) => Some(gate),
+            Some(Err(error)) => {
+                eprintln!("voice activity detection is off: {error:#}");
+                None
+            }
+            None => {
+                eprintln!("voice activity detection is off: {VAD_MODEL_FILE} is not installed");
+                None
+            }
+        }
     }
 
     /// Loads the model after checking that it is exactly the pinned file.
@@ -74,8 +102,8 @@ impl SpeechGate {
         Ok(Self { context })
     }
 
-    /// Milliseconds of speech in 16 kHz mono audio.
-    pub fn speech_ms(&mut self, audio: &[f32]) -> Result<u64> {
+    /// Voiced duration and the right edge of the last speech segment in 16 kHz mono audio.
+    pub(crate) fn speech_extent(&mut self, audio: &[f32]) -> Result<SpeechExtent> {
         let mut parameters = WhisperVadParams::new();
         parameters.set_threshold(0.5);
         parameters.set_min_speech_duration(100);
@@ -85,11 +113,18 @@ impl SpeechGate {
             .context
             .segments_from_samples(parameters, audio)
             .map_err(|error| anyhow::anyhow!("voice activity detection failed: {error}"))?;
-        // Timestamps are in centiseconds.
-        let total_cs: f32 = segments
-            .map(|segment| (segment.end - segment.start).max(0.0))
-            .sum();
-        Ok((total_cs * 10.0).round() as u64)
+        // Timestamps are in centiseconds, or 160 samples of 16 kHz audio.
+        let (total_cs, last_end_cs) =
+            segments.fold((0.0_f32, 0.0_f32), |(total, last_end), segment| {
+                (
+                    total + (segment.end - segment.start).max(0.0),
+                    last_end.max(segment.end),
+                )
+            });
+        Ok(SpeechExtent {
+            duration_ms: (total_cs * 10.0).round() as u64,
+            last_speech_sample: (last_end_cs * 160.0).ceil() as usize,
+        })
     }
 }
 
@@ -124,7 +159,17 @@ pub fn is_silence_segment(no_speech_probability: f32, average_log_probability: f
 
 #[cfg(test)]
 mod tests {
-    use super::{SpeechGate, VAD_MODEL_FILE, is_silence_segment};
+    use super::{SpeechExtent, SpeechGate, VAD_MODEL_FILE, is_silence_segment};
+
+    #[test]
+    fn tail_trimming_keeps_a_quarter_second_after_the_last_voiced_sample() {
+        let extent = SpeechExtent {
+            duration_ms: 500,
+            last_speech_sample: 8_000,
+        };
+        assert_eq!(extent.padded_end(16_000), 12_000);
+        assert_eq!(extent.padded_end(9_000), 9_000);
+    }
 
     #[test]
     fn silence_needs_both_a_high_no_speech_probability_and_low_confidence() {
@@ -150,7 +195,7 @@ mod tests {
         let path = std::env::var_os("SAYFLEX_VAD_MODEL").expect("set SAYFLEX_VAD_MODEL");
         let mut gate = SpeechGate::load(std::path::Path::new(&path)).unwrap();
         let silence = vec![0.0_f32; 16_000 * 2];
-        assert_eq!(gate.speech_ms(&silence).unwrap(), 0);
+        assert_eq!(gate.speech_extent(&silence).unwrap().duration_ms, 0);
         if let Some(sample) = std::env::var_os("SAYFLEX_VAD_SPEECH_WAV") {
             let mut reader = hound::WavReader::open(sample).unwrap();
             let spec = reader.spec();
@@ -159,7 +204,7 @@ mod tests {
                 .samples::<i16>()
                 .map(|sample| f32::from(sample.unwrap()) / 32_768.0)
                 .collect::<Vec<_>>();
-            assert!(gate.speech_ms(&samples).unwrap() > super::MIN_SPEECH_MS);
+            assert!(gate.speech_extent(&samples).unwrap().duration_ms > super::MIN_SPEECH_MS);
         }
     }
 }

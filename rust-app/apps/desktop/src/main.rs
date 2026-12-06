@@ -415,6 +415,7 @@ enum RuntimeEvent {
         instance_id: u64,
     },
     SessionEnd(rust_platform_windows::SessionEndEvent),
+    SettingsSaveFailed,
     WorkerError {
         kind: WorkerKind,
         instance_id: u64,
@@ -1386,6 +1387,22 @@ fn startup_removes_only_the_retired_visualizer_log_family() {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    let result = run_desktop();
+    if let Err(error) = &result {
+        let _ = rust_app_core::diagnostics::initialize(&data_root().join("logs"), "desktop");
+        rust_app_core::diagnostics::log_line(&format!("desktop lifecycle=failed error={error}"));
+        let _ = rust_app_core::diagnostics::flush();
+        let title = if rust_platform_windows::user_locale_name().starts_with("ru") {
+            "Не удалось запустить SayFlex"
+        } else {
+            "Could not start SayFlex"
+        };
+        rust_platform_windows::show_error_dialog(title, &error.to_string());
+    }
+    result
+}
+
+fn run_desktop() -> Result<(), Box<dyn Error>> {
     if env::args().any(|argument| argument == "--protocol-version") {
         println!("{PROTOCOL_VERSION}");
         return Ok(());
@@ -1477,7 +1494,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let _ = rust_app_core::diagnostics::initialize(&log_directory, "desktop");
     rust_app_core::lifecycle::install_panic_hook();
     let instance_name = format!("Local\\{}", rust_app_core::product::desktop_app_id());
-    let _single_instance = rust_platform_windows::SingleInstanceGuard::acquire(&instance_name)?;
+    let Some(_single_instance) =
+        rust_platform_windows::SingleInstanceGuard::acquire(&instance_name)?
+    else {
+        return Ok(());
+    };
     remove_retired_visualizer_logs(&log_directory);
     let mut run_session =
         rust_app_core::lifecycle::RunSession::begin(&data_root(), env!("CARGO_PKG_VERSION"))?;
@@ -1530,7 +1551,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let system_locale = rust_platform_windows::user_locale_name();
     slint::select_bundled_translation(saved_settings.ui_locale.resolved_code(&system_locale))?;
     if loaded_settings.needs_first_run_choice {
-        let Some(choice) = first_run::request_first_run_choice()? else {
+        let Some(choice) = first_run::request_first_run_choice(&instance_name)? else {
             rust_app_core::diagnostics::log_line(
                 "desktop lifecycle=startup_aborted reason=first_run_not_confirmed",
             );
@@ -1701,45 +1722,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     sync_output_mode(&settings.as_weak(), &state);
     sync_action_settings(&settings.as_weak(), &state);
 
-    workers.speech.send(&SpeechWorkerCommand::Initialize {
-        selected_model_id,
-        output_mode,
-        dictation_language: saved_settings.dictation_language,
-        history_enabled: saved_settings.history_enabled,
-        fast_release_previews: saved_settings.fast_release_previews,
-        prepare_local_model: state.borrow().local_speech_enabled(),
-    })?;
-    // An empty list means the user has never arranged one; the worker keeps
-    // its own default of the local engine first and every service switched off.
-    if !saved_settings.transcription_providers.is_empty() {
-        workers
-            .speech
-            .send(&SpeechWorkerCommand::SetTranscriptionProviders {
-                providers: saved_settings.transcription_providers.clone(),
-            })?;
-    }
-    workers
-        .speech
-        .send(&SpeechWorkerCommand::GetTranscriptionProviders)?;
-    workers
-        .translation
-        .send(&TranslationWorkerCommand::Initialize {
-            selected_catalog_id: saved_settings.selected_translation_model_id.clone(),
-            selected_tier: saved_settings.selected_translation_tier,
-            keep_warm: saved_settings.translation_keep_warm,
-            history_enabled: saved_settings.history_enabled,
-            prepare_local_model: state.borrow().local_translation_enabled(),
-        })?;
-    if !saved_settings.translation_providers.is_empty() {
-        workers
-            .translation
-            .send(&TranslationWorkerCommand::SetTranslationProviders {
-                providers: saved_settings.translation_providers.clone(),
-            })?;
-    }
-    workers
-        .translation
-        .send(&TranslationWorkerCommand::GetTranslationProviders)?;
+    initialize_speech_worker(&workers, &state.borrow())?;
+    initialize_translation_worker(&workers, &state.borrow())?;
 
     // A key save that never gets an answer is released with a reason rather
     // than left holding what the user typed. Checked on a slow timer, because
@@ -1863,6 +1847,48 @@ fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(feature = "screen-translation")]
     let screen_capture_backend =
         Arc::new(rust_platform_windows::screen_capture::WindowsDesktopCaptureBackend::default());
+    let worker_watch = Timer::default();
+    {
+        let state = Rc::clone(&state);
+        let screen_translation = Rc::clone(&screen_translation);
+        let workers = Rc::clone(&workers);
+        worker_watch.start(
+            TimerMode::Repeated,
+            std::time::Duration::from_secs(5),
+            move || {
+                const SPEECH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
+                const TRANSLATION_DEADLINE: std::time::Duration =
+                    std::time::Duration::from_secs(180);
+                let (stall_speech, stall_text) = {
+                    let state = state.borrow();
+                    let speech = state.registry.active_session().is_none()
+                        && state.release_started.iter().any(|(id, started)| {
+                            state.registry.phase(*id)
+                                == Some(rust_app_core::SessionPhase::Processing)
+                                && started.elapsed() >= SPEECH_DEADLINE
+                        });
+                    let text = state
+                        .pending_translations
+                        .values()
+                        .any(|pending| pending.started.elapsed() >= TRANSLATION_DEADLINE);
+                    (speech, text)
+                };
+                let stall_screen = screen_translation
+                    .borrow()
+                    .translation_is_stalled(TRANSLATION_DEADLINE);
+                for (kind, stalled) in [
+                    (WorkerKind::Speech, stall_speech),
+                    (WorkerKind::Translation, stall_text || stall_screen),
+                ] {
+                    if stalled && let Err(error) = workers.terminate_stalled_process(kind) {
+                        rust_app_core::diagnostics::log_line(&format!(
+                            "worker kind={kind:?} watchdog=termination_failed error={error}"
+                        ));
+                    }
+                }
+            },
+        );
+    }
     let insertion_notice = insertion_notice::InsertionNoticeController::new(&workers)?;
     install_runtime_handler(RuntimeUi {
         settings: settings.as_weak(),
@@ -2007,6 +2033,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     screen_result_windows.borrow_mut().retire_all("shutdown");
     animation_timer.stop();
     resource_timer.stop();
+    worker_watch.stop();
     #[cfg(feature = "screen-translation")]
     screenshot_cleanup_timer.stop();
     #[cfg(all(feature = "inspect", feature = "screen-translation"))]
@@ -3460,6 +3487,12 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
         }
         RuntimeEvent::SessionEnd(event) => {
             handle_session_end(event, runtime);
+        }
+        RuntimeEvent::SettingsSaveFailed => {
+            set_status_problem(
+                &runtime.settings,
+                state_text(&runtime.state, UiText::SettingsSaveFailed),
+            );
         }
         RuntimeEvent::WorkerError {
             kind,
@@ -4984,6 +5017,22 @@ fn handle_worker_exit(
             WorkerKind::Speech => {
                 state.speech_worker_ready = false;
                 state.speech_ready = false;
+                // A failed worker cannot finish older recordings that have
+                // already yielded their indicator to another session.
+                let orphaned: Vec<_> = state
+                    .release_started
+                    .keys()
+                    .copied()
+                    .filter(|id| state.registry.phase(*id) == Some(SessionPhase::Processing))
+                    .collect();
+                for session_id in orphaned {
+                    let _ = state.registry.fail(session_id);
+                    state.targets.remove(&session_id);
+                    state.release_started.remove(&session_id);
+                    state
+                        .pending_insert_last
+                        .take_if(|pending| pending.session_id == Some(session_id));
+                }
             }
             WorkerKind::Translation => {
                 state.translation_worker_ready = false;
@@ -5116,31 +5165,10 @@ fn handle_worker_exit(
                     let active = runtime.workers.active_speech_backend();
                     runtime.state.borrow_mut().speech_backend_active = Some(active);
                     sync_action_settings(&runtime.settings, &runtime.state);
-                    let state = runtime.state.borrow();
-                    runtime
-                        .workers
-                        .speech
-                        .send(&SpeechWorkerCommand::Initialize {
-                            selected_model_id: state.selected_model_id.clone(),
-                            output_mode: state.output_mode,
-                            dictation_language: state.dictation_language,
-                            history_enabled: state.history_enabled,
-                            fast_release_previews: state.fast_release_previews,
-                            prepare_local_model: state.local_speech_enabled(),
-                        })
+                    initialize_speech_worker(&runtime.workers, &runtime.state.borrow())
                 }
                 WorkerKind::Translation => {
-                    let state = runtime.state.borrow();
-                    runtime
-                        .workers
-                        .translation
-                        .send(&TranslationWorkerCommand::Initialize {
-                            selected_catalog_id: state.selected_translation_model_id.clone(),
-                            selected_tier: state.selected_translation_tier,
-                            keep_warm: state.translation_keep_warm,
-                            history_enabled: state.history_enabled,
-                            prepare_local_model: state.local_translation_enabled(),
-                        })
+                    initialize_translation_worker(&runtime.workers, &runtime.state.borrow())
                 }
                 #[cfg(feature = "screen-translation")]
                 WorkerKind::Ocr => Ok(()),
@@ -5388,7 +5416,19 @@ fn dispatch_screen_capture_to_ocr(
         .name(format!("screen-ocr-prepare-{request_id}"))
         .spawn(move || {
             let prepare_started = Instant::now();
-            let result = capture.crop(rect).map(|frame| {
+            let pixel_bytes = u64::from(rect.width)
+                .saturating_mul(u64::from(rect.height))
+                .saturating_mul(4);
+            let limit = rust_ocr_engine::MAX_OCR_IMAGE_BYTES;
+            let crop = if pixel_bytes > limit as u64 {
+                Err(rust_platform_windows::screen_capture::CaptureError::AllocationTooLarge {
+                    requested: pixel_bytes,
+                    limit,
+                })
+            } else {
+                capture.crop(rect)
+            };
+            let result = crop.map(|frame| {
                 let command = OcrWorkerCommand::Recognize {
                     request_id,
                     width: frame.rect.width,
@@ -5905,6 +5945,9 @@ fn begin_screen_translation(request: ScreenTranslationRequest, runtime: &Runtime
         show_screen_translation_error(request_id, anchor, &message, runtime);
         false
     } else {
+        screen_translation
+            .borrow_mut()
+            .note_translation_progress(request_id);
         set_indicator_status(&runtime.settings, state_text(state, UiText::TranslatingNow));
         #[cfg(feature = "inspect")]
         observe_screen_replay_dispatch(request_id, &command, runtime);
@@ -6396,11 +6439,14 @@ fn handle_input_event(event: InputHostEvent, runtime: &RuntimeUi) {
             session_id,
             target: _,
         } => {
-            state
-                .borrow_mut()
-                .release_started
-                .insert(session_id, Instant::now());
-            let disposition = state.borrow_mut().registry.end(session_id);
+            let disposition = {
+                let mut state = state.borrow_mut();
+                let disposition = state.registry.end(session_id);
+                if disposition == Ok(EndDisposition::StartProcessing) {
+                    state.release_started.insert(session_id, Instant::now());
+                }
+                disposition
+            };
             if disposition == Ok(EndDisposition::StartProcessing)
                 && state.borrow().indicator_session == Some(session_id)
             {
@@ -7479,7 +7525,9 @@ fn show_screen_translation_error(
             &slot.window,
             request_id,
             runtime,
-            terminal.as_ref().is_some_and(|snapshot| snapshot.source_uncertain),
+            terminal
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.source_uncertain),
         );
         if let Err(error) = present_screen_result(&slot, anchor) {
             fail_screen_result_presentation(request_id, anchor, &error, runtime);
@@ -7959,6 +8007,55 @@ fn present_translation_preview(
     Ok(())
 }
 
+fn initialize_speech_worker(
+    workers: &Workers,
+    state: &AppState,
+) -> Result<(), rust_app_core::worker_stream::SendError> {
+    workers.speech.send(&SpeechWorkerCommand::Initialize {
+        selected_model_id: state.selected_model_id.clone(),
+        output_mode: state.output_mode,
+        dictation_language: state.dictation_language,
+        history_enabled: state.history_enabled,
+        fast_release_previews: state.fast_release_previews,
+        prepare_local_model: state.local_speech_enabled(),
+    })?;
+    if !state.transcription_chain.is_empty() {
+        workers
+            .speech
+            .send(&SpeechWorkerCommand::SetTranscriptionProviders {
+                providers: state.transcription_chain.clone(),
+            })?;
+    }
+    workers
+        .speech
+        .send(&SpeechWorkerCommand::GetTranscriptionProviders)
+}
+
+fn initialize_translation_worker(
+    workers: &Workers,
+    state: &AppState,
+) -> Result<(), rust_app_core::worker_stream::SendError> {
+    workers
+        .translation
+        .send(&TranslationWorkerCommand::Initialize {
+            selected_catalog_id: state.selected_translation_model_id.clone(),
+            selected_tier: state.selected_translation_tier,
+            keep_warm: state.translation_keep_warm,
+            history_enabled: state.history_enabled,
+            prepare_local_model: state.local_translation_enabled(),
+        })?;
+    if !state.translation_chain.is_empty() {
+        workers
+            .translation
+            .send(&TranslationWorkerCommand::SetTranslationProviders {
+                providers: state.translation_chain.clone(),
+            })?;
+    }
+    workers
+        .translation
+        .send(&TranslationWorkerCommand::GetTranslationProviders)
+}
+
 fn fallback_and_initialize_speech(
     settings: &slint::Weak<SettingsWindow>,
     state: &Rc<RefCell<AppState>>,
@@ -7971,14 +8068,7 @@ fn fallback_and_initialize_speech(
         state.speech_backend_active = Some(backend);
         state.speech_worker_ready = false;
         state.speech_ready = false;
-        workers.speech.send(&SpeechWorkerCommand::Initialize {
-            selected_model_id: state.selected_model_id.clone(),
-            output_mode: state.output_mode,
-            dictation_language: state.dictation_language,
-            history_enabled: state.history_enabled,
-            fast_release_previews: state.fast_release_previews,
-            prepare_local_model: state.local_speech_enabled(),
-        })
+        initialize_speech_worker(workers, &state)
     };
     sync_action_settings(settings, state);
     initialization.map_err(|error| error.to_string())?;
@@ -8316,7 +8406,34 @@ fn handle_speech_event(
             // event stays meaningful if it ever arrives directly.
             apply_audio_level(session_id, peak, spectrum, state, indicator_animation);
         }
-        SpeechWorkerEvent::Processing { .. } => {
+        event @ (SpeechWorkerEvent::RecordingLimitReached { session_id }
+        | SpeechWorkerEvent::RecordingInterrupted { session_id }) => {
+            let current = {
+                let mut state = state.borrow_mut();
+                let current = state.indicator_session == Some(session_id)
+                    && state.registry.end(session_id).is_ok();
+                if current {
+                    state
+                        .release_started
+                        .entry(session_id)
+                        .or_insert_with(Instant::now);
+                }
+                current
+            };
+            if current {
+                let notice = match event {
+                    SpeechWorkerEvent::RecordingLimitReached { .. } => {
+                        UiText::RecordingLimitReached
+                    }
+                    _ => UiText::RecordingInterrupted,
+                };
+                set_indicator_status(settings, state_text(state, notice));
+            }
+        }
+        SpeechWorkerEvent::Processing { session_id } => {
+            if state.borrow().indicator_session != Some(session_id) {
+                return;
+            }
             if state.borrow().active_visualizer_style != Some(VisualizerStyle::Off) {
                 indicator_animation.borrow_mut().begin_processing();
             }
@@ -8959,7 +9076,8 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
                     workers,
                 );
             }
-            if let Some(queued) = queued_model_translation {
+            if let Some(mut queued) = queued_model_translation {
+                queued.pending.started = Instant::now();
                 let command = pending_translation_command(queued.request_id, &queued.pending);
                 let origin = queued.pending.origin;
                 state
@@ -9176,6 +9294,9 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
             };
             match accepted {
                 Ok(_) => {
+                    screen_translation
+                        .borrow_mut()
+                        .note_translation_progress(request_id);
                     schedule_screen_snapshot_checkpoint(request_id, runtime);
                     let has_result = runtime
                         .screen_result_windows

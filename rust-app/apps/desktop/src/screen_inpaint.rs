@@ -128,6 +128,32 @@ pub(crate) fn is_plain_outside_text(
         })
 }
 
+/// The fill can follow smooth shading and isolated straight dividers. Repeated
+/// abrupt colour changes on both axes are evidence of detail it cannot restore.
+pub(crate) fn has_detailed_background(frame: &RgbaFrame, rect: PixelRect) -> bool {
+    let varied = |start: i64, end: i64, at: &dyn Fn(i64) -> Option<[u8; 3]>| {
+        let span = end - start - 1;
+        if span < 12 {
+            return false;
+        }
+        let step = (span / 128).max(1) as usize;
+        let (mut samples, mut edges) = (0, 0);
+        for position in (start..end - 1).step_by(step) {
+            if let (Some(a), Some(b)) = (at(position), at(position + 1)) {
+                samples += 1;
+                edges += usize::from(distance(a, b) >= 24);
+            }
+        }
+        samples >= 12 && edges * 5 >= samples
+    };
+    [rect.top - 3, rect.bottom + 2]
+        .iter()
+        .any(|&y| varied(rect.left, rect.right, &|x| rgb(frame, x, y)))
+        && [rect.left - 3, rect.right + 2]
+            .iter()
+            .any(|&x| varied(rect.top, rect.bottom, &|y| rgb(frame, x, y)))
+}
+
 /// Median colour of a two-pixel ring just outside `rect`.
 pub(crate) fn ring_median(frame: &RgbaFrame, rect: PixelRect) -> Option<[u8; 3]> {
     let mut channels: [Vec<u8>; 3] = Default::default();

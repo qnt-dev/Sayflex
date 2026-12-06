@@ -64,6 +64,7 @@ struct ActiveScreenTranslation {
     request_id: RequestId,
     anchor: Option<PhysicalRect>,
     stage: ScreenTranslationStage,
+    last_progress: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -380,6 +381,24 @@ impl ScreenTranslationCoordinator {
         })
     }
 
+    pub(crate) fn translation_is_stalled(&self, budget: Duration) -> bool {
+        self.flow.active.is_some_and(|active| {
+            active.stage == ScreenTranslationStage::Translating
+                && active
+                    .last_progress
+                    .is_some_and(|last| last.elapsed() >= budget)
+        })
+    }
+
+    #[cfg(feature = "screen-translation")]
+    pub(crate) fn note_translation_progress(&mut self, request_id: RequestId) {
+        if let Some(active) = self.flow.active.as_mut().filter(|active| {
+            active.request_id == request_id && active.stage == ScreenTranslationStage::Translating
+        }) {
+            active.last_progress = Some(Instant::now());
+        }
+    }
+
     fn active_translation(&self) -> Option<(RequestId, PhysicalRect)> {
         let active = self
             .flow
@@ -680,6 +699,7 @@ impl ScreenTranslationCoordinator {
             request_id,
             anchor: Some(anchor),
             stage: ScreenTranslationStage::Translating,
+            last_progress: None,
         });
         (request_id, anchor)
     }
@@ -1148,6 +1168,7 @@ impl ScreenTranslationFlow {
             request_id,
             anchor: None,
             stage: ScreenTranslationStage::Selecting,
+            last_progress: None,
         });
         ScreenTranslationBegin::Started(cancellation)
     }
@@ -1170,6 +1191,7 @@ impl ScreenTranslationFlow {
             active.request_id == request_id && active.stage == ScreenTranslationStage::Recognizing
         })?;
         active.stage = ScreenTranslationStage::Translating;
+        active.last_progress = None;
         active.anchor
     }
 

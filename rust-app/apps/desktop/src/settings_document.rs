@@ -381,7 +381,7 @@ impl Default for SavedSettings {
             text_action_mode: TextActionMode::default(),
             translation_delivery: TranslationDelivery::default(),
             history_enabled: true,
-            screenshot_retention_enabled: true,
+            screenshot_retention_enabled: false,
             screenshot_retention_hours: DEFAULT_SCREENSHOT_RETENTION_HOURS,
             screenshot_retention_max_bytes: DEFAULT_SCREENSHOT_RETENTION_BYTES,
             hotkeys: HotkeyBindings::default(),
@@ -854,7 +854,12 @@ pub(crate) fn save_first_run_settings(settings: &SavedSettings) -> Result<(), Bo
 }
 
 pub(crate) fn save_settings(state: &AppState) -> Result<(), Box<dyn Error>> {
-    SettingsStorage::new(settings_path()).replace_atomically(&SavedSettings::from_state(state))?;
+    SettingsStorage::new(settings_path())
+        .replace_atomically(&SavedSettings::from_state(state))
+        .inspect_err(|error| {
+            rust_app_core::diagnostics::log_line(&format!("settings save=failed error={error}"));
+            crate::dispatch_runtime_event(crate::RuntimeEvent::SettingsSaveFailed);
+        })?;
     Ok(())
 }
 

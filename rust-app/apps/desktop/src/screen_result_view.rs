@@ -6,11 +6,11 @@ use slint::{Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 use crate::screen_geometry::{OrientedBox, repair_oriented};
 use crate::screen_inpaint::{
     GlyphMetrics, InkAnchor, PixelRect, anchored_overlap_ink, background_gap_between_lines,
-    glyph_metrics, horizontal_word_band, is_plain_background, is_plain_outside_text,
-    lower_ink_inside_upper_padding, repaired_pixels_with_owned_overlap, single_line_glyph_metrics,
-    upper_ink_inside_lower_padding,
+    glyph_metrics, has_detailed_background, horizontal_word_band, is_plain_background,
+    is_plain_outside_text, lower_ink_inside_upper_padding, repaired_pixels_with_owned_overlap,
+    single_line_glyph_metrics, upper_ink_inside_lower_padding,
 };
-use crate::screen_result::ScreenResultSnapshot;
+use crate::screen_result::{ScreenResultSnapshot, overlapping_caption_fragments};
 use crate::screen_source_warning::faded_ending_preview;
 use crate::{
     ScreenBlockOverlay, ScreenConnectorOverlay, ScreenTranslationWindow, ScreenWarningOcclusion,
@@ -330,6 +330,7 @@ pub(crate) fn plan_screen_result_layout(
     plan_screen_result_layout_with_frame(crop, blocks, projection, work_area, measurer, None)
 }
 
+#[cfg(test)]
 pub(crate) fn plan_screen_result_layout_with_frame(
     crop: CropPixelSize,
     blocks: &[BlockLayoutInput],
@@ -338,14 +339,28 @@ pub(crate) fn plan_screen_result_layout_with_frame(
     measurer: &dyn ScreenTextMeasurer,
     frame: Option<&rust_platform_windows::screen_capture::RgbaFrame>,
 ) -> ScreenResultLayoutPlan {
-    let fitted = fitted_viewport(crop, work_area);
+    plan_screen_result_layout_for_display(crop, blocks, projection, work_area, measurer, frame, 1.0)
+}
+
+fn plan_screen_result_layout_for_display(
+    crop: CropPixelSize,
+    blocks: &[BlockLayoutInput],
+    projection: ResultViewMode,
+    work_area: LogicalWorkArea,
+    measurer: &dyn ScreenTextMeasurer,
+    frame: Option<&rust_platform_windows::screen_capture::RgbaFrame>,
+    pixel_to_logical: f32,
+) -> ScreenResultLayoutPlan {
+    let native_width = crop.width as f32 * pixel_to_logical;
+    let native_height = crop.height as f32 * pixel_to_logical;
+    let fitted = fitted_viewport(crop, work_area, pixel_to_logical);
     // Keep dense text sharp when the whole capture fits across the window.
     // The viewport can scroll vertically while the image stays at its original
     // scale. Base this on OCR geometry so partial replies cannot change zoom.
     let native_scale = frame.is_some()
-        && crop.width as f32 <= work_area.width - 32.0
-        && crop.height > fitted.1
-        && crop.height as f32 <= fitted.1 as f32 * 1.15
+        && native_width <= work_area.width - 32.0
+        && native_height.round() > fitted.1 as f32
+        && native_height <= fitted.1 as f32 * 1.15
         && blocks.windows(12).any(|column| {
             column.windows(2).all(|pair| {
                 let [above, below] = [&pair[0], &pair[1]];
@@ -355,7 +370,10 @@ pub(crate) fn plan_screen_result_layout_with_frame(
             })
         });
     let (image_width, image_height) = if native_scale {
-        (crop.width, crop.height)
+        (
+            native_width.round().max(1.0) as u32,
+            native_height.round().max(1.0) as u32,
+        )
     } else {
         fitted
     };
@@ -394,6 +412,23 @@ pub(crate) fn plan_screen_result_layout_with_frame(
                 .iter()
                 .map(|&rect| scale_pixel_rect(rect, scale_x, scale_y, viewport))
                 .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let preserve_source = blocks
+        .iter()
+        .zip(&line_boxes)
+        .map(|(block, lines)| {
+            overlay_mode
+                && block.complete
+                && translation_needs_visual_replacement(&block.source, &block.translation)
+                && ((crate::screen_result::is_grouped_caption_text(&block.source)
+                    && block.quad.is_none()
+                    && block.fragment_quads.len() == 2
+                    && matches!(block.fragments.as_slice(), [upper, lower] if
+                        overlapping_caption_fragments(upper.to_ocr_bounds(), lower.to_ocr_bounds())))
+                    || frame.is_some_and(|image| {
+                        lines.iter().any(|&line| has_detailed_background(image, line))
+                    }))
         })
         .collect::<Vec<_>>();
     let mut pending_rows = Vec::new();
@@ -465,6 +500,13 @@ pub(crate) fn plan_screen_result_layout_with_frame(
             text_lines: Vec::new(),
             reflowed: false,
         };
+        if preserve_source[index] {
+            row.replace_source = false;
+            row.not_placeable = true;
+            plan.unplaceable_rows.push(row.block_id.clone());
+            plan.blocks.push(row);
+            continue;
+        }
         let short_caption = |row: &BlockLayout| {
             line_boxes[index].len() == 1
                 && (2..=20).contains(&block.source.chars().count())
@@ -959,7 +1001,14 @@ pub(crate) fn plan_screen_result_layout_with_frame(
     if projection == ResultViewMode::OnImage
         && let Some(frame) = frame
     {
-        reflow_plain_text_columns(&mut plan, blocks, frame, (scale_x, scale_y), measurer);
+        reflow_plain_text_columns(
+            &mut plan,
+            blocks,
+            &preserve_source,
+            frame,
+            (scale_x, scale_y),
+            measurer,
+        );
     }
     if matches!(projection, ResultViewMode::Dual | ResultViewMode::OnImage) {
         let mut pair_height = 0.0;
@@ -1023,6 +1072,7 @@ pub(crate) fn plan_screen_result_layout_with_frame(
 fn reflow_plain_text_columns(
     plan: &mut ScreenResultLayoutPlan,
     blocks: &[BlockLayoutInput],
+    preserve_source: &[bool],
     frame: &RgbaFrame,
     scale: (f32, f32),
     measurer: &dyn ScreenTextMeasurer,
@@ -1034,8 +1084,10 @@ fn reflow_plain_text_columns(
                 && d.y.abs_diff(c.y) <= 3
                 && a.x.abs_diff(b.x).min(d.x.abs_diff(c.x)) >= 40)
     };
-    let eligible = |block: &BlockLayoutInput| {
-        block.complete
+    let eligible = |index: usize| {
+        let block = &blocks[index];
+        !preserve_source[index]
+            && block.complete
             && translation_needs_visual_replacement(&block.source, &block.translation)
             && block.quad.is_none_or(horizontal)
             && block.fragment_quads.iter().copied().all(horizontal)
@@ -1043,16 +1095,17 @@ fn reflow_plain_text_columns(
     let mut start = 0;
     while start < blocks.len() {
         let column = &blocks[start..];
-        if !eligible(&column[0]) {
+        if !eligible(start) {
             start += 1;
             continue;
         }
         let count = 1 + column
             .windows(2)
-            .take_while(|pair| {
+            .enumerate()
+            .take_while(|(offset, pair)| {
                 let [above, below] = [&pair[0], &pair[1]];
                 let gap = i64::from(below.bounds.y) - pixel_rect(above.bounds).bottom;
-                eligible(below)
+                eligible(start + offset + 1)
                     && column[0].bounds.x.abs_diff(below.bounds.x) as f32 * scale.0 <= 8.0
                     && below.bounds.y > above.bounds.y
                     && gap as f32 * scale.1 <= 12.0
@@ -3196,57 +3249,6 @@ fn clear_warning_edge_segment(
     })
 }
 
-const RGB_LIGHT_CAPTION: &str = "RGB light";
-
-fn is_rgb_light_review_caption(plan: &ScreenResultLayoutPlan, index: usize) -> bool {
-    let row = &plan.blocks[index];
-    if !row.dual_pair || row.placed || !row.source.trim().eq_ignore_ascii_case("light") {
-        return false;
-    }
-    let source = (
-        row.source_x,
-        row.source_y,
-        row.source_width,
-        row.source_height,
-    );
-    // The pair is an explanation of the original emblem. Match its retained
-    // acronym by the same overlapping source geometry used for callouts.
-    plan.blocks
-        .iter()
-        .zip(&plan.source_fragments)
-        .any(|(kept, fragments)| {
-            !kept.placed
-                && !kept.not_placeable
-                && kept.source_y <= row.source_y
-                && kept.source.trim() == "RGB"
-                && kept.translation.trim() == "RGB"
-                && fragments
-                    .iter()
-                    .any(|&rect| shares_source_ink_band(source, rect))
-        })
-}
-
-fn rgb_light_caption_translation(detail: &str, whole: Option<&str>, target: &str) -> String {
-    let has_rgb = |text: &str| {
-        text.split(|ch: char| !ch.is_alphanumeric())
-            .any(|word| word.eq_ignore_ascii_case("RGB"))
-    };
-    let detail = detail.trim();
-    if has_rgb(detail) {
-        return detail.to_owned();
-    }
-    if let Some(whole) = whole
-        .map(str::trim)
-        .filter(|text| has_rgb(text) && !text.eq_ignore_ascii_case(RGB_LIGHT_CAPTION))
-    {
-        return whole.to_owned();
-    }
-    if target == "ru" && matches!(detail.to_lowercase().as_str(), "свет" | "подсветка") {
-        return "RGB-подсветка".to_owned();
-    }
-    format!("RGB {detail}")
-}
-
 pub(crate) fn apply_snapshot(
     preview: &ScreenTranslationWindow,
     snapshot: &ScreenResultSnapshot,
@@ -3296,27 +3298,29 @@ pub(crate) fn apply_snapshot(
             confidence_milli: block.confidence_milli,
         })
         .collect::<Vec<_>>();
-    let work_area = rust_platform_windows::screen_result_logical_work_area((
-        snapshot.crop_rect.x,
-        snapshot.crop_rect.y,
-        snapshot.crop_rect.width,
-        snapshot.crop_rect.height,
-    ))
-    .unwrap_or((1280.0, 720.0));
+    let (screen_width, screen_height, pixel_to_logical) =
+        rust_platform_windows::screen_result_logical_work_area((
+            snapshot.crop_rect.x,
+            snapshot.crop_rect.y,
+            snapshot.crop_rect.width,
+            snapshot.crop_rect.height,
+        ))
+        .unwrap_or((1280.0, 720.0, 1.0));
     // Reserve room for the footer in the initial fit, regardless of its
     // current visibility, so translation status cannot change the image scale.
     let work_area = LogicalWorkArea {
-        width: work_area.0,
-        height: work_area.1 - 52.0,
+        width: screen_width,
+        height: screen_height - 52.0,
     };
     let projection = ResultViewMode::from_ui(requested_mode);
-    let mut plan = plan_screen_result_layout_with_frame(
+    let mut plan = plan_screen_result_layout_for_display(
         crop_size,
         &inputs,
         projection,
         work_area,
         &SlintScreenTextMeasurer { window: preview },
         snapshot.crop.as_deref(),
+        pixel_to_logical,
     );
     let frame = snapshot.crop.as_deref();
     let scale = frame.map(|frame| {
@@ -3388,14 +3392,6 @@ pub(crate) fn apply_snapshot(
             .filter_map(|&(other, rect)| (other != index).then_some(rect));
         selection_outline_occlusion(rect, angle, neighbours)
     };
-    let target_language = preview.get_screen_target_language_code();
-    let whole_rgb_light_translation = snapshot.blocks.iter().find_map(|block| {
-        if block.source.trim().eq_ignore_ascii_case(RGB_LIGHT_CAPTION) {
-            block.copyable_translation()
-        } else {
-            None
-        }
-    });
     let rows = layouts
         .iter()
         .zip(&snapshot.blocks)
@@ -3437,31 +3433,12 @@ pub(crate) fn apply_snapshot(
             } else {
                 ScreenWarningOcclusion::default()
             };
-            let (paired_source, paired_translation) = if is_rgb_light_review_caption(&plan, index) {
-                document_block
-                    .copyable_translation()
-                    .map_or_else(Default::default, |detail| {
-                        (
-                            RGB_LIGHT_CAPTION.into(),
-                            rgb_light_caption_translation(
-                                detail,
-                                whole_rgb_light_translation,
-                                target_language.as_str(),
-                            )
-                            .into(),
-                        )
-                    })
-            } else {
-                Default::default()
-            };
             ScreenBlockOverlay {
                 block_id: block.block_id.as_str().into(),
                 logical_index: 0,
                 secondary_line: false,
                 source: block.source.clone().into(),
                 translation: block.display_translation.clone().into(),
-                paired_source,
-                paired_translation,
                 failed: !translating && incomplete,
                 failure_code: screen_block_failure_code(document_block.failure_message.as_deref())
                     .into(),
@@ -3880,11 +3857,15 @@ pub(crate) fn editor_position(
     Some((x, y))
 }
 
-fn fitted_viewport(crop: CropPixelSize, work_area: LogicalWorkArea) -> (u32, u32) {
+fn fitted_viewport(
+    crop: CropPixelSize,
+    work_area: LogicalWorkArea,
+    pixel_to_logical: f32,
+) -> (u32, u32) {
     if crop.width == 0 || crop.height == 0 {
         return (320, 200);
     }
-    let scale = MAX_IMAGE_SCALE
+    let scale = (MAX_IMAGE_SCALE * pixel_to_logical)
         .min((work_area.width - 32.0).max(1.0) / crop.width as f32)
         .min((work_area.height - 70.0).max(1.0) / crop.height as f32)
         .max(0.01);
@@ -4079,13 +4060,27 @@ mod tests {
         let first = blocks[0].block_id.clone();
         plan.mask_left_limits.insert(first.clone(), 32);
 
-        super::reflow_plain_text_columns(&mut plan, &blocks, &frame, (1.0, 1.0), &measurer);
+        super::reflow_plain_text_columns(
+            &mut plan,
+            &blocks,
+            &vec![false; blocks.len()],
+            &frame,
+            (1.0, 1.0),
+            &measurer,
+        );
         assert_eq!(plan.mask_left_limits[&first], 32);
         assert!(plan.plain_text_masks.is_empty());
         assert!(!plan.blocks[0].reflowed);
 
         plan.mask_left_limits.remove(&first);
-        super::reflow_plain_text_columns(&mut plan, &blocks, &frame, (1.0, 1.0), &measurer);
+        super::reflow_plain_text_columns(
+            &mut plan,
+            &blocks,
+            &vec![false; blocks.len()],
+            &frame,
+            (1.0, 1.0),
+            &measurer,
+        );
         assert!(plan.blocks.iter().all(|row| row.reflowed));
     }
 
@@ -5344,7 +5339,7 @@ mod tests {
     }
 
     #[test]
-    fn textured_image_does_not_move_the_translation_away_from_its_source() {
+    fn detailed_background_keeps_its_pixels_and_exposes_a_bilingual_pair() {
         let mut pixels = vec![0_u8; 400 * 250 * 4];
         for y in 0..250 {
             for x in 0..400 {
@@ -5389,8 +5384,14 @@ mod tests {
             &normal_measurer(),
             Some(&frame),
         );
-        assert!(plan.blocks[0].placed && !plan.blocks[0].callout);
-        assert_eq!((plan.blocks[0].x, plan.blocks[0].y), (100.0, 25.0));
+        let row = &plan.blocks[0];
+        assert!(!row.placed && !row.callout && !row.replace_source && row.dual_pair);
+        assert!(plan.masks.is_empty() && plan.oriented_masks.is_empty());
+        let (repaired, _) = super::repaired_image(&frame, &plan, (1.0, 1.0));
+        assert_eq!(
+            repaired.to_rgba8().unwrap().as_bytes(),
+            frame.pixels.as_slice()
+        );
     }
 
     #[test]
@@ -6807,6 +6808,7 @@ mod tests {
                 width: 1280.0,
                 height: 720.0,
             },
+            1.0,
         );
 
         assert!(width <= 1248);
@@ -7666,7 +7668,6 @@ mod tests {
             assert_eq!(plan.blocks[1].callout, caption);
             assert_eq!(plan.blocks[1].dual_pair, !caption);
             assert_eq!(plan.blocks[1].placed, caption);
-            assert_eq!(super::is_rgb_light_review_caption(&plan, 1), compound);
             assert_eq!(plan.connectors.len(), usize::from(caption));
             if caption {
                 assert!(plan.blocks[1].x >= 134.0);
@@ -7690,21 +7691,73 @@ mod tests {
     }
 
     #[test]
-    fn rgb_light_caption_uses_a_whole_translation_and_keeps_the_acronym() {
-        for (detail, whole, target, expected) in [
-            ("свет", Some("RGB-подсветка"), "ru", "RGB-подсветка"),
-            ("Свет", None, "ru", "RGB-подсветка"),
-            ("Licht", Some("RGB-Beleuchtung"), "de", "RGB-Beleuchtung"),
-            ("Licht", Some("RGB Light"), "de", "RGB Licht"),
-            ("Licht", Some("Beleuchtung"), "de", "RGB Licht"),
-            ("Licht", None, "de", "RGB Licht"),
-            ("подсветка RGB", Some("RGB-подсветка"), "ru", "подсветка RGB"),
-        ] {
-            assert_eq!(
-                super::rgb_light_caption_translation(detail, whole, target),
-                expected
+    fn grouped_caption_uses_one_bilingual_pair_without_erasing_the_emblem() {
+        use rust_protocol::{PhysicalPoint, PhysicalQuad};
+
+        let fragments = [local_rect(50, 27, 70, 36), local_rect(45, 50, 85, 54)];
+        let fragment_quads = fragments
+            .iter()
+            .map(|fragment| {
+                let bounds = fragment.to_ocr_bounds();
+                let (x, y) = (bounds.x, bounds.y);
+                let (right, bottom) = (x + bounds.width as i32, y + bounds.height as i32);
+                PhysicalQuad {
+                    points: [(x, y), (right, y), (right, bottom), (x, bottom)]
+                        .map(|(x, y)| PhysicalPoint { x, y }),
+                }
+            })
+            .collect();
+        let grouped = BlockLayoutInput {
+            block_id: ScreenBlockId::from("emblem"),
+            source: "RGB light".into(),
+            translation: "RGB-Beleuchtung".into(),
+            bounds: local_rect(45, 27, 85, 77),
+            fragments: fragments.to_vec(),
+            quad: None,
+            fragment_quads,
+            complete: true,
+            confidence_milli: 999,
+        };
+        for mode in [ResultViewMode::OnImage, ResultViewMode::Dual] {
+            let plan = plan_screen_result_layout(
+                crop_size(300, 145),
+                std::slice::from_ref(&grouped),
+                mode,
+                LogicalWorkArea {
+                    width: 600.0,
+                    height: 500.0,
+                },
+                &normal_measurer(),
             );
+            let [row] = plan.blocks.as_slice() else {
+                panic!("expected exactly one bilingual pair");
+            };
+            assert!(row.dual_pair && !row.placed && !row.replace_source);
+            assert_eq!(row.source, "RGB light");
+            assert_eq!(row.display_translation, "RGB-Beleuchtung");
+            assert!(plan.masks.is_empty() && plan.oriented_masks.is_empty());
+            assert!(plan.connectors.is_empty());
         }
+    }
+
+    #[test]
+    fn original_pixels_fit_a_high_dpi_monitor_without_enlarging() {
+        let work_area = LogicalWorkArea {
+            width: 1280.0,
+            height: 720.0,
+        };
+        assert_eq!(
+            fitted_viewport(crop_size(900, 600), work_area, 1.0),
+            (900, 600)
+        );
+        assert_eq!(
+            fitted_viewport(crop_size(900, 600), work_area, 1.0 / 1.5),
+            (600, 400)
+        );
+        assert_eq!(
+            fitted_viewport(crop_size(900, 600), work_area, 0.5),
+            (450, 300)
+        );
     }
 
     #[test]

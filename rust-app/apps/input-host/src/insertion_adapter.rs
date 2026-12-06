@@ -131,12 +131,21 @@ pub fn deliver(
                 }
             })
             .map_err(|error| {
+                let no_keys_sent = matches!(error, inject::InjectionError::Partial { sent: 0, .. });
                 let mut failure = injection_failure(InsertionMethod::UnicodeInput, error);
+                if no_keys_sent {
+                    failure.state = DeliveryFailureState::NotDelivered;
+                }
                 failure.stage = "unicode_input";
                 failure
             });
     }
 
+    inject::check_paste_target_responsive(target_snapshot).map_err(|error| {
+        let mut failure = injection_failure(InsertionMethod::ClipboardTransaction, error);
+        failure.stage = "precheck";
+        failure
+    })?;
     let shortcut = target::paste_shortcut(target_snapshot);
     // UIA text is an optional acknowledgement channel. A positive protected
     // result is a terminal denial independently of that optional text.
@@ -147,7 +156,6 @@ pub fn deliver(
     } else {
         baseline
     };
-    let verification_available = baseline.is_some();
     let mut last_observation = Instant::now() - Duration::from_millis(75);
     clipboard::dispatch_paste(
         clipboard_host,
@@ -155,7 +163,6 @@ pub fn deliver(
         // 2026-10-24 one instant without the target in front cancelled a paste
         // into a window that never changed, and the notice said it had.
         || target_is_foreground_with_grace(target_snapshot),
-        verification_available,
         || {
             let Some(baseline) = baseline.as_deref() else {
                 return false;
@@ -183,8 +190,9 @@ pub fn deliver(
                 })
         },
         || {
-            inject::paste_shortcut(shortcut).map_err(|error| match error {
-                inject::InjectionError::Partial { .. } => {
+            inject::paste_shortcut(target_snapshot, shortcut).map_err(|error| match error {
+                inject::InjectionError::TargetChanged => clipboard::ClipboardError::TargetChanged,
+                inject::InjectionError::Partial { sent, .. } if sent != 0 => {
                     clipboard::ClipboardError::DeliveryUnconfirmed
                 }
                 _ => clipboard::ClipboardError::Paste,
@@ -224,8 +232,7 @@ pub fn deliver(
             clipboard::ClipboardError::TargetChanged | clipboard::ClipboardError::Superseded => {
                 DeliveryFailureState::Superseded
             }
-            clipboard::ClipboardError::NotDelivered
-            | clipboard::ClipboardError::Protected
+            clipboard::ClipboardError::Protected
             | clipboard::ClipboardError::Paste
             | clipboard::ClipboardError::Busy
             | clipboard::ClipboardError::Allocation
@@ -344,9 +351,12 @@ fn injection_failure(method: InsertionMethod, error: inject::InjectionError) -> 
         method,
         stage: "route",
         state: match error {
-            inject::InjectionError::Protected | inject::InjectionError::PhysicalModifiersHeld => {
-                DeliveryFailureState::NotDelivered
-            }
+            inject::InjectionError::Protected
+            | inject::InjectionError::PhysicalModifiersHeld
+            | inject::InjectionError::ReadOnly
+            | inject::InjectionError::TargetUnavailable
+            | inject::InjectionError::MultilineTyping
+            | inject::InjectionError::ShortcutUnavailable => DeliveryFailureState::NotDelivered,
             inject::InjectionError::TargetChanged => DeliveryFailureState::Superseded,
             inject::InjectionError::Partial { .. } => DeliveryFailureState::Ambiguous,
         },

@@ -96,11 +96,10 @@ fn focused_control_is_password(target: TargetSnapshot) -> bool {
     is_edit && style & ES_PASSWORD as isize != 0
 }
 
-pub fn selection_copy_shortcut(target: TargetSnapshot) -> SelectionCopyShortcut {
+pub fn selection_copy_shortcut(target: TargetSnapshot) -> Option<SelectionCopyShortcut> {
     process_name(target.process_id)
         .as_deref()
-        .map(selection_copy_shortcut_for_process)
-        .unwrap_or(SelectionCopyShortcut::ControlC)
+        .and_then(selection_copy_shortcut_for_process)
 }
 
 pub fn paste_shortcut(target: TargetSnapshot) -> PasteShortcut {
@@ -116,13 +115,23 @@ pub fn is_wezterm_target(target: TargetSnapshot) -> bool {
         .is_some_and(is_wezterm)
 }
 
-fn selection_copy_shortcut_for_process(process_name: &str) -> SelectionCopyShortcut {
+fn selection_copy_shortcut_for_process(process_name: &str) -> Option<SelectionCopyShortcut> {
     if is_wezterm(process_name) || uses_control_insert(process_name) {
-        SelectionCopyShortcut::ControlInsert
+        Some(SelectionCopyShortcut::ControlInsert)
     } else if uses_control_shift_c(process_name) {
-        SelectionCopyShortcut::ControlShiftC
+        Some(SelectionCopyShortcut::ControlShiftC)
+    } else if [
+        "notepad", "wordpad", "winword", "excel", "powerpnt", "chrome", "msedge", "firefox",
+        "brave", "opera", "vivaldi",
+    ]
+    .iter()
+    .any(|candidate| process_name.eq_ignore_ascii_case(candidate))
+    {
+        Some(SelectionCopyShortcut::ControlC)
     } else {
-        SelectionCopyShortcut::ControlC
+        // An unknown window can be a console host or an editor with an
+        // integrated terminal. UIA and WM_COPY remain available to it.
+        None
     }
 }
 
@@ -215,7 +224,6 @@ pub fn describe_foreground() -> String {
     )
 }
 
-#[allow(dead_code)]
 pub fn capture_focused_target() -> TargetSnapshot {
     let foreground = unsafe { GetForegroundWindow() };
     if foreground.is_null() {
@@ -265,11 +273,11 @@ mod tests {
     fn wezterm_never_uses_interrupt_as_its_copy_shortcut() {
         assert_eq!(
             selection_copy_shortcut_for_process("wezterm-gui"),
-            SelectionCopyShortcut::ControlInsert
+            Some(SelectionCopyShortcut::ControlInsert)
         );
         assert_eq!(
             selection_copy_shortcut_for_process("WEZTERM-GUI"),
-            SelectionCopyShortcut::ControlInsert
+            Some(SelectionCopyShortcut::ControlInsert)
         );
         assert_eq!(
             paste_shortcut_for_process("wezterm-gui"),
@@ -281,7 +289,7 @@ mod tests {
     fn normal_editors_keep_standard_copy_behavior() {
         assert_eq!(
             selection_copy_shortcut_for_process("notepad"),
-            SelectionCopyShortcut::ControlC
+            Some(SelectionCopyShortcut::ControlC)
         );
         assert_eq!(
             paste_shortcut_for_process("notepad"),
@@ -302,7 +310,7 @@ mod tests {
         ] {
             assert_eq!(
                 selection_copy_shortcut_for_process(process),
-                SelectionCopyShortcut::ControlShiftC,
+                Some(SelectionCopyShortcut::ControlShiftC),
                 "{process}"
             );
             assert_eq!(
@@ -314,11 +322,31 @@ mod tests {
     }
 
     #[test]
+    fn unknown_and_integrated_console_hosts_never_receive_an_injected_copy_chord() {
+        for process in [
+            "conhost",
+            "cmd",
+            "powershell",
+            "pwsh",
+            "python",
+            "Code",
+            "idea64",
+            "unknown",
+        ] {
+            assert_eq!(
+                selection_copy_shortcut_for_process(process),
+                None,
+                "{process}"
+            );
+        }
+    }
+
+    #[test]
     fn classic_terminal_hosts_use_control_insert() {
         for process in ["mintty", "putty", "puttytel"] {
             assert_eq!(
                 selection_copy_shortcut_for_process(process),
-                SelectionCopyShortcut::ControlInsert,
+                Some(SelectionCopyShortcut::ControlInsert),
                 "{process}"
             );
             assert_eq!(

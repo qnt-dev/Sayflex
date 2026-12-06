@@ -12,7 +12,14 @@ because both builds own the same global shortcuts and tray identity.
 - Run `cargo fmt --all -- --check` from `rust-app`.
 - Confirm the support destination is the approved HTTPS URL, or build without
   `SAYFLEX_SUPPORT_URL` so the support action stays hidden.
-- For a public direct installer, supply the approved Authenticode certificate.
+- Run `cargo deny --locked check` from `rust-app`.
+- Check that the release tag names the version in `rust-app/Cargo.toml` and
+  points to the exact candidate source. Record its published commit.
+- Public Windows builds currently use the unsigned route. Enable the
+  `SAYFLEX_REQUIRE_SIGNATURE` repository variable and provide an approved
+  Authenticode certificate when switching to signed releases.
+- Record the build tool versions in `build-manifest.json` and archive the
+  PDBs for the eight SayFlex programs with the matching installer.
 
 ## Installed interaction matrix
 
@@ -69,6 +76,8 @@ dictation text, or translated output.
 
 - Run the automated delayed-image matrix against the installed InputHost:
   `powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -Command "& 'rust-app/scripts/test-delayed-clipboard-image.ps1' -InputHostPath (Join-Path $env:LOCALAPPDATA 'Programs\SayFlex\SayFlex.InputHost.exe') -Consumers @('FixtureConsumer') -DelaySeconds @(0,1,10,60) -ReceiptPath 'rust-app/dist/delayed-clipboard-image-receipt.json'"`.
+- Close SayFlex and its workers before a silent upgrade. The installer
+  refuses to continue when the desktop mutex is active.
 - Install the exact candidate and run `rust-app/scripts/smoke-installed.ps1`
   with its installer path, witnessed evidence JSON, and
   `-DelayedImageReceiptPath rust-app/dist/delayed-clipboard-image-receipt.json`.

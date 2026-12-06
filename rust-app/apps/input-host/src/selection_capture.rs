@@ -125,7 +125,13 @@ pub fn capture_clipboard_after_release(
     let captured = clipboard::capture_selection(
         target,
         || inject::copy_message(target).map_err(|_| clipboard::ClipboardError::InvalidData),
-        || inject::copy_shortcut(shortcut).map_err(|_| clipboard::ClipboardError::InvalidData),
+        || {
+            let shortcut = shortcut.ok_or(clipboard::ClipboardError::NoText)?;
+            inject::copy_shortcut(target, shortcut).map_err(|error| match error {
+                inject::InjectionError::TargetChanged => clipboard::ClipboardError::TargetChanged,
+                _ => clipboard::ClipboardError::InvalidData,
+            })
+        },
     )?;
     let clipboard_ms = clipboard_started
         .elapsed()
@@ -134,7 +140,9 @@ pub fn capture_clipboard_after_release(
         .unwrap_or(u64::MAX);
     let method = match captured.method {
         ClipboardCaptureMethod::WindowMessage => CaptureMethod::WindowMessage,
-        ClipboardCaptureMethod::Shortcut => CaptureMethod::Shortcut(shortcut),
+        ClipboardCaptureMethod::Shortcut => {
+            CaptureMethod::Shortcut(shortcut.ok_or(clipboard::ClipboardError::NoText)?)
+        }
     };
     Ok(CapturedSelection {
         text: captured.text,

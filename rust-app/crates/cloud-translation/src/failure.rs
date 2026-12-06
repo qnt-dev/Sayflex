@@ -217,14 +217,16 @@ fn mentions_wrong_configuration(body: &str) -> bool {
 fn mentions_exhausted_allowance(body: &str) -> bool {
     let body = body.to_ascii_lowercase();
     [
-        "quota",
-        "character limit",
-        "credit",
-        "insufficient",
-        "exceeded",
+        "quota exceeded",
+        "exceeded your quota",
+        "quota has been exceeded",
+        "quota is exhausted",
+        "insufficient_quota",
+        "character allowance",
+        "insufficient credit",
+        "out of credit",
         "daily limit",
         "monthly limit",
-        "out of",
     ]
     .iter()
     .any(|marker| body.contains(marker))
@@ -323,6 +325,14 @@ mod tests {
     #[test]
     fn a_rate_limit_is_told_from_a_spent_allowance_by_the_body() {
         let slow_down = classify_response(ProviderId::DEEPL, 429, None, "Too many requests");
+        let azure_burst = classify_response(
+            ProviderId::AZURE,
+            429,
+            Some(Duration::from_secs(8)),
+            "The request limit has been exceeded. Retry in a few seconds.",
+        );
+        assert_eq!(azure_burst.cooldown(), Some(Duration::from_secs(8)));
+        assert!(matches!(azure_burst, ProviderFailure::RateLimited { .. }));
         assert!(matches!(slow_down, ProviderFailure::RateLimited { .. }));
 
         let spent = classify_response(

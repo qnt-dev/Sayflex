@@ -21,7 +21,7 @@ try {
     # familiar identifier would incorrectly accept `MIT AND Unknown-License`.
     # cargo-deny evaluates the complete SPDX expression, including AND/OR/WITH
     # semantics and the workspace policy in deny.toml.
-    & cargo deny check licenses
+    & cargo deny --locked check licenses
     if ($LASTEXITCODE -ne 0) {
         throw 'cargo-deny rejected the locked dependency license graph.'
     }
@@ -159,8 +159,11 @@ $lines.Add('## Native components')
 $lines.Add('')
 $lines.Add('- whisper.cpp and ggml (speech recognition, compiled into the speech workers): MIT.')
 $lines.Add('- Silero VAD v6.2.0 (`speech-vad/ggml-silero-v6.2.0.bin`, voice activity detection): MIT.')
-$lines.Add('- ONNX Runtime (screen-text recognition, compiled into `SayFlex.Ocr.exe`): MIT;')
-$lines.Add('  its own third-party notices: <https://github.com/microsoft/onnxruntime/blob/main/ThirdPartyNotices.txt>.')
+$lines.Add('- Skia (desktop rendering): BSD-3-Clause, upstream revision')
+$lines.Add('  <https://github.com/rust-skia/skia/tree/90af6f5c5a3ed8788b805fe6ca3fcdf28c2c2bc9>.')
+$lines.Add('- ONNX Runtime 1.28.0 (screen-text recognition, compiled into `SayFlex.Ocr.exe`): MIT.')
+$lines.Add('  The pyke distribution uses <https://github.com/pykeio/onnxruntime/tree/da9b5e364c465de65c49d91e696cd6485270757f>.')
+$lines.Add('  Its license and third-party notices are reproduced below.')
 $lines.Add('- gemmology (int8 matrix kernel in the translation worker): MIT.')
 $lines.Add('- xsimd (SIMD wrappers used by gemmology): BSD-3-Clause.')
 $lines.Add('- Microsoft Visual C++ runtime (`vcruntime140*.dll`, `msvcp140*.dll`): redistributed')
@@ -172,7 +175,13 @@ $lines.Add('')
 Add-LicenseText 'whisper.cpp and ggml (MIT)' (
     Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path (Find-PackageDirectory 'whisper-rs-sys') 'whisper.cpp\LICENSE'))
 Add-LicenseText 'Silero VAD (MIT)' ("MIT License`n`nCopyright (c) 2020-present Silero Team`n`n" + $mitText)
-Add-LicenseText 'ONNX Runtime (MIT)' ("MIT License`n`nCopyright (c) Microsoft Corporation`n`n" + $mitText)
+$nativeLicenses = Join-Path $rustRoot 'docs\third-party-licenses'
+Add-LicenseText 'Skia (BSD-3-Clause)' (
+    Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $nativeLicenses 'skia-LICENSE.txt'))
+Add-LicenseText 'ONNX Runtime (MIT)' (
+    Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $nativeLicenses 'onnxruntime-LICENSE.txt'))
+Add-LicenseText 'ONNX Runtime third-party notices' (
+    Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $nativeLicenses 'onnxruntime-ThirdPartyNotices.txt'))
 Add-LicenseText 'gemmology (MIT)' (
     Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $rustRoot 'vendor\fxtranslate\vendor\gemmology\LICENSE'))
 Add-LicenseText 'xsimd (BSD-3-Clause)' (

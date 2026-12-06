@@ -21,6 +21,7 @@ unicode-segmentation.workspace = true
 whatlang = "0.18.0"
 
 [target.'cfg(windows)'.dependencies]
+rust-platform-windows = { version = "0.8.0", path = "../platform-windows" }
 windows-sys.workspace = true
 
 [dev-dependencies]

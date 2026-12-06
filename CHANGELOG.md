@@ -7,6 +7,21 @@ new entries belong here.
 Format: newest first, grouped by product. Dates are the day the work landed,
 not the day it shipped.
 
+## 0.8.13
+
+- Improve recognition and layout in screen translation, especially for small,
+  faint or rotated text. Preserve completed blocks and corrections through retries.
+- Keep the selected languages when reopening captures and allow copying or
+  saving the original and translation independently.
+- Restore Windows clipboard ownership after dictation and remove the retired
+  Companion Orb visualizer.
+- Harden the Windows release build, update dependency advisories and attach the
+  exact build-tool versions to the packaged file manifest.
+
+## 0.8.12
+
+- See the [0.8.12 release](https://github.com/qnt-dev/Sayflex/releases/tag/v0.8.12).
+
 ## 0.8.11 - 2026-10-03
 
 ### SayFlex (rust-app)

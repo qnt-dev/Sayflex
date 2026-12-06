@@ -3,17 +3,19 @@ use std::{mem, thread};
 use rust_protocol::TargetSnapshot;
 use thiserror::Error;
 use windows_sys::Win32::{
-    Foundation::GetLastError,
+    Foundation::{GetLastError, HWND},
     UI::{
         Input::KeyboardAndMouse::{
-            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-            KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, SendInput,
-            VK_C, VK_CONTROL, VK_INSERT, VK_LCONTROL, VK_LMENU, VK_RETURN, VK_SHIFT, VK_V,
+            HKL, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+            KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC_EX,
+            MapVirtualKeyExW, SendInput, VK_C, VK_CONTROL, VK_INSERT, VK_LCONTROL, VK_LMENU,
+            VK_SHIFT, VK_V,
         },
         WindowsAndMessaging::{
-            ES_PASSWORD, GA_ROOT, GUITHREADINFO, GWL_STYLE, GetAncestor, GetClassNameW,
-            GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowThreadProcessId,
-            SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_COPY,
+            ES_PASSWORD, ES_READONLY, GA_ROOT, GUITHREADINFO, GWL_STYLE, GetAncestor,
+            GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW,
+            GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT,
+            SendMessageTimeoutW, WM_COPY, WM_NULL,
         },
     },
 };
@@ -31,6 +33,14 @@ pub enum InjectionError {
     TargetChanged,
     #[error("physical modifier keys are still held")]
     PhysicalModifiersHeld,
+    #[error("the focused field is read-only")]
+    ReadOnly,
+    #[error("the target is not responding")]
+    TargetUnavailable,
+    #[error("typing mode cannot safely insert multiple lines into this field")]
+    MultilineTyping,
+    #[error("the target keyboard layout could not resolve the shortcut")]
+    ShortcutUnavailable,
     #[error("SendInput accepted {sent} of {expected} events (Win32 {win32})")]
     Partial {
         sent: u32,
@@ -135,6 +145,9 @@ fn native_edit_supported(class_name: &str, style: isize) -> Result<bool, Injecti
     if style & ES_PASSWORD as isize != 0 {
         return Err(InjectionError::Protected);
     }
+    if style & ES_READONLY as isize != 0 {
+        return Err(InjectionError::ReadOnly);
+    }
     Ok(true)
 }
 
@@ -171,20 +184,71 @@ pub fn ensure_target_not_protected(target: TargetSnapshot) -> Result<u64, Inject
     Ok(information.hwndFocus as usize as u64)
 }
 
-pub fn copy_shortcut(shortcut: SelectionCopyShortcut) -> Result<(), InjectionError> {
+pub fn copy_shortcut(
+    target: TargetSnapshot,
+    shortcut: SelectionCopyShortcut,
+) -> Result<(), InjectionError> {
+    let layout = foreground_shortcut_layout(target)?;
     match shortcut {
-        SelectionCopyShortcut::ControlC => send_control_shortcut(VK_C, false),
-        SelectionCopyShortcut::ControlShiftC => send_control_shortcut(VK_C, true),
-        SelectionCopyShortcut::ControlInsert => send_control_shortcut(VK_INSERT, false),
+        SelectionCopyShortcut::ControlC => send_control_shortcut(layout, VK_C, false),
+        SelectionCopyShortcut::ControlShiftC => send_control_shortcut(layout, VK_C, true),
+        SelectionCopyShortcut::ControlInsert => send_control_shortcut(layout, VK_INSERT, false),
     }
 }
 
-pub fn paste_shortcut(shortcut: PasteShortcut) -> Result<(), InjectionError> {
+pub fn paste_shortcut(
+    target: TargetSnapshot,
+    shortcut: PasteShortcut,
+) -> Result<(), InjectionError> {
+    let layout = foreground_shortcut_layout(target)?;
     match shortcut {
-        PasteShortcut::ControlV => send_control_shortcut(VK_V, false),
-        PasteShortcut::ControlShiftV => send_control_shortcut(VK_V, true),
-        PasteShortcut::ShiftInsert => send_shift_shortcut(VK_INSERT),
+        PasteShortcut::ControlV => send_control_shortcut(layout, VK_V, false),
+        PasteShortcut::ControlShiftV => send_control_shortcut(layout, VK_V, true),
+        PasteShortcut::ShiftInsert => send_shift_shortcut(layout, VK_INSERT),
     }
+}
+
+fn foreground_shortcut_layout(target: TargetSnapshot) -> Result<HKL, InjectionError> {
+    if !is_foreground(target) {
+        return Err(InjectionError::TargetChanged);
+    }
+    let focused = crate::target::capture_focused_target();
+    if !is_foreground(target) {
+        return Err(InjectionError::TargetChanged);
+    }
+    let layout = focused.keyboard_layout as usize as HKL;
+    if focused.thread_id == 0 || layout.is_null() {
+        return Err(InjectionError::ShortcutUnavailable);
+    }
+    Ok(layout)
+}
+
+pub fn check_paste_target_responsive(target: TargetSnapshot) -> Result<(), InjectionError> {
+    let focused = ensure_target_not_protected(target)?;
+    let window = if focused == 0 {
+        target.window_handle
+    } else {
+        focused
+    };
+    let mut ignored = 0;
+    let responded = unsafe {
+        SendMessageTimeoutW(
+            window as usize as HWND,
+            WM_NULL,
+            0,
+            0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+            250,
+            &mut ignored,
+        )
+    };
+    if responded == 0 {
+        return Err(InjectionError::TargetUnavailable);
+    }
+    if focused != ensure_target_not_protected(target)? {
+        return Err(InjectionError::TargetChanged);
+    }
+    Ok(())
 }
 
 pub fn copy_message(target: TargetSnapshot) -> Result<(), InjectionError> {
@@ -234,7 +298,14 @@ pub fn is_foreground(target: TargetSnapshot) -> bool {
     if target.window_handle == 0 || target.process_id == 0 {
         return false;
     }
-    foreground_window_handle() == target.window_handle
+    if foreground_window_handle() != target.window_handle {
+        return false;
+    }
+    let mut process_id = 0;
+    unsafe {
+        GetWindowThreadProcessId(target.window_handle as usize as HWND, &mut process_id);
+    }
+    process_id == target.process_id
 }
 
 pub fn foreground_window_handle() -> u64 {
@@ -251,20 +322,25 @@ pub fn foreground_window_handle() -> u64 {
 /// between batches, so a switch to another window stops the typing.
 const TYPED_BATCH: usize = 24;
 
-/// Types `text` as Unicode keystrokes, without the clipboard. A line break is
-/// typed as Enter. Returns `TargetChanged` if the target lost the foreground
-/// before anything was typed, and `Partial` if it lost it part way through.
+/// Types one line as Unicode keystrokes without activating the target's Enter
+/// shortcut. Multi-line text remains available to copy or insert through an
+/// adapter that supports replacing a native text selection.
 pub fn type_text(target: TargetSnapshot, text: &str) -> Result<(), InjectionError> {
     ensure_injection_safe()?;
-    let units = text
-        .replace("\r\n", "\n")
-        .encode_utf16()
-        .collect::<Vec<_>>();
+    let units = unicode_typing_units(text)?;
+    let focused = ensure_target_not_protected(target)?;
     let mut typed = 0_u32;
     for batch in units.chunks(TYPED_BATCH) {
-        if !is_foreground(target) {
+        let check_focus = ensure_injection_safe().and_then(|()| {
+            if ensure_target_not_protected(target)? == focused {
+                Ok(())
+            } else {
+                Err(InjectionError::TargetChanged)
+            }
+        });
+        if let Err(error) = check_focus {
             return Err(if typed == 0 {
-                InjectionError::TargetChanged
+                error
             } else {
                 InjectionError::Partial {
                     sent: typed,
@@ -275,16 +351,7 @@ pub fn type_text(target: TargetSnapshot, text: &str) -> Result<(), InjectionErro
         }
         let inputs = batch
             .iter()
-            .flat_map(|unit| {
-                if *unit == u16::from(b'\n') {
-                    [
-                        scan_code_key(VK_RETURN, false),
-                        scan_code_key(VK_RETURN, true),
-                    ]
-                } else {
-                    [unicode_key(*unit, false), unicode_key(*unit, true)]
-                }
-            })
+            .flat_map(|unit| [unicode_key(*unit, false), unicode_key(*unit, true)])
             .collect::<Vec<_>>();
         if let Err(error) = send(&inputs) {
             return Err(if typed == 0 {
@@ -302,6 +369,13 @@ pub fn type_text(target: TargetSnapshot, text: &str) -> Result<(), InjectionErro
     Ok(())
 }
 
+fn unicode_typing_units(text: &str) -> Result<Vec<u16>, InjectionError> {
+    if text.contains(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}']) {
+        return Err(InjectionError::MultilineTyping);
+    }
+    Ok(text.encode_utf16().collect())
+}
+
 fn unicode_key(unit: u16, key_up: bool) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
@@ -317,16 +391,24 @@ fn unicode_key(unit: u16, key_up: bool) -> INPUT {
     }
 }
 
-fn scan_code_key(virtual_key: u16, key_up: bool) -> INPUT {
-    marked_scan_code_key(virtual_key, key_up, SYNTHETIC_MARKER)
+fn scan_code_key(layout: HKL, virtual_key: u16, key_up: bool) -> Result<INPUT, InjectionError> {
+    marked_scan_code_key(layout, virtual_key, key_up, SYNTHETIC_MARKER)
 }
 
-fn marked_scan_code_key(virtual_key: u16, key_up: bool, marker: usize) -> INPUT {
-    // SAFETY: MapVirtualKeyW has no pointer parameters. VK-to-scan translation
-    // produces the physical metadata required by Raw Input applications.
-    let mapped = unsafe { MapVirtualKeyW(u32::from(virtual_key), MAPVK_VK_TO_VSC_EX) };
+fn marked_scan_code_key(
+    layout: HKL,
+    virtual_key: u16,
+    key_up: bool,
+    marker: usize,
+) -> Result<INPUT, InjectionError> {
+    // Scan codes preserve the physical metadata required by Raw Input, but the
+    // mapping must be the current layout of the focus thread receiving them.
+    let mapped = unsafe { MapVirtualKeyExW(u32::from(virtual_key), MAPVK_VK_TO_VSC_EX, layout) };
+    if mapped == 0 {
+        return Err(InjectionError::ShortcutUnavailable);
+    }
     let extended = matches!(mapped & 0xff00, 0xe000 | 0xe100);
-    INPUT {
+    Ok(INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
@@ -339,38 +421,39 @@ fn marked_scan_code_key(virtual_key: u16, key_up: bool, marker: usize) -> INPUT 
                 dwExtraInfo: marker,
             },
         },
-    }
+    })
 }
 
 pub fn send_e2e_hotkey(trigger: u16) -> Result<(), InjectionError> {
+    let layout = foreground_shortcut_layout(crate::target::capture_target())?;
     let inputs = [
-        marked_scan_code_key(VK_LCONTROL, false, E2E_HOTKEY_MARKER),
-        marked_scan_code_key(VK_LMENU, false, E2E_HOTKEY_MARKER),
-        marked_scan_code_key(trigger, false, E2E_HOTKEY_MARKER),
-        marked_scan_code_key(trigger, true, E2E_HOTKEY_MARKER),
-        marked_scan_code_key(VK_LMENU, true, E2E_HOTKEY_MARKER),
-        marked_scan_code_key(VK_LCONTROL, true, E2E_HOTKEY_MARKER),
+        marked_scan_code_key(layout, VK_LCONTROL, false, E2E_HOTKEY_MARKER)?,
+        marked_scan_code_key(layout, VK_LMENU, false, E2E_HOTKEY_MARKER)?,
+        marked_scan_code_key(layout, trigger, false, E2E_HOTKEY_MARKER)?,
+        marked_scan_code_key(layout, trigger, true, E2E_HOTKEY_MARKER)?,
+        marked_scan_code_key(layout, VK_LMENU, true, E2E_HOTKEY_MARKER)?,
+        marked_scan_code_key(layout, VK_LCONTROL, true, E2E_HOTKEY_MARKER)?,
     ];
     send(&inputs)
 }
 
-fn send_control_shortcut(key: u16, with_shift: bool) -> Result<(), InjectionError> {
+fn send_control_shortcut(layout: HKL, key: u16, with_shift: bool) -> Result<(), InjectionError> {
     ensure_injection_safe()?;
     let inputs = if with_shift {
         vec![
-            scan_code_key(VK_CONTROL, false),
-            scan_code_key(VK_SHIFT, false),
-            scan_code_key(key, false),
-            scan_code_key(key, true),
-            scan_code_key(VK_SHIFT, true),
-            scan_code_key(VK_CONTROL, true),
+            scan_code_key(layout, VK_CONTROL, false)?,
+            scan_code_key(layout, VK_SHIFT, false)?,
+            scan_code_key(layout, key, false)?,
+            scan_code_key(layout, key, true)?,
+            scan_code_key(layout, VK_SHIFT, true)?,
+            scan_code_key(layout, VK_CONTROL, true)?,
         ]
     } else {
         vec![
-            scan_code_key(VK_CONTROL, false),
-            scan_code_key(key, false),
-            scan_code_key(key, true),
-            scan_code_key(VK_CONTROL, true),
+            scan_code_key(layout, VK_CONTROL, false)?,
+            scan_code_key(layout, key, false)?,
+            scan_code_key(layout, key, true)?,
+            scan_code_key(layout, VK_CONTROL, true)?,
         ]
     };
     match send(&inputs) {
@@ -383,12 +466,12 @@ fn send_control_shortcut(key: u16, with_shift: bool) -> Result<(), InjectionErro
                 let key_down_at = if with_shift { 3 } else { 2 };
                 let key_up_at = key_down_at + 1;
                 if sent >= key_down_at && sent < key_up_at {
-                    owned_key_ups.push(scan_code_key(key, true));
+                    owned_key_ups.push(inputs[key_down_at as usize]);
                 }
                 if with_shift && (2..5).contains(&sent) {
-                    owned_key_ups.push(scan_code_key(VK_SHIFT, true));
+                    owned_key_ups.push(inputs[4]);
                 }
-                owned_key_ups.push(scan_code_key(VK_CONTROL, true));
+                owned_key_ups.push(inputs[inputs.len() - 1]);
                 release_owned_keys_best_effort(&owned_key_ups);
             }
             Err(error)
@@ -397,13 +480,13 @@ fn send_control_shortcut(key: u16, with_shift: bool) -> Result<(), InjectionErro
     }
 }
 
-fn send_shift_shortcut(key: u16) -> Result<(), InjectionError> {
+fn send_shift_shortcut(layout: HKL, key: u16) -> Result<(), InjectionError> {
     ensure_injection_safe()?;
     let inputs = [
-        scan_code_key(VK_SHIFT, false),
-        scan_code_key(key, false),
-        scan_code_key(key, true),
-        scan_code_key(VK_SHIFT, true),
+        scan_code_key(layout, VK_SHIFT, false)?,
+        scan_code_key(layout, key, false)?,
+        scan_code_key(layout, key, true)?,
+        scan_code_key(layout, VK_SHIFT, true)?,
     ];
     match send(&inputs) {
         Ok(()) => Ok(()),
@@ -411,9 +494,9 @@ fn send_shift_shortcut(key: u16) -> Result<(), InjectionError> {
             if (1..inputs.len() as u32).contains(&sent) {
                 let mut owned_key_ups = Vec::with_capacity(2);
                 if (2..3).contains(&sent) {
-                    owned_key_ups.push(scan_code_key(key, true));
+                    owned_key_ups.push(inputs[2]);
                 }
-                owned_key_ups.push(scan_code_key(VK_SHIFT, true));
+                owned_key_ups.push(inputs[3]);
                 release_owned_keys_best_effort(&owned_key_ups);
             }
             Err(error)
@@ -466,7 +549,32 @@ fn send(inputs: &[INPUT]) -> Result<(), InjectionError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ES_PASSWORD, is_native_edit_class, native_edit_supported};
+    use super::{
+        ES_PASSWORD, ES_READONLY, InjectionError, is_native_edit_class, native_edit_supported,
+        unicode_typing_units,
+    };
+
+    #[test]
+    fn readonly_native_edit_does_not_fall_through_to_another_insertion_adapter() {
+        assert!(matches!(
+            native_edit_supported("RichEdit50W", ES_READONLY as isize),
+            Err(InjectionError::ReadOnly)
+        ));
+    }
+
+    #[test]
+    fn typing_a_multiline_payload_is_rejected_before_any_key_can_be_sent() {
+        for source in ["one\ntwo", "one\rtwo", "one\r\ntwo", "one\u{2028}two"] {
+            assert!(matches!(
+                unicode_typing_units(source),
+                Err(InjectionError::MultilineTyping)
+            ));
+        }
+        assert_eq!(
+            unicode_typing_units("ok 🚀").unwrap(),
+            "ok 🚀".encode_utf16().collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn a_native_password_is_a_terminal_denial_not_an_unsupported_adapter() {

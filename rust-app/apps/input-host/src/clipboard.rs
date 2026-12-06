@@ -1,7 +1,11 @@
 use std::{
+    cell::RefCell,
     ffi::c_void,
     mem, ptr,
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -27,9 +31,9 @@ use windows_sys::Win32::{
     },
     UI::WindowsAndMessaging::{
         CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GA_ROOT,
-        GWLP_USERDATA, GetAncestor, GetForegroundWindow, GetWindowLongPtrW,
-        GetWindowThreadProcessId, HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW, RegisterClassW,
-        SetWindowLongPtrW, TranslateMessage, WM_NCCREATE, WM_RENDERFORMAT, WNDCLASSW,
+        GWLP_USERDATA, GetAncestor, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_MESSAGE,
+        KillTimer, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SetTimer, SetWindowLongPtrW,
+        TranslateMessage, WM_NCCREATE, WM_RENDERFORMAT, WM_TIMER, WNDCLASSW,
     },
 };
 
@@ -51,8 +55,6 @@ pub enum ClipboardError {
     Protected,
     #[error("paste shortcut injection failed")]
     Paste,
-    #[error("the target did not request the insertion payload")]
-    NotDelivered,
     #[error("paste was dispatched but delivery is unconfirmed; do not retry automatically")]
     DeliveryUnconfirmed,
     #[error("the clipboard was superseded before the target requested the insertion payload")]
@@ -147,6 +149,10 @@ pub(crate) fn begin_clipboard_transaction() -> Result<MutexGuard<'static, ()>, C
 // alive long enough for that editor to read the already-materialized payload;
 // restoring immediately after an anonymous read races the actual target.
 const PASTE_READ_POLL_INTERVAL: Duration = Duration::from_millis(2);
+const RESTORE_RETRY_TIMER: usize = 1;
+const RESTORE_RETRY_PERIOD_MS: u32 = 250;
+const RESTORE_IDLE_ATTEMPTS: u8 = 8;
+const CLIPBOARD_OPEN_ATTEMPTS: usize = 12;
 const RENDER_WINDOW_CLASS: &[u16] = &[
     b'S' as u16,
     b'a' as u16,
@@ -185,19 +191,33 @@ struct ClipboardRenderState {
     target_process_id: u32,
     target_window_handle: u64,
     generation: u64,
+    active: bool,
     rendered: bool,
     target_requested: bool,
     render_failed: bool,
+    foreign_render_logged: bool,
     /// ANSI text renders requested by consumers. Windows would otherwise
     /// synthesize CF_TEXT silently; offering it ourselves makes every such
     /// request visible in the diagnostic log.
     ansi_renders: u32,
+    pending_restore: Option<PendingRestore>,
+}
+
+struct PendingRestore {
+    snapshot: ClipboardSnapshot,
+    publication: ClipboardPublication,
+    remaining_idle_attempts: u8,
 }
 
 impl ClipboardRenderState {
     /// Some consumer has materialized the payload, as Unicode or as ANSI text.
     fn any_rendered(&self) -> bool {
         self.rendered || self.ansi_renders > 0
+    }
+
+    fn retire_payload(&mut self) {
+        self.active = false;
+        self.payload.clear();
     }
 }
 
@@ -212,11 +232,12 @@ struct ClipboardPublication {
 /// insertion worker distinguish a target read from mere SendInput acceptance.
 pub struct ClipboardPasteHost {
     hwnd: HWND,
-    state: Box<ClipboardRenderState>,
+    state: Box<RefCell<ClipboardRenderState>>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl ClipboardPasteHost {
-    pub fn create() -> Result<Self, ClipboardError> {
+    pub(crate) fn create(shutting_down: Arc<AtomicBool>) -> Result<Self, ClipboardError> {
         let instance = unsafe { GetModuleHandleW(ptr::null()) };
         if instance.is_null() {
             return Err(ClipboardError::Allocation);
@@ -234,8 +255,8 @@ impl ClipboardPasteHost {
             let _ = RegisterClassW(&raw const class);
         }
 
-        let mut state = Box::<ClipboardRenderState>::default();
-        let state_pointer = (&mut *state as *mut ClipboardRenderState).cast::<c_void>();
+        let mut state = Box::<RefCell<ClipboardRenderState>>::default();
+        let state_pointer = (&mut *state as *mut RefCell<ClipboardRenderState>).cast::<c_void>();
         let hwnd = unsafe {
             CreateWindowExW(
                 0,
@@ -255,7 +276,11 @@ impl ClipboardPasteHost {
         if hwnd.is_null() {
             return Err(ClipboardError::Allocation);
         }
-        Ok(Self { hwnd, state })
+        Ok(Self {
+            hwnd,
+            state,
+            shutting_down,
+        })
     }
 
     fn publish_if_unchanged(
@@ -266,23 +291,21 @@ impl ClipboardPasteHost {
         target_window_handle: u64,
     ) -> Result<ClipboardPublication, ClipboardError> {
         let mut private_payloads = private_format_payloads()?;
-        let generation = self.state.generation.wrapping_add(1).max(1);
+        let generation = self.state.borrow().generation.wrapping_add(1).max(1);
         let publication = with_open_clipboard_owner(self.hwnd, || {
             let current_sequence = unsafe { GetClipboardSequenceNumber() };
             publish_if_sequence_current(expected_sequence, current_sequence, || {
-                self.state.payload.clear();
-                self.state.payload.push_str(payload);
-                self.state.target_process_id = target_process_id;
-                self.state.target_window_handle = target_window_handle;
-                self.state.generation = generation;
-                self.state.rendered = false;
-                self.state.target_requested = false;
-                self.state.render_failed = false;
-                self.state.ansi_renders = 0;
-
                 if unsafe { EmptyClipboard() } == 0 {
                     return Err(ClipboardError::Busy);
                 }
+                *self.state.borrow_mut() = ClipboardRenderState {
+                    payload: payload.to_owned(),
+                    target_process_id,
+                    target_window_handle,
+                    generation,
+                    active: true,
+                    ..ClipboardRenderState::default()
+                };
                 // A null handle advertises delayed rendering. Windows sends
                 // WM_RENDERFORMAT only when a consumer actually requests text.
                 unsafe {
@@ -315,60 +338,84 @@ impl ClipboardPasteHost {
     fn await_target_read(
         &mut self,
         target_still_focused: impl Fn() -> bool,
-        verification_available: bool,
         mut target_contains_payload: impl FnMut() -> bool,
     ) -> Result<ClipboardReadOutcome, ClipboardError> {
-        let started = Instant::now();
         let deadline = Instant::now() + PASTE_READ_ACK_TIMEOUT;
         loop {
             self.pump_messages();
-            if self.state.render_failed {
-                return Err(ClipboardError::Allocation);
+            let (render_failed, any_rendered, target_requested) = {
+                let state = self.state.borrow();
+                (
+                    state.render_failed,
+                    state.any_rendered(),
+                    state.target_requested,
+                )
+            };
+            if render_failed {
+                return Err(ClipboardError::DeliveryUnconfirmed);
             }
-            if let Some(outcome) =
-                acknowledged_read_outcome(&self.state, &mut target_contains_payload)
-            {
+            if let Some(outcome) = acknowledged_read_outcome(
+                any_rendered,
+                target_requested,
+                &mut target_contains_payload,
+            ) {
                 if outcome == ClipboardReadOutcome::TargetRead {
                     self.wait_until_clipboard_released(deadline);
                 }
                 return Ok(outcome);
             }
-            if !self.owns_clipboard() {
-                return Ok(if self.state.any_rendered() {
-                    ClipboardReadOutcome::DispatchedUnverified
-                } else {
-                    ClipboardReadOutcome::Superseded
-                });
-            }
-            if !target_still_focused() {
-                return Ok(if self.state.any_rendered() {
-                    ClipboardReadOutcome::DispatchedUnverified
-                } else {
-                    ClipboardReadOutcome::TargetChanged
-                });
-            }
-            if self.state.any_rendered()
-                && !verification_available
-                && started.elapsed() >= PASTE_READ_ACK_TIMEOUT
+            if self.shutting_down.load(Ordering::Acquire)
+                || !self.owns_clipboard()
+                || !target_still_focused()
+                || Instant::now() >= deadline
             {
-                return Ok(ClipboardReadOutcome::DispatchedUnverified);
-            }
-            if Instant::now() >= deadline {
-                return Ok(if self.state.any_rendered() {
+                return Ok(if any_rendered {
                     ClipboardReadOutcome::DispatchedUnverified
                 } else {
-                    ClipboardReadOutcome::TimedOut
+                    ClipboardReadOutcome::NoRead
                 });
             }
             thread::sleep(PASTE_READ_POLL_INTERVAL);
         }
     }
 
-    fn materialize_if_owned(&mut self) -> Result<(), ClipboardError> {
-        if !self.owns_clipboard() || self.state.rendered {
-            return Ok(());
+    fn finish_publication(
+        &mut self,
+        snapshot: ClipboardSnapshot,
+        publication: ClipboardPublication,
+    ) -> Result<bool, ClipboardError> {
+        // Revoke the temporary payload before restoration. The host can still
+        // own the previous, already materialized formats after EmptyClipboard.
+        self.state.borrow_mut().retire_payload();
+        let generation = self.state.borrow().generation;
+        let restored = restore_snapshot_if_owned(
+            self.hwnd,
+            generation,
+            &snapshot,
+            publication,
+            CLIPBOARD_OPEN_ATTEMPTS,
+        );
+        if restored.is_err() {
+            self.state.borrow_mut().pending_restore = Some(PendingRestore {
+                snapshot,
+                publication,
+                remaining_idle_attempts: RESTORE_IDLE_ATTEMPTS,
+            });
+            // Retry on the existing message-pumped STA without touching a
+            // clipboard owned by another capture/insertion transaction.
+            if unsafe {
+                SetTimer(
+                    self.hwnd,
+                    RESTORE_RETRY_TIMER,
+                    RESTORE_RETRY_PERIOD_MS,
+                    None,
+                )
+            } == 0
+            {
+                crate::diagnostic_line("clipboard_transaction restore=retry_timer_unavailable");
+            }
         }
-        with_open_clipboard_owner(self.hwnd, || render_payload(&mut self.state))
+        restored
     }
 
     fn owns_clipboard(&self) -> bool {
@@ -378,50 +425,15 @@ impl ClipboardPasteHost {
     fn owns_publication(&self, publication: ClipboardPublication) -> bool {
         publication_still_owned(
             publication,
-            self.state.generation,
+            self.state.borrow().generation,
             unsafe { GetClipboardSequenceNumber() },
             unsafe { GetClipboardOwner() } as usize as u64,
             self.hwnd as usize as u64,
         )
     }
 
-    fn restore_snapshot_if_owned(
-        &self,
-        snapshot: &ClipboardSnapshot,
-        publication: ClipboardPublication,
-    ) -> Result<bool, ClipboardError> {
-        let mut formats = snapshot.prepare_restore()?;
-        let active_generation = self.state.generation;
-        let host_window = self.hwnd as usize as u64;
-        with_open_clipboard_owner(self.hwnd, || {
-            restore_preserved_formats_if_publication_owned(
-                &mut formats,
-                publication,
-                active_generation,
-                unsafe { GetClipboardSequenceNumber() },
-                unsafe { GetClipboardOwner() } as usize as u64,
-                host_window,
-                || {
-                    if unsafe { EmptyClipboard() } == 0 {
-                        Err(ClipboardError::Busy)
-                    } else {
-                        Ok(())
-                    }
-                },
-                |format| {
-                    let accepted = unsafe { SetClipboardData(format.format, format.handle) };
-                    if accepted.is_null() {
-                        return Err(ClipboardError::Allocation);
-                    }
-                    format.release_to_clipboard();
-                    Ok(())
-                },
-            )
-        })
-    }
-
     fn wait_until_clipboard_released(&mut self, deadline: Instant) {
-        while Instant::now() < deadline {
+        while !self.shutting_down.load(Ordering::Acquire) && Instant::now() < deadline {
             if unsafe { OpenClipboard(self.hwnd) } != 0 {
                 unsafe {
                     let _ = CloseClipboard();
@@ -444,9 +456,107 @@ impl ClipboardPasteHost {
     }
 }
 
+fn restore_snapshot_if_owned(
+    hwnd: HWND,
+    active_generation: u64,
+    snapshot: &ClipboardSnapshot,
+    publication: ClipboardPublication,
+    open_attempts: usize,
+) -> Result<bool, ClipboardError> {
+    let host_window = hwnd as usize as u64;
+    if !publication_still_owned(
+        publication,
+        active_generation,
+        unsafe { GetClipboardSequenceNumber() },
+        unsafe { GetClipboardOwner() } as usize as u64,
+        host_window,
+    ) {
+        return Ok(false);
+    }
+    let mut formats = snapshot.prepare_restore()?;
+    with_open_clipboard_attempts(hwnd, open_attempts, || {
+        restore_preserved_formats_if_publication_owned(
+            &mut formats,
+            publication,
+            active_generation,
+            unsafe { GetClipboardSequenceNumber() },
+            unsafe { GetClipboardOwner() } as usize as u64,
+            host_window,
+            || {
+                if unsafe { EmptyClipboard() } == 0 {
+                    Err(ClipboardError::Busy)
+                } else {
+                    Ok(())
+                }
+            },
+            |format| {
+                let accepted = unsafe { SetClipboardData(format.format, format.handle) };
+                if accepted.is_null() {
+                    return Err(ClipboardError::Allocation);
+                }
+                format.release_to_clipboard();
+                Ok(())
+            },
+        )
+    })
+}
+
+fn retry_pending_restore(
+    hwnd: HWND,
+    state: &RefCell<ClipboardRenderState>,
+    idle: bool,
+) -> Result<(), ClipboardError> {
+    let (active_generation, mut pending) = {
+        let Ok(mut state) = state.try_borrow_mut() else {
+            return Err(ClipboardError::Busy);
+        };
+        let Some(pending) = state.pending_restore.take() else {
+            unsafe {
+                KillTimer(hwnd, RESTORE_RETRY_TIMER);
+            }
+            return Ok(());
+        };
+        (state.generation, pending)
+    };
+    if idle {
+        pending.remaining_idle_attempts = pending.remaining_idle_attempts.saturating_sub(1);
+    }
+    let result = restore_snapshot_if_owned(
+        hwnd,
+        active_generation,
+        &pending.snapshot,
+        pending.publication,
+        if idle { 1 } else { CLIPBOARD_OPEN_ATTEMPTS },
+    );
+    match result {
+        Ok(_) => {
+            unsafe {
+                KillTimer(hwnd, RESTORE_RETRY_TIMER);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if pending.remaining_idle_attempts == 0 {
+                unsafe {
+                    KillTimer(hwnd, RESTORE_RETRY_TIMER);
+                }
+                crate::diagnostic_line(&format!(
+                    "clipboard_transaction restore=retry_limit error={error}"
+                ));
+            }
+            state.borrow_mut().pending_restore = Some(pending);
+            Err(error)
+        }
+    }
+}
+
 impl Drop for ClipboardPasteHost {
     fn drop(&mut self) {
-        let _ = self.materialize_if_owned();
+        if let Err(error) = retry_pending_restore(self.hwnd, &self.state, false) {
+            crate::diagnostic_line(&format!(
+                "clipboard_transaction restore=failed after=shutdown error={error}"
+            ));
+        }
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
@@ -458,16 +568,15 @@ enum ClipboardReadOutcome {
     TargetVerified,
     TargetRead,
     DispatchedUnverified,
-    Superseded,
-    TargetChanged,
-    TimedOut,
+    NoRead,
 }
 
 fn acknowledged_read_outcome(
-    state: &ClipboardRenderState,
+    any_rendered: bool,
+    target_requested: bool,
     mut target_contains_payload: impl FnMut() -> bool,
 ) -> Option<ClipboardReadOutcome> {
-    if state.any_rendered() && state.target_requested {
+    if any_rendered && target_requested {
         // The identified target already requested this exact payload. An
         // optional UIA provider must not delay that independent proof.
         Some(ClipboardReadOutcome::TargetRead)
@@ -493,97 +602,86 @@ unsafe extern "system" fn clipboard_render_window_proc(
             }
         }
     }
-    let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut ClipboardRenderState;
-    if message == WM_RENDERFORMAT && wparam as u32 == u32::from(CF_TEXT) && !state.is_null() {
-        let requester = unsafe { GetOpenClipboardWindow() };
-        let mut requester_process_id = 0;
-        if !requester.is_null() {
-            unsafe {
-                GetWindowThreadProcessId(requester, &mut requester_process_id);
-            }
+    let state =
+        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<ClipboardRenderState>;
+    if message == WM_TIMER && wparam == RESTORE_RETRY_TIMER {
+        if let Some(state) = unsafe { state.as_ref() }
+            && let Ok(_transaction) = begin_clipboard_transaction()
+        {
+            let _ = retry_pending_restore(hwnd, state, true);
         }
-        let state = unsafe { &mut *state };
-        state.ansi_renders = state.ansi_renders.saturating_add(1);
-        // Windows used to synthesize this format from CF_UNICODETEXT, which
-        // counted as the target reading the payload. Keep that meaning.
-        let requester_root = if requester.is_null() {
-            requester
-        } else {
-            let root = unsafe { GetAncestor(requester, GA_ROOT) };
-            if root.is_null() { requester } else { root }
-        };
-        if request_is_from_target(
-            requester_process_id,
-            state.target_process_id,
-            requester_root as usize as u64,
-            state.target_window_handle,
-        ) {
-            state.target_requested = true;
+        return 0;
+    }
+    let format = wparam as u32;
+    if message != WM_RENDERFORMAT
+        || ![u32::from(CF_TEXT), u32::from(CF_UNICODETEXT)].contains(&format)
+    {
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    let Some(state) = (unsafe { state.as_ref() }) else {
+        return 0;
+    };
+    let Ok(mut state) = state.try_borrow_mut() else {
+        return 0;
+    };
+    if !state.active {
+        return 0;
+    }
+
+    let requester = unsafe { GetOpenClipboardWindow() };
+    let mut requester_process_id = 0;
+    if !requester.is_null() {
+        unsafe {
+            GetWindowThreadProcessId(requester, &mut requester_process_id);
         }
-        // The same conversion Windows would have synthesized: the system
-        // ANSI code page. A character outside it becomes '?', which is the
-        // reason this request is worth recording.
+    }
+    let requester_root = if requester.is_null() {
+        requester
+    } else {
+        let root = unsafe { GetAncestor(requester, GA_ROOT) };
+        if root.is_null() { requester } else { root }
+    };
+    let target_match = request_is_from_target(
+        requester_process_id,
+        state.target_process_id,
+        requester_root as usize as u64,
+        state.target_window_handle,
+    );
+    if requester_process_id != 0 && !target_match {
+        // An identifiable background reader must not materialize dictation.
+        // NULL remains compatible with targets that call OpenClipboard(NULL).
+        if !state.foreign_render_logged {
+            state.foreign_render_logged = true;
+            crate::diagnostic_line(&format!(
+                "clipboard_transaction action=render result=deferred_foreign requester_pid={requester_process_id} target_pid={}",
+                state.target_process_id,
+            ));
+        }
+        return 0;
+    }
+    let rendered = if format == u32::from(CF_TEXT) {
         let lossy = !fits_ansi_code_page(&state.payload);
         crate::diagnostic_line(&format!(
             "clipboard_transaction action=render format=CF_TEXT requester_pid={requester_process_id} target_pid={} ansi_code_page={} lossy={lossy}",
             state.target_process_id,
             unsafe { GetACP() },
         ));
-        if render_ansi_payload(state).is_err() {
-            state.render_failed = true;
-        }
-        return 0;
-    }
-    if message == WM_RENDERFORMAT && wparam as u32 == u32::from(CF_UNICODETEXT) && !state.is_null()
-    {
-        let requester = unsafe { GetOpenClipboardWindow() };
-        let mut requester_process_id = 0;
-        if !requester.is_null() {
-            unsafe {
-                GetWindowThreadProcessId(requester, &mut requester_process_id);
-            }
-        }
-        let state = unsafe { &mut *state };
-        let foreground = unsafe { GetForegroundWindow() };
-        let foreground_root = if foreground.is_null() {
-            foreground
-        } else {
-            let root = unsafe { GetAncestor(foreground, GA_ROOT) };
-            if root.is_null() { foreground } else { root }
-        };
-        let foreground_is_target = foreground_root as usize as u64 == state.target_window_handle;
-        let requester_root = if requester.is_null() {
-            requester
-        } else {
-            let root = unsafe { GetAncestor(requester, GA_ROOT) };
-            if root.is_null() { requester } else { root }
-        };
-        // OpenClipboard(NULL) deliberately provides no requester identity.
-        // Foreground equality is not proof that the target read the payload:
-        // clipboard brokers and WSL/RDP synchronizers can read while that same
-        // window remains foreground. Such reads merely materialize the data;
-        // the transaction lease below keeps it available to the real target.
-        state.target_requested = request_is_from_target(
-            requester_process_id,
-            state.target_process_id,
-            requester_root as usize as u64,
-            state.target_window_handle,
-        );
+        render_ansi_payload(&mut state).map(|()| {
+            state.ansi_renders = state.ansi_renders.saturating_add(1);
+        })
+    } else {
         crate::diagnostic_line(&format!(
-            "clipboard_transaction action=render requester_pid={requester_process_id} target_pid={} requester_root_hwnd={} foreground_hwnd={} target_hwnd={} foreground_match={} target_match={}",
-            state.target_process_id,
-            requester_root as usize as u64,
-            foreground_root as usize as u64,
-            state.target_window_handle,
-            foreground_is_target,
-            state.target_requested,
+            "clipboard_transaction action=render requester_pid={requester_process_id} target_pid={} requester_root_hwnd={} target_hwnd={} target_match={target_match}",
+            state.target_process_id, requester_root as usize as u64, state.target_window_handle,
         ));
-        if render_payload(state).is_err() {
-            state.render_failed = true;
-        }
-        return 0;
+        render_payload(&mut state)
+    };
+    if rendered.is_ok() {
+        state.target_requested |= target_match;
+    } else {
+        state.render_failed = true;
     }
-    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    0
 }
 
 fn render_payload(state: &mut ClipboardRenderState) -> Result<(), ClipboardError> {
@@ -1230,9 +1328,8 @@ pub enum ClipboardPasteDisposition {
     /// The target requested the payload, then another clipboard owner took
     /// over. Its newer contents are preserved and must never be overwritten.
     PayloadReadAndSuperseded,
-    /// The paste shortcut was dispatched and the delayed payload remained
-    /// available for the compatibility lease, but the target exposes no safe
-    /// acknowledgement channel. The previous IDataObject was restored.
+    /// A reader materialized the payload and the previous clipboard was
+    /// restored. The target's own read could not be independently verified.
     DispatchedUnverifiedAndRestored,
 }
 
@@ -1257,7 +1354,6 @@ pub struct ClipboardPasteReceipt {
 pub fn dispatch_paste(
     host: &mut ClipboardPasteHost,
     target_still_focused: impl Fn() -> bool,
-    verification_available: bool,
     target_contains_payload: impl FnMut() -> bool,
     validate_before_dispatch: impl FnOnce() -> Result<(), ClipboardError>,
     send_paste: impl FnOnce() -> Result<(), ClipboardError>,
@@ -1267,11 +1363,13 @@ pub fn dispatch_paste(
 ) -> Result<ClipboardPasteReceipt, ClipboardError> {
     // The insertion adapter owns the transaction guard across route selection
     // and dispatch, so a capture cannot race a native insertion either.
-    if !target_still_focused() {
+    if host.shutting_down.load(Ordering::Acquire) || !target_still_focused() {
         return Err(ClipboardError::TargetChanged);
     }
+    retry_pending_restore(host.hwnd, &host.state, false)?;
     let (snapshot, original_sequence) = ClipboardSnapshot::capture_consistent()?;
     let target_window_handle = crate::inject::foreground_window_handle();
+    let previous_generation = host.state.borrow().generation;
     let publication = match host.publish_if_unchanged(
         original_sequence,
         payload,
@@ -1283,30 +1381,33 @@ pub fn dispatch_paste(
             // Even failure cleanup must check ownership inside OpenClipboard.
             // Sampling a sequence after an outside owner check could adopt a
             // newer user Copy as if it were our failed publication.
-            let failed_publication = ClipboardPublication {
-                generation: host.state.generation,
-                replacement_sequence: original_sequence,
-            };
-            let _ = host.restore_snapshot_if_owned(&snapshot, failed_publication)?;
+            let generation = host.state.borrow().generation;
+            if generation != previous_generation {
+                let failed_publication = ClipboardPublication {
+                    generation,
+                    replacement_sequence: original_sequence,
+                };
+                let _ = host.finish_publication(snapshot, failed_publication)?;
+            }
             return Err(error);
         }
     };
     let replacement_sequence = publication.replacement_sequence;
 
     if !target_still_focused() {
-        let _ = host.restore_snapshot_if_owned(&snapshot, publication)?;
+        let _ = host.finish_publication(snapshot, publication)?;
         return Err(ClipboardError::TargetChanged);
     }
     let dispatch = validate_before_dispatch().and_then(|()| {
         // A provider check may take time: recheck our publication afterwards,
         // immediately before injecting, so a new Copy never becomes payload.
-        if !host.owns_publication(publication) {
+        if host.shutting_down.load(Ordering::Acquire) || !host.owns_publication(publication) {
             return Err(ClipboardError::Superseded);
         }
         send_paste()
     });
     if let Err(error) = dispatch {
-        if let Err(restore_error) = host.restore_snapshot_if_owned(&snapshot, publication) {
+        if let Err(restore_error) = host.finish_publication(snapshot, publication) {
             crate::diagnostic_line(&format!(
                 "clipboard_transaction restore=failed after=dispatch_error error={restore_error}"
             ));
@@ -1315,24 +1416,10 @@ pub fn dispatch_paste(
     }
     on_dispatched();
 
-    let outcome = match host.await_target_read(
-        target_still_focused,
-        verification_available,
-        target_contains_payload,
-    ) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            let _ = host.restore_snapshot_if_owned(&snapshot, publication)?;
-            return Err(error);
-        }
-    };
-    let disposition = match outcome {
-        ClipboardReadOutcome::Superseded => return Err(ClipboardError::Superseded),
-        outcome => settled_disposition(
-            outcome,
-            host.restore_snapshot_if_owned(&snapshot, publication),
-        )?,
-    };
+    let outcome = host.await_target_read(target_still_focused, target_contains_payload);
+    let ansi_renders = host.state.borrow().ansi_renders;
+    let restored = host.finish_publication(snapshot, publication);
+    let disposition = settled_disposition(outcome?, restored)?;
 
     let settled_owner_process_id = {
         let owner = unsafe { GetClipboardOwner() };
@@ -1349,7 +1436,7 @@ pub fn dispatch_paste(
         replacement_sequence,
         settled_sequence: unsafe { GetClipboardSequenceNumber() },
         disposition,
-        ansi_renders: host.state.ansi_renders,
+        ansi_renders,
         settled_owner_process_id,
     })
 }
@@ -1388,28 +1475,19 @@ fn settled_disposition(
                 ClipboardPasteDisposition::PayloadReadRestoreFailed
             }
         }),
-        ClipboardReadOutcome::DispatchedUnverified => match restored {
-            Ok(true) => Ok(ClipboardPasteDisposition::DispatchedUnverifiedAndRestored),
-            Ok(false) => Err(ClipboardError::DeliveryUnconfirmed),
-            Err(error) => {
+        ClipboardReadOutcome::DispatchedUnverified if restored == Ok(true) => {
+            Ok(ClipboardPasteDisposition::DispatchedUnverifiedAndRestored)
+        }
+        ClipboardReadOutcome::DispatchedUnverified | ClipboardReadOutcome::NoRead => {
+            if let Err(error) = restored {
                 crate::diagnostic_line(&format!(
                     "clipboard_transaction restore=failed after=dispatched_unverified error={error}"
                 ));
-                Err(ClipboardError::DeliveryUnconfirmed)
             }
-        },
-        ClipboardReadOutcome::TargetChanged => {
-            restored?;
-            Err(ClipboardError::TargetChanged)
+            // A submitted shortcut cannot be recalled. Without a target read
+            // acknowledgement even a successful restore leaves it ambiguous.
+            Err(ClipboardError::DeliveryUnconfirmed)
         }
-        ClipboardReadOutcome::TimedOut => {
-            if restored? {
-                Err(ClipboardError::NotDelivered)
-            } else {
-                Err(ClipboardError::Superseded)
-            }
-        }
-        ClipboardReadOutcome::Superseded => Err(ClipboardError::Superseded),
     }
 }
 
@@ -1457,19 +1535,10 @@ fn collect_preservable_formats<T>(
     advertised_formats: impl IntoIterator<Item = u32>,
     mut preserve: impl FnMut(u32) -> Result<Option<T>, ClipboardError>,
 ) -> Result<Vec<T>, ClipboardError> {
-    let mut advertised_count = 0usize;
-    let mut preserved = Vec::new();
-    for format in advertised_formats {
-        advertised_count += 1;
-        if let Some(value) = preserve(format)? {
-            preserved.push(value);
-        }
-    }
-
-    if advertised_count > 0 && preserved.is_empty() {
-        return Err(ClipboardError::InvalidData);
-    }
-    Ok(preserved)
+    advertised_formats
+        .into_iter()
+        .map(|format| preserve(format)?.ok_or(ClipboardError::InvalidData))
+        .collect()
 }
 
 fn restore_preserved_formats_if_current<T>(
@@ -1546,7 +1615,7 @@ impl ClipboardSnapshot {
                 let clipboard_handle = unsafe { GetClipboardData(format) };
                 if clipboard_handle.is_null() {
                     crate::diagnostic_line(&format!(
-                        "clipboard_snapshot format={format} result=skipped reason=unavailable"
+                        "clipboard_snapshot format={format} result=failed reason=unavailable"
                     ));
                     return Ok(None);
                 }
@@ -1640,7 +1709,15 @@ fn with_open_clipboard_owner<T>(
     owner: HWND,
     operation: impl FnOnce() -> Result<T, ClipboardError>,
 ) -> Result<T, ClipboardError> {
-    for _ in 0..12 {
+    with_open_clipboard_attempts(owner, CLIPBOARD_OPEN_ATTEMPTS, operation)
+}
+
+fn with_open_clipboard_attempts<T>(
+    owner: HWND,
+    attempts: usize,
+    operation: impl FnOnce() -> Result<T, ClipboardError>,
+) -> Result<T, ClipboardError> {
+    for attempt in 1..=attempts {
         if unsafe { OpenClipboard(owner) } != 0 {
             let result = operation();
             unsafe {
@@ -1648,7 +1725,9 @@ fn with_open_clipboard_owner<T>(
             }
             return result;
         }
-        thread::sleep(Duration::from_millis(15));
+        if attempt < attempts {
+            thread::sleep(Duration::from_millis(15));
+        }
     }
     Err(ClipboardError::Busy)
 }
@@ -1665,6 +1744,20 @@ mod tests {
         restore_preserved_formats_if_publication_owned,
     };
     use std::{cell::Cell, time::Duration};
+
+    #[test]
+    fn finishing_a_publication_disarms_delayed_rendering_without_changing_its_generation() {
+        let mut state = ClipboardRenderState {
+            active: true,
+            generation: 7,
+            payload: "unconfirmed dictation".to_owned(),
+            ..Default::default()
+        };
+        state.retire_payload();
+        assert!(!state.active);
+        assert!(state.payload.is_empty());
+        assert_eq!(state.generation, 7);
+    }
 
     #[test]
     fn capture_accepts_its_own_post_close_synthesized_sequence() {
@@ -1740,10 +1833,11 @@ mod tests {
             ..Default::default()
         };
         let mut provider_called = false;
-        let result = acknowledged_read_outcome(&state, || {
-            provider_called = true;
-            false
-        });
+        let result =
+            acknowledged_read_outcome(state.any_rendered(), state.target_requested, || {
+                provider_called = true;
+                false
+            });
         assert_eq!(result, Some(ClipboardReadOutcome::TargetRead));
         assert!(
             !provider_called,
@@ -1757,9 +1851,12 @@ mod tests {
             rendered: true,
             ..Default::default()
         };
-        assert_eq!(acknowledged_read_outcome(&state, || false), None);
         assert_eq!(
-            acknowledged_read_outcome(&state, || true),
+            acknowledged_read_outcome(state.any_rendered(), state.target_requested, || false),
+            None
+        );
+        assert_eq!(
+            acknowledged_read_outcome(state.any_rendered(), state.target_requested, || true),
             Some(ClipboardReadOutcome::TargetVerified)
         );
     }
@@ -1905,13 +2002,11 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_private_format_does_not_discard_readable_clipboard_data() {
+    fn an_unreadable_private_format_aborts_capture_before_replacing_the_clipboard() {
         let formats = collect_preservable_formats([13, 49_858, 17], |format| {
             Ok((format != 49_858).then_some(format))
-        })
-        .expect("standard clipboard formats remain preservable");
-
-        assert_eq!(formats, vec![13, 17]);
+        });
+        assert_eq!(formats, Err(ClipboardError::InvalidData));
     }
 
     #[test]
@@ -1935,11 +2030,9 @@ mod tests {
     }
 
     #[test]
-    fn readable_formats_survive_an_unavailable_private_format_and_restore_together() {
-        let mut formats = collect_preservable_formats([13, 49_858, 8], |format| {
-            Ok((format != 49_858).then_some(format))
-        })
-        .expect("readable standard formats should form a complete snapshot");
+    fn all_advertised_readable_formats_restore_together() {
+        let mut formats = collect_preservable_formats([13, 8], |format| Ok(Some(format)))
+            .expect("readable standard formats should form a complete snapshot");
         let mut clipboard_was_emptied = false;
         let mut restored = Vec::new();
 
@@ -2092,13 +2185,8 @@ mod settled_disposition_tests {
             Err(ClipboardError::DeliveryUnconfirmed)
         ));
         assert!(matches!(
-            settled_disposition(ClipboardReadOutcome::TimedOut, Ok(true)),
-            Err(ClipboardError::NotDelivered)
-        ));
-        // Without proof of delivery a restore failure is still a failure.
-        assert!(matches!(
-            settled_disposition(ClipboardReadOutcome::TimedOut, Err(ClipboardError::Busy)),
-            Err(ClipboardError::Busy)
+            settled_disposition(ClipboardReadOutcome::NoRead, Ok(true)),
+            Err(ClipboardError::DeliveryUnconfirmed)
         ));
         assert!(matches!(
             settled_disposition(ClipboardReadOutcome::TargetChanged, Ok(true)),

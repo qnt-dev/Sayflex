@@ -15,7 +15,7 @@ impl SingleInstanceGuard {
     /// Takes the per-user instance mutex. When another instance holds it, that
     /// instance is asked to show its window before this one exits: a click on
     /// the shortcut used to do nothing visible while SayFlex sat in the tray.
-    pub fn acquire(name: &str) -> Result<Self, String> {
+    pub fn acquire(name: &str) -> Result<Option<Self>, String> {
         let wide = wide(name);
         let handle = unsafe { CreateMutexW(ptr::null(), 0, wide.as_ptr()) };
         if handle.is_null() {
@@ -26,9 +26,9 @@ impl SingleInstanceGuard {
                 let _ = CloseHandle(handle);
             }
             signal_running_instance(name);
-            return Err("SayFlex is already running".to_owned());
+            return Ok(None);
         }
-        Ok(Self(handle))
+        Ok(Some(Self(handle)))
     }
 }
 
@@ -155,14 +155,14 @@ mod tests {
     #[test]
     fn a_second_instance_wakes_the_first_and_is_refused() {
         let name = format!("Local\\SayFlex.Test.{}", std::process::id());
-        let _first = SingleInstanceGuard::acquire(&name).unwrap();
+        let _first = SingleInstanceGuard::acquire(&name).unwrap().unwrap();
         let woken = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&woken);
         let listener = listen_for_activation(&name, move || {
             counter.fetch_add(1, Ordering::SeqCst);
         })
         .unwrap();
-        assert!(SingleInstanceGuard::acquire(&name).is_err());
+        assert!(SingleInstanceGuard::acquire(&name).unwrap().is_none());
         let deadline = Instant::now() + Duration::from_secs(5);
         while woken.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));

@@ -318,6 +318,12 @@ fn install_verified_file(
     temporary_path: &Path,
     final_path: &Path,
 ) -> Result<(), ModelInstallError> {
+    // The verification receipt can skip re-hashing a known install. Flush the
+    // exact verified bytes before publishing the name the receipt describes.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(temporary_path)?
+        .sync_all()?;
     let backup_path = final_path.with_extension("previous");
     if backup_path.exists() {
         fs::remove_file(&backup_path)?;

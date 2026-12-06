@@ -36,12 +36,14 @@ use rust_protocol::{
 };
 
 use crate::transcription_mailbox::{
-    MailboxItem, SessionCancellationSet, TranscriptionMailbox, TranscriptionMailboxReceiver,
+    MailboxItem, SessionCancellationSet, SessionPublicationGuard, TranscriptionMailbox,
+    TranscriptionMailboxReceiver,
 };
 use crate::{
-    audio::RecordedAudio,
+    audio::{MIN_AUDIO_MS, RecordedAudio, resample_bandlimited},
     history_actor::{HistoryCommand, queue_completion},
     inference::InferenceHandle,
+    vad::{MIN_SPEECH_MS, SpeechGate},
 };
 
 pub enum TranscriptionCommand {
@@ -258,16 +260,20 @@ fn join_with_deadline(
 }
 
 fn network_loop(receiver: TranscriptionMailboxReceiver<NetworkControl, NetworkJob>) {
+    let mut speech_gate = None;
     while let Some(item) = receiver.recv_next() {
         match item {
             MailboxItem::Control(NetworkControl::Shutdown) => return,
-            MailboxItem::Work(job) => job.run(),
+            MailboxItem::Work(job) => {
+                let gate = speech_gate.get_or_insert_with(SpeechGate::load_bundled);
+                job.run(gate.as_mut());
+            }
         }
     }
 }
 
 impl NetworkJob {
-    fn run(mut self) {
+    fn run(mut self, speech_gate: Option<&mut SpeechGate>) {
         let session_id = self.recording.session_id;
         let watcher = self.cancelled.watcher(session_id);
         if watcher.is_cancelled() {
@@ -317,14 +323,38 @@ impl NetworkJob {
             return;
         };
 
-        let wav = encode_wav(
-            &crate::audio::resample_bandlimited(
-                &self.recording.samples,
-                self.recording.sample_rate_hz,
-                UPLOAD_SAMPLE_RATE_HZ,
-            ),
+        if self.recording.segment_duration_ms() < MIN_AUDIO_MS {
+            self.inference.finish_session(session_id);
+            self.publish_no_speech(session_id, &watcher);
+            watcher.complete();
+            return;
+        }
+        let audio = resample_bandlimited(
+            &self.recording.samples,
+            self.recording.sample_rate_hz,
             UPLOAD_SAMPLE_RATE_HZ,
         );
+        let contains_speech = if audio.iter().all(|&sample| sample == 0.0) {
+            false
+        } else if let Some(gate) = speech_gate {
+            match gate.speech_extent(&audio) {
+                Ok(speech) => speech.duration_ms >= MIN_SPEECH_MS,
+                Err(error) => {
+                    eprintln!("cloud speech activity check failed: {error:#}");
+                    true
+                }
+            }
+        } else {
+            true
+        };
+        if !contains_speech {
+            self.inference.finish_session(session_id);
+            self.publish_no_speech(session_id, &watcher);
+            watcher.complete();
+            return;
+        }
+        let wav = encode_wav(&audio, UPLOAD_SAMPLE_RATE_HZ);
+        drop(audio);
         let request = TranscriptionRequest {
             audio_duration_ms: self.recording.duration_ms,
             upload_bytes: wav.len() as u64,
@@ -384,20 +414,7 @@ impl NetworkJob {
                     .events
                     .send(SpeechWorkerEvent::Cancelled { session_id });
             }
-            RouteOutcome::NoSpeech { .. } => {
-                if !watcher.try_publish(|| {
-                    let _ = self.events.send(SpeechWorkerEvent::Failed {
-                        session_id: Some(session_id),
-                        code: "transcription".to_owned(),
-                        message: "no speech was recognized".to_owned(),
-                        retryable: true,
-                    });
-                }) {
-                    let _ = self
-                        .events
-                        .send(SpeechWorkerEvent::Cancelled { session_id });
-                }
-            }
+            RouteOutcome::NoSpeech { .. } => self.publish_no_speech(session_id, &watcher),
             RouteOutcome::Exhausted { ref attempts } => {
                 // This message reaches the desktop log and the status line,
                 // so it carries the same redaction as the per-attempt report.
@@ -435,6 +452,21 @@ impl NetworkJob {
         });
         if !terminal_transferred {
             watcher.complete();
+        }
+    }
+
+    fn publish_no_speech(&self, session_id: SessionId, watcher: &SessionPublicationGuard) {
+        if !watcher.try_publish(|| {
+            let _ = self.events.send(SpeechWorkerEvent::Failed {
+                session_id: Some(session_id),
+                code: "transcription".to_owned(),
+                message: "no speech was recognized".to_owned(),
+                retryable: true,
+            });
+        }) {
+            let _ = self
+                .events
+                .send(SpeechWorkerEvent::Cancelled { session_id });
         }
     }
 }

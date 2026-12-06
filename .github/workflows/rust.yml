@@ -35,8 +35,8 @@ jobs:
       run:
         working-directory: rust-app
     steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: rust-app
       - name: Formatting
@@ -45,6 +45,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Tests
         run: cargo test --workspace --locked
+      - name: Check UI translations
+        run: ./scripts/check-ui-translations.ps1
 
   supply-chain:
     runs-on: windows-latest
@@ -52,45 +54,53 @@ jobs:
       run:
         working-directory: rust-app
     steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: rust-app
       - name: Install cargo-deny
         run: cargo install cargo-deny --version 0.20.2 --locked
       - name: Advisories, licenses, bans, and sources
-        run: cargo deny check
+        run: cargo deny --locked check
+      - name: Test release scripts
+        shell: powershell
+        run: |
+          Import-Module Pester -RequiredVersion 3.4.0
+          Invoke-Pester -Script @(
+            './scripts/tests/desktop-packaging.Tests.ps1',
+            './scripts/tests/release-validation.Tests.ps1'
+          ) -EnableExit
 
   package:
     name: exact Windows release artifact
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: [self-hosted, windows, x64, sayflex-release]
     needs: [quality, supply-chain]
+    outputs:
+      signed: ${{ steps.public-installer.outputs.signed }}
     defaults:
       run:
         shell: powershell
         working-directory: rust-app
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: rust-app
       - name: Install pinned cargo-deny
         run: cargo install cargo-deny --version 0.20.2 --locked
-      - name: Generate dependency notices
-        run: ./scripts/generate-third-party-notices.ps1
       - name: Import public signing certificate
         id: certificate
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SAYFLEX_REQUIRE_SIGNATURE == 'true'
         env:
           SAYFLEX_SIGNING_PFX_BASE64: ${{ secrets.SAYFLEX_SIGNING_PFX_BASE64 }}
           SAYFLEX_SIGNING_PASSWORD: ${{ secrets.SAYFLEX_SIGNING_PASSWORD }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:SAYFLEX_SIGNING_PFX_BASE64) -or
               [string]::IsNullOrWhiteSpace($env:SAYFLEX_SIGNING_PASSWORD)) {
-            throw 'Public tag builds require the signing PFX and password secrets.'
+            throw 'Signed tag builds require the signing PFX and password secrets.'
           }
           $pfx = Join-Path $env:RUNNER_TEMP 'sayflex-signing.pfx'
           [System.IO.File]::WriteAllBytes(
@@ -115,23 +125,28 @@ jobs:
       - name: Build unsigned developer installer
         if: github.event_name == 'workflow_dispatch'
         run: ./scripts/build-installer.ps1
-      - name: Build signed public installer
+      - name: Build public installer
+        id: public-installer
         if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          SAYFLEX_REQUIRE_SIGNATURE: ${{ vars.SAYFLEX_REQUIRE_SIGNATURE }}
+          SAYFLEX_SIGNING_THUMBPRINT: ${{ steps.certificate.outputs.thumbprint }}
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           if ($env:GITHUB_REF_NAME -ne "v$version") {
             throw "Tag $env:GITHUB_REF_NAME does not match workspace version $version."
           }
-          ./scripts/build-installer.ps1 `
-            -SigningThumbprint '${{ steps.certificate.outputs.thumbprint }}' `
-            -RequireSignature
-      # A witnessed receipt cannot exist before the exact signed bytes exist.
-      # Publish the immutable candidate first; the protected job below waits
-      # while those same bytes are installed and witnessed, then verifies the
-      # evidence against their hash. Rebuilding after witnessing would create
-      # a different timestamped signature and invalidate the evidence.
+          $signingOptions = @{}
+          $thumbprint = $env:SAYFLEX_SIGNING_THUMBPRINT
+          if ($env:SAYFLEX_REQUIRE_SIGNATURE -eq 'true') {
+            $signingOptions.SigningThumbprint = $thumbprint
+            $signingOptions.RequireSignature = $true
+          }
+          ./scripts/build-installer.ps1 @signingOptions
+          "signed=$(([bool]$signingOptions.RequireSignature).ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+      # Witness the immutable candidate by hash, including in unsigned mode.
       - name: Upload exact release candidate
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: SayFlex-${{ github.sha }}
           if-no-files-found: error
@@ -159,13 +174,13 @@ jobs:
             -ReceiptPath (Join-Path $PWD 'dist\smoke-receipt.json')
       - name: Upload developer smoke receipt
         if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: SayFlex-${{ github.sha }}-developer-smoke
           if-no-files-found: error
           path: rust-app/dist/smoke-receipt.json
       - name: Remove imported signing certificate
-        if: always() && startsWith(github.ref, 'refs/tags/v')
+        if: always() && steps.certificate.outputs.thumbprint != ''
         env:
           SAYFLEX_SIGNING_THUMBPRINT: ${{ steps.certificate.outputs.thumbprint }}
         run: |
@@ -178,7 +193,7 @@ jobs:
           }
 
   verify-public:
-    name: witness exact signed candidate
+    name: witness exact public candidate
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: [self-hosted, windows, x64, sayflex-release]
     needs: package
@@ -191,9 +206,9 @@ jobs:
         shell: powershell
         working-directory: rust-app
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Download immutable candidate
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: SayFlex-${{ github.sha }}
           path: candidate
@@ -211,7 +226,7 @@ jobs:
           }
           "SAYFLEX_CANDIDATE_INSTALLER=$($installer[0].FullName)" >> $env:GITHUB_ENV
           "SAYFLEX_CANDIDATE_STAGED=$($manifest[0].Directory.FullName)" >> $env:GITHUB_ENV
-      - name: Install exact signed candidate
+      - name: Install exact public candidate
         run: |
           $process = Start-Process -FilePath $env:SAYFLEX_CANDIDATE_INSTALLER `
             -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-' `
@@ -237,17 +252,19 @@ jobs:
             [Convert]::FromBase64String($env:SAYFLEX_DELAYED_IMAGE_RECEIPT_BASE64)
           )
       - name: Verify installed bytes and witnessed behavior
+        env:
+          SAYFLEX_REQUIRE_SIGNATURE: ${{ needs.package.outputs.signed }}
         run: |
+          $signatureOptions = @{ RequireSignature = ($env:SAYFLEX_REQUIRE_SIGNATURE -eq 'true') }
           ./scripts/smoke-installed.ps1 `
             -StagedDirectory $env:SAYFLEX_CANDIDATE_STAGED `
             -InstallerPath $env:SAYFLEX_CANDIDATE_INSTALLER `
             -EvidencePath (Join-Path $env:RUNNER_TEMP 'sayflex-smoke-evidence.json') `
             -DelayedImageReceiptPath (Join-Path $env:RUNNER_TEMP 'sayflex-delayed-image-receipt.json') `
             -ReceiptPath (Join-Path $PWD 'public-smoke-receipt.json') `
-            -RequireComplete `
-            -RequireSignature
+            -RequireComplete @signatureOptions
       - name: Upload verified public receipt
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: SayFlex-${{ github.sha }}-verified-receipt
           if-no-files-found: error

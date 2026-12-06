@@ -609,6 +609,7 @@ mod tests {
                 source_language: None,
                 target_language: None,
                 language_policy: Default::default(),
+                glossary: None,
             },
             generation: 1,
         };

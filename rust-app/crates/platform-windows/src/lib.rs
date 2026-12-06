@@ -468,9 +468,29 @@ pub struct SingleInstanceGuard;
 
 #[cfg(not(windows))]
 impl SingleInstanceGuard {
-    pub fn acquire(_name: &str) -> Result<Self, String> {
-        Ok(Self)
+    pub fn acquire(_name: &str) -> Result<Option<Self>, String> {
+        Ok(Some(Self))
     }
+}
+
+/// Make a fatal desktop initialization failure visible even before a UI exists.
+pub fn show_error_dialog(title: &str, message: &str) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        let title = title.encode_utf16().chain([0]).collect::<Vec<_>>();
+        let message = message.encode_utf16().chain([0]).collect::<Vec<_>>();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                message.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    eprintln!("{title}: {message}");
 }
 
 #[cfg(not(windows))]

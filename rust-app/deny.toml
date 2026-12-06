@@ -6,6 +6,8 @@ targets = [
 [advisories]
 yanked = "deny"
 ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "Unmaintained only; i-slint-core 1.17.1 uses chrono and there is no patched release. Remove when Slint migrates its date-time dependency." },
+    { id = "RUSTSEC-2026-0441", reason = "Unmaintained only; spin_on uses pin-utils in the Slint build and macro toolchain. Remove when upstream switches to core::pin::pin!." },
     { id = "RUSTSEC-2024-0436", reason = "paste is transitive through Candle gemm/tokenizers and has no safe upgrade; no runtime vulnerability is reported" },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser is transitive through Slint/winit and has no safe upgrade; track replacement in the upstream UI stack" },
     { id = "RUSTSEC-2026-0206", reason = "rustybuzz is transitive through Slint usvg and has no safe upgrade; track replacement in the upstream UI stack" },

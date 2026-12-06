@@ -278,7 +278,7 @@ struct WorkerState {
     keep_warm: bool,
     local_model_enabled: bool,
     engine: Option<TranslationEngine>,
-    /// When the resident engine last finished a request.
+    /// When the resident engine finished loading or last finished a request.
     engine_last_used: Option<Instant>,
     locale: String,
     history: TranslationHistoryActor,
@@ -640,6 +640,7 @@ impl WorkerState {
                 Ok::<_, anyhow::Error>(engine)
             },
         )?;
+        self.engine_last_used = Some(Instant::now());
         Ok((
             pack.id,
             started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
@@ -991,6 +992,7 @@ fn handle_command(
                     source_language,
                     target_language,
                     language_policy,
+                    glossary: Some(glossary.clone()),
                 },
             )?;
         }
@@ -1436,6 +1438,7 @@ enum Asked {
         source_language: Option<TranslationLanguage>,
         target_language: Option<TranslationLanguage>,
         language_policy: TranslationLanguagePolicy,
+        glossary: Option<GlossaryActor>,
     },
     Blocks {
         request_id: RequestId,
@@ -1496,8 +1499,13 @@ fn resolve_screen_direction(
     target_language: Option<TranslationLanguage>,
     language_policy: TranslationLanguagePolicy,
 ) -> Result<(TranslationLanguage, TranslationLanguage), DirectionError> {
-    resolve_screen_direction_with_evidence(blocks, source_language, target_language, language_policy)
-        .map(|(direction, _)| direction)
+    resolve_screen_direction_with_evidence(
+        blocks,
+        source_language,
+        target_language,
+        language_policy,
+    )
+    .map(|(direction, _)| direction)
 }
 
 fn resolve_screen_direction_with_evidence(
@@ -1599,6 +1607,7 @@ fn translate_request(
             source_language,
             target_language,
             language_policy,
+            glossary,
         } => translate_text_request(
             state,
             providers,
@@ -1608,6 +1617,7 @@ fn translate_request(
             source_language,
             target_language,
             language_policy,
+            glossary.as_ref(),
             is_current,
         ),
         Asked::Blocks {
@@ -1646,6 +1656,7 @@ fn translate_text_request(
     source_language: Option<TranslationLanguage>,
     target_language: Option<TranslationLanguage>,
     language_policy: TranslationLanguagePolicy,
+    glossary: Option<&GlossaryActor>,
     is_current: impl Fn() -> bool,
 ) -> Result<()> {
     let started = Instant::now();
@@ -1690,8 +1701,53 @@ fn translate_text_request(
     if !is_current() {
         return Err(TranslationCancelled.into());
     }
-    let routed = providers
-        .map(|snapshot| snapshot.translate(&text, Some(source.code()), target.code(), &is_current));
+    // When the entire selection is an approved global phrase, it is safe to
+    // return that translation without sending the selection to a provider.
+    let approved = glossary.and_then(|glossary| {
+        glossary
+            .approved_whole_blocks(
+                vec![text.clone()],
+                source,
+                target,
+                &SourceContext::default(),
+            )
+            .ok()?
+            .remove(text.trim())
+            .filter(|translated| rust_translation_engine::protected_values_match(&text, translated))
+    });
+    if let Some(translated_text) = approved {
+        if !is_current() {
+            return Err(TranslationCancelled.into());
+        }
+        return finish(
+            &mut recover_lock(state),
+            writer,
+            TranslationResult {
+                request_id,
+                source_text: text,
+                translated_text,
+                source_language: source,
+                target_language: target,
+                tier: None,
+                provider: None,
+                attempts: Vec::new(),
+                processing_duration_ms: elapsed_ms(started),
+                first_token_duration_ms: 0,
+                backend_request_count: 0,
+                tokenize_duration_ms: 0,
+                chunk_count: 1,
+                protected_values_changed: false,
+            },
+        );
+    }
+    let routed = providers.map(|snapshot| {
+        snapshot.translate(
+            &text,
+            source_language.map(|language| language.code()),
+            target.code(),
+            &is_current,
+        )
+    });
     let mut provider_attempts = Vec::new();
     if let Some(routed) = routed {
         match routed {
@@ -1705,6 +1761,8 @@ fn translate_text_request(
                     .saturating_add(1)
                     .try_into()
                     .unwrap_or(u32::MAX);
+                let protected_values_changed =
+                    !rust_translation_engine::protected_values_match(&text, &translated);
                 // The state is taken only to record the result, not for the
                 // walk that produced it.
                 return finish(
@@ -1724,7 +1782,7 @@ fn translate_text_request(
                         backend_request_count,
                         tokenize_duration_ms: 0,
                         chunk_count: 1,
-                        protected_values_changed: false,
+                        protected_values_changed,
                     },
                 );
             }
@@ -2198,7 +2256,8 @@ fn translate_compact_screen_plan(
                 CompactRow::Plain => {
                     // Older captures can contain a stat and its caption in one OCR row.
                     if keep_timeless
-                        && let Some((stat, title_first)) = split_timeless_spell_stat(&block.source_text)
+                        && let Some((stat, title_first)) =
+                            split_timeless_spell_stat(&block.source_text)
                     {
                         let mut row = translate(stat)?;
                         if row.completion == BlockCompletion::Completed {
@@ -3385,7 +3444,10 @@ mod screen_progress_tests {
         });
         let policy = TranslationLanguagePolicy::default();
         let ((_, target), uncertain) = resolve_screen_direction_with_evidence(
-            &rows, None, Some(TranslationLanguage::Russian), policy,
+            &rows,
+            None,
+            Some(TranslationLanguage::Russian),
+            policy,
         )
         .unwrap();
         assert_eq!(target, TranslationLanguage::Russian);
@@ -5459,6 +5521,7 @@ mod keep_warm_release_tests {
                 source_language: Some(rust_protocol::TranslationLanguage::English),
                 target_language: Some(rust_protocol::TranslationLanguage::Russian),
                 language_policy: rust_protocol::TranslationLanguagePolicy::default(),
+                glossary: None,
             },
             || true,
         );

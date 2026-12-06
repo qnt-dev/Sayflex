@@ -17,8 +17,13 @@ SayFlex stores its data in `%LOCALAPPDATA%\SayFlex`:
 - **Dictation history** (`history.json`) and **translation history**
   (`translation-history.json`), up to 250 entries each, as plain text. History
   can be switched off in Settings and cleared there at any time.
-- **Screen translation images** (`screen-translations`), kept for at most 24
-  hours by default; the retention can be changed or switched off.
+- **Screen translation history** (`screen-translations`) is off by default
+  for new profiles. When enabled, SayFlex stores each captured image and a
+  local, unencrypted JSON record containing the recognized text, translations,
+  edit and layout data, and available window context (such as the title and
+  application name). SayFlex does not query the browser for its current URL.
+  The default retention period is 24 hours. Turning history off prevents new
+  entries. Use History to delete existing captures, or let them expire.
 - **Service keys** you enter for optional online providers (`credentials.dat`,
   `translation-credentials.dat`), encrypted with Windows DPAPI for your user
   account.

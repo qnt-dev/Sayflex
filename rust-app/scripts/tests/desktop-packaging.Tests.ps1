@@ -48,6 +48,8 @@ Describe 'Screen translation release tests' {
         'screen_result_view::tests::adjacent_missing_rows_are_placed_together_only_over_verified_ink'
         'screen_result_view::tests::a_caption_keeps_a_contaminated_graphic_mask_out_of_the_image'
         'screen_result_view::tests::dual_pair_reflows_beside_or_below_the_image_and_uses_the_same_editor'
+        'screen_result_view::tests::dual_keeps_a_native_scale_document_inside_the_viewport_limit'
+        'screen_result_view::tests::document_reflow_keeps_protected_artwork_inside_the_source_bounds'
         'screen_result_view::tests::failed_outline_keeps_safe_edges_around_a_nearby_translation'
         'screen_result_view::tests::selected_translation_outline_keeps_the_preceding_source_pixels'
         'screen_translation::tests::provider_failure_keeps_unpaired_numeric_rows_through_archive_and_retry'
@@ -237,7 +239,7 @@ Describe 'Screen translation release tests' {
 # Minimal PE32+ images exercise the import table reader, including RVA mapping.
 # No test executable is launched, and an unrelated matching byte string is not
 # mistaken for a DLL import.
-function New-DesktopPeFixture([string]$Path, [string[]]$Imports) {
+function New-DesktopPeFixture([string]$Path, [string[]]$Imports, [switch]$Guarded) {
     $bytes = New-Object byte[] 2048
     $stream = New-Object IO.MemoryStream(,$bytes)
     $writer = New-Object IO.BinaryWriter($stream)
@@ -258,10 +260,40 @@ function New-DesktopPeFixture([string]$Path, [string[]]$Imports) {
             $stream.Position = 1024 + $index * 64
             $writer.Write([Text.Encoding]::ASCII.GetBytes($Imports[$index] + [char]0))
         }
+        if ($Guarded) {
+            $stream.Position = 0xde; $writer.Write([uint16]0x4000)
+            $stream.Position = 0x158; $writer.Write([uint32]0x1100); $writer.Write([uint32]148)
+            $stream.Position = 0x300; $writer.Write([uint32]148)
+            $stream.Position = 0x380; $writer.Write([uint64]0x140001500L)
+            $writer.Write([uint64]1); $writer.Write([uint32]0x500)
+        }
         $stream.Position = 1700
         $writer.Write([Text.Encoding]::ASCII.GetBytes('DirectML.dll'))
         [IO.File]::WriteAllBytes($Path, $bytes)
     } finally { $writer.Dispose(); $stream.Dispose() }
+}
+
+Describe 'SayFlex release Control Flow Guard' {
+    It 'accepts an instrumented PE32+ image with a Guard CF function table' {
+        $path = Join-Path $TestDrive 'guarded.exe'
+        New-DesktopPeFixture -Path $path -Imports @('KERNEL32.dll') -Guarded
+        { Assert-SayFlexControlFlowGuard -Path $path } | Should Not Throw
+    }
+
+    It 'rejects a PE32+ image without the Guard CF flag' {
+        $path = Join-Path $TestDrive 'unguarded.exe'
+        New-DesktopPeFixture -Path $path -Imports @('KERNEL32.dll')
+        { Assert-SayFlexControlFlowGuard -Path $path } | Should Throw 'Guard CF PE flag is absent'
+    }
+
+    It 'rejects a marked image with no function table' {
+        $path = Join-Path $TestDrive 'no-cfg-table.exe'
+        New-DesktopPeFixture -Path $path -Imports @('KERNEL32.dll') -Guarded
+        $bytes = [IO.File]::ReadAllBytes($path)
+        [Array]::Clear($bytes, 0x380, 8)
+        [IO.File]::WriteAllBytes($path, $bytes)
+        { Assert-SayFlexControlFlowGuard -Path $path } | Should Throw 'function table is absent'
+    }
 }
 
 Describe 'Desktop packaged PE import boundary' {

@@ -63,6 +63,9 @@ fn provider_response(
 ) -> thread::JoinHandle<()> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
+    job.recording.samples = vec![0.1; 3_200];
+    job.recording.source_total_samples = job.recording.samples.len();
+    job.recording.duration_ms = 200;
     let mut provider = ProviderEntry::new(ProviderId::GROQ, true);
     provider.endpoint = Some(format!("http://{}", listener.local_addr().unwrap()));
     job.router = Router::new(Chain::new(vec![provider]));
@@ -125,7 +128,7 @@ fn cloud_success_releases_session_so_memory_unload_is_available() {
     job.history = actor.commands();
     let inference = job.inference.clone();
     let server = provider_response(&mut job, 200, r#"{"text":"completed fixture"}"#, || {});
-    job.run();
+    job.run(None);
     server.join().unwrap();
     assert!(matches!(
         events.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -151,11 +154,41 @@ fn cloud_success_releases_session_so_memory_unload_is_available() {
 }
 
 #[test]
+fn cloud_rejects_silence_without_contacting_the_provider() {
+    let (mut job, events, _) = job();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut provider = ProviderEntry::new(ProviderId::GROQ, true);
+    provider.endpoint = Some(format!("http://{}", listener.local_addr().unwrap()));
+    job.router = Router::new(Chain::new(vec![provider]));
+    job.secrets
+        .insert(ProviderId::GROQ.into(), "fixture-key".into());
+    job.executor = Some(HttpExecutor::new(Duration::from_millis(100)).unwrap());
+    job.recording.samples = vec![0.0; 3_200];
+    job.recording.source_total_samples = job.recording.samples.len();
+    job.recording.duration_ms = 200;
+    let inference = job.inference.clone();
+
+    job.run(None);
+
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(matches!(
+        events.recv_timeout(Duration::from_secs(1)).unwrap(),
+        SpeechWorkerEvent::Failed { message, .. } if message == "no speech was recognized"
+    ));
+    assert!(!inference.has_active_work());
+    inference.shutdown();
+}
+
+#[test]
 fn cloud_no_speech_releases_session() {
     let (mut job, events, _) = job();
     let inference = job.inference.clone();
     let server = provider_response(&mut job, 200, r#"{"text":""}"#, || {});
-    job.run();
+    job.run(None);
     server.join().unwrap();
     assert!(events.try_iter().any(
         |event| matches!(event, SpeechWorkerEvent::Failed { code, .. } if code == "transcription")
@@ -169,7 +202,7 @@ fn cloud_exhaustion_releases_session() {
     let (mut job, events, _) = job();
     let inference = job.inference.clone();
     let server = provider_response(&mut job, 503, r#"{"error":"fixture unavailable"}"#, || {});
-    job.run();
+    job.run(None);
     server.join().unwrap();
     assert!(events.try_iter().any(|event| matches!(event, SpeechWorkerEvent::Failed { code, .. } if code == "transcription_failed")));
     assert!(!inference.has_active_session());
@@ -181,7 +214,7 @@ fn cancellation_before_network_execution_releases_session() {
     let (job, events, _) = job();
     let inference = job.inference.clone();
     job.cancelled.cancel(job.recording.session_id);
-    job.run();
+    job.run(None);
     assert!(matches!(
         events.try_recv(),
         Ok(SpeechWorkerEvent::Cancelled { .. })
@@ -199,7 +232,7 @@ fn cancellation_during_network_execution_releases_session_without_history() {
     let server = provider_response(&mut job, 200, r#"{"text":"late fixture"}"#, move || {
         cancellations.cancel(session_id)
     });
-    job.run();
+    job.run(None);
     server.join().unwrap();
     assert!(matches!(
         events.try_recv(),
@@ -219,7 +252,7 @@ fn cloud_completion_preserves_a_newer_active_session() {
     let server = provider_response(&mut job, 200, r#"{"text":"old fixture"}"#, move || {
         newer_inference.begin_session(newer)
     });
-    job.run();
+    job.run(None);
     server.join().unwrap();
     assert!(inference.has_active_session());
     inference.cancel_session(newer);
@@ -234,7 +267,7 @@ fn cloud_completion_preserves_a_newer_active_session() {
 fn missing_network_client_releases_session_when_local_is_disabled() {
     let (job, events, _) = job();
     let inference = job.inference.clone();
-    job.run();
+    job.run(None);
     assert!(matches!(
         events.try_recv(),
         Ok(SpeechWorkerEvent::Failed { .. })
@@ -254,7 +287,7 @@ fn local_fallback_preserves_a_newer_active_session() {
     let older = job.recording.session_id;
     let newer = SessionId::new();
     inference.begin_session(newer);
-    job.run();
+    job.run(None);
     assert!(
         inference.has_active_session(),
         "handing an older cloud request to local inference must not release newer capture"

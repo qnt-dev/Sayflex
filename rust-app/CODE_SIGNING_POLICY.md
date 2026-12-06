@@ -1,20 +1,26 @@
 # Code signing policy
 
-Free code signing for Windows releases is requested from
-[SignPath.io](https://about.signpath.io/), with a certificate by the
-[SignPath Foundation](https://signpath.org/). Until approval, released binaries
-are unsigned.
+Public Windows builds are unsigned until the maintainer enables signing.
+The public workflow still verifies the exact candidate and requires witnessed
+smoke evidence. Downloaders can compare the installer with its SHA-256 file.
+
+Signing through an approved [SignPath.io](https://about.signpath.io/) policy
+remains an option. The current workflow can also use an approved Authenticode
+certificate. Set the repository variable `SAYFLEX_REQUIRE_SIGNATURE` to `true`
+and provide the `SAYFLEX_SIGNING_PFX_BASE64` and `SAYFLEX_SIGNING_PASSWORD`
+secrets for that signed workflow.
 
 ## What is signed
 
 Only binaries built from this repository's public source by its release
-workflow on GitHub-hosted runners:
+workflow on the designated self-hosted release runner:
 
 - `SayFlex.exe` and the workers `SayFlex.InputHost.exe`,
   `SayFlex.Speech.Cpu.exe`, `SayFlex.Speech.CpuCompat.exe`,
   `SayFlex.Speech.Vulkan.exe`, `SayFlex.Speech.Cuda.exe`,
   `SayFlex.Translation.exe` and `SayFlex.Ocr.exe`;
-- the Inno Setup installer `SayFlex-<version>-win-x64-setup.exe`.
+- the Inno Setup installer `SayFlex-<version>-win-x64-setup.exe` and its
+  embedded uninstaller.
 
 ## What the installer contains
 

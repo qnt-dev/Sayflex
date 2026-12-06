@@ -19,6 +19,16 @@ pub trait SecretCipher {
     fn unprotect(&self, ciphertext: &[u8]) -> io::Result<Vec<u8>>;
 }
 
+fn read_secrets(path: &Path, cipher: &impl SecretCipher) -> io::Result<BTreeMap<String, String>> {
+    match fs::read(path) {
+        Ok(bytes) => cipher
+            .unprotect(&bytes)
+            .and_then(|plaintext| serde_json::from_slice(&plaintext).map_err(io::Error::other)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(error),
+    }
+}
+
 pub struct CredentialStore<C: SecretCipher> {
     path: PathBuf,
     cipher: C,
@@ -26,6 +36,7 @@ pub struct CredentialStore<C: SecretCipher> {
     /// Set when an existing file could not be read, so the interface can say
     /// so instead of silently presenting an empty list of keys.
     recovery_message: Option<String>,
+    must_reload_before_write: bool,
 }
 
 impl<C: SecretCipher> CredentialStore<C> {
@@ -33,34 +44,33 @@ impl<C: SecretCipher> CredentialStore<C> {
     ///
     /// A file that cannot be decrypted is not deleted and not treated as
     /// fatal: it usually means the profile was copied to another machine or
-    /// another Windows account, where by design the blob is unreadable. The
-    /// user is told, and re-entering the keys replaces it.
+    /// another Windows account, where by design the blob is unreadable. A
+    /// later write must recover the existing map before replacing that file.
     pub fn open(path: PathBuf, cipher: C) -> Self {
-        let (secrets, recovery_message) = match fs::read(&path) {
-            Ok(bytes) => match cipher
-                .unprotect(&bytes)
-                .and_then(|plaintext| serde_json::from_slice(&plaintext).map_err(io::Error::other))
-            {
-                Ok(secrets) => (secrets, None),
-                Err(error) => (
-                    BTreeMap::new(),
-                    Some(format!(
-                        "Stored service keys could not be read on this account: {error}"
-                    )),
-                ),
-            },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (BTreeMap::new(), None),
+        let (secrets, recovery_message) = match read_secrets(&path, &cipher) {
+            Ok(secrets) => (secrets, None),
             Err(error) => (
                 BTreeMap::new(),
-                Some(format!("Stored service keys could not be opened: {error}")),
+                Some(format!(
+                    "Stored service keys could not be read on this account: {error}"
+                )),
             ),
         };
         Self {
             path,
             cipher,
             secrets,
+            must_reload_before_write: recovery_message.is_some(),
             recovery_message,
         }
+    }
+
+    fn reload_before_write(&mut self) -> io::Result<()> {
+        if self.must_reload_before_write {
+            self.secrets = read_secrets(&self.path, &self.cipher)?;
+            self.must_reload_before_write = false;
+        }
+        Ok(())
     }
 
     pub fn take_recovery_message(&mut self) -> Option<String> {
@@ -74,12 +84,14 @@ impl<C: SecretCipher> CredentialStore<C> {
         if secret.trim().is_empty() {
             return self.remove(provider);
         }
+        self.reload_before_write()?;
         let mut next = self.secrets.clone();
         next.insert(provider.to_owned(), secret.trim().to_owned());
         self.commit(next)
     }
 
     pub fn remove(&mut self, provider: &str) -> io::Result<()> {
+        self.reload_before_write()?;
         if !self.secrets.contains_key(provider) {
             return Ok(());
         }
@@ -273,7 +285,9 @@ mod tests {
 
         assert!(store.take_recovery_message().is_some());
         assert!(store.providers().is_empty());
-        assert!(path.exists(), "the unreadable file is left alone");
+        assert!(store.set("groq", "replacement").is_err());
+        assert!(store.remove("groq").is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"not decryptable here");
     }
 
     #[test]

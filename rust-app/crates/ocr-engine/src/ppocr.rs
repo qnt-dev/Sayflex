@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use image::{DynamicImage, RgbaImage};
+use image::RgbaImage;
 use oar_ocr::oarocr::{EdgeProcessor, TextCroppingProcessor};
 use oar_ocr_core::{
     core::{
@@ -96,11 +96,14 @@ impl ModelFamily {
     ];
 
     fn for_language(language: &str) -> Option<Self> {
-        match language {
+        let primary = language.split(['-', '_']).next()?;
+        match primary.to_ascii_lowercase().as_str() {
             "en" => Some(Self::English),
-            "es" | "pt" | "pt-BR" | "de" | "fr" | "it" => Some(Self::Latin),
-            "ru" | "uk" => Some(Self::EasternSlavic),
-            "zh" | "zh-Hans" | "zh-Hant" | "ja" => Some(Self::ChineseGeneral),
+            "es" | "pt" | "de" | "fr" | "it" | "cs" | "pl" | "tr" | "sk" | "sl" | "nl" | "da"
+            | "no" | "nb" | "nn" | "sv" | "fi" | "hu" | "ro" | "vi" | "hr" | "id" | "et" | "lt"
+            | "lv" => Some(Self::Latin),
+            "ru" | "uk" | "be" => Some(Self::EasternSlavic),
+            "zh" | "ja" => Some(Self::ChineseGeneral),
             "ko" => Some(Self::Korean),
             "hi" => Some(Self::Devanagari),
             "ar" => Some(Self::Arabic),
@@ -406,28 +409,38 @@ impl PpOcrAdapter {
                 .map_err(|_| OcrError::Engine)?;
             entry.insert(recognizer);
         }
-        let count = images.len();
-        let recognition: TextRecognitionOutput = recognizers
-            .get(&family)
-            .ok_or(OcrError::Engine)?
-            .execute(ImageTaskInput::from_arc_images(images), None)
-            .map_err(|_| OcrError::Engine)?;
-        drop(recognizers);
-        if cancellation.is_cancelled() {
-            return Err(OcrError::Cancelled);
+        // The recognizer pads the batch to its widest line. Group similarly
+        // shaped lines, keep each tensor bounded, then restore detection order.
+        const MAX_LINES_PER_BATCH: usize = 16;
+        let adapter = recognizers.get(&family).ok_or(OcrError::Engine)?;
+        let mut readings = vec![(String::new(), 0.0); images.len()];
+        let mut images: Vec<_> = images.into_iter().enumerate().collect();
+        if images.len() > MAX_LINES_PER_BATCH {
+            images.sort_by_key(|(_, image)| {
+                u64::from(image.width()) * 256 / u64::from(image.height().max(1))
+            });
         }
-        let mut readings = recognition
-            .texts
-            .iter()
-            .zip(recognition.scores.iter())
-            .map(|(text, confidence)| {
-                (
+        for chunk in images.chunks(MAX_LINES_PER_BATCH) {
+            if cancellation.is_cancelled() {
+                return Err(OcrError::Cancelled);
+            }
+            let input = chunk.iter().map(|(_, image)| Arc::clone(image)).collect();
+            let recognition: TextRecognitionOutput = adapter
+                .execute(ImageTaskInput::from_arc_images(input), None)
+                .map_err(|_| OcrError::Engine)?;
+            if cancellation.is_cancelled() {
+                return Err(OcrError::Cancelled);
+            }
+            for ((index, _), (text, confidence)) in chunk
+                .iter()
+                .zip(recognition.texts.iter().zip(recognition.scores.iter()))
+            {
+                readings[*index] = (
                     crate::normalize_homoglyphs(&postprocess_text(family, text)),
                     *confidence,
-                )
-            })
-            .collect::<Vec<_>>();
-        readings.resize(count, (String::new(), 0.0));
+                );
+            }
+        }
         Ok(readings)
     }
 
@@ -1356,14 +1369,27 @@ impl InferenceAdapter for PpOcrAdapter {
         language_policy: &OcrLanguagePolicy,
         cancellation: &CancellationToken,
     ) -> Result<OcrDocument, OcrError> {
-        let rgb = DynamicImage::ImageRgba8(image.clone()).to_rgb8();
+        let started = std::time::Instant::now();
+        let rgb: image::RgbImage = image::buffer::ConvertBuffer::convert(image);
+        let converted = std::time::Instant::now();
         let mut document = self.recognize_once(image, &rgb, language_policy, cancellation)?;
+        let recognized = std::time::Instant::now();
         self.recover_missing_detections(image, &rgb, language_policy, &mut document, cancellation)?;
+        let recovered = std::time::Instant::now();
         self.reread_quantity_prefixes(image, language_policy, &mut document.lines, cancellation)?;
         self.reread_decimal_prefixes(&rgb, &mut document.lines, cancellation)?;
         self.reread_emphatic_case(&rgb, language_policy, &mut document.lines, cancellation)?;
         self.reread_hyphenated_case(&rgb, language_policy, &mut document.lines, cancellation)?;
         self.reread_caption_after_icon(&rgb, &mut document.lines, cancellation)?;
+        eprintln!(
+            "ocr_stages width={} height={} rgba_to_rgb_ms={} initial_ms={} recovery_ms={} refinement_ms={}",
+            image.width(),
+            image.height(),
+            (converted - started).as_millis(),
+            (recognized - converted).as_millis(),
+            (recovered - recognized).as_millis(),
+            recovered.elapsed().as_millis(),
+        );
         Ok(document)
     }
 }

@@ -22,7 +22,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use audio::AudioRecorder;
+use audio::{AudioRecorder, RecordedAudio, RecordingStop};
 use engine::WhisperEngine;
 use history_actor::HistoryCommand;
 use inference::InferenceHandle;
@@ -46,17 +46,11 @@ use transcription::TranscriptionCommand;
 /// should have taken a hundred seconds took a hundred and ninety-five, and the
 /// difference was entirely previews nobody read.
 ///
-/// So the CPU build does not speculate, whatever the setting asks for. The
-/// setting still governs the accelerated builds, where it costs what it says
-/// it costs.
+/// The CPU build always uses the bounded efficient profile. Accelerated
+/// builds may opt into unlimited eligible previews.
 const SPECULATION_IS_AFFORDABLE: bool = cfg!(any(feature = "cuda", feature = "vulkan"));
 
-/// Whether previews may run, given what the setting asks for.
-///
-/// Every path that changes the setting goes through here. Initialize did, and
-/// `SetFastReleasePreviews` did not, so the CPU build honoured the limit until
-/// the moment the user touched the switch in Settings and then ran the
-/// speculation anyway — the exact case the limit exists for.
+/// Whether the fast-release profile is available on this build.
 const fn previews_allowed(requested: bool) -> bool {
     requested && SPECULATION_IS_AFFORDABLE
 }
@@ -81,6 +75,7 @@ fn main() -> Result<()> {
         println!("{PROTOCOL_VERSION}");
         return Ok(());
     }
+    engine::configure_native_logging();
     if env::args().nth(1).as_deref() == Some("--transcribe-wav") {
         return transcribe_wav_diagnostic();
     }
@@ -201,6 +196,15 @@ fn transcribe_wav_diagnostic() -> Result<()> {
 /// handshake, the version and the shape of the replies — the contract the
 /// desktop depends on — on a machine with no sound card and no gigabytes to
 /// download. Recording commands answer with a failure rather than pretending.
+pub(crate) enum WorkerInput {
+    CommandLine(io::Result<String>),
+    EndOfInput,
+    CaptureFinished {
+        recording: RecordedAudio,
+        reason: RecordingStop,
+    },
+}
+
 fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
     let data_root = application_data_root();
     fs::create_dir_all(&data_root)?;
@@ -214,7 +218,19 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
     if protocol_smoke {
         return run_protocol_smoke(&events, &catalog, &installer);
     }
-    let mut recorder = AudioRecorder::open(events.clone())?;
+    let (worker_inputs, inputs) = mpsc::channel();
+    let mut recorder = AudioRecorder::new(events.clone(), worker_inputs.clone());
+    thread::Builder::new()
+        .name("speech-command-input".to_owned())
+        .spawn(move || {
+            for line in BufReader::new(io::stdin().lock()).lines() {
+                let read_failed = line.is_err();
+                if worker_inputs.send(WorkerInput::CommandLine(line)).is_err() || read_failed {
+                    return;
+                }
+            }
+            let _ = worker_inputs.send(WorkerInput::EndOfInput);
+        })?;
     let inference = InferenceHandle::start(events.clone(), history.clone())?;
     let models = model_actor::start(
         catalog.clone(),
@@ -230,29 +246,54 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
         history.clone(),
         inference.clone(),
     )?;
-    let recording_limit_events = recorder.take_recording_limit_events()?;
-    let limit_inference = inference.clone();
-    let limit_speculation = speculation.clone();
-    thread::Builder::new()
-        .name("speech-recording-limit-owner".to_owned())
-        .spawn(move || {
-            for notification in recording_limit_events {
-                let session_id = notification.session_id();
-                limit_speculation.stop(session_id);
-                limit_inference.cancel_session(session_id);
-                notification.acknowledge_owners_stopped();
-                notification.wait_for_terminal_publication();
-                limit_inference.complete_cancelled_session(session_id);
-            }
-        })?;
     let mut output_mode = SpeechOutputMode::OriginalLanguage;
     let mut fast_release_previews = previews_allowed(true);
     let mut selected_model_id = catalog.default_model.clone();
     let mut local_model_enabled = true;
+    let mut capturing_session = None;
 
-    let stdin = io::stdin();
-    for line in BufReader::new(stdin.lock()).lines() {
-        let line = line?;
+    for input in inputs {
+        let line = match input {
+            WorkerInput::CommandLine(line) => line?,
+            WorkerInput::EndOfInput => break,
+            WorkerInput::CaptureFinished { recording, reason } => {
+                let session_id = recording.session_id;
+                if capturing_session != Some(session_id) {
+                    continue;
+                }
+                capturing_session = None;
+                speculation.stop(session_id);
+                if recording.samples.is_empty() {
+                    inference.cancel_session(session_id);
+                    let _ = events.send(SpeechWorkerEvent::Failed {
+                        session_id: Some(session_id),
+                        code: "microphone_stream".to_owned(),
+                        message: "The microphone stopped before any audio was captured.".to_owned(),
+                        retryable: true,
+                    });
+                    inference.complete_cancelled_session(session_id);
+                    continue;
+                }
+                let notice = match reason {
+                    RecordingStop::Limit => SpeechWorkerEvent::RecordingLimitReached { session_id },
+                    RecordingStop::Interrupted => {
+                        SpeechWorkerEvent::RecordingInterrupted { session_id }
+                    }
+                };
+                let _ = events.send(notice);
+                let _ = events.send(SpeechWorkerEvent::Processing { session_id });
+                finalize_recording(
+                    recording,
+                    output_mode,
+                    local_model_enabled,
+                    &inference,
+                    &transcription,
+                    0,
+                    Instant::now(),
+                );
+                continue;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -310,37 +351,59 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
             SpeechWorkerCommand::Begin {
                 session_id,
                 started_unix_ms: _,
-            } => match recorder.begin(session_id) {
-                Ok(()) => {
-                    if local_model_enabled {
-                        inference.prepare_if_needed();
+            } => {
+                let result = if capturing_session.is_none() {
+                    recorder.begin(session_id)
+                } else {
+                    Err(anyhow::anyhow!("another recording is already active"))
+                };
+                match result {
+                    Ok(()) => {
+                        capturing_session = Some(session_id);
+                        if local_model_enabled {
+                            inference.prepare_if_needed();
+                        }
+                        inference.begin_session(session_id);
+                        if !use_routing_actor(local_model_enabled, transcription.prefers_cloud()) {
+                            speculation.begin(session_id, output_mode, fast_release_previews);
+                        }
+                        let _ = events.send(SpeechWorkerEvent::Listening { session_id });
                     }
-                    inference.begin_session(session_id);
-                    if !use_routing_actor(local_model_enabled, transcription.prefers_cloud()) {
-                        speculation.begin(session_id, output_mode, fast_release_previews);
+                    Err(error) => {
+                        let _ = events.send(SpeechWorkerEvent::Failed {
+                            session_id: Some(session_id),
+                            code: "recording_begin".to_owned(),
+                            message: error.to_string(),
+                            retryable: true,
+                        });
                     }
-                    let _ = events.send(SpeechWorkerEvent::Listening { session_id });
                 }
-                Err(error) => {
-                    let _ = events.send(SpeechWorkerEvent::Failed {
-                        session_id: Some(session_id),
-                        code: "recording_begin".to_owned(),
-                        message: error.to_string(),
-                        retryable: true,
-                    });
-                }
-            },
+            }
             SpeechWorkerCommand::End { session_id } => {
+                if capturing_session != Some(session_id) {
+                    // Automatic completion or cancellation already owns this capture.
+                    continue;
+                }
                 speculation.stop(session_id);
                 let release_started = Instant::now();
-                // The recorder keeps a short sample-counted post-roll so the OS audio
-                // buffer cannot clip the final phoneme. The UI should still leave
-                // Listening immediately when the physical gesture ends.
-                let _ = events.send(SpeechWorkerEvent::Processing { session_id });
-                let audio_finalize_started = Instant::now();
-                let recording = match recorder.end(session_id) {
-                    Ok(recording) => recording,
+                match recorder.end(session_id) {
+                    Ok(Some(recording)) => {
+                        capturing_session = None;
+                        let _ = events.send(SpeechWorkerEvent::Processing { session_id });
+                        finalize_recording(
+                            recording,
+                            output_mode,
+                            local_model_enabled,
+                            &inference,
+                            &transcription,
+                            elapsed_ms(release_started),
+                            release_started,
+                        );
+                    }
+                    // The audio thread already queued this recording for automatic finalization.
+                    Ok(None) => {}
                     Err(error) => {
+                        capturing_session = None;
                         inference.cancel_session(session_id);
                         let _ = events.send(SpeechWorkerEvent::Failed {
                             session_id: Some(session_id),
@@ -348,20 +411,8 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
                             message: error.to_string(),
                             retryable: true,
                         });
-                        continue;
+                        inference.complete_cancelled_session(session_id);
                     }
-                };
-                let audio_finalize_ms = elapsed_ms(audio_finalize_started);
-                if use_routing_actor(local_model_enabled, transcription.prefers_cloud()) {
-                    transcription.send(TranscriptionCommand::Finalize {
-                        recording: Box::new(recording),
-                        output_mode,
-                        audio_finalize_ms,
-                        release_started,
-                    });
-                } else {
-                    // Unchanged local path: no encoding, no extra thread.
-                    inference.finalize(recording, output_mode, audio_finalize_ms, release_started);
                 }
             }
             SpeechWorkerCommand::Cancel { session_id } => {
@@ -371,17 +422,16 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
                 // late answer is not delivered into a window the user has
                 // moved on from.
                 transcription.cancel(session_id);
-                if recorder.cancel(session_id) {
+                if capturing_session == Some(session_id) {
+                    capturing_session = None;
+                    recorder.cancel(session_id);
                     let _ = events.send(SpeechWorkerEvent::Cancelled { session_id });
-                    // No finalization job exists for an active capture that was
-                    // cancelled here. Preview generation has already been
-                    // invalidated, so this is the terminal acknowledgement for
-                    // the shared cancellation tombstone.
+                    // No finalization job exists for a capture still owned by this loop.
                     inference.complete_cancelled_session(session_id);
                 }
             }
             SpeechWorkerCommand::UnloadLocalModel => {
-                if inference.has_active_session() {
+                if inference.has_active_work() {
                     let _ = events.send(SpeechWorkerEvent::Failed {
                         session_id: None,
                         code: "model_busy".to_owned(),
@@ -490,6 +540,27 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
     Ok(())
 }
 
+fn finalize_recording(
+    recording: RecordedAudio,
+    output_mode: SpeechOutputMode,
+    local_model_enabled: bool,
+    inference: &InferenceHandle,
+    transcription: &transcription::TranscriptionActor,
+    audio_finalize_ms: u64,
+    release_started: Instant,
+) {
+    if use_routing_actor(local_model_enabled, transcription.prefers_cloud()) {
+        transcription.send(TranscriptionCommand::Finalize {
+            recording: Box::new(recording),
+            output_mode,
+            audio_finalize_ms,
+            release_started,
+        });
+    } else {
+        inference.finalize(recording, output_mode, audio_finalize_ms, release_started);
+    }
+}
+
 /// The command loop with nothing behind it but the catalogue.
 fn run_protocol_smoke(
     events: &Sender<SpeechWorkerEvent>,
@@ -581,7 +652,7 @@ mod speculation_policy_tests {
     }
 
     #[test]
-    fn the_cpu_build_never_speculates() {
+    fn the_cpu_build_keeps_the_efficient_preview_budget() {
         if cfg!(not(any(feature = "cuda", feature = "vulkan"))) {
             assert!(
                 !previews_allowed(true),

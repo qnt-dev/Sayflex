@@ -4,6 +4,7 @@ use std::{
     ops::ControlFlow,
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Sender},
     },
     thread,
@@ -43,6 +44,8 @@ enum InsertionCommand {
 pub struct InsertionService {
     commands: sta_dispatcher::StaCommandSender<InsertionCommand>,
     pending_inserts: Arc<Mutex<HashSet<InsertionKey>>>,
+    shutting_down: Arc<AtomicBool>,
+    worker: thread::JoinHandle<()>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -68,7 +71,9 @@ impl InsertionService {
         let pending_inserts = Arc::new(Mutex::new(HashSet::new()));
         let worker_pending_inserts = Arc::clone(&pending_inserts);
         let (startup, startup_result) = mpsc::sync_channel::<Result<(), String>>(1);
-        thread::Builder::new()
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = Arc::clone(&shutting_down);
+        let worker = thread::Builder::new()
             .name("input-insertion-worker".to_owned())
             .spawn(move || {
                 if let Err(error) = dispatcher.bind_current_thread() {
@@ -83,7 +88,7 @@ impl InsertionService {
                     }
                 };
                 let _apartment = apartment;
-                let mut clipboard_host = match clipboard::ClipboardPasteHost::create() {
+                let mut clipboard_host = match clipboard::ClipboardPasteHost::create(Arc::clone(&worker_shutdown)) {
                     Ok(host) => host,
                     Err(error) => {
                         let _ = startup.send(Err(error.to_string()));
@@ -91,7 +96,11 @@ impl InsertionService {
                     }
                 };
                 let _ = startup.send(Ok(()));
-                let run_result = dispatcher.run(|command| match command {
+                let run_result = dispatcher.run(|command| {
+                    if worker_shutdown.load(Ordering::Acquire) {
+                        return ControlFlow::Break(());
+                    }
+                    match command {
                         InsertionCommand::Insert {
                             transcript,
                             target,
@@ -185,7 +194,8 @@ impl InsertionService {
                             ControlFlow::Continue(())
                         }
                         InsertionCommand::Shutdown => ControlFlow::Break(()),
-                    });
+                    }
+                });
                 if let Err(error) = run_result {
                     crate::diagnostic_line(&format!(
                         "insertion_worker lifecycle=failed stage=message_loop error={error}"
@@ -196,6 +206,8 @@ impl InsertionService {
             Ok(Ok(())) => Ok(Self {
                 commands,
                 pending_inserts,
+                shutting_down,
+                worker,
             }),
             Ok(Err(message)) => Err(io::Error::other(message)),
             Err(error) => Err(io::Error::other(format!(
@@ -257,8 +269,18 @@ impl InsertionService {
         });
     }
 
-    pub fn shutdown(&self) {
+    pub fn shutdown(self) {
+        self.shutting_down.store(true, Ordering::Release);
         let _ = self.commands.send(InsertionCommand::Shutdown);
+        // Give the STA owner time to restore a live clipboard snapshot before
+        // the process exits, without waiting forever on another application.
+        let deadline = Instant::now() + Duration::from_millis(750);
+        while !self.worker.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if self.worker.is_finished() {
+            let _ = self.worker.join();
+        }
     }
 }
 

@@ -123,6 +123,9 @@ struct LogState {
 
 impl LogState {
     fn write_line(&mut self, line: &str) -> io::Result<()> {
+        if self.file.is_none() {
+            self.open_current()?;
+        }
         if self.bytes_written.saturating_add(line.len() as u64) > MAX_LOG_BYTES {
             self.rotate()?;
         }

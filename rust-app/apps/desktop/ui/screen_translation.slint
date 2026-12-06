@@ -28,8 +28,6 @@ export struct ScreenBlockOverlay {
     secondary-line: bool,
     source: string,
     translation: string,
-    paired-source: string,
-    paired-translation: string,
     failed: bool,
     failure-code: string,
     copy-ready: bool,
@@ -1345,14 +1343,12 @@ export component ScreenImageResult inherits Rectangle {
                     pair := Rectangle {
                         x: 8px; y: 4px;
                         width: max(1px, parent.width - 24px);
-                        property <string> review-source: block.paired-source == "" ? block.source : block.paired-source;
-                        property <string> review-translation: block.paired-translation == "" ? block.translation : block.paired-translation;
                         property <length> measured-content-height: pair-source.preferred-height + pair-translation.preferred-height + pair-warning.height + 16px;
                         height: self.measured-content-height;
                         TranslatedLabel {
                             width: parent.width; height: parent.height;
-                            accessible-text: pair.review-translation;
-                            accessible-description: pair.review-source;
+                            accessible-text: block.translation;
+                            accessible-description: block.source;
                             ink: Theme.text; plate: Theme.panel-raised;
                             selected-label: root.selected-block == index;
                             focus-on-click: !root.editor-visible;
@@ -1361,7 +1357,7 @@ export component ScreenImageResult inherits Rectangle {
                         }
                         pair-source := Text {
                             x: 4px; y: 4px; width: parent.width - 8px; height: self.preferred-height;
-                            text: pair.review-source; color: Theme.text-muted;
+                            text: block.source; color: Theme.text-muted;
                             accessible-role: text; accessible-label: self.text;
                             font-size: 14px; font-weight: 400; wrap: word-wrap;
                             opacity: root.dim-other-blocks && root.selected-block != index ? 0.38 : 1;
@@ -1369,7 +1365,7 @@ export component ScreenImageResult inherits Rectangle {
                         pair-translation := Text {
                             x: 4px; y: pair-source.y + pair-source.height + 8px;
                             width: parent.width - 8px; height: self.preferred-height;
-                            text: pair.review-translation; color: Theme.text;
+                            text: block.translation; color: Theme.text;
                             accessible-role: text; accessible-label: self.text;
                             font-size: 14px; font-weight: 560; wrap: word-wrap;
                             opacity: pair-source.opacity;

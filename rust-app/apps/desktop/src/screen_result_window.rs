@@ -59,14 +59,6 @@ struct ScreenCopyPresentation {
 impl ScreenCopyPresentation {
     fn contents(&self, window: &ScreenTranslationWindow, mode: ScreenCopyMode) -> Option<String> {
         let selected = usize::try_from(window.get_screen_selected_block()).ok();
-        if mode == ScreenCopyMode::Selected
-            && matches!(window.get_screen_view_mode(), 2 | 3)
-            && let Some(row) = selected.and_then(|index| window.get_screen_blocks().row_data(index))
-            && row.dual_pair
-            && !row.paired_translation.is_empty()
-        {
-            return Some(row.paired_translation.to_string());
-        }
         let not_translated = window.get_screen_untranslated_label();
         self.displayed
             .contents(mode, selected, not_translated.as_str())
@@ -1053,21 +1045,53 @@ mod screen_result_window_tests {
     }
 
     #[test]
-    fn selected_caption_copy_uses_the_whole_phrase_only_in_pair_views() {
+    fn selected_caption_copy_uses_the_whole_document_phrase() {
         use crate::ScreenBlockOverlay;
         use slint::{ModelRc, VecModel};
 
         i_slint_backend_testing::init_no_event_loop();
         let slot = ScreenResultWindowSlot::test_slot(RequestId::new(), 48);
-        slot.window.set_screen_blocks(ModelRc::new(VecModel::from(vec![ScreenBlockOverlay {
-            source: "light".into(),
-            translation: "свет".into(),
-            paired_source: "RGB light".into(),
-            paired_translation: "RGB-подсветка".into(),
-            dual_pair: true,
-            ..Default::default()
-        }])));
+        slot.window
+            .set_screen_blocks(ModelRc::new(VecModel::from(vec![ScreenBlockOverlay {
+                source: "RGB light".into(),
+                translation: "RGB-подсветка".into(),
+                dual_pair: true,
+                ..Default::default()
+            }])));
         slot.window.set_screen_selected_block(0);
+        let caption = crate::screen_result::ScreenResultBlockSnapshot {
+            block_id: rust_protocol::ScreenBlockId::from("rgb-caption"),
+            source: "RGB light".into(),
+            translation: "RGB-подсветка".into(),
+            completion: rust_protocol::BlockCompletion::Completed,
+            failure_message: None,
+            bounds: PhysicalRect {
+                x: 16,
+                y: 8,
+                width: 70,
+                height: 48,
+            },
+            fragments: vec![],
+            quad: None,
+            fragment_quads: vec![],
+            confidence_milli: 950,
+            ocr_readings_disagree: false,
+        };
+        let snapshot = ScreenResultSnapshot {
+            request_id: RequestId::new(),
+            capture_id: RequestId::new(),
+            revision: 1,
+            source_uncertain: false,
+            route_capabilities: None,
+            unavailable_provider: None,
+            crop: None,
+            crop_rect: caption.bounds,
+            blocks: vec![caption],
+            context: Default::default(),
+            created_unix_ms: 1,
+            expires_unix_ms: u64::MAX,
+        };
+        slot.displayed_copy.borrow_mut().displayed = snapshot.copy_snapshot();
 
         slot.window.set_screen_view_mode(3);
         assert_eq!(
@@ -1087,19 +1111,24 @@ mod screen_result_window_tests {
             slot.window.set_screen_total_content_height(100.0);
             slot.window.set_screen_has_overflow_pairs(true);
             slot.window.show().unwrap();
-            slot.window.window().set_size(LogicalSize::new(380.0, 320.0));
+            slot.window
+                .window()
+                .set_size(LogicalSize::new(380.0, 320.0));
             for label in ["RGB light", "RGB-подсветка"] {
-                assert!(ElementHandle::find_by_accessible_label(&*slot.window, label)
-                    .next()
-                    .is_some());
+                assert!(
+                    ElementHandle::find_by_accessible_label(&*slot.window, label)
+                        .next()
+                        .is_some()
+                );
             }
         }
         slot.window.set_screen_view_mode(0);
-        assert!(
+        assert_eq!(
             slot.displayed_copy
                 .borrow()
                 .contents(&slot.window, ScreenCopyMode::Selected)
-                .is_none()
+                .as_deref(),
+            Some("RGB-подсветка")
         );
     }
 

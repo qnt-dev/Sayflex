@@ -160,7 +160,7 @@ pub fn start(
                         catalog_id,
                         selected_model_id,
                     } => {
-                        if inference.has_active_session() {
+                        if inference.has_active_work() {
                             let _ = events.send(SpeechWorkerEvent::Failed {
                                 session_id: None,
                                 code: "model_busy".to_owned(),

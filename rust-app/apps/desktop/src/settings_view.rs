@@ -1950,8 +1950,13 @@ pub(crate) fn wire_settings(
         // click three times to read is not one.
         settings.on_select_speech_backend(move |index| {
             let preference = SpeechBackendPreference::from_index(index).unwrap_or_default();
-            if preference == state.borrow().speech_backend_preference {
-                return;
+            {
+                let app = state.borrow();
+                if preference == app.speech_backend_preference
+                    && app.speech_backend_active.is_some()
+                {
+                    return;
+                }
             }
             match workers.switch_speech_backend(preference) {
                 Ok(active) => {
@@ -1961,14 +1966,7 @@ pub(crate) fn wire_settings(
                         state.speech_backend_active = Some(active);
                         state.speech_worker_ready = false;
                         state.speech_ready = false;
-                        workers.speech.send(&SpeechWorkerCommand::Initialize {
-                            selected_model_id: state.selected_model_id.clone(),
-                            output_mode: state.output_mode,
-                            dictation_language: state.dictation_language,
-                            history_enabled: state.history_enabled,
-                            fast_release_previews: state.fast_release_previews,
-                            prepare_local_model: state.local_speech_enabled(),
-                        })
+                        crate::initialize_speech_worker(&workers, &state)
                     };
                     let _ = save_settings(&state.borrow());
                     sync_action_settings(&settings_weak, &state);

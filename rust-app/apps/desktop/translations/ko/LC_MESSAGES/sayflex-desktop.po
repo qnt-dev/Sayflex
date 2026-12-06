@@ -346,6 +346,15 @@ msgstr "녹음을 마칠 수 없습니다: {error}"
 msgid "Could not remove the local model: {error}"
 msgstr "로컬 모델을 삭제하지 못했습니다: {error}"
 
+msgid "Recording limit reached. Recognizing the first five minutes."
+msgstr "녹음 시간제한에 도달했습니다. 처음 5분을 인식하고 있습니다."
+
+msgid "Could not save settings. Changes may be lost after restart."
+msgstr "설정을 저장하지 못했습니다. 다시 시작하면 변경사항이 사라질 수 있습니다."
+
+msgid "Microphone disconnected. Recognizing the audio recorded so far."
+msgstr "마이크가 연결 해제되었습니다. 지금까지 녹음된 오디오를 인식하고 있습니다."
+
 msgid "Could not start recording: {error}"
 msgstr "녹음을 시작할 수 없습니다: {error}"
 

@@ -346,6 +346,15 @@ msgstr "No se pudo finalizar la grabación: {error}"
 msgid "Could not remove the local model: {error}"
 msgstr "No se pudo eliminar el modelo local: {error}"
 
+msgid "Recording limit reached. Recognizing the first five minutes."
+msgstr "Se alcanzó el límite de grabación. Se están reconociendo los primeros cinco minutos."
+
+msgid "Could not save settings. Changes may be lost after restart."
+msgstr "No se pudo guardar la configuración. Los cambios podrían perderse al reiniciar."
+
+msgid "Microphone disconnected. Recognizing the audio recorded so far."
+msgstr "Micrófono desconectado. Se está reconociendo el audio grabado hasta ahora."
+
 msgid "Could not start recording: {error}"
 msgstr "No se pudo iniciar la grabación: {error}"
 

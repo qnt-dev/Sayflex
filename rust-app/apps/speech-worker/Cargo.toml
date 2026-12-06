@@ -28,7 +28,7 @@ serde.workspace = true
 sha2.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-whisper-rs = { version = "0.16.0" }
+whisper-rs = { version = "0.16.0", features = ["raw-api"] }
 
 [dev-dependencies]
 serde_json.workspace = true

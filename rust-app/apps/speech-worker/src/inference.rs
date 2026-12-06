@@ -16,14 +16,13 @@ use rust_protocol::{
 
 use crate::{
     audio::RecordedAudio,
-    engine::{AbortGeneration, EngineTranscript, WhisperEngine},
+    engine::{DecodeAbort, EngineTranscript, WhisperEngine},
     history_actor::{HistoryCommand, queue_completion},
     transcription_mailbox::{SessionCancellationSet, SessionPublicationGuard},
 };
 
 const MAX_PREVIEW_COMPLETION_TAIL_MS: u64 = 1_200;
 const MIN_SPECULATIVE_AUDIO_MS: u64 = 650;
-const MIN_FINAL_TAIL_AUDIO_MS: u64 = 180;
 
 #[derive(Debug, Clone, Copy)]
 struct PreviewCandidate {
@@ -59,7 +58,7 @@ enum InferenceCommand {
         output_mode: SpeechOutputMode,
         audio_finalize_ms: u64,
         release_started: Instant,
-        abort_generation: u64,
+        abort: DecodeAbort,
         publication: SessionPublicationGuard,
     },
     /// Releases the local model and its backend allocations. Cloud-only mode
@@ -81,6 +80,7 @@ pub struct InferenceHandle {
     preview_in_flight: Arc<AtomicBool>,
     stable_source_sample_count: Arc<AtomicUsize>,
     cancellations: SessionCancellationSet,
+    stopping: Arc<AtomicBool>,
     finalizing_session: Arc<Mutex<Option<SessionId>>>,
 }
 
@@ -120,6 +120,7 @@ impl InferenceHandle {
             preview_in_flight,
             stable_source_sample_count,
             cancellations,
+            stopping: Arc::new(AtomicBool::new(false)),
             finalizing_session,
         })
     }
@@ -186,7 +187,13 @@ impl InferenceHandle {
         recover_lock(&self.active_session).is_some()
     }
 
+    pub fn has_active_work(&self) -> bool {
+        self.has_active_session() || recover_lock(&self.finalizing_session).is_some()
+    }
+
     pub fn set_language(&self, language: DictationLanguage) {
+        // Discard any old-language preview. Authoritative decoding has
+        // its own per-session cancellation and can finish unchanged.
         self.reset_segmented_session();
         if let Err(error) = self.commands.send(InferenceCommand::SetLanguage(language)) {
             eprintln!("could not queue speech language change: {error}");
@@ -286,7 +293,9 @@ impl InferenceHandle {
         audio_finalize_ms: u64,
         release_started: Instant,
     ) {
-        self.finish_session(recording.session_id);
+        let session_id = recording.session_id;
+        *recover_lock(&self.finalizing_session) = Some(session_id);
+        self.finish_session(session_id);
         let candidate = *recover_lock(&self.candidate);
         let allow_preview_completion = candidate.is_some_and(|candidate| {
             candidate.session_id == recording.session_id
@@ -297,16 +306,18 @@ impl InferenceHandle {
         if !allow_preview_completion {
             self.cancel_preview_generation();
         }
-        let session_id = recording.session_id;
-        let abort_generation = self.generation.load(Ordering::Acquire);
-        *recover_lock(&self.finalizing_session) = Some(session_id);
+        let publication = self.cancellations.watcher(session_id);
+        let abort = DecodeAbort::Final {
+            publication: publication.clone(),
+            stopping: Arc::clone(&self.stopping),
+        };
         if let Err(error) = self.commands.send(InferenceCommand::Finalize {
             recording,
             output_mode,
             audio_finalize_ms,
             release_started,
-            abort_generation,
-            publication: self.cancellations.watcher(session_id),
+            abort,
+            publication,
         }) {
             *recover_lock(&self.finalizing_session) = None;
             eprintln!("could not queue final transcription: {error}");
@@ -314,6 +325,7 @@ impl InferenceHandle {
     }
 
     pub fn shutdown(&self) {
+        self.stopping.store(true, Ordering::Release);
         self.reset_segmented_session();
         let _ = self.commands.send(InferenceCommand::Shutdown);
     }
@@ -426,6 +438,7 @@ fn inference_loop(
             }
             InferenceCommand::SetLanguage(language) => {
                 stable_prefix = None;
+                stable_source_sample_count.store(0, Ordering::Release);
                 selected_language = language;
                 engine.set_language(language.locale());
             }
@@ -454,10 +467,13 @@ fn inference_loop(
                     &recording,
                     output_mode,
                     prompt.as_deref(),
-                    Some(AbortGeneration::new(
-                        Arc::clone(&generation),
-                        preview_generation,
-                    )),
+                    existing_prefix
+                        .as_ref()
+                        .and_then(|prefix| prefix.source_language),
+                    Some(DecodeAbort::Preview {
+                        current: Arc::clone(&generation),
+                        expected: preview_generation,
+                    }),
                 );
                 if generation.load(Ordering::Acquire) != preview_generation {
                     continue;
@@ -489,7 +505,7 @@ fn inference_loop(
                 output_mode,
                 audio_finalize_ms,
                 release_started,
-                abort_generation,
+                abort,
                 publication,
             } => {
                 let session_id = recording.session_id;
@@ -513,19 +529,12 @@ fn inference_loop(
                             &recording,
                             output_mode,
                             &prefix.transcript,
-                            AbortGeneration::new(Arc::clone(&generation), abort_generation),
+                            abort,
                         ),
                         true,
                     ),
                     None => (
-                        engine.transcribe(
-                            &recording,
-                            output_mode,
-                            Some(AbortGeneration::new(
-                                Arc::clone(&generation),
-                                abort_generation,
-                            )),
-                        ),
+                        engine.transcribe(&recording, output_mode, Some(abort)),
                         false,
                     ),
                 };
@@ -667,6 +676,9 @@ fn advance_stable_prefix(
         } else {
             preview.language.clone()
         },
+        source_language: existing
+            .and_then(|prefix| prefix.source_language)
+            .or(preview.source_language),
         audio_duration_ms: preview.audio_duration_ms,
         source_sample_count: boundary,
         preprocessing_ms: preview.preprocessing_ms,
@@ -680,7 +692,7 @@ fn finalize_from_stable_prefix(
     recording: &RecordedAudio,
     output_mode: SpeechOutputMode,
     prefix: &EngineTranscript,
-    abort: AbortGeneration,
+    abort: DecodeAbort,
 ) -> anyhow::Result<EngineTranscript> {
     if prefix.source_sample_count >= recording.source_total_samples {
         return engine.transcribe(recording, output_mode, Some(abort));
@@ -692,11 +704,17 @@ fn finalize_from_stable_prefix(
     // Whisper needs a small amount of audio to decode reliably. A sub-180 ms
     // spoken tail is rare, but re-running the authoritative recording is safer
     // than silently dropping a final syllable.
-    if tail.segment_duration_ms() < MIN_FINAL_TAIL_AUDIO_MS {
+    if tail.segment_duration_ms() < crate::audio::MIN_AUDIO_MS {
         return engine.transcribe(recording, output_mode, Some(abort));
     }
     let prompt = context_prompt(&prefix.text);
-    match engine.transcribe_with_prompt(&tail, output_mode, Some(&prompt), Some(abort.clone())) {
+    match engine.transcribe_with_prompt(
+        &tail,
+        output_mode,
+        Some(&prompt),
+        prefix.source_language,
+        Some(abort.clone()),
+    ) {
         Ok(segment) => Ok(merge_engine_transcripts(prefix, segment)),
         Err(error) if error.is::<crate::vad::NoSpeech>() => Ok(EngineTranscript {
             audio_duration_ms: recording.duration_ms,
@@ -720,6 +738,7 @@ fn merge_engine_transcripts(
     if segment.language == "und" {
         segment.language.clone_from(&prefix.language);
     }
+    segment.source_language = prefix.source_language.or(segment.source_language);
     segment
 }
 
@@ -919,6 +938,10 @@ mod tests {
             0,
             std::time::Instant::now(),
         );
+        assert!(
+            inference.has_active_work(),
+            "a queued final decode still owns the model"
+        );
         inference.begin_session(newer);
         inference.cancel_session(older);
         let newer_is_active = inference.has_active_session();
@@ -1064,6 +1087,7 @@ mod tests {
         EngineTranscript {
             text: text.to_owned(),
             language: "ru".to_owned(),
+            source_language: Some("ru"),
             audio_duration_ms: source_sample_count as u64 / 16,
             source_sample_count,
             preprocessing_ms: 1,

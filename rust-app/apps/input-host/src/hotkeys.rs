@@ -16,7 +16,7 @@ use rust_protocol::{
     SelectionCaptureTiming, SessionId, TargetSnapshot, TextActionIntent,
 };
 use windows_sys::Win32::{
-    Foundation::{GetLastError, LPARAM, LRESULT, WPARAM},
+    Foundation::{ERROR_HOTKEY_ALREADY_REGISTERED, GetLastError, LPARAM, LRESULT, WPARAM},
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
@@ -61,7 +61,6 @@ static MONOTONIC_ORIGIN: OnceLock<Instant> = OnceLock::new();
 static LAST_PHYSICAL_CHANGE_US: AtomicU64 = AtomicU64::new(0);
 static LAST_HOOK_EVENT_US: AtomicU64 = AtomicU64::new(0);
 static SELECTION_BUSY: AtomicBool = AtomicBool::new(false);
-static REGISTERED_COMMANDS: AtomicU32 = AtomicU32::new(0);
 static INPUT_PAUSED: AtomicBool = AtomicBool::new(false);
 static SCREEN_CAPTURE_MODE: Mutex<ScreenCaptureMode> = Mutex::new(ScreenCaptureMode {
     request_id: None,
@@ -149,10 +148,7 @@ struct HotkeyState {
     keys: PhysicalKeys,
     gesture: GestureState,
     next_gesture_id: u64,
-    selection_k_down: bool,
-    insert_v_down: bool,
-    adaptive_t_down: bool,
-    screen_g_down: bool,
+    consumed_command_keys: PhysicalKeys,
     bindings: HotkeyBindings,
 }
 
@@ -248,14 +244,17 @@ pub unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, data: LP
     let (recovery_action, mut decision, physical_mask) = HOOK_STATE.with(|state| {
         let mut state = state.borrow_mut();
         let recovery_action = needs_reconciliation
-            .then(|| PhysicalKeys::from_async_except(input.vkCode as u16, &state.keys))
+            .then(|| {
+                PhysicalKeys::from_async_except(
+                    input.vkCode as u16,
+                    &state.keys,
+                    HotkeyAction::ALL
+                        .into_iter()
+                        .map(|action| state.bindings.binding(action).spec.virtual_key),
+                )
+            })
             .and_then(|keys| state.reconcile(keys));
-        let decision = state.process_event(
-            input.vkCode as u16,
-            key_down,
-            key_up,
-            REGISTERED_COMMANDS.load(Ordering::Acquire),
-        );
+        let decision = state.process_event(input.vkCode as u16, key_down, key_up);
         (recovery_action, decision, state.keys.input_mask())
     });
     PHYSICAL_INPUT.store(physical_mask, Ordering::Release);
@@ -337,6 +336,9 @@ fn screen_capture_key_event(
 }
 
 fn dispatch_hook_action(action: HookAction) -> bool {
+    if action == HookAction::PauseToggled {
+        INPUT_PAUSED.fetch_xor(true, Ordering::AcqRel);
+    }
     if matches!(action, HookAction::SelectionRequested { .. })
         && SELECTION_BUSY
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -452,7 +454,6 @@ impl RegisteredHotkeys {
             registrations: Vec::new(),
             bindings: bindings.clone(),
         };
-        refresh_registered_command_mask(&registered.registrations);
         set_hook_bindings(bindings)?;
         Ok(registered)
     }
@@ -502,8 +503,7 @@ impl RegisteredHotkeys {
 
             if !replacement.enabled {
                 if let Some(index) = existing {
-                    let (_, id, _) = self.registrations.remove(index);
-                    self.backend.unregister(id);
+                    self.remove_registration(index);
                 }
                 *effective.binding_mut(action) = replacement;
                 continue;
@@ -518,7 +518,7 @@ impl RegisteredHotkeys {
                 .map(|index| self.registrations[index].1 == hotkey_id(action, false))
                 .unwrap_or(false);
             let id = hotkey_id(action, uses_primary);
-            if let Err(code) = self.backend.register(id, replacement.spec) {
+            if let Err(code) = self.register_command(action, id, replacement.spec) {
                 if existing.is_none() {
                     let actual = effective.binding_mut(action);
                     actual.spec = replacement.spec;
@@ -528,8 +528,7 @@ impl RegisteredHotkeys {
                 continue;
             }
             if let Some(index) = existing {
-                let (_, old_id, _) = self.registrations.remove(index);
-                self.backend.unregister(old_id);
+                self.remove_registration(index);
             }
             self.registrations.push((action, id, replacement.spec));
             *effective.binding_mut(action) = replacement;
@@ -537,7 +536,6 @@ impl RegisteredHotkeys {
 
         *effective.binding_mut(HotkeyAction::Dictate) = bindings.dictate;
         set_hook_bindings(effective.clone())?;
-        refresh_registered_command_mask(&self.registrations);
         self.bindings = effective.clone();
         Ok(HotkeyApplyOutcome {
             bindings: effective,
@@ -555,7 +553,9 @@ impl RegisteredHotkeys {
     pub fn action_for_id(&self, id: i32) -> Option<HotkeyAction> {
         self.registrations
             .iter()
-            .find_map(|(action, registered_id, _)| (*registered_id == id).then_some(*action))
+            .find_map(|(action, registered_id, spec)| {
+                (*registered_id == id && !uses_side_aware_hook(*spec)).then_some(*action)
+            })
     }
 
     #[cfg(test)]
@@ -566,26 +566,48 @@ impl RegisteredHotkeys {
                 continue;
             }
             let id = hotkey_id(action, false);
-            self.backend
-                .register(id, binding.spec)
+            self.register_command(action, id, binding.spec)
                 .map_err(|code| registration_error(action, code))?;
             self.registrations.push((action, id, binding.spec));
         }
-        refresh_registered_command_mask(&self.registrations);
         Ok(())
     }
 
-    fn clear(&mut self) {
-        for (_, id, _) in self.registrations.drain(..) {
+    fn register_command(
+        &mut self,
+        action: HotkeyAction,
+        id: i32,
+        spec: HotkeySpec,
+    ) -> Result<(), u32> {
+        if self
+            .registrations
+            .iter()
+            .any(|(registered, _, assigned)| *registered != action && *assigned == spec)
+        {
+            return Err(ERROR_HOTKEY_ALREADY_REGISTERED);
+        }
+        self.backend.register(id, spec)?;
+        if uses_side_aware_hook(spec) {
+            // Probe availability, then release the OS registration. An OS-held
+            // Ctrl+Alt shortcut also consumes AltGr combinations as text keys.
             self.backend.unregister(id);
         }
-        refresh_registered_command_mask(&self.registrations);
+        Ok(())
+    }
+
+    fn remove_registration(&mut self, index: usize) {
+        let (_, id, spec) = self.registrations.remove(index);
+        if !uses_side_aware_hook(spec) {
+            self.backend.unregister(id);
+        }
     }
 }
 
 impl Drop for RegisteredHotkeys {
     fn drop(&mut self) {
-        self.clear();
+        while !self.registrations.is_empty() {
+            self.remove_registration(self.registrations.len() - 1);
+        }
     }
 }
 
@@ -605,15 +627,8 @@ const fn hotkey_id(action: HotkeyAction, alternate: bool) -> i32 {
     }
 }
 
-const fn registered_mask(action: HotkeyAction) -> u32 {
-    match action {
-        HotkeyAction::CorrectLayout => INPUT_K,
-        HotkeyAction::InsertLast => INPUT_V,
-        HotkeyAction::Translate => INPUT_F,
-        HotkeyAction::ScreenTranslate => INPUT_G,
-        HotkeyAction::PauseResume => 0,
-        HotkeyAction::Dictate => unreachable!(),
-    }
+const fn uses_side_aware_hook(spec: HotkeySpec) -> bool {
+    spec.modifiers.control && spec.modifiers.alt
 }
 
 const fn registered_actions() -> [HotkeyAction; 5] {
@@ -624,13 +639,6 @@ const fn registered_actions() -> [HotkeyAction; 5] {
         HotkeyAction::ScreenTranslate,
         HotkeyAction::PauseResume,
     ]
-}
-
-fn refresh_registered_command_mask(registrations: &[(HotkeyAction, i32, HotkeySpec)]) {
-    let mask = registrations
-        .iter()
-        .fold(0, |mask, (action, _, _)| mask | registered_mask(*action));
-    REGISTERED_COMMANDS.store(mask, Ordering::Release);
 }
 
 fn validation_error(error: rust_app_core::hotkeys::HotkeyValidationError) -> HotkeyApplyError {
@@ -653,14 +661,35 @@ fn registration_error(action: HotkeyAction, code: u32) -> HotkeyApplyError {
 
 pub fn dispatch_registered_action(action: HotkeyAction) -> bool {
     let hook_action = hook_action_for(action);
-    if hook_action == HookAction::PauseToggled {
-        INPUT_PAUSED.fetch_xor(true, Ordering::AcqRel);
-        return dispatch_hook_action(HookAction::PauseToggled);
-    }
-    if INPUT_PAUSED.load(Ordering::Acquire) {
+    if hook_action != HookAction::PauseToggled && INPUT_PAUSED.load(Ordering::Acquire) {
         return true;
     }
     dispatch_hook_action(hook_action)
+}
+
+pub(crate) fn has_unobserved_held_hotkey() -> bool {
+    // The timer runs on the hook owner thread, outside the hook callback.
+    let last_event = LAST_HOOK_EVENT_US.load(Ordering::Acquire);
+    if monotonic_us().saturating_sub(last_event) < 200_000 {
+        return false;
+    }
+    HOOK_STATE.with(|state| {
+        let state = state.borrow();
+        let mut specs = HotkeyAction::ALL.into_iter().filter_map(|action| {
+            let binding = state.bindings.binding(action);
+            (binding.enabled
+                && (action == HotkeyAction::Dictate || uses_side_aware_hook(binding.spec)))
+            .then_some(binding.spec)
+        });
+        let physical = PhysicalKeys::from_async_except(
+            u16::MAX,
+            &state.keys,
+            specs.clone().map(|spec| spec.virtual_key),
+        );
+        specs.any(|spec| {
+            physical.dictation_chord_held(spec) && !state.keys.dictation_chord_held(spec)
+        })
+    })
 }
 
 fn hook_gesture_active() -> bool {
@@ -1092,7 +1121,7 @@ fn wait_for_mask_clear(mask: u32, timeout: Duration, stable_for: Duration) -> bo
         stable_for,
         || PHYSICAL_INPUT.load(Ordering::Acquire),
         || LAST_PHYSICAL_CHANGE_US.load(Ordering::Acquire),
-        || PhysicalKeys::from_async_except(u16::MAX, &PhysicalKeys::default()).input_mask(),
+        || PhysicalKeys::from_async_except(u16::MAX, &PhysicalKeys::default(), []).input_mask(),
         |sampled| reconcile_physical_mask(mask, sampled),
     )
 }
@@ -1164,9 +1193,14 @@ fn monotonic_us() -> u64 {
 impl HotkeyState {
     fn reconcile(&mut self, keys: PhysicalKeys) -> Option<HookAction> {
         self.keys = keys;
-        self.selection_k_down &= self.keys.is_down(VK_K);
-        self.insert_v_down &= self.keys.is_down(VK_V);
-        self.adaptive_t_down &= self.keys.is_down(VK_F);
+        for (consumed, down) in self
+            .consumed_command_keys
+            .down
+            .iter_mut()
+            .zip(self.keys.down)
+        {
+            *consumed &= down;
+        }
         match self.gesture {
             GestureState::Active { gesture_id }
                 if !self.keys.dictation_chord_held(self.bindings.dictate.spec) =>
@@ -1198,18 +1232,11 @@ impl HotkeyState {
         }
     }
 
-    fn process_event(
-        &mut self,
-        virtual_key: u16,
-        key_down: bool,
-        key_up: bool,
-        registered_commands: u32,
-    ) -> HookDecision {
+    fn process_event(&mut self, virtual_key: u16, key_down: bool, key_up: bool) -> HookDecision {
         self.process_event_at_pause_state(
             virtual_key,
             key_down,
             key_up,
-            registered_commands,
             INPUT_PAUSED.load(Ordering::Acquire),
         )
     }
@@ -1219,7 +1246,6 @@ impl HotkeyState {
         virtual_key: u16,
         key_down: bool,
         key_up: bool,
-        registered_commands: u32,
         paused: bool,
     ) -> HookDecision {
         let state_before = self.gesture.name();
@@ -1288,92 +1314,22 @@ impl HotkeyState {
             };
         }
 
-        if self.bindings.correct_layout.enabled
-            && self.bindings.correct_layout.spec == HotkeySpec::control_alt(VK_K)
-            && registered_commands & INPUT_K == 0
-            && virtual_key == VK_K
-        {
-            if self.selection_k_down {
+        if self.consumed_command_keys.is_down(virtual_key) {
+            self.consumed_command_keys.set(virtual_key, false, key_up);
+            suppress = true;
+        } else if key_down && !repeated {
+            action = registered_actions().into_iter().find_map(|command| {
+                let binding = self.bindings.binding(command);
+                (binding.enabled
+                    && uses_side_aware_hook(binding.spec)
+                    && binding.spec.virtual_key == virtual_key
+                    && (!paused || command == HotkeyAction::PauseResume)
+                    && self.keys.dictation_chord_held(binding.spec))
+                .then(|| hook_action_for(command))
+            });
+            if action.is_some() {
+                self.consumed_command_keys.set(virtual_key, true, false);
                 suppress = true;
-                if key_up {
-                    self.selection_k_down = false;
-                }
-            } else if key_down
-                && !repeated
-                && self.keys.command_modifiers()
-                && !self.keys.shift()
-                && !self.keys.windows()
-            {
-                self.selection_k_down = true;
-                suppress = true;
-                action = Some(HookAction::SelectionRequested {
-                    intent: TextActionIntent::CorrectLayout,
-                });
-            }
-        }
-        if self.bindings.insert_last.enabled
-            && self.bindings.insert_last.spec == HotkeySpec::control_alt(VK_V)
-            && registered_commands & INPUT_V == 0
-            && virtual_key == VK_V
-        {
-            if self.insert_v_down {
-                suppress = true;
-                if key_up {
-                    self.insert_v_down = false;
-                }
-            } else if key_down
-                && !repeated
-                && self.keys.command_modifiers()
-                && !self.keys.shift()
-                && !self.keys.windows()
-            {
-                self.insert_v_down = true;
-                suppress = true;
-                action = Some(HookAction::InsertLastRequested);
-            }
-        }
-        if self.bindings.translate.enabled
-            && self.bindings.translate.spec == HotkeySpec::control_alt(VK_F)
-            && registered_commands & INPUT_F == 0
-            && virtual_key == VK_F
-        {
-            if self.adaptive_t_down {
-                suppress = true;
-                if key_up {
-                    self.adaptive_t_down = false;
-                }
-            } else if key_down
-                && !repeated
-                && self.keys.command_modifiers()
-                && !self.keys.shift()
-                && !self.keys.windows()
-            {
-                self.adaptive_t_down = true;
-                suppress = true;
-                action = Some(HookAction::SelectionRequested {
-                    intent: TextActionIntent::Translate,
-                });
-            }
-        }
-        if self.bindings.screen_translate.enabled
-            && self.bindings.screen_translate.spec == HotkeySpec::control_alt(VK_G)
-            && registered_commands & INPUT_G == 0
-            && virtual_key == VK_G
-        {
-            if self.screen_g_down {
-                suppress = true;
-                if key_up {
-                    self.screen_g_down = false;
-                }
-            } else if key_down
-                && !repeated
-                && self.keys.command_modifiers()
-                && !self.keys.shift()
-                && !self.keys.windows()
-            {
-                self.screen_g_down = true;
-                suppress = true;
-                action = Some(HookAction::ScreenCaptureRequested);
             }
         }
 
@@ -1404,7 +1360,11 @@ impl GestureState {
 }
 
 impl PhysicalKeys {
-    fn from_async_except(excluded_key: u16, previous: &Self) -> Self {
+    fn from_async_except(
+        excluded_key: u16,
+        previous: &Self,
+        configured_keys: impl IntoIterator<Item = u16>,
+    ) -> Self {
         let mut keys = Self::default();
         for virtual_key in [
             VK_CONTROL,
@@ -1422,7 +1382,14 @@ impl PhysicalKeys {
             VK_K,
             VK_V,
             VK_F,
-        ] {
+            VK_G,
+        ]
+        .into_iter()
+        .chain(configured_keys)
+        {
+            if usize::from(virtual_key) >= keys.down.len() {
+                continue;
+            }
             let down = if virtual_key == excluded_key {
                 previous.is_down(virtual_key)
             } else {
@@ -1468,10 +1435,6 @@ impl PhysicalKeys {
 
     fn command_alt(&self) -> bool {
         self.any(&[VK_MENU, VK_LMENU]) && !self.is_down(VK_RMENU)
-    }
-
-    fn command_modifiers(&self) -> bool {
-        self.command_control() && self.command_alt()
     }
 
     fn shift(&self) -> bool {
@@ -1531,6 +1494,9 @@ impl PhysicalKeys {
         }
         if self.is_down(VK_F) {
             mask |= INPUT_F;
+        }
+        if self.is_down(VK_G) {
+            mask |= INPUT_G;
         }
         mask
     }
@@ -1666,6 +1632,7 @@ const fn is_hotkey_key(virtual_key: u16) -> bool {
             | VK_K
             | VK_V
             | VK_F
+            | VK_G
     )
 }
 
@@ -1717,8 +1684,8 @@ mod tests {
     use super::{
         EndReason, EventOrigin, GestureState, HOTKEY_ID_CORRECT_LAYOUT, HOTKEY_ID_INSERT_LAST,
         HOTKEY_ID_TRANSLATE, HookAction, HotkeyState, INPUT_ALT, INPUT_CONTROL, INPUT_F, INPUT_K,
-        INPUT_V, PhysicalKeys, RegisteredHotkeys, RegistrationBackend, classify_event,
-        monotonic_us, registered_hotkey_action, screen_capture_key_event, selection_chord_mask,
+        PhysicalKeys, RegisteredHotkeys, RegistrationBackend, classify_event, monotonic_us,
+        registered_hotkey_action, screen_capture_key_event, selection_chord_mask,
         set_screen_capture_mode, wait_for_mask_clear_using,
     };
 
@@ -1748,13 +1715,11 @@ mod tests {
         let outcome = registered.apply(HotkeyBindings::default()).unwrap();
 
         assert!(outcome.failures.is_empty());
-        assert_eq!(observer.active.borrow().len(), 4);
-        assert!(
-            observer
-                .active
-                .borrow()
-                .values()
-                .any(|spec| *spec == HotkeySpec::control_alt(u16::from(b'P')))
+        assert!(observer.active.borrow().is_empty());
+        assert!(outcome.bindings.pause_resume.enabled);
+        assert_eq!(
+            registered.action_for_id(super::HOTKEY_ID_PAUSE_RESUME),
+            None
         );
     }
 
@@ -1776,10 +1741,13 @@ mod tests {
         );
         assert!(!outcome.bindings.pause_resume.enabled);
         assert!(!observer.active.borrow().values().any(|spec| *spec == held));
-        assert_eq!(observer.active.borrow().len(), 3, "the others still work");
+        assert!(observer.active.borrow().is_empty());
+        assert!(outcome.bindings.insert_last.enabled);
 
         // The user records a free chord for pause in the editor.
-        let free = HotkeySpec::control_alt(u16::from(b'O'));
+        let mut free = HotkeySpec::control_alt(u16::from(b'O'));
+        free.modifiers.alt = false;
+        free.modifiers.shift = true;
         let mut moved = HotkeyBindings::default();
         moved.pause_resume.spec = free;
         let outcome = registered.apply(moved).unwrap();
@@ -1787,7 +1755,7 @@ mod tests {
         assert!(outcome.bindings.pause_resume.enabled);
         assert_eq!(outcome.bindings.pause_resume.spec, free);
         assert!(observer.active.borrow().values().any(|spec| *spec == free));
-        assert_eq!(observer.active.borrow().len(), 4);
+        assert_eq!(observer.active.borrow().len(), 1);
     }
 
     #[test]
@@ -1855,13 +1823,7 @@ mod tests {
             HotkeySpec::control_alt(u16::from(b'H'))
         );
         assert!(!registered.bindings().translate.enabled);
-        assert!(
-            observer
-                .active
-                .borrow()
-                .values()
-                .any(|spec| *spec == HotkeySpec::control_alt(u16::from(b'H')))
-        );
+        assert!(observer.active.borrow().is_empty());
     }
 
     #[test]
@@ -1889,25 +1851,24 @@ mod tests {
         assert_eq!(outcome.failures[0].action, HotkeyAction::PauseResume);
         assert!(outcome.bindings.translate.enabled);
         assert!(!outcome.bindings.pause_resume.enabled);
-        assert!(
-            observer
-                .active
-                .borrow()
-                .values()
-                .any(|spec| *spec == HotkeySpec::control_alt(u16::from(b'F')))
-        );
+        assert!(observer.active.borrow().is_empty());
     }
 
     #[test]
     fn a_disabled_action_releases_its_registered_chord() {
         let backend = FakeRegistrationBackend::default();
         let observer = backend.clone();
+        let mut bindings = HotkeyBindings::default();
+        for action in [HotkeyAction::Translate, HotkeyAction::InsertLast] {
+            let binding = bindings.binding_mut(action);
+            binding.enabled = true;
+            binding.spec.modifiers.alt = false;
+            binding.spec.modifiers.shift = true;
+        }
         let mut registered =
-            RegisteredHotkeys::with_backend(Box::new(backend), HotkeyBindings::default()).unwrap();
-        let mut replacement = HotkeyBindings::default();
-        replacement.translate.enabled = false;
-
-        registered.apply(replacement).unwrap();
+            RegisteredHotkeys::with_backend(Box::new(backend), bindings.clone()).unwrap();
+        bindings.translate.enabled = false;
+        registered.apply(bindings).unwrap();
 
         assert!(
             !observer
@@ -1944,26 +1905,17 @@ mod tests {
     #[test]
     fn paused_input_leaves_the_dictation_chord_untouched() {
         let mut state = HotkeyState::default();
-        state.process_event_at_pause_state(VK_LCONTROL, true, false, 0, true);
-        state.process_event_at_pause_state(VK_LMENU, true, false, 0, true);
+        state.process_event_at_pause_state(VK_LCONTROL, true, false, true);
+        state.process_event_at_pause_state(VK_LMENU, true, false, true);
 
-        let decision = state.process_event_at_pause_state(VK_SPACE, true, false, 0, true);
+        let decision = state.process_event_at_pause_state(VK_SPACE, true, false, true);
 
         assert!(!decision.suppress);
         assert!(decision.action.is_none());
     }
 
     fn event(state: &mut HotkeyState, key: u16, down: bool) -> super::HookDecision {
-        state.process_event(key, down, !down, 0)
-    }
-
-    fn registered_event(
-        state: &mut HotkeyState,
-        key: u16,
-        down: bool,
-        registered_commands: u32,
-    ) -> super::HookDecision {
-        state.process_event(key, down, !down, registered_commands)
+        state.process_event_at_pause_state(key, down, !down, false)
     }
 
     fn gesture_id(action: Option<HookAction>) -> Option<u64> {
@@ -2128,14 +2080,37 @@ mod tests {
     #[test]
     fn registered_commands_are_owned_by_wm_hotkey_instead_of_the_hook() {
         let mut state = HotkeyState::default();
+        state.bindings.insert_last.spec.modifiers.alt = false;
+        state.bindings.insert_last.spec.modifiers.shift = true;
         event(&mut state, VK_LCONTROL, true);
-        event(&mut state, VK_LMENU, true);
-        for (key, mask) in [(VK_K, INPUT_K), (VK_V, INPUT_V), (VK_F, INPUT_F)] {
-            let decision = registered_event(&mut state, key, true, mask);
-            assert!(!decision.suppress);
-            assert!(decision.action.is_none());
-            let _ = registered_event(&mut state, key, false, mask);
-        }
+        event(&mut state, VK_LSHIFT, true);
+        let decision = event(&mut state, VK_V, true);
+        assert!(!decision.suppress);
+        assert!(decision.action.is_none());
+    }
+
+    #[test]
+    fn altgr_can_type_the_command_key_without_triggering_or_eating_it() {
+        let mut state = HotkeyState::default();
+        event(&mut state, VK_LCONTROL, true);
+        event(&mut state, VK_RMENU, true);
+        let decision = event(&mut state, VK_V, true);
+        assert!(!decision.suppress);
+        assert!(decision.action.is_none());
+    }
+
+    #[test]
+    fn pause_blocks_hook_commands_except_the_resume_chord() {
+        let mut state = HotkeyState::default();
+        let pause_key = state.bindings.pause_resume.spec.virtual_key;
+        state.process_event_at_pause_state(VK_LCONTROL, true, false, true);
+        state.process_event_at_pause_state(VK_LMENU, true, false, true);
+        let blocked = state.process_event_at_pause_state(VK_V, true, false, true);
+        assert!(!blocked.suppress);
+        assert!(blocked.action.is_none());
+        let resume = state.process_event_at_pause_state(pause_key, true, false, true);
+        assert!(resume.suppress);
+        assert_eq!(resume.action, Some(HookAction::PauseToggled));
     }
 
     #[test]

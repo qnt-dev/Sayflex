@@ -174,6 +174,9 @@ InputReady|Input ready
 ShortcutsUpdated|Shortcuts updated.
 InputWorkerNotReady|Input worker is not ready.
 FinishingPreviousDictation|Finishing the previous dictation…
+RecordingLimitReached|Recording limit reached. Recognizing the first five minutes.
+SettingsSaveFailed|Could not save settings. Changes may be lost after restart.
+RecordingInterrupted|Microphone disconnected. Recognizing the audio recorded so far.
 CouldNotStartRecording|Could not start recording: {error}
 Listening|Listening…
 CouldNotFinishRecording|Could not finish recording: {error}

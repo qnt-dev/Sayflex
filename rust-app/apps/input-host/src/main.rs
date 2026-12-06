@@ -26,18 +26,25 @@ use rust_protocol::{
     RequestId, SessionId, Transcript,
 };
 use windows_sys::Win32::{
-    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+    Foundation::HMODULE,
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        Threading::{
+            GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        },
+    },
     UI::{
         Input::KeyboardAndMouse::{VK_F, VK_V},
         WindowsAndMessaging::{
-            DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-            SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP,
-            WM_HOTKEY, WM_QUIT,
+            DispatchMessageW, GetMessageW, KillTimer, MSG, PM_NOREMOVE, PeekMessageW,
+            PostThreadMessageW, SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+            WH_KEYBOARD_LL, WM_APP, WM_HOTKEY, WM_QUIT, WM_TIMER,
         },
     },
 };
 
 const WM_APPLY_HOTKEYS: u32 = WM_APP + 0x53;
+const HOOK_HEALTH_INTERVAL_MS: u32 = 200;
 
 struct HotkeyControl {
     operation_id: RequestId,
@@ -129,12 +136,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hook_thread_id = unsafe { GetCurrentThreadId() };
     let mut registered_hotkeys = hotkeys::RegisteredHotkeys::dormant_for_current_thread()?;
     let module = unsafe { GetModuleHandleW(ptr::null()) };
-    let hook =
-        unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hotkeys::keyboard_hook), module, 0) };
-    if hook.is_null() {
-        return Err(io::Error::last_os_error().into());
+    let mut hook = HookGuard::install(module)?;
+    if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) } == 0 {
+        diagnostic_line("input_host hook_thread_priority=unavailable");
     }
-    let _hook_guard = HookGuard(hook);
+    let hook_health_timer =
+        HookHealthTimer(unsafe { SetTimer(ptr::null_mut(), 0, HOOK_HEALTH_INTERVAL_MS, None) });
+    if hook_health_timer.0 == 0 {
+        diagnostic_line("input_host hook_health_timer=unavailable");
+    }
+    let mut unobserved_hotkey_ticks = 0_u8;
     let command_events = events.clone();
     let hotkey_events = events.clone();
     let (hotkey_controls, hotkey_requests) = mpsc::channel::<HotkeyControl>();
@@ -153,6 +164,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if result == -1 {
             return Err(io::Error::last_os_error().into());
+        }
+        if message.message == WM_TIMER && message.wParam == hook_health_timer.0 {
+            unobserved_hotkey_ticks = if hotkeys::has_unobserved_held_hotkey() {
+                unobserved_hotkey_ticks.saturating_add(1)
+            } else {
+                0
+            };
+            if unobserved_hotkey_ticks == 2 {
+                match HookGuard::install(module) {
+                    Ok(replacement) => {
+                        hook = replacement;
+                        diagnostic_line("input_host keyboard_hook=reinstalled");
+                    }
+                    Err(error) => diagnostic_line(&format!(
+                        "input_host keyboard_hook_reinstall=failed error={error}"
+                    )),
+                }
+            }
+            continue;
         }
         if message.message == WM_HOTKEY
             && let Some(action) = registered_hotkeys.action_for_id(message.wParam as i32)
@@ -197,6 +227,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             DispatchMessageW(&message);
         }
     }
+    drop(hook);
     diagnostic_line("input_host lifecycle=stopped");
     Ok(())
 }
@@ -394,6 +425,29 @@ fn wait_for_stable_foreground(
 
 struct HookGuard(*mut c_void);
 
+impl HookGuard {
+    fn install(module: HMODULE) -> io::Result<Self> {
+        let handle =
+            unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hotkeys::keyboard_hook), module, 0) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(handle))
+    }
+}
+
+struct HookHealthTimer(usize);
+
+impl Drop for HookHealthTimer {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                KillTimer(ptr::null_mut(), self.0);
+            }
+        }
+    }
+}
+
 impl Drop for HookGuard {
     fn drop(&mut self) {
         unsafe {
@@ -507,10 +561,7 @@ fn read_commands(
             InputHostCommand::SetScreenCaptureMode { request_id, active } => {
                 hotkeys::set_screen_capture_mode(request_id, active);
             }
-            InputHostCommand::Shutdown => {
-                insertion.shutdown();
-                break;
-            }
+            InputHostCommand::Shutdown => break,
         }
     }
     insertion.shutdown();

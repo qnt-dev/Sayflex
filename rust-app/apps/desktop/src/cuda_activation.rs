@@ -1,8 +1,6 @@
 //! Activating a newly installed accelerator uses the normal worker lifecycle.
 use std::{cell::RefCell, rc::Rc};
 
-use rust_protocol::SpeechWorkerCommand;
-
 use crate::{
     AppState, SettingsWindow, active_locale,
     localization::UiLocale,
@@ -33,7 +31,7 @@ pub(crate) fn activate(
         }
     }
     let active = workers.switch_speech_backend(SpeechBackendPreference::Cuda)?;
-    let (initialization, providers) = {
+    {
         let mut app = state.borrow_mut();
         app.speech_backend_preference = SpeechBackendPreference::Cuda;
         app.speech_backend_active = Some(active);
@@ -41,33 +39,9 @@ pub(crate) fn activate(
         app.speech_ready = false;
         app.speech_reload_on_next_use = false;
         app.speech_loaded_model_id = None;
-        (
-            SpeechWorkerCommand::Initialize {
-                selected_model_id: app.selected_model_id.clone(),
-                output_mode: app.output_mode,
-                dictation_language: app.dictation_language,
-                history_enabled: app.history_enabled,
-                fast_release_previews: app.fast_release_previews,
-                prepare_local_model: app.local_speech_enabled(),
-            },
-            app.transcription_chain.clone(),
-        )
-    };
-    sync_action_settings(settings, state);
-    workers
-        .speech
-        .send(&initialization)
-        .map_err(|error| error.to_string())?;
-    if !providers.is_empty() {
-        workers
-            .speech
-            .send(&SpeechWorkerCommand::SetTranscriptionProviders { providers })
-            .map_err(|error| error.to_string())?;
     }
-    workers
-        .speech
-        .send(&SpeechWorkerCommand::GetTranscriptionProviders)
-        .map_err(|error| error.to_string())?;
+    sync_action_settings(settings, state);
+    crate::initialize_speech_worker(workers, &state.borrow()).map_err(|error| error.to_string())?;
     save_settings(&state.borrow()).map_err(|error| error.to_string())?;
     if active != SpeechBackend::Cuda {
         return Err(if active_locale(state.borrow().ui_locale) == UiLocale::Russian {

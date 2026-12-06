@@ -6,8 +6,9 @@ param(
     [string]$SigningThumbprint,
     [switch]$RequireSignature,
     [string]$VulkanTarget,
+    [string]$InstallerCompilerVersion,
     # An isolated, explicitly unofficial local package. Normal publishing keeps
-    # its clean-source and signature gates; this mode never uploads anything.
+    # its clean-source gate; this mode never uploads anything.
     [switch]$TestNvidia
 )
 
@@ -16,7 +17,7 @@ if ($TestNvidia -and ($RequireSignature -or -not [string]::IsNullOrWhiteSpace($S
     throw 'The local test package cannot use public-release signing options.'
 }
 if ($RequireSignature -and [string]::IsNullOrWhiteSpace($SigningThumbprint)) {
-    throw 'A public artifact requires -SigningThumbprint.'
+    throw '-RequireSignature requires -SigningThumbprint.'
 }
 $rustRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 Import-Module (Join-Path $PSScriptRoot 'speech-native-build.psm1') -Force
@@ -27,6 +28,15 @@ if ($LASTEXITCODE -ne 0 -or $gitCommit -notmatch '^[0-9a-f]{40}$') {
 $dirty = @(& git -C $rustRoot status --porcelain)
 if ($LASTEXITCODE -ne 0 -or (-not $TestNvidia -and $dirty.Count -ne 0)) {
     throw 'A release must be built from a clean committed worktree.'
+}
+if (-not $TestNvidia) {
+    Push-Location $rustRoot
+    try {
+        & cargo deny --locked check
+        if ($LASTEXITCODE -ne 0) { throw 'Release dependency policy check failed.' }
+    } finally {
+        Pop-Location
+    }
 }
 if ($TestNvidia) {
     Import-Module (Join-Path $PSScriptRoot 'test-nvidia-packaging.psm1') -Force
@@ -176,6 +186,7 @@ $previousOcrBundle = $env:SAYFLEX_OCR_BUNDLE
 $previousRequireSimd = $env:FXTRANSLATE_REQUIRE_SIMD
 $previousNativeCReleaseFlags = $env:CMAKE_C_FLAGS_RELEASE
 $previousNativeCxxReleaseFlags = $env:CMAKE_CXX_FLAGS_RELEASE
+$previousEncodedRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
 $previousGgml = @{}
 $previousCudaRuntimeLibrary = $env:CMAKE_CUDA_RUNTIME_LIBRARY
 $publishSucceeded = $false
@@ -190,14 +201,37 @@ try {
     $env:LIBCLANG_PATH = Split-Path -Parent $libclang
     $env:CMAKE_GENERATOR_INSTANCE = $visualStudioInstance
     $env:SAYFLEX_BUILD_COMMIT = $gitCommit
+    $separator = [char]0x1f
+    $rustFlags = @(
+        if ($previousEncodedRustFlags) { $previousEncodedRustFlags -split $separator }
+        elseif ($env:RUSTFLAGS) { $env:RUSTFLAGS.Trim() -split '\s+' }
+    )
+    $rustFlags += @('-Ccontrol-flow-guard=y', '-Clink-arg=/PDBALTPATH:%_PDB%')
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+    $sourcePaths = @(
+        @{ Path = $env:USERPROFILE; Replacement = '/build-user' }
+        @{ Path = (Split-Path -Parent $rustRoot); Replacement = '/sayflex' }
+        @{ Path = [IO.Path]::GetFullPath($cargoHome); Replacement = '/cargo' }
+        @{ Path = $vulkanTarget; Replacement = '/vulkan-build' }
+    )
+    foreach ($entry in $sourcePaths) {
+        $prefix = $entry.Path
+        if (!$prefix) { continue }
+        $alternatePrefix = $prefix.Replace('\','/')
+        $rustFlags += "--remap-path-prefix=$prefix=$($entry.Replacement)"
+        if ($alternatePrefix -cne $prefix) {
+            $rustFlags += "--remap-path-prefix=$alternatePrefix=$($entry.Replacement)"
+        }
+    }
+    $env:CARGO_ENCODED_RUSTFLAGS = $rustFlags -join $separator
     # The compact translator's int8 SIMD kernel must be compiled in. Without
     # this, a C++ build failure silently shipped the ~8x slower scalar kernel.
     $env:FXTRANSLATE_REQUIRE_SIMD = '1'
     # cmake-rs 0.1.58 replaces MSVC's Release flags when the generator is
     # implicit, dropping /O2. Pin native optimization for whisper/ggml too;
     # Cargo's --release optimizes Rust but cannot repair these CMake flags.
-    $env:CMAKE_C_FLAGS_RELEASE = '/MD /O2 /Ob2 /DNDEBUG'
-    $env:CMAKE_CXX_FLAGS_RELEASE = '/MD /O2 /Ob2 /DNDEBUG'
+    $env:CMAKE_C_FLAGS_RELEASE = '/MD /O2 /Ob2 /DNDEBUG /guard:cf'
+    $env:CMAKE_CXX_FLAGS_RELEASE = '/MD /O2 /Ob2 /DNDEBUG /guard:cf'
     # whisper-rs-sys passes GGML_* variables to CMake. GGML_NATIVE detected the
     # build machine's instructions, so a build host with AVX-512 shipped
     # AVX-512. Pin the x86-64-v3 level (AVX2, FMA, F16C, BMI2) instead; the
@@ -450,7 +484,7 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
         # SayFlex.exe links Slint under GPL-3.0-only; the workers are MIT.
         # One file carries both texts and where the source code is.
         $licenseText = @(
-            'SayFlex is free software. Source code: https://github.com/qnt-dev/Sayflex'
+            "SayFlex is free software. Source code: https://github.com/qnt-dev/Sayflex/tree/$gitCommit"
             ''
             'SayFlex.exe, the user interface, is licensed under the GNU General Public'
             'License version 3 (GPL-3.0-only), because it is built with Slint under that'
@@ -469,7 +503,7 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
         ) -join "`r`n"
         [System.IO.File]::WriteAllText((Join-Path $output 'LICENSE.txt'), $licenseText + "`r`n",
             [System.Text.UTF8Encoding]::new($false))
-        foreach ($document in @('THIRD_PARTY_NOTICES.md', 'SECURITY.md', 'PRIVACY.md')) {
+        foreach ($document in @('SECURITY.md', 'PRIVACY.md')) {
             Copy-Item -LiteralPath (Join-Path $rustRoot $document) `
                 -Destination (Join-Path $output $document)
         }
@@ -531,13 +565,32 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
         Copy-Item -LiteralPath (Join-Path $compatTarget "$artifactProfileDirectory\sayflex-speech-worker.exe") `
             -Destination (Join-Path $output 'SayFlex.Speech.CpuCompat.exe')
 
+        foreach ($backend in @(
+            @{ Name = 'speech-cuda'; Target = $cudaTarget }
+            @{ Name = 'speech-vulkan'; Target = $vulkanTarget }
+            @{ Name = 'speech-cpu-compat'; Target = $compatTarget }
+        )) {
+            $pdb = Join-Path $backend.Target "$artifactProfileDirectory\sayflex_speech_worker.pdb"
+            if (Test-Path -LiteralPath $pdb -PathType Leaf) {
+                $destination = Join-Path $symbolsOutput $backend.Name
+                New-Item -ItemType Directory -Force -Path $destination | Out-Null
+                Copy-Item -LiteralPath $pdb -Destination $destination
+            } elseif ($Configuration -eq 'Release') {
+                throw "Missing $($backend.Name) debug symbols from the staged build."
+            }
+        }
+
         # No NVIDIA file ships in any installer. The CUDA worker links the CUDA
         # runtime dynamically; cudart64_13.dll and cuBLAS are downloaded from
         # NVIDIA inside the app, only after the user accepts the NVIDIA EULA.
 
+        $executables = Get-ChildItem -LiteralPath $output -Filter '*.exe' -File |
+            Select-Object -ExpandProperty FullName
+        Import-Module (Join-Path $PSScriptRoot 'release-validation.psm1') -Force
+        foreach ($executable in $executables) {
+            Assert-SayFlexControlFlowGuard -Path $executable
+        }
         if (-not [string]::IsNullOrWhiteSpace($SigningThumbprint)) {
-            $executables = Get-ChildItem -LiteralPath $output -Filter '*.exe' -File |
-                Select-Object -ExpandProperty FullName
             & (Join-Path $PSScriptRoot 'sign-artifacts.ps1') `
                 -Path $executables `
                 -CertificateThumbprint $SigningThumbprint
@@ -606,6 +659,28 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
                     }
                 }
         )
+        $cudaVersionFile = Join-Path $cudaRoot 'version.json'
+        $cudaVersion = if (Test-Path -LiteralPath $cudaVersionFile) {
+            (Get-Content -LiteralPath $cudaVersionFile -Raw | ConvertFrom-Json).cuda.version
+        } else {
+            (& (Join-Path $cudaRoot 'bin\nvcc.exe') --version | Select-String 'release').Line
+        }
+        $vulkanVersion = & (Join-Path $vulkanRoot 'Bin\glslc.exe') --version
+        if ($LASTEXITCODE -ne 0) { throw 'Could not identify the Vulkan SDK shader compiler.' }
+        $msvcVersionFile = Join-Path $visualStudioInstance 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt'
+        $toolchain = [ordered]@{
+            rustc = ((& rustc --version) -join ' ')
+            cargo = ((& $cargoPath --version) -join ' ')
+            msvc = (Get-Content -LiteralPath $msvcVersionFile -Raw).Trim()
+            vc_redist = $crtRoot.Parent.Parent.Name
+            cuda = [string]$cudaVersion
+            vulkan_shader_tools = ($vulkanVersion -join ' ').Trim()
+            cmake = (Get-Item -LiteralPath (Get-Command cmake.exe).Source).VersionInfo.ProductVersion
+            llvm = (Get-Item -LiteralPath $libclang).VersionInfo.ProductVersion
+            ninja = ((& $ninja --version) -join ' ')
+        }
+        if ($InstallerCompilerVersion) { $toolchain.inno_setup = $InstallerCompilerVersion }
+
         $buildManifest = [ordered]@{
             schema_version = 1
             product = 'SayFlex'
@@ -614,6 +689,7 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
             git_commit = $gitCommit
             cargo_lock_sha256 = (Get-FileHash -LiteralPath (Join-Path $rustRoot 'Cargo.lock') -Algorithm SHA256).Hash.ToLowerInvariant()
             built_utc = [DateTime]::UtcNow.ToString('o')
+            toolchain = $toolchain
             files = $payloadFiles
         }
         if ($TestNvidia) {
@@ -629,7 +705,6 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
 
         & (Join-Path $PSScriptRoot 'validate-release.ps1') `
             -AppDirectory $output `
-            -RequireSignature:$RequireSignature `
             -TestNvidia:$TestNvidia
         if ($LASTEXITCODE -ne 0) { throw 'Release validation failed.' }
         $publishSucceeded = $true
@@ -651,6 +726,7 @@ finally {
     $env:FXTRANSLATE_REQUIRE_SIMD = $previousRequireSimd
     $env:CMAKE_C_FLAGS_RELEASE = $previousNativeCReleaseFlags
     $env:CMAKE_CXX_FLAGS_RELEASE = $previousNativeCxxReleaseFlags
+    $env:CARGO_ENCODED_RUSTFLAGS = $previousEncodedRustFlags
     $env:CMAKE_CUDA_RUNTIME_LIBRARY = $previousCudaRuntimeLibrary
     foreach ($name in $previousGgml.Keys) {
         [Environment]::SetEnvironmentVariable($name, $previousGgml[$name])

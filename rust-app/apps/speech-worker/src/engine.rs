@@ -1,9 +1,10 @@
 use std::{
-    ffi::c_void,
+    ffi::{CStr, c_char, c_void},
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -11,12 +12,15 @@ use std::{
 use anyhow::{Context, Result, bail};
 use rust_protocol::SpeechOutputMode;
 use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
-    get_lang_id, get_lang_str,
+    FullParams, GGMLLogLevel, SamplingStrategy, WhisperContext, WhisperContextParameters,
+    WhisperState, get_lang_id, get_lang_str,
 };
 
+use whisper_rs::whisper_rs_sys::ggml_log_level;
+
 use crate::{
-    audio::{RecordedAudio, resample_bandlimited},
+    audio::{MIN_AUDIO_MS, RecordedAudio, resample_bandlimited},
+    transcription_mailbox::SessionPublicationGuard,
     vad::{self, NoSpeech, SpeechGate},
 };
 
@@ -25,6 +29,24 @@ compile_error!("the speech worker must be built for exactly one GPU backend");
 
 const WHISPER_SAMPLE_RATE: u32 = 16_000;
 const WARMUP_SAMPLES: usize = WHISPER_SAMPLE_RATE as usize;
+
+pub(crate) fn configure_native_logging() {
+    // The callback has static lifetime, passes no user data, and ignores write failures.
+    unsafe { whisper_rs::set_log_callback(Some(native_log), std::ptr::null_mut()) };
+}
+
+unsafe extern "C" fn native_log(level: ggml_log_level, message: *const c_char, _: *mut c_void) {
+    if !matches!(
+        GGMLLogLevel::from(level),
+        GGMLLogLevel::Warn | GGMLLogLevel::Error
+    ) || message.is_null()
+    {
+        return;
+    }
+    // Whisper supplies a NUL-terminated message valid for this callback.
+    let message = unsafe { CStr::from_ptr(message) }.to_string_lossy();
+    let _ = io::stderr().lock().write_all(message.as_bytes());
+}
 
 #[derive(Debug, Clone)]
 pub struct PreparedModel {
@@ -37,6 +59,7 @@ pub struct PreparedModel {
 pub struct EngineTranscript {
     pub text: String,
     pub language: String,
+    pub source_language: Option<&'static str>,
     pub audio_duration_ms: u64,
     pub source_sample_count: usize,
     pub preprocessing_ms: u64,
@@ -54,6 +77,7 @@ pub struct EngineSegment {
 struct DecodedTranscript {
     text: String,
     language: String,
+    source_language: Option<&'static str>,
     segments: Vec<DecodedSegment>,
 }
 
@@ -80,18 +104,26 @@ struct DecodedSegment {
 }
 
 #[derive(Clone)]
-pub struct AbortGeneration {
-    current: Arc<AtomicU64>,
-    expected: u64,
+pub(crate) enum DecodeAbort {
+    Preview {
+        current: Arc<AtomicU64>,
+        expected: u64,
+    },
+    Final {
+        publication: SessionPublicationGuard,
+        stopping: Arc<AtomicBool>,
+    },
 }
 
-impl AbortGeneration {
-    pub fn new(current: Arc<AtomicU64>, expected: u64) -> Self {
-        Self { current, expected }
-    }
-
+impl DecodeAbort {
     fn was_cancelled(&self) -> bool {
-        self.current.load(Ordering::Acquire) != self.expected
+        match self {
+            Self::Preview { current, expected } => current.load(Ordering::Acquire) != *expected,
+            Self::Final {
+                publication,
+                stopping,
+            } => stopping.load(Ordering::Acquire) || publication.is_cancelled(),
+        }
     }
 }
 
@@ -103,7 +135,7 @@ pub struct WhisperEngine {
     language: Option<String>,
     /// Languages of this Windows user, most preferred first. "Auto" chooses
     /// among these instead of all 99 Whisper languages.
-    user_languages: Vec<String>,
+    user_languages: Vec<(String, i32)>,
     speech_gate: Option<SpeechGate>,
     speech_gate_attempted: bool,
 }
@@ -116,7 +148,9 @@ impl WhisperEngine {
             state: None,
             language: None,
             direct_translation_supported: false,
-            user_languages: rust_platform_windows::user_language_codes(),
+            user_languages: ranked_language_candidates(
+                &rust_platform_windows::user_language_codes(),
+            ),
             speech_gate: None,
             speech_gate_attempted: false,
         }
@@ -129,19 +163,11 @@ impl WhisperEngine {
             return;
         }
         self.speech_gate_attempted = true;
-        match SpeechGate::bundled_model_path().map(|path| SpeechGate::load(&path)) {
-            Some(Ok(gate)) => self.speech_gate = Some(gate),
-            Some(Err(error)) => eprintln!("voice activity detection is off: {error:#}"),
-            None => eprintln!(
-                "voice activity detection is off: {} is not installed",
-                vad::VAD_MODEL_FILE
-            ),
-        }
+        self.speech_gate = SpeechGate::load_bundled();
     }
 
     pub fn set_language(&mut self, language: Option<&str>) {
-        self.language =
-            language.map(|language| language.split('-').next().unwrap_or(language).to_owned());
+        self.language = language.map(whisper_language_code).map(str::to_owned);
     }
 
     /// Releases native model/backend allocations while preserving user
@@ -227,6 +253,7 @@ impl WhisperEngine {
             true,
             None,
             None,
+            None,
         ) {
             self.release_runtime();
             return Err(error).context("speech backend warm-up probe failed");
@@ -239,23 +266,24 @@ impl WhisperEngine {
         })
     }
 
-    pub fn transcribe(
+    pub(crate) fn transcribe(
         &mut self,
         recording: &RecordedAudio,
         output_mode: SpeechOutputMode,
-        abort_generation: Option<AbortGeneration>,
+        abort: Option<DecodeAbort>,
     ) -> Result<EngineTranscript> {
-        self.transcribe_with_prompt(recording, output_mode, None, abort_generation)
+        self.transcribe_with_prompt(recording, output_mode, None, None, abort)
     }
 
-    pub fn transcribe_with_prompt(
+    pub(crate) fn transcribe_with_prompt(
         &mut self,
         recording: &RecordedAudio,
         output_mode: SpeechOutputMode,
         initial_prompt: Option<&str>,
-        abort_generation: Option<AbortGeneration>,
+        source_language_hint: Option<&str>,
+        abort: Option<DecodeAbort>,
     ) -> Result<EngineTranscript> {
-        if recording.segment_duration_ms() < 180 || recording.samples.is_empty() {
+        if recording.segment_duration_ms() < MIN_AUDIO_MS || recording.samples.is_empty() {
             bail!("recording is too short");
         }
         if recording
@@ -284,16 +312,29 @@ impl WhisperEngine {
         );
         let preprocessing_ms = elapsed_ms(preprocessing_started);
         let inference_started = Instant::now();
-        if let Some(gate) = self.speech_gate.as_mut() {
-            match gate.speech_ms(&audio) {
-                Ok(speech_ms) if speech_ms < vad::MIN_SPEECH_MS => return Err(NoSpeech.into()),
-                Ok(_) => {}
+        let decode_end = if let Some(gate) = self.speech_gate.as_mut() {
+            match gate.speech_extent(&audio) {
+                Ok(speech) if speech.duration_ms < vad::MIN_SPEECH_MS => {
+                    return Err(NoSpeech.into());
+                }
+                Ok(speech) => speech.padded_end(audio.len()),
                 // A detector failure must not lose a dictation: decode anyway.
-                Err(error) => eprintln!("voice activity detection failed: {error:#}"),
+                Err(error) => {
+                    eprintln!("voice activity detection failed: {error:#}");
+                    audio.len()
+                }
             }
-        }
-        let decoded =
-            self.run_whisper(&audio, output_mode, false, initial_prompt, abort_generation)?;
+        } else {
+            audio.len()
+        };
+        let decoded = self.run_whisper(
+            &audio[..decode_end],
+            output_mode,
+            false,
+            initial_prompt,
+            source_language_hint,
+            abort,
+        )?;
         let segments = decoded
             .segments
             .into_iter()
@@ -310,6 +351,7 @@ impl WhisperEngine {
         Ok(EngineTranscript {
             text: decoded.text,
             language: decoded.language,
+            source_language: decoded.source_language,
             audio_duration_ms: recording.duration_ms,
             source_sample_count: recording.source_total_samples,
             preprocessing_ms,
@@ -324,9 +366,14 @@ impl WhisperEngine {
         output_mode: SpeechOutputMode,
         single_segment: bool,
         initial_prompt: Option<&str>,
-        abort_generation: Option<AbortGeneration>,
+        source_language_hint: Option<&str>,
+        abort: Option<DecodeAbort>,
     ) -> Result<DecodedTranscript> {
-        let language = match self.language.clone() {
+        let language = match self
+            .language
+            .clone()
+            .or_else(|| source_language_hint.map(str::to_owned))
+        {
             Some(language) => Some(language),
             None if single_segment => None,
             None => self.likely_user_language(audio)?,
@@ -358,7 +405,7 @@ impl WhisperEngine {
         params.set_print_special(false);
         params.set_print_timestamps(false);
 
-        if let Some(abort) = abort_generation.as_ref() {
+        if let Some(abort) = abort.as_ref() {
             // whisper_full() is synchronous. The stack reference remains valid for the complete
             // native call and avoids the allocation leak in whisper-rs 0.16's closure wrapper.
             unsafe {
@@ -410,16 +457,17 @@ impl WhisperEngine {
         if text.is_empty() {
             return Err(NoSpeech.into());
         }
+        let source_language = get_lang_str(state.full_lang_id_from_state());
         let language = if output_mode == SpeechOutputMode::TranslateToEnglish {
-            "en".to_owned()
+            "en"
         } else {
-            get_lang_str(state.full_lang_id_from_state())
-                .unwrap_or("und")
-                .to_owned()
-        };
+            source_language.unwrap_or("und")
+        }
+        .to_owned();
         Ok(DecodedTranscript {
             text,
             language,
+            source_language,
             segments,
         })
     }
@@ -428,15 +476,9 @@ impl WhisperEngine {
 impl WhisperEngine {
     /// With "Auto", the most likely of the user's own languages. One language
     /// needs no detection; several are compared with Whisper's language
-    /// probabilities. Whisper's own auto mode spends the same encoder pass on
-    /// detection, so this costs nothing extra.
+    /// probabilities before decoding the first segment.
     fn likely_user_language(&mut self, audio: &[f32]) -> Result<Option<String>> {
-        let candidates = self
-            .user_languages
-            .iter()
-            .filter_map(|code| get_lang_id(code).map(|id| (code.clone(), id)))
-            .collect::<Vec<_>>();
-        match candidates.as_slice() {
+        match self.user_languages.as_slice() {
             [] => Ok(None),
             [(only, _)] => Ok(Some(only.clone())),
             _ => {
@@ -451,10 +493,31 @@ impl WhisperEngine {
                 let (_, probabilities) = state
                     .lang_detect(0, threads)
                     .context("Whisper language detection failed")?;
-                Ok(choose_user_language(&candidates, &probabilities))
+                Ok(choose_user_language(&self.user_languages, &probabilities))
             }
         }
     }
+}
+
+fn whisper_language_code(locale: &str) -> &str {
+    match locale.split('-').next().unwrap_or(locale) {
+        "nb" | "nn" => "no",
+        "fil" => "tl",
+        primary => primary,
+    }
+}
+
+fn ranked_language_candidates(locales: &[String]) -> Vec<(String, i32)> {
+    let mut candidates = Vec::new();
+    for locale in locales {
+        let code = whisper_language_code(locale);
+        if let Some(id) = get_lang_id(code)
+            && !candidates.iter().any(|(_, existing_id)| *existing_id == id)
+        {
+            candidates.push((code.to_owned(), id));
+        }
+    }
+    candidates
 }
 
 fn choose_user_language(candidates: &[(String, i32)], probabilities: &[f32]) -> Option<String> {
@@ -488,7 +551,7 @@ unsafe extern "C" fn abort_callback(user_data: *mut c_void) -> bool {
     if user_data.is_null() {
         return false;
     }
-    unsafe { &*user_data.cast::<AbortGeneration>() }.was_cancelled()
+    unsafe { &*user_data.cast::<DecodeAbort>() }.was_cancelled()
 }
 
 pub(crate) fn inference_threads() -> i32 {
@@ -534,8 +597,46 @@ mod tests {
 
     use super::{
         WhisperEngine, choose_user_language, inference_threads, normalize_transcript,
-        source_sample_at_timestamp, supports_direct_translation, whisper_decode_policy,
+        ranked_language_candidates, source_sample_at_timestamp, supports_direct_translation,
+        whisper_decode_policy,
     };
+
+    #[test]
+    fn a_preview_epoch_change_does_not_cancel_an_older_final_decode() {
+        use crate::transcription_mailbox::SessionCancellationSet;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        };
+
+        let cancellations = SessionCancellationSet::default();
+        let older = SessionId::new();
+        let newer = SessionId::new();
+        let preview_generation = Arc::new(AtomicU64::new(1));
+        let preview = super::DecodeAbort::Preview {
+            current: Arc::clone(&preview_generation),
+            expected: 1,
+        };
+        let final_decode = super::DecodeAbort::Final {
+            publication: cancellations.watcher(older),
+            stopping: Arc::new(AtomicBool::new(false)),
+        };
+
+        preview_generation.store(2, Ordering::Release);
+        cancellations.cancel(newer);
+        assert!(preview.was_cancelled());
+        assert!(!final_decode.was_cancelled());
+        cancellations.cancel(older);
+        assert!(final_decode.was_cancelled());
+    }
+
+    #[test]
+    fn auto_language_normalizes_windows_aliases_and_keeps_preference_order() {
+        let locales = ["nb", "en", "fil", "no", "tl"].map(str::to_owned);
+        let candidates = ranked_language_candidates(&locales);
+        let codes: Vec<_> = candidates.iter().map(|(code, _)| code.as_str()).collect();
+        assert_eq!(codes, ["no", "en", "tl"]);
+    }
 
     #[test]
     fn auto_language_picks_the_most_likely_of_the_users_languages() {

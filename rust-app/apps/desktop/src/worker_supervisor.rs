@@ -336,6 +336,33 @@ pub(crate) struct Workers {
 }
 
 impl Workers {
+    pub(crate) fn terminate_stalled_process(&self, kind: WorkerKind) -> Result<(), String> {
+        if self.lifecycle.get() != WorkerLifecycle::Running
+            || rust_platform_windows::session_is_ending()
+        {
+            return Ok(());
+        }
+        let slot = match kind {
+            WorkerKind::Speech => &self.speech_child,
+            WorkerKind::Translation => &self.translation_child,
+            _ => return Ok(()),
+        };
+        let mut process = slot.borrow_mut();
+        if process
+            .child
+            .try_wait()
+            .map_err(|error| error.to_string())?
+            .is_none()
+        {
+            process.child.kill().map_err(|error| error.to_string())?;
+            rust_app_core::diagnostics::log_line(&format!(
+                "worker kind={kind:?} instance={} watchdog=expired",
+                process.instance_id,
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn speech_pid(&self) -> u32 {
         self.speech_child.borrow().child.id()
     }
@@ -712,7 +739,28 @@ impl Workers {
                 WorkerLifecycle::Stopping => return Ok(WorkerRecovery::Stopping),
                 WorkerLifecycle::Running => {}
             }
-            self.fallback_speech_backend("worker_exit")?;
+            let decision = decide_worker_restart(
+                lifecycle,
+                true,
+                exit,
+                self.restart_attempts.borrow_mut().entry(kind).or_default(),
+                Instant::now(),
+            );
+            let backend = self.active_speech_backend();
+            if decision == RestartPolicyDecision::Restart {
+                match spawn_speech_worker(&self._job, backend) {
+                    Ok((child, writer)) => {
+                        self.speech.replace_with(writer);
+                        replace_process(&self.speech_child, child);
+                        return Ok(WorkerRecovery::Restarted);
+                    }
+                    Err(error) => rust_app_core::diagnostics::log_line(&format!(
+                        "speech_backend selected={} restart=failed error={error}",
+                        backend.name(),
+                    )),
+                }
+            }
+            self.fallback_speech_backend("worker_restart_exhausted")?;
             return Ok(WorkerRecovery::Restarted);
         }
         let lifecycle = if rust_platform_windows::session_is_ending()
@@ -1221,12 +1269,16 @@ where
     std::thread::Builder::new()
         .name(format!("{executable}-diagnostics"))
         .spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if routine_native_worker_log(&diagnostics_name, &line) {
+            for bytes in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                // The worker can emit native diagnostics in the system code page.
+                // Keep draining the pipe even when one line is not valid UTF-8.
+                let line = String::from_utf8_lossy(&bytes);
+                let line = line.trim_end_matches('\r');
+                if routine_native_worker_log(&diagnostics_name, line) {
                     continue;
                 }
                 rust_app_core::diagnostics::log_line(&format!("worker={diagnostics_name} {line}"));
-                mirror_worker_stderr(&mut std::io::stderr().lock(), &diagnostics_name, &line);
+                mirror_worker_stderr(&mut std::io::stderr().lock(), &diagnostics_name, line);
             }
         })?;
 

@@ -51,6 +51,12 @@ ShowLanguageDialog=yes
 DisableWelcomePage=no
 DisableReadyPage=no
 PrivilegesRequired=lowest
+MinVersion=10.0
+LicenseFile={#StageDir}LICENSE.txt
+#ifdef SayFlexSign
+SignTool=SayFlexSigning
+SignedUninstaller=yes
+#endif
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#InstallerOutput}

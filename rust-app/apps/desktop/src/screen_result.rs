@@ -13,7 +13,8 @@ use std::{
 };
 
 use rust_ocr_engine::{
-    ReconstructedElement, reconstruct_visual_paragraphs, reconstruct_visual_rows,
+    ReconstructedElement, ReconstructedVisualRow, reconstruct_visual_paragraphs,
+    reconstruct_visual_rows,
 };
 use rust_platform_windows::screen_capture::RgbaFrame;
 use rust_protocol::{
@@ -28,7 +29,8 @@ pub(crate) const MIN_ADMITTED_OCR_CONFIDENCE_MILLI: u16 = 350;
 pub(crate) const DEFAULT_SCREENSHOT_RETENTION_MS: u64 = 24 * 60 * 60 * 1_000;
 
 pub(crate) fn screen_blocks_from_ocr(elements: Vec<ReconstructedElement>) -> Vec<ScreenTextBlock> {
-    reconstruct_visual_paragraphs(&reconstruct_visual_rows(&elements))
+    let rows = reconstruct_visual_paragraphs(&reconstruct_visual_rows(&elements));
+    group_overlapping_captions(rows)
         .into_iter()
         .enumerate()
         .map(|(index, row)| ScreenTextBlock {
@@ -41,6 +43,107 @@ pub(crate) fn screen_blocks_from_ocr(elements: Vec<ReconstructedElement>) -> Vec
             confidence_milli: row.confidence_milli,
             ocr_readings_disagree: row.ocr_readings_disagree,
         })
+        .collect()
+}
+
+/// OCR boxes for stacked lettering can overlap well beyond normal line padding.
+/// The two fragments remain available to protect the lettering when drawing.
+pub(crate) fn overlapping_caption_fragments(upper: PhysicalRect, lower: PhysicalRect) -> bool {
+    let (left, top, right, bottom) = rect_edges(upper);
+    let (next_left, next_top, next_right, next_bottom) = rect_edges(lower);
+    let shared_width = right.min(next_right) - left.max(next_left);
+    let shared_height = bottom - next_top;
+    let width = i64::from(upper.width.min(lower.width));
+    let height = i64::from(upper.height.min(lower.height));
+    width > 0
+        && height > 0
+        && top < next_top
+        && bottom < next_bottom
+        && shared_width * 3 >= width * 2
+        && shared_height * 4 >= height
+        && shared_height * 4 <= height * 3
+}
+
+fn short_caption_acronym(text: &str) -> bool {
+    (2..=6).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_uppercase())
+}
+
+fn short_caption_detail(text: &str) -> bool {
+    (2..=20).contains(&text.chars().count()) && text.chars().all(char::is_lowercase)
+}
+
+pub(crate) fn is_grouped_caption_text(text: &str) -> bool {
+    text.split_once(' ')
+        .is_some_and(|(upper, lower)| short_caption_acronym(upper) && short_caption_detail(lower))
+}
+
+fn group_overlapping_captions(
+    mut rows: Vec<ReconstructedVisualRow>,
+) -> Vec<ReconstructedVisualRow> {
+    let reliable_fragment = |row: &ReconstructedVisualRow| {
+        row.confidence_milli >= LOW_CONFIDENCE_MILLI
+            && !row.ocr_readings_disagree
+            && row.fragments.len() == 1
+            && row.fragment_quads.len() == 1
+    };
+    let details = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| reliable_fragment(row) && short_caption_detail(row.text.trim()))
+        .collect::<Vec<_>>();
+    let mut groups = Vec::new();
+    let mut owners = vec![0_usize; rows.len()];
+    for (index, upper) in rows.iter().enumerate() {
+        let acronym = upper.text.trim();
+        if !reliable_fragment(upper) || !short_caption_acronym(acronym) {
+            continue;
+        }
+        let mut matches = details
+            .iter()
+            .filter(|(_, lower)| overlapping_caption_fragments(upper.bounds, lower.bounds));
+        if let Some(&(detail, lower)) = matches.next() {
+            owners[detail] += 1;
+            // Each fragment must belong to exactly one candidate, even if a
+            // competing upper fragment has more than one possible detail.
+            let mut multiple = false;
+            for &(other, _) in matches {
+                owners[other] += 1;
+                multiple = true;
+            }
+            if !multiple
+                && let Some(bounds) = fragment_bounds(&[upper.bounds, lower.bounds])
+                && rows.iter().enumerate().all(|(other, row)| {
+                    other == index || other == detail || !contains_rect_center(bounds, row.bounds)
+                })
+            {
+                groups.push((index, detail, bounds));
+            }
+        }
+    }
+    let mut grouped_details = vec![false; rows.len()];
+    for (index, detail, bounds) in groups {
+        if owners[detail] != 1 {
+            continue;
+        }
+        let lower = &rows[detail];
+        let (fragment, quad, confidence) = (
+            lower.fragments[0],
+            lower.fragment_quads[0],
+            lower.confidence_milli,
+        );
+        let text = format!("{} {}", rows[index].text.trim(), lower.text.trim());
+        let upper = &mut rows[index];
+        upper.text = text;
+        upper.bounds = bounds;
+        upper.quad = None;
+        upper.fragments.push(fragment);
+        upper.fragment_quads.push(quad);
+        upper.confidence_milli = upper.confidence_milli.min(confidence);
+        grouped_details[detail] = true;
+    }
+    rows.into_iter()
+        .zip(grouped_details)
+        .filter_map(|(row, grouped)| (!grouped).then_some(row))
         .collect()
 }
 
@@ -1905,6 +2008,55 @@ mod tests {
         let snapshot = restored.result_snapshot().unwrap();
         assert!(snapshot.crop.is_some());
         assert!(snapshot.source_uncertain);
+    }
+
+    #[test]
+    fn overlapping_emblem_uses_its_own_fragments_as_one_translation_input() {
+        let element = |text: &str, x, y, width, height| {
+            let bounds = PhysicalRect {
+                x,
+                y,
+                width,
+                height,
+            };
+            ReconstructedElement {
+                text: text.into(),
+                bounds,
+                quad: Some(test_quad(bounds)),
+                confidence_milli: 999,
+                ocr_readings_disagree: false,
+            }
+        };
+        let other = element("RGB Light", 718, 800, 131, 41);
+        let emblem = element("RGB", 137, 821, 72, 38);
+        let detail = element("light", 129, 840, 91, 61);
+        let blocks = screen_blocks_from_ocr(vec![other.clone(), emblem.clone(), detail.clone()]);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].source_text, other.text);
+        assert_eq!(blocks[1].source_text, "RGB light");
+        assert_eq!(blocks[1].fragments, [emblem.bounds, detail.bounds]);
+        assert_eq!(
+            blocks[1].fragment_quads,
+            [emblem.quad.unwrap(), detail.quad.unwrap()]
+        );
+
+        let ambiguous = element("FX", 132, 816, 76, 35);
+        let blocks = screen_blocks_from_ocr(vec![emblem, ambiguous, detail]);
+        assert!(
+            blocks
+                .iter()
+                .all(|block| !block.source_text.contains(" light"))
+        );
+    }
+
+    fn test_quad(bounds: PhysicalRect) -> PhysicalQuad {
+        use rust_protocol::PhysicalPoint;
+        let (x, y) = (bounds.x, bounds.y);
+        let (right, bottom) = (x + bounds.width as i32, y + bounds.height as i32);
+        PhysicalQuad {
+            points: [(x, y), (right, y), (right, bottom), (x, bottom)]
+                .map(|(x, y)| PhysicalPoint { x, y }),
+        }
     }
 
     #[test]

@@ -663,4 +663,62 @@ function Get-DesktopInferenceImportFailures {
     }
 }
 
-Export-ModuleMember -Function Get-SayFlexInteractiveSmokeCheckIds, Get-SayFlexAutomatedSmokeCheckIds, Get-InstallerArtifactFailures, Get-SmokeEvidenceFailures, Get-DelayedClipboardImageReceiptFailures, Get-MsixLayoutFailures, Get-MsixArtifactFailures, Get-DesktopInferenceImportFailures, Get-InstalledPayloadFilePaths, Get-RetiredCompanionPayloadFailures
+function Assert-SayFlexControlFlowGuard {
+    param([Parameter(Mandatory)][string]$Path)
+
+    $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($Path))
+    try {
+        if ($reader.ReadUInt16() -ne 0x5a4d) { throw 'invalid DOS header' }
+        $reader.BaseStream.Position = 0x3c
+        $pe = $reader.ReadUInt32()
+        $reader.BaseStream.Position = $pe
+        if ($reader.ReadUInt32() -ne 0x4550) { throw 'invalid PE signature' }
+        $reader.BaseStream.Position = $pe + 6
+        $sectionCount = $reader.ReadUInt16()
+        $reader.BaseStream.Position = $pe + 20
+        $optionalSize = $reader.ReadUInt16()
+        $optional = $pe + 24
+        $reader.BaseStream.Position = $optional
+        if ($optionalSize -lt 200 -or $reader.ReadUInt16() -ne 0x20b) {
+            throw 'expected a PE32+ optional header with a load-config directory'
+        }
+        $reader.BaseStream.Position = $optional + 70
+        if (($reader.ReadUInt16() -band 0x4000) -eq 0) { throw 'Guard CF PE flag is absent' }
+        $reader.BaseStream.Position = $optional + 108
+        if ($reader.ReadUInt32() -lt 11) { throw 'load-config data directory is absent' }
+
+        # PE32+ directory entry 10 locates IMAGE_LOAD_CONFIG_DIRECTORY64.
+        $reader.BaseStream.Position = $optional + 192
+        $loadRva = $reader.ReadUInt32()
+        $loadLength = $reader.ReadUInt32()
+        if ($loadRva -eq 0 -or $loadLength -lt 148) { throw 'load-config directory is missing or truncated' }
+
+        for ($index = 0; $index -lt $sectionCount; $index++) {
+            $reader.BaseStream.Position = $optional + $optionalSize + $index * 40 + 12
+            $sectionRva = $reader.ReadUInt32()
+            $rawLength = $reader.ReadUInt32()
+            $rawOffset = $reader.ReadUInt32()
+            if ($loadRva -lt $sectionRva) { continue }
+            $sectionOffset = [long]$loadRva - $sectionRva
+            if ($sectionOffset + 148 -gt $rawLength) { continue }
+            $loadOffset = $rawOffset + $sectionOffset
+            $reader.BaseStream.Position = $loadOffset
+            if ($reader.ReadUInt32() -lt 148) { throw 'load-config structure is truncated' }
+            $reader.BaseStream.Position = $loadOffset + 128
+            $table = $reader.ReadUInt64()
+            $count = $reader.ReadUInt64()
+            $flags = $reader.ReadUInt32()
+            if (($flags -band 0x500) -ne 0x500 -or $table -eq 0 -or $count -eq 0) {
+                throw 'Guard CF instrumentation or function table is absent'
+            }
+            return
+        }
+        throw 'load-config directory is outside the PE file sections'
+    } catch {
+        throw "$([IO.Path]::GetFileName($Path)) is missing active Control Flow Guard: $($_.Exception.Message)"
+    } finally {
+        $reader.Dispose()
+    }
+}
+
+Export-ModuleMember -Function Assert-SayFlexControlFlowGuard, Get-SayFlexInteractiveSmokeCheckIds, Get-SayFlexAutomatedSmokeCheckIds, Get-InstallerArtifactFailures, Get-SmokeEvidenceFailures, Get-DelayedClipboardImageReceiptFailures, Get-MsixLayoutFailures, Get-MsixArtifactFailures, Get-DesktopInferenceImportFailures, Get-InstalledPayloadFilePaths, Get-RetiredCompanionPayloadFailures

@@ -346,6 +346,15 @@ msgstr "Не вдалося завершити запис: {error}"
 msgid "Could not remove the local model: {error}"
 msgstr "Не вдалося видалити локальну модель: {error}"
 
+msgid "Recording limit reached. Recognizing the first five minutes."
+msgstr "Досягнуто ліміту запису. Розпізнаємо перші п’ять хвилин."
+
+msgid "Could not save settings. Changes may be lost after restart."
+msgstr "Не вдалося зберегти налаштування. Після перезапуску зміни можуть зникнути."
+
+msgid "Microphone disconnected. Recognizing the audio recorded so far."
+msgstr "Мікрофон від’єднався. Розпізнаємо вже записаний звук."
+
 msgid "Could not start recording: {error}"
 msgstr "Не вдалося почати запис: {error}"
 

@@ -1361,7 +1361,9 @@ pub fn restore_screen_result_window_bounds(
 /// screen region. Layout is computed before the result HWND exists, so the
 /// monitor is resolved from the frozen capture geometry rather than from a
 /// transient window handle.
-pub fn screen_result_logical_work_area(region: (i32, i32, u32, u32)) -> Result<(f32, f32), String> {
+pub fn screen_result_logical_work_area(
+    region: (i32, i32, u32, u32),
+) -> Result<(f32, f32, f32), String> {
     let center = POINT {
         x: i64::from(region.0)
             .saturating_add(i64::from(region.2) / 2)
@@ -1394,7 +1396,7 @@ pub fn screen_result_logical_work_area(region: (i32, i32, u32, u32)) -> Result<(
             (info.rcWork.right - info.rcWork.left).max(1) as f32 * 96.0 / dpi_x.max(96) as f32;
         let height =
             (info.rcWork.bottom - info.rcWork.top).max(1) as f32 * 96.0 / dpi_y.max(96) as f32;
-        Ok((width, height))
+        Ok((width, height, 96.0 / dpi_x.max(96) as f32))
     }
 }
 

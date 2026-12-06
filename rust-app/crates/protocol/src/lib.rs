@@ -21,7 +21,7 @@ use uuid::Uuid;
 /// happily. A desktop and a worker from those two builds would have agreed they
 /// understood each other and then quietly disagreed about where a translation
 /// came from.
-pub const PROTOCOL_VERSION: u32 = 36;
+pub const PROTOCOL_VERSION: u32 = 37;
 /// Source identity injected by the release builder. Development builds say so
 /// explicitly instead of pretending to belong to an arbitrary checkout.
 pub const BUILD_COMMIT: &str = match option_env!("SAYFLEX_BUILD_COMMIT") {
@@ -1957,6 +1957,14 @@ pub enum SpeechWorkerEvent {
     Processing {
         session_id: SessionId,
     },
+    /// Capture reached its bounded duration. The retained prefix is processed normally.
+    RecordingLimitReached {
+        session_id: SessionId,
+    },
+    /// A disconnected input ended capture. The retained audio is processed normally.
+    RecordingInterrupted {
+        session_id: SessionId,
+    },
     Completed {
         transcript: Transcript,
         created_unix_ms: u64,
@@ -2706,6 +2714,8 @@ pub fn speech_event_name(event: &SpeechWorkerEvent) -> &'static str {
         SpeechWorkerEvent::Listening { .. } => "listening",
         SpeechWorkerEvent::AudioLevel { .. } => "audio_level",
         SpeechWorkerEvent::Processing { .. } => "processing",
+        SpeechWorkerEvent::RecordingLimitReached { .. } => "recording_limit_reached",
+        SpeechWorkerEvent::RecordingInterrupted { .. } => "recording_interrupted",
         SpeechWorkerEvent::Completed { .. } => "completed",
         SpeechWorkerEvent::Cancelled { .. } => "cancelled",
         SpeechWorkerEvent::History { .. } => "history",
@@ -2847,8 +2857,8 @@ mod wire_schema_tests {
     #[test]
     fn the_wire_shape_belongs_to_this_version() {
         assert_eq!(
-            PROTOCOL_VERSION, 36,
-            "every fingerprint below was written for protocol 36: if a shape \
+            PROTOCOL_VERSION, 37,
+            "the wire schema below belongs to protocol 37: if a shape \
              changes, this number changes with it"
         );
     }
@@ -3863,6 +3873,8 @@ mod complete_wire_schema_tests {
                 spectrum: vec![0.25],
             },
             SpeechWorkerEvent::Processing { session_id },
+            SpeechWorkerEvent::RecordingLimitReached { session_id },
+            SpeechWorkerEvent::RecordingInterrupted { session_id },
             SpeechWorkerEvent::Completed {
                 transcript: transcript(),
                 created_unix_ms: 1,
@@ -3980,7 +3992,9 @@ mod complete_wire_schema_tests {
         SpeechWorkerEvent::Completed { .. } => 10, SpeechWorkerEvent::Cancelled { .. } => 11,
         SpeechWorkerEvent::History { .. } => 12, SpeechWorkerEvent::TranscriptionProviders { .. } => 13,
         SpeechWorkerEvent::CredentialSaved { .. } => 14, SpeechWorkerEvent::TranscribedRemotely { .. } => 15,
-        SpeechWorkerEvent::Failed { .. } => 16, SpeechWorkerEvent::HistoryCleared { .. } => 17
+        SpeechWorkerEvent::Failed { .. } => 16, SpeechWorkerEvent::HistoryCleared { .. } => 17,
+        SpeechWorkerEvent::RecordingLimitReached { .. } => 18,
+        SpeechWorkerEvent::RecordingInterrupted { .. } => 19
     );
 
     fn assert_complete<T>(values: &[T], index: fn(&T) -> usize, count: usize) {
@@ -4044,7 +4058,8 @@ mod complete_wire_schema_tests {
             capabilities,
             source_uncertain,
             ..
-        } = event else {
+        } = event
+        else {
             panic!("wrong event variant");
         };
         assert_eq!(capabilities, TranslationBackendCapabilities::default());
@@ -4069,7 +4084,7 @@ mod complete_wire_schema_tests {
         assert_complete(&translation_commands, translation_command_index, 20);
         assert_complete(&translation_events, translation_event_index, 22);
         assert_complete(&speech_commands, speech_command_index, 19);
-        assert_complete(&speech_events, speech_event_index, 18);
+        assert_complete(&speech_events, speech_event_index, 20);
 
         let mut schema = Vec::new();
         append("input.event", &input_events, &mut schema);
@@ -4082,6 +4097,24 @@ mod complete_wire_schema_tests {
         append("speech.event", &speech_events, &mut schema);
         schema.sort();
 
+        // Protocol 37 adds two early capture events. Verify their complete shapes
+        // and retain the protocol 36 fingerprint for the rest of the contract.
+        for (prefix, expected) in [
+            (
+                "speech.event.recording_limit_reached(",
+                "speech.event.recording_limit_reached(session_id:string)",
+            ),
+            (
+                "speech.event.recording_interrupted(",
+                "speech.event.recording_interrupted(session_id:string)",
+            ),
+        ] {
+            let event = schema
+                .iter()
+                .position(|shape| shape.starts_with(prefix))
+                .expect("the early capture event is present");
+            assert_eq!(schema.remove(event), expected);
+        }
         assert_eq!(
             stable_hash(&schema),
             0xe59f_874b_e4c2_d0e9,
