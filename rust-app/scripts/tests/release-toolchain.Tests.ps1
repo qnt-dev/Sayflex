@@ -45,6 +45,50 @@ Describe 'Release toolchain selection' {
     }
 }
 
+Describe 'Release Rust compiler identity' {
+    It 'resolves a bare RUSTC, a workspace-relative Cargo override, and the default sibling' {
+        $workspace = (New-Item -ItemType Directory -Path (Join-Path $TestDrive 'rust-workspace')).FullName
+        $toolchain = (New-Item -ItemType Directory -Path (Join-Path $TestDrive 'rust-toolchain')).FullName
+        $cargo = Join-Path $toolchain 'cargo.exe'
+        $sibling = Join-Path $toolchain 'rustc.exe'
+        $bareName = 'sayflex-probe-rustc.exe'
+        $bare = Join-Path $TestDrive $bareName
+        $relative = Join-Path $workspace 'relative-rustc.exe'
+        foreach ($fixture in @($cargo, $sibling, $bare, $relative)) {
+            Set-Content -LiteralPath $fixture -Value 'not executed'
+        }
+
+        $previousRustc = $env:RUSTC
+        $previousCargoRustc = $env:CARGO_BUILD_RUSTC
+        $previousPath = $env:PATH
+        $caller = (Get-Location).Path
+        try {
+            $env:PATH = "$TestDrive;$previousPath"
+            $env:RUSTC = $bareName
+            $env:CARGO_BUILD_RUSTC = '.\relative-rustc.exe'
+            Resolve-ReleaseRustCompiler $cargo $workspace | Should Be $bare
+
+            $env:RUSTC = 'missing-sayflex-probe-rustc.exe'
+            { Resolve-ReleaseRustCompiler $cargo $workspace } | Should Throw 'explicit rustc command was not found'
+            $env:RUSTC = $null
+            Resolve-ReleaseRustCompiler $cargo $workspace | Should Be $relative
+
+            $env:CARGO_BUILD_RUSTC = $null
+            Resolve-ReleaseRustCompiler $cargo $workspace | Should Be $sibling
+            (Get-Location).Path | Should Be $caller
+        } finally {
+            $env:RUSTC = $previousRustc
+            $env:CARGO_BUILD_RUSTC = $previousCargoRustc
+            $env:PATH = $previousPath
+        }
+    }
+
+    It 'binds the probed compiler to the Cargo build environment' {
+        $publisher = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\publish.ps1') -Raw
+        $publisher | Should Match '(?s)\$rustc = Resolve-ReleaseRustCompiler -CargoPath \$cargoPath -Workspace \$rustRoot.*?rustc = Get-ReleaseToolVersionOutput \$rustc.*?\$vsEnvironment\.RUSTC = \$rustc.*?& \$cargoPath build'
+    }
+}
+
 Describe 'Exact release toolchain version pins' {
     It 'accepts a matching subset and an empty unpinned configuration' {
         $actual = [ordered]@{ cmake = '3.32.0'; msvc = '14.42.34436' }

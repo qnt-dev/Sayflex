@@ -624,6 +624,28 @@ function Get-MsixArtifactFailures {
     return $failures
 }
 
+function Enter-SayFlexPublishLock {
+    param([string]$MutexName = 'Global\SayFlex.Publish')
+
+    $mutex = [Threading.Mutex]::new($false, $MutexName)
+    try {
+        try {
+            $acquired = $mutex.WaitOne(0)
+        } catch {
+            if ($_.Exception.GetBaseException() -isnot [Threading.AbandonedMutexException]) { throw }
+            # Windows gives ownership to this thread when it reports abandonment.
+            $acquired = $true
+        }
+        if (-not $acquired) {
+            throw 'Another SayFlex publish or package operation owns the release staging directory.'
+        }
+        return $mutex
+    } catch {
+        $mutex.Dispose()
+        throw
+    }
+}
+
 function Get-InstalledPayloadFilePaths {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$AppDirectory)
@@ -1044,4 +1066,4 @@ function Assert-SayFlexControlFlowGuard {
     }
 }
 
-Export-ModuleMember -Function Assert-SayFlexPublicReleaseSource, Assert-SayFlexControlFlowGuard, Assert-SayFlexDebugSymbols, Get-SayFlexInteractiveSmokeCheckIds, Get-SayFlexAutomatedSmokeCheckIds, Get-InstallerArtifactFailures, Get-SmokeEvidenceFailures, Get-DelayedClipboardImageReceiptFailures, Get-MsixLayoutFailures, Get-MsixArtifactFailures, Get-DesktopInferenceImportFailures, Get-InstalledPayloadFilePaths, Get-RetiredCompanionPayloadFailures, Get-SayFlexBuildPathFailures
+Export-ModuleMember -Function Assert-SayFlexPublicReleaseSource, Assert-SayFlexControlFlowGuard, Assert-SayFlexDebugSymbols, Enter-SayFlexPublishLock, Get-SayFlexInteractiveSmokeCheckIds, Get-SayFlexAutomatedSmokeCheckIds, Get-InstallerArtifactFailures, Get-SmokeEvidenceFailures, Get-DelayedClipboardImageReceiptFailures, Get-MsixLayoutFailures, Get-MsixArtifactFailures, Get-DesktopInferenceImportFailures, Get-InstalledPayloadFilePaths, Get-RetiredCompanionPayloadFailures, Get-SayFlexBuildPathFailures

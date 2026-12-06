@@ -94,6 +94,32 @@ function Get-ReleaseToolVersionOutput {
     return $version
 }
 
+function Resolve-ReleaseRustCompiler {
+    param([string]$CargoPath, [string]$Workspace)
+
+    Push-Location -LiteralPath $Workspace
+    try {
+        $configured = $env:RUSTC
+        if ([string]::IsNullOrWhiteSpace($configured)) { $configured = $env:CARGO_BUILD_RUSTC }
+        if (-not [string]::IsNullOrWhiteSpace($configured) -and
+            -not [IO.Path]::IsPathRooted($configured) -and $configured -notmatch '[\\/]') {
+            $application = Get-Command -Name ([WildcardPattern]::Escape($configured)) `
+                -CommandType Application -ErrorAction SilentlyContinue
+            if (-not $application) { throw "The explicit rustc command was not found: $configured" }
+            $configured = $application.Source
+        }
+
+        # A compiler beside Cargo can be a rustup proxy. Resolve and probe it
+        # from the same workspace used by Cargo so rust-toolchain.toml applies.
+        Resolve-ReleaseToolPath rustc $configured @(
+            (Join-Path (Split-Path -Parent $CargoPath) 'rustc.exe')
+            (Get-Command rustc.exe -CommandType Application -ErrorAction SilentlyContinue).Source
+        )
+    } finally {
+        Pop-Location
+    }
+}
+
 function Resolve-ReleaseInnoCompiler {
     Resolve-ReleaseToolPath 'Inno Setup 6' $env:SAYFLEX_ISCC @(
         (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
@@ -114,4 +140,5 @@ function Get-ReleaseInnoToolchain([string]$Path) {
 }
 
 Export-ModuleMember -Function Resolve-ReleaseToolPath, ConvertFrom-ReleaseToolchainPins, Assert-ReleaseToolchainPins,
-    Get-ReleaseVisualStudioEnvironment, Get-ReleaseToolVersionOutput, Resolve-ReleaseInnoCompiler, Get-ReleaseInnoToolchain
+    Get-ReleaseVisualStudioEnvironment, Get-ReleaseToolVersionOutput, Resolve-ReleaseRustCompiler,
+    Resolve-ReleaseInnoCompiler, Get-ReleaseInnoToolchain

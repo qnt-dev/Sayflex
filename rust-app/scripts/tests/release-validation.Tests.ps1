@@ -3,6 +3,43 @@ $ErrorActionPreference = 'Stop'
 $module = Join-Path $PSScriptRoot '..\release-validation.psm1'
 Import-Module $module -Force
 
+Describe 'SayFlex release staging lock' {
+    It 'keeps other processes out after nested publish releases its own claim' {
+        $name = 'Local\SayFlex.PackageCheck.' + [Guid]::NewGuid().ToString('N')
+        $outer = Enter-SayFlexPublishLock -MutexName $name
+        $contender = $null
+        try {
+            $inner = Enter-SayFlexPublishLock -MutexName $name
+            $inner.ReleaseMutex()
+            $inner.Dispose()
+            $contender = Start-Job -ScriptBlock {
+                param($modulePath, $mutexName)
+                $ErrorActionPreference = 'Stop'
+                Import-Module $modulePath -Force
+                try {
+                    $unexpected = Enter-SayFlexPublishLock -MutexName $mutexName
+                    $unexpected.ReleaseMutex()
+                    $unexpected.Dispose()
+                    'acquired'
+                } catch {
+                    if ($_.Exception.Message -notlike '*owns the release staging directory*') { throw }
+                    'blocked'
+                }
+            } -ArgumentList $module, $name
+            $null = Wait-Job -Job $contender -Timeout 10
+            $contender.State | Should Be 'Completed'
+            (Receive-Job -Job $contender) | Should Be 'blocked'
+        } finally {
+            if ($contender) { Remove-Job -Job $contender -Force }
+            $outer.ReleaseMutex()
+            $outer.Dispose()
+        }
+        $next = Enter-SayFlexPublishLock -MutexName $name
+        $next.ReleaseMutex()
+        $next.Dispose()
+    }
+}
+
 Describe 'SayFlex staged binary build paths' {
     It 'reports only categories and payload paths for mixed separators and encodings' {
         $app = Join-Path $TestDrive 'build-path-scan'

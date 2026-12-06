@@ -166,14 +166,7 @@ $cudaVersionFile = Join-Path $cudaRoot 'version.json'
 $cudaVersion = if (Test-Path -LiteralPath $cudaVersionFile -PathType Leaf) {
     (Get-Content -LiteralPath $cudaVersionFile -Raw | ConvertFrom-Json).cuda.version
 } else { $cudaCompilerVersion }
-$configuredRustc = if ($env:RUSTC) {
-    $rustcCommand = Get-Command $env:RUSTC -CommandType Application -ErrorAction SilentlyContinue
-    if ($rustcCommand) { $rustcCommand.Source } else { $env:RUSTC }
-}
-$rustc = Resolve-ReleaseToolPath rustc $configuredRustc @(
-    (Join-Path (Split-Path -Parent $cargoPath) 'rustc.exe')
-    (Get-Command rustc.exe -CommandType Application -ErrorAction SilentlyContinue).Source
-)
+$rustc = Resolve-ReleaseRustCompiler -CargoPath $cargoPath -Workspace $rustRoot
 Push-Location $rustRoot
 try {
     $toolchain = [ordered]@{
@@ -198,21 +191,20 @@ if ($InstallerCompilerSha256) { $toolchain.inno_setup_sha256 = $InstallerCompile
 if ($InstallerCompilerEngineSha256) { $toolchain.inno_setup_engine_sha256 = $InstallerCompilerEngineSha256 }
 Assert-ReleaseToolchainPins $toolchainPins $toolchain
 if (-not $TestNvidia) {
+    $previousPolicyRustc = $env:RUSTC
     Push-Location $rustRoot
     try {
+        $env:RUSTC = $rustc
         & $cargoPath deny --locked check
         if ($LASTEXITCODE -ne 0) { throw 'Release dependency policy check failed.' }
     } finally {
+        $env:RUSTC = $previousPolicyRustc
         Pop-Location
     }
 }
 
 # Publish shares the build and staging directories. Acquire the lock before either can change.
-$publishMutex = New-Object System.Threading.Mutex($false, 'Global\SayFlex.Publish')
-if (-not $publishMutex.WaitOne(0)) {
-    $publishMutex.Dispose()
-    throw 'Another SayFlex publish is already running. They share their build and staging directories.'
-}
+$publishMutex = Enter-SayFlexPublishLock
 
 $previousToolEnvironment = @{}
 $previousCudaArchitectures = $env:CMAKE_CUDA_ARCHITECTURES
@@ -236,6 +228,7 @@ try {
     $buildPath += $vsEnvironment.PATH -split ';' |
         Where-Object { $_ -and $_ -notmatch '\\Git\\usr\\bin' -and $_ -notmatch '\\Git\\bin$' }
     $vsEnvironment.PATH = $buildPath -join ';'
+    $vsEnvironment.RUSTC = $rustc
     $vsEnvironment.LIBCLANG_PATH = $libclang
     $vsEnvironment.CMAKE = $cmake
     $vsEnvironment['CMAKE_x86_64-pc-windows-msvc'] = $cmake
