@@ -606,6 +606,12 @@ fn capture_loop(
 ) {
     let mut active: Option<ActiveCapture> = None;
     let mut automatically_finished = None;
+    let pause_capture = |session_id| {
+        if let Err(error) = recover_stream(&stream).pause() {
+            counters.faulted.store(true, Ordering::Release);
+            eprintln!("could not stop microphone capture for session {session_id}: {error}");
+        }
+    };
     loop {
         // Windows delivers microphone audio in 10 ms periods and the ring holds
         // 8 s, so draining once per period loses nothing. Polling every 2 ms
@@ -619,6 +625,7 @@ fn capture_loop(
         };
         let finished = match drain_audio(&mut consumer, &mut active, &events, sample_rate_hz) {
             CaptureDrainOutcome::LimitReached { recording } => {
+                pause_capture(recording.session_id);
                 Some((recording, RecordingStop::Limit))
             }
             CaptureDrainOutcome::Active => {
@@ -636,23 +643,22 @@ fn capture_loop(
                     eprintln!("microphone stream stopped delivering audio samples");
                 }
                 if counters.faulted.load(Ordering::Acquire) {
-                    active
-                        .take()
-                        .map(|capture| (capture.finish(sample_rate_hz), RecordingStop::Interrupted))
+                    active.take().map(|capture| {
+                        let session_id = capture.session_id;
+                        let recording = finish_interrupted_capture(
+                            capture,
+                            &mut consumer,
+                            sample_rate_hz,
+                            || pause_capture(session_id),
+                        );
+                        (recording, RecordingStop::Interrupted)
+                    })
                 } else {
                     None
                 }
             }
         };
         if let Some((recording, reason)) = finished {
-            // Release this pipeline before publishing its session's captured audio.
-            if let Err(error) = recover_stream(&stream).pause() {
-                counters.faulted.store(true, Ordering::Release);
-                eprintln!(
-                    "could not stop microphone capture for session {}: {error}",
-                    recording.session_id
-                );
-            }
             drain_discard(&mut consumer);
             report_dropped_samples(&counters, recording.session_id);
             automatically_finished = Some(recording.session_id);
@@ -734,6 +740,29 @@ fn capture_loop(
     }
 }
 
+fn max_capture_samples(sample_rate_hz: u32) -> usize {
+    (sample_rate_hz as usize).saturating_mul(MAX_CAPTURE_SECONDS)
+}
+
+fn finish_interrupted_capture(
+    mut capture: ActiveCapture,
+    consumer: &mut Consumer<f32>,
+    sample_rate_hz: u32,
+    pause: impl FnOnce(),
+) -> RecordedAudio {
+    pause();
+    // A final callback can enqueue audio after the normal drain. Snapshot the
+    // tail even if the device could not pause, so new callbacks cannot extend it.
+    let remaining = max_capture_samples(sample_rate_hz).saturating_sub(capture.samples.len());
+    for _ in 0..consumer.slots().min(remaining) {
+        let Ok(sample) = consumer.pop() else {
+            break;
+        };
+        capture.samples.push(sample);
+    }
+    capture.finish(sample_rate_hz)
+}
+
 fn drain_audio(
     consumer: &mut Consumer<f32>,
     active: &mut Option<ActiveCapture>,
@@ -744,7 +773,7 @@ fn drain_audio(
         drain_discard(consumer);
         return CaptureDrainOutcome::Active;
     };
-    let max_samples = sample_rate_hz as usize * MAX_CAPTURE_SECONDS;
+    let max_samples = max_capture_samples(sample_rate_hz);
     while let Ok(sample) = consumer.pop() {
         capture.peak_since_report = capture.peak_since_report.max(sample.abs());
         capture.spectrum.push(sample);
@@ -777,7 +806,9 @@ fn report_dropped_samples(counters: &CaptureCounters, session_id: SessionId) {
 }
 
 fn drain_discard(consumer: &mut Consumer<f32>) {
-    while consumer.pop().is_ok() {}
+    for _ in 0..consumer.slots() {
+        let _ = consumer.pop();
+    }
 }
 
 fn finish_capture(
@@ -1013,6 +1044,43 @@ mod tests {
             active.is_none(),
             "the next Begin must not see an active capture"
         );
+    }
+
+    #[test]
+    fn an_interrupted_capture_keeps_only_the_tail_that_fits_its_session_limit() {
+        for (captured, kept_tail) in [
+            (2, &[0.2, 0.3][..]),
+            (super::MAX_CAPTURE_SECONDS - 1, &[0.2][..]),
+        ] {
+            let session_id = SessionId::new();
+            let (mut producer, mut consumer) = RingBuffer::new(4);
+            let capture = ActiveCapture {
+                session_id,
+                samples: vec![0.1; captured],
+                spectrum: SpectrumAnalyzer::new(),
+                last_level_report: std::time::Instant::now(),
+                peak_since_report: 0.0,
+                callback_progress: None,
+            };
+            let recording = super::finish_interrupted_capture(capture, &mut consumer, 1, || {
+                // Both samples arrive after the ordinary drain, before pause returns.
+                producer.push(0.2).unwrap();
+                producer.push(0.3).unwrap();
+            });
+
+            assert_eq!(recording.session_id, session_id);
+            assert_eq!(recording.source_total_samples, captured + kept_tail.len());
+            assert_eq!(
+                recording.samples,
+                [vec![0.1; captured], kept_tail.to_vec()].concat()
+            );
+            assert_eq!(
+                recording.duration_ms,
+                (captured + kept_tail.len()) as u64 * 1000
+            );
+            super::drain_discard(&mut consumer);
+            assert_eq!(consumer.slots(), 0);
+        }
     }
 
     #[test]
