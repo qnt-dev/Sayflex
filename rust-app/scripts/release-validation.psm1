@@ -707,6 +707,84 @@ function Get-DesktopInferenceImportFailures {
     }
 }
 
+function Assert-SayFlexDebugSymbols {
+    param(
+        [Parameter(Mandatory)][string]$ExecutablePath,
+        [Parameter(Mandatory)][string]$PdbPath
+    )
+
+    # DbgHelp reads the CodeView identity from the image and the stored identity
+    # from the PDB independently, without loading the program or fetching symbols.
+    if (-not ('SayFlex.Release.SymbolIndex' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace SayFlex.Release
+{
+    public static class SymbolIndex
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct IndexInfo
+        {
+            public uint SizeOfStruct;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 261)] public string File;
+            public int Stripped;
+            public uint Timestamp;
+            public uint Size;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 261)] public string DbgFile;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 261)] public string PdbFile;
+            public Guid Guid;
+            public uint Signature;
+            public uint Age;
+        }
+
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport("dbghelp.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SymSrvGetFileIndexInfoW(string path, ref IndexInfo info, uint flags);
+
+        public static string ReadIdentity(string path)
+        {
+            var info = new IndexInfo { SizeOfStruct = (uint)Marshal.SizeOf(typeof(IndexInfo)) };
+            if (!SymSrvGetFileIndexInfoW(path, ref info, 0))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (info.Guid == Guid.Empty || info.Age == 0)
+                throw new InvalidOperationException("debug symbol GUID or age is missing");
+            return info.Guid.ToString("N") + ":" + info.Age;
+        }
+
+        public static string ReadPdbIdentity(string path)
+        {
+            // The generic DbgHelp call also accepts executable bytes in the PDB slot.
+            using (var pdb = new BinaryReader(File.OpenRead(path)))
+            {
+                const string signature = "Microsoft C/C++ MSF 7.00\r\n\u001aDS\0\0\0";
+                if (Encoding.ASCII.GetString(pdb.ReadBytes(signature.Length)) != signature)
+                    throw new InvalidDataException("expected a Microsoft PDB file");
+                return ReadIdentity(path);
+            }
+        }
+    }
+}
+'@
+    }
+
+    $executableName = [IO.Path]::GetFileName($ExecutablePath)
+    try {
+        $executableIdentity = [SayFlex.Release.SymbolIndex]::ReadIdentity($ExecutablePath)
+        $pdbIdentity = [SayFlex.Release.SymbolIndex]::ReadPdbIdentity($PdbPath)
+    } catch {
+        throw "Could not read the debug symbol identity for ${executableName}. $($_.Exception.GetBaseException().Message)"
+    }
+    if ($executableIdentity -cne $pdbIdentity) {
+        throw "The staged debug symbols do not match $executableName."
+    }
+}
+
 function Assert-SayFlexControlFlowGuard {
     param([Parameter(Mandatory)][string]$Path)
 
@@ -765,4 +843,4 @@ function Assert-SayFlexControlFlowGuard {
     }
 }
 
-Export-ModuleMember -Function Assert-SayFlexPublicReleaseSource, Assert-SayFlexControlFlowGuard, Get-SayFlexInteractiveSmokeCheckIds, Get-SayFlexAutomatedSmokeCheckIds, Get-InstallerArtifactFailures, Get-SmokeEvidenceFailures, Get-DelayedClipboardImageReceiptFailures, Get-MsixLayoutFailures, Get-MsixArtifactFailures, Get-DesktopInferenceImportFailures, Get-InstalledPayloadFilePaths, Get-RetiredCompanionPayloadFailures
+Export-ModuleMember -Function Assert-SayFlexPublicReleaseSource, Assert-SayFlexControlFlowGuard, Assert-SayFlexDebugSymbols, Get-SayFlexInteractiveSmokeCheckIds, Get-SayFlexAutomatedSmokeCheckIds, Get-InstallerArtifactFailures, Get-SmokeEvidenceFailures, Get-DelayedClipboardImageReceiptFailures, Get-MsixLayoutFailures, Get-MsixArtifactFailures, Get-DesktopInferenceImportFailures, Get-InstalledPayloadFilePaths, Get-RetiredCompanionPayloadFailures

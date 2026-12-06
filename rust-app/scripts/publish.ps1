@@ -434,6 +434,8 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
             $pdb = Join-Path $cpuTarget ("$artifactProfileDirectory\" + ($sourceName -replace '-', '_' -replace '\.exe$', '.pdb'))
             if (Test-Path -LiteralPath $pdb -PathType Leaf) {
                 Copy-Item -LiteralPath $pdb -Destination $symbolsOutput
+                Assert-SayFlexDebugSymbols -ExecutablePath (Join-Path $output $binaryMap[$sourceName]) `
+                    -PdbPath (Join-Path $symbolsOutput ([IO.Path]::GetFileName($pdb)))
             } elseif (-not $TestNvidia -and $Configuration -eq 'Release') {
                 throw "Missing debug symbols for $sourceName from the staged build."
             }
@@ -607,15 +609,17 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
             -Destination (Join-Path $output 'SayFlex.Speech.CpuCompat.exe')
 
         foreach ($backend in @(
-            @{ Name = 'speech-cuda'; Target = $cudaTarget }
-            @{ Name = 'speech-vulkan'; Target = $vulkanTarget }
-            @{ Name = 'speech-cpu-compat'; Target = $compatTarget }
+            @{ Name = 'speech-cuda'; Target = $cudaTarget; Executable = 'SayFlex.Speech.Cuda.exe' }
+            @{ Name = 'speech-vulkan'; Target = $vulkanTarget; Executable = 'SayFlex.Speech.Vulkan.exe' }
+            @{ Name = 'speech-cpu-compat'; Target = $compatTarget; Executable = 'SayFlex.Speech.CpuCompat.exe' }
         )) {
             $pdb = Join-Path $backend.Target "$artifactProfileDirectory\sayflex_speech_worker.pdb"
             if (Test-Path -LiteralPath $pdb -PathType Leaf) {
                 $destination = Join-Path $symbolsOutput $backend.Name
                 New-Item -ItemType Directory -Force -Path $destination | Out-Null
                 Copy-Item -LiteralPath $pdb -Destination $destination
+                Assert-SayFlexDebugSymbols -ExecutablePath (Join-Path $output $backend.Executable) `
+                    -PdbPath (Join-Path $destination ([IO.Path]::GetFileName($pdb)))
             } elseif ($Configuration -eq 'Release') {
                 throw "Missing $($backend.Name) debug symbols from the staged build."
             }

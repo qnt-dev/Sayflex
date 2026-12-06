@@ -266,7 +266,7 @@ if ($lockHash -ne $buildManifest.cargo_lock_sha256) {
 }
 
 
-# 1. Every executable carries the version this release claims.
+# 1. Every SayFlex executable carries the claimed version and active CFG.
 # From the built desktop, not from Cargo.toml: the question is what this
 # package says it is, and a source file cannot answer that about a binary that
 # may have been built before the number moved.
@@ -286,12 +286,18 @@ if ($expectedVersion -ne $buildManifest.version) {
 }
 foreach ($name in $required) {
     if (-not $name.EndsWith('.exe')) { continue }
-    $info = (Get-Item -LiteralPath (Join-Path $appRoot $name)).VersionInfo
+    $path = Join-Path $appRoot $name
+    $info = (Get-Item -LiteralPath $path).VersionInfo
     if ($info.ProductVersion -ne $expectedVersion) {
         $failures.Add("$name reports version $($info.ProductVersion), not $expectedVersion")
     }
     if ($info.OriginalFilename -ne $name) {
         $failures.Add("$name reports original filename '$($info.OriginalFilename)'")
+    }
+    try {
+        Assert-SayFlexControlFlowGuard -Path $path
+    } catch {
+        $failures.Add($_.Exception.Message)
     }
 }
 
@@ -444,7 +450,7 @@ if ($failures.Count -gt 0) {
     throw "Release validation failed with $($failures.Count) problem(s)."
 }
 
-$checked = @('file set', 'build manifest', 'binary build identity', 'Cargo.lock', 'backend manifest', 'versions', "protocol $protocol")
+$checked = @('file set', 'build manifest', 'binary build identity', 'Cargo.lock', 'backend manifest', 'versions', 'Control Flow Guard', "protocol $protocol")
 if ($TestNvidia) { $checked += 'isolated test marker, source snapshot and no bundled NVIDIA DLLs' }
 if ($installerChecked) { $checked += 'installer checksum' }
 if ($msixChecked) { $checked += 'MSIX identity, checksum and payload' }

@@ -295,6 +295,33 @@ Describe 'SayFlex release Control Flow Guard' {
         [IO.File]::WriteAllBytes($path, $bytes)
         { Assert-SayFlexControlFlowGuard -Path $path } | Should Throw 'function table is absent'
     }
+
+    It 'records an unguarded staged worker and leaves external DLLs outside the CFG check' {
+        $errors = $null
+        $validator = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PSScriptRoot '..\validate-release.ps1'), [ref]$null, [ref]$errors)
+        $errors | Should BeNullOrEmpty
+        $loops = @($validator.FindAll({ param($node)
+            $node -is [System.Management.Automation.Language.ForEachStatementAst] -and
+            $node.Body.Extent.Text.Contains('Assert-SayFlexControlFlowGuard')
+        }, $true))
+        $loops.Count | Should Be 1
+
+        $appRoot = Join-Path $TestDrive 'cfg-payload'
+        New-Item -ItemType Directory -Path $appRoot | Out-Null
+        $required = @('SayFlex.exe', 'SayFlex.Ocr.exe', 'vcruntime140.dll')
+        New-DesktopPeFixture -Path (Join-Path $appRoot $required[0]) -Imports @('KERNEL32.dll') -Guarded
+        New-DesktopPeFixture -Path (Join-Path $appRoot $required[1]) -Imports @('KERNEL32.dll')
+        Set-Content -LiteralPath (Join-Path $appRoot $required[2]) -Value 'external runtime fixture'
+        $expectedVersion = 'fixture'
+        $failures = New-Object System.Collections.Generic.List[string]
+
+        & ([scriptblock]::Create($loops[0].Extent.Text))
+
+        $cfgFailures = @($failures | Where-Object { $_ -match 'Control Flow Guard' })
+        $cfgFailures.Count | Should Be 1
+        $cfgFailures[0] | Should Match '^SayFlex\.Ocr\.exe is missing active Control Flow Guard'
+    }
 }
 
 Describe 'Desktop packaged PE import boundary' {
