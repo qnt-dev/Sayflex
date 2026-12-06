@@ -18,6 +18,9 @@ const MAX_TILE_PIXELS: u64 = 20 * 1024 * 1024;
 const MAX_LINE_CROPS: usize = 96;
 const MAX_LINE_PIXELS: u64 = 3 * 1024 * 1024;
 const MIN_RECOVERED_CONFIDENCE: u16 = 950;
+const MAX_SEAM_FRAGMENTS: usize = 96;
+const MAX_SEAM_WINDOWS: usize = 4;
+const MAX_SEAM_WINDOW_PIXELS: u64 = 512 * 1024;
 
 #[derive(Clone, Copy)]
 struct Tile {
@@ -67,29 +70,254 @@ fn native_tiles((width, height): (u32, u32)) -> impl Iterator<Item = Tile> {
     })
 }
 
-fn candidate_rect(
+fn project_bounds(
     tile: Tile,
     local: PhysicalRect,
     (width, height): (u32, u32),
-) -> Option<PhysicalRect> {
+) -> Option<(PhysicalRect, [bool; 4])> {
     let (x, y) = (u32::try_from(local.x).ok()?, u32::try_from(local.y).ok()?);
     let (right, bottom) = (x.checked_add(local.width)?, y.checked_add(local.height)?);
-    if local.width == 0
-        || local.height == 0
-        || right > tile.width
-        || bottom > tile.height
-        || (tile.x != 0 && x < INNER_EDGE_GUARD)
-        || (tile.y != 0 && y < INNER_EDGE_GUARD)
-        || (tile.right() < width && right > tile.width.saturating_sub(INNER_EDGE_GUARD))
-        || (tile.bottom() < height && bottom > tile.height.saturating_sub(INNER_EDGE_GUARD))
-    {
+    if local.width == 0 || local.height == 0 || right > tile.width || bottom > tile.height {
         return None;
     }
-    Some(PhysicalRect {
-        x: i32::try_from(tile.x + x).ok()?,
-        y: i32::try_from(tile.y + y).ok()?,
-        ..local
+    Some((
+        PhysicalRect {
+            x: i32::try_from(tile.x + x).ok()?,
+            y: i32::try_from(tile.y + y).ok()?,
+            ..local
+        },
+        [
+            tile.x != 0 && x < INNER_EDGE_GUARD,
+            tile.right() < width && right > tile.width.saturating_sub(INNER_EDGE_GUARD),
+            tile.y != 0 && y < INNER_EDGE_GUARD,
+            tile.bottom() < height && bottom > tile.height.saturating_sub(INNER_EDGE_GUARD),
+        ],
+    ))
+}
+
+fn candidate_rect(tile: Tile, local: PhysicalRect, size: (u32, u32)) -> Option<PhysicalRect> {
+    let (rect, edges) = project_bounds(tile, local, size)?;
+    (edges == [false; 4]).then_some(rect)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Axis {
+    X,
+    Y,
+}
+
+type Span = (i64, i64);
+
+impl Axis {
+    fn spans(self, rect: PhysicalRect) -> (Span, Span) {
+        let span = |start, width| (i64::from(start), i64::from(start) + i64::from(width));
+        let x = span(rect.x, rect.width);
+        let y = span(rect.y, rect.height);
+        match self {
+            Self::X => (x, y),
+            Self::Y => (y, x),
+        }
+    }
+
+    fn shared_inner_edges(self, first: Tile, second: Tile) -> Option<Span> {
+        let (start, end) = match self {
+            Self::X if first.y == second.y && first.height == second.height => {
+                (second.x, first.right())
+            }
+            Self::Y if first.x == second.x && first.width == second.width => {
+                (second.y, first.bottom())
+            }
+            _ => return None,
+        };
+        (end.checked_sub(start)? == 2 * TILE_MARGIN).then_some((i64::from(start), i64::from(end)))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SeamFragment {
+    tile: Tile,
+    bounds: PhysicalRect,
+    axis: Axis,
+    trailing: bool,
+}
+
+fn seam_fragment(tile: Tile, local: PhysicalRect, size: (u32, u32)) -> Option<SeamFragment> {
+    let (bounds, edges) = project_bounds(tile, local, size)?;
+    let (axis, trailing) = match edges {
+        [true, false, false, false] => (Axis::X, false),
+        [false, true, false, false] => (Axis::X, true),
+        [false, false, true, false] => (Axis::Y, false),
+        [false, false, false, true] => (Axis::Y, true),
+        _ => return None,
+    };
+    Some(SeamFragment {
+        tile,
+        bounds,
+        axis,
+        trailing,
     })
+}
+
+fn aligned_cross_spans(a: Span, b: Span) -> bool {
+    let overlap = a.1.min(b.1) - a.0.max(b.0);
+    overlap * 2 >= (a.1 - a.0).max(b.1 - b.0)
+}
+
+#[derive(Clone, Copy)]
+struct SeamRetry {
+    tile: Tile,
+    bounds: PhysicalRect,
+    axis: Axis,
+    shared_span: Span,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SeamTarget {
+    Append,
+    Replace(usize),
+}
+
+impl SeamTarget {
+    fn store(self, lines: &mut Vec<OcrLine>, line: OcrLine) {
+        if line.confidence_milli < MIN_RECOVERED_CONFIDENCE
+            || line.ocr_readings_disagree
+            || line.text.trim().is_empty()
+        {
+            return;
+        }
+        match self {
+            Self::Append => lines.push(line),
+            Self::Replace(index) => {
+                let old = &mut lines[index];
+                let fragment = old.text.split_whitespace().collect::<Vec<_>>();
+                let complete = line.text.split_whitespace().collect::<Vec<_>>();
+                if !fragment.is_empty()
+                    && fragment.len() < complete.len()
+                    && complete
+                        .windows(fragment.len())
+                        .filter(|words| *words == fragment.as_slice())
+                        .take(2)
+                        .count()
+                        == 1
+                {
+                    *old = line;
+                }
+            }
+        }
+    }
+}
+
+impl SeamRetry {
+    fn covers(self, rect: PhysicalRect) -> bool {
+        let (extent, cross) = self.axis.spans(rect);
+        let (expected, expected_cross) = self.axis.spans(self.bounds);
+        let tolerance =
+            ((expected_cross.1 - expected_cross.0) / 2).max(i64::from(INNER_EDGE_GUARD));
+        aligned_cross_spans(cross, expected_cross)
+            && extent.0 < self.shared_span.0
+            && extent.1 > self.shared_span.1
+            && extent.0 <= expected.0 + tolerance
+            && extent.1 >= expected.1 - tolerance
+    }
+
+    fn target(self, rect: PhysicalRect, lines: &[OcrLine]) -> Option<SeamTarget> {
+        let (extent, cross) = self.axis.spans(rect);
+        let mut overlaps = lines.iter().enumerate().filter_map(|(index, line)| {
+            let (line_extent, line_cross) = self.axis.spans(line.bounds);
+            (line_extent.0.max(extent.0) < line_extent.1.min(extent.1)
+                && line_cross.0.max(cross.0) < line_cross.1.min(cross.1))
+            .then_some((index, line.ocr_readings_disagree, line_extent, line_cross))
+        });
+        let Some((index, disagreement, old, old_cross)) = overlaps.next() else {
+            return Some(SeamTarget::Append);
+        };
+        // Require only one contained detection which could have come from
+        // either side of the seam. A line crossing both edges is complete
+        // enough that a different reading would be ambiguous.
+        (!disagreement
+            && overlaps.next().is_none()
+            && old.0 >= extent.0
+            && old.1 <= extent.1
+            && old_cross.0 >= cross.0
+            && old_cross.1 <= cross.1
+            && aligned_cross_spans(old_cross, cross)
+            && (old.0 >= self.shared_span.0 || old.1 <= self.shared_span.1)
+            && (old.1 - old.0) * 4 <= (extent.1 - extent.0) * 3)
+            .then_some(SeamTarget::Replace(index))
+    }
+}
+
+fn seam_retry(first: SeamFragment, second: SeamFragment, size: (u32, u32)) -> Option<SeamRetry> {
+    if !first.trailing || second.trailing || first.axis != second.axis {
+        return None;
+    }
+    let axis = first.axis;
+    let (seam_start, seam_end) = axis.shared_inner_edges(first.tile, second.tile)?;
+    let (a, a_cross) = axis.spans(first.bounds);
+    let (b, b_cross) = axis.spans(second.bounds);
+    if a.0 >= seam_start || b.1 <= seam_end || !aligned_cross_spans(a_cross, b_cross) {
+        return None;
+    }
+
+    let x = first.bounds.x.min(second.bounds.x);
+    let y = first.bounds.y.min(second.bounds.y);
+    let right = (i64::from(first.bounds.x) + i64::from(first.bounds.width))
+        .max(i64::from(second.bounds.x) + i64::from(second.bounds.width));
+    let bottom = (i64::from(first.bounds.y) + i64::from(first.bounds.height))
+        .max(i64::from(second.bounds.y) + i64::from(second.bounds.height));
+    let bounds = PhysicalRect {
+        x,
+        y,
+        width: u32::try_from(right - i64::from(x)).ok()?,
+        height: u32::try_from(bottom - i64::from(y)).ok()?,
+    };
+    let padding = (a_cross.1 - a_cross.0)
+        .max(b_cross.1 - b_cross.0)
+        .saturating_mul(2)
+        .clamp(16, 64) as u32;
+    let x = u32::try_from(x).ok()?.saturating_sub(padding);
+    let y = u32::try_from(y).ok()?.saturating_sub(padding);
+    let right = u32::try_from(right)
+        .ok()?
+        .saturating_add(padding)
+        .min(size.0);
+    let bottom = u32::try_from(bottom)
+        .ok()?
+        .saturating_add(padding)
+        .min(size.1);
+    let tile = Tile {
+        x,
+        y,
+        width: right - x,
+        height: bottom - y,
+    };
+    (tile.width.max(tile.height) <= DETECTION_SIDE_LIMIT && tile.pixels() <= MAX_SEAM_WINDOW_PIXELS)
+        .then_some(SeamRetry {
+            tile,
+            bounds,
+            axis,
+            shared_span: (seam_start, seam_end),
+        })
+}
+
+fn seam_retries(fragments: &[SeamFragment], size: (u32, u32), lines: &[OcrLine]) -> Vec<SeamRetry> {
+    let mut retries: Vec<SeamRetry> = Vec::new();
+    for &first in fragments {
+        for &second in fragments {
+            if let Some(retry) = seam_retry(first, second, size)
+                && !retries
+                    .iter()
+                    .any(|seen| same_source_line(seen.bounds, retry.bounds))
+                && retry.target(retry.bounds, lines).is_some()
+            {
+                retries.push(retry);
+                if retries.len() == MAX_SEAM_WINDOWS {
+                    return retries;
+                }
+            }
+        }
+    }
+    retries
 }
 
 fn same_source_line(a: PhysicalRect, b: PhysicalRect) -> bool {
@@ -99,6 +327,19 @@ fn same_source_line(a: PhysicalRect, b: PhysicalRect) -> bool {
         overlap > 0 && 2 * overlap >= i64::from(a_span.min(b_span))
     };
     shared(a.x, a.width, b.x, b.width) && shared(a.y, a.height, b.y, b.height)
+}
+
+fn reading_target(
+    retry: Option<(SeamRetry, SeamTarget)>,
+    rect: PhysicalRect,
+    lines: &[OcrLine],
+) -> Option<SeamTarget> {
+    if let Some((retry, target)) = retry {
+        (retry.covers(rect) && retry.target(rect, lines) == Some(target)).then_some(target)
+    } else {
+        (!lines.iter().any(|line| same_source_line(rect, line.bounds)))
+            .then_some(SeamTarget::Append)
+    }
 }
 
 fn global_reading(mut line: OcrLine, tile: Tile, size: (u32, u32)) -> Option<OcrLine> {
@@ -131,7 +372,15 @@ impl PpOcrAdapter {
         let mut tile_pixels_left = MAX_TILE_PIXELS;
         let mut line_crops_left = MAX_LINE_CROPS;
         let mut line_pixels_left = MAX_LINE_PIXELS;
-        for tile in native_tiles(size).take(MAX_TILES) {
+        let mut tiles = native_tiles(size).take(MAX_TILES);
+        let mut fragments = Vec::new();
+        let mut seam_windows = None;
+        while let Some((tile, retry)) = tiles.next().map(|tile| (tile, None)).or_else(|| {
+            seam_windows
+                .get_or_insert_with(|| seam_retries(&fragments, size, &document.lines).into_iter())
+                .next()
+                .map(|retry| (retry.tile, Some(retry)))
+        }) {
             if cancellation.is_cancelled() {
                 return Err(OcrError::Cancelled);
             }
@@ -141,6 +390,14 @@ impl PpOcrAdapter {
             if tile.pixels() > tile_pixels_left {
                 continue;
             }
+            let retry = if let Some(retry) = retry {
+                let Some(target) = retry.target(retry.bounds, &document.lines) else {
+                    continue;
+                };
+                Some((retry, target))
+            } else {
+                None
+            };
             tile_pixels_left -= tile.pixels();
             let tile_rgb = Arc::new(
                 imageops::crop_imm(rgb, tile.x, tile.y, tile.width, tile.height).to_image(),
@@ -148,16 +405,21 @@ impl PpOcrAdapter {
             let crops = self.detect_selected_lines(Arc::clone(&tile_rgb), cancellation, |bounds| {
                 let local = bounds_for(bounds, tile.width, tile.height);
                 let Some(rect) = candidate_rect(tile, local, size) else {
+                    // Both neighbouring tiles must have seen a clipped fragment.
+                    if retry.is_none()
+                        && fragments.len() < MAX_SEAM_FRAGMENTS
+                        && let Some(fragment) = seam_fragment(tile, local, size)
+                        && quad_for(bounds, tile.width, tile.height).is_some()
+                    {
+                        fragments.push(fragment);
+                    }
                     return false;
                 };
                 let pixels = u64::from(rect.width) * u64::from(rect.height);
                 if line_crops_left == 0
                     || pixels > line_pixels_left
                     || quad_for(bounds, tile.width, tile.height).is_none()
-                    || document
-                        .lines
-                        .iter()
-                        .any(|line| same_source_line(rect, line.bounds))
+                    || reading_target(retry, rect, &document.lines).is_none()
                 {
                     return false;
                 }
@@ -166,7 +428,7 @@ impl PpOcrAdapter {
                 true
             });
             let crops = match crops {
-                Ok(crops) if !crops.is_empty() => crops,
+                Ok(crops) if !crops.is_empty() && (retry.is_none() || crops.len() == 1) => crops,
                 Err(OcrError::Cancelled) => return Err(OcrError::Cancelled),
                 Ok(_) | Err(_) => continue,
             };
@@ -178,18 +440,15 @@ impl PpOcrAdapter {
                     Err(OcrError::Cancelled) => return Err(OcrError::Cancelled),
                     Err(_) => continue,
                 };
+            if retry.is_some() && reading.lines.len() != 1 {
+                continue;
+            }
             let previous = document.lines.len();
             for line in reading.lines {
-                if line.confidence_milli >= MIN_RECOVERED_CONFIDENCE
-                    && !line.ocr_readings_disagree
-                    && !line.text.trim().is_empty()
-                    && let Some(line) = global_reading(line, tile, size)
-                    && !document
-                        .lines
-                        .iter()
-                        .any(|seen| same_source_line(line.bounds, seen.bounds))
+                if let Some(line) = global_reading(line, tile, size)
+                    && let Some(target) = reading_target(retry, line.bounds, &document.lines)
                 {
-                    document.lines.push(line);
+                    target.store(&mut document.lines, line);
                 }
             }
             if establish_language && document.lines.len() > previous {
@@ -209,6 +468,244 @@ impl PpOcrAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipped_fragments_nominate_one_native_window_for_a_long_row() {
+        let size = (5120, 2880);
+        let tiles = native_tiles(size).collect::<Vec<_>>();
+        let (first, second) = (tiles[0], tiles[1]);
+        let row = |x, y, width| PhysicalRect {
+            x,
+            y,
+            width,
+            height: 14,
+        };
+        let left = row(1500, 120, first.right() - 1500);
+        let right = row(0, 120, 1950 - second.x);
+        assert!(candidate_rect(first, left, size).is_none());
+        assert!(candidate_rect(second, right, size).is_none());
+
+        let a = seam_fragment(first, left, size).unwrap();
+        let b = seam_fragment(second, right, size).unwrap();
+        assert!(seam_retries(&[a], size, &[]).is_empty());
+        assert!(seam_fragment(first, row(0, 120, 90), size).is_none());
+        assert!(seam_fragment(second, row(30, 120, 90), size).is_none());
+        let next_row = seam_fragment(second, row(0, 144, right.width), size).unwrap();
+        assert!(seam_retries(&[a, next_row], size, &[]).is_empty());
+        let shared_only = seam_fragment(second, row(0, 120, 90), size).unwrap();
+        assert!(seam_retries(&[a, shared_only], size, &[]).is_empty());
+
+        let retries = seam_retries(&[a, b, b], size, &[]);
+        let [retry] = retries.as_slice() else {
+            panic!("expected one retry for the same row");
+        };
+        let whole_row = row(1500, 120, 450);
+        let complete_reading = OcrLine {
+            text: "The complete line".into(),
+            bounds: whole_row,
+            quad: None,
+            confidence_milli: 999,
+            ocr_readings_disagree: false,
+        };
+        assert!(seam_retries(&[a, b], size, &[complete_reading]).is_empty());
+        assert!(retry.covers(whole_row));
+        assert!(!retry.covers(left));
+        assert!(!retry.covers(row(1500, 144, 450)));
+        assert!(retry.tile.x < 1500 && retry.tile.right() > 1950);
+        let remaining_pixels =
+            MAX_TILE_PIXELS - tiles.iter().map(|tile| tile.pixels()).sum::<u64>();
+        assert!(retry.tile.pixels() <= remaining_pixels);
+    }
+
+    #[test]
+    fn only_a_short_unambiguous_fragment_can_be_replaced_in_place() {
+        let whole = PhysicalRect {
+            x: 1500,
+            y: 120,
+            width: 450,
+            height: 14,
+        };
+        let retry = SeamRetry {
+            tile: Tile {
+                x: 1472,
+                y: 92,
+                width: 506,
+                height: 70,
+            },
+            bounds: whole,
+            axis: Axis::X,
+            shared_span: (1578, 1834),
+        };
+        let row = |text: &str, bounds| OcrLine {
+            text: text.into(),
+            bounds,
+            quad: None,
+            confidence_milli: 999,
+            ocr_readings_disagree: false,
+        };
+        let fragment = row(
+            "the edge",
+            PhysicalRect {
+                x: 1510,
+                width: 210,
+                ..whole
+            },
+        );
+        let mut lines = vec![
+            row("above", PhysicalRect { y: 90, ..whole }),
+            fragment.clone(),
+            row("below", PhysicalRect { y: 150, ..whole }),
+        ];
+        let target = retry.target(whole, &lines);
+        assert!(matches!(target, Some(SeamTarget::Replace(1))));
+        let target = target.unwrap();
+        let slightly_inset = PhysicalRect {
+            x: 1504,
+            width: 446,
+            ..whole
+        };
+        let old_at_edge = row(
+            "the edge",
+            PhysicalRect {
+                width: 200,
+                ..whole
+            },
+        );
+        assert!(retry.covers(slightly_inset));
+        assert!(
+            reading_target(
+                Some((retry, SeamTarget::Replace(0))),
+                slightly_inset,
+                &[old_at_edge]
+            )
+            .is_none()
+        );
+        for conflicting in [
+            "Read The edge",
+            "Read the edges",
+            "Read the edge, please",
+            "Read the longest edge",
+            "The line the edge or the edge",
+            "the edge",
+        ] {
+            target.store(&mut lines, row(conflicting, whole));
+            assert_eq!(lines[1].text, "the edge");
+        }
+        for low_score in [949, 0] {
+            let mut weak = row("Read the edge before continuing", whole);
+            weak.confidence_milli = low_score;
+            target.store(&mut lines, weak);
+            assert_eq!(lines[1].text, "the edge");
+        }
+        let mut disagreement = row("Read the edge before continuing", whole);
+        disagreement.ocr_readings_disagree = true;
+        target.store(&mut lines, disagreement);
+        assert_eq!(lines[1].text, "the edge");
+        let mut confirmed = row("Read the edge before continuing", whole);
+        confirmed.confidence_milli = 950;
+        target.store(&mut lines, confirmed);
+        assert_eq!(lines[0].text, "above");
+        assert_eq!(lines[1].text, "Read the edge before continuing");
+        assert_eq!(lines[2].text, "below");
+        assert_eq!(lines[1].bounds, whole);
+
+        for bounds in [
+            PhysicalRect {
+                x: 1580,
+                width: 340,
+                ..whole
+            },
+            PhysicalRect {
+                x: 1577,
+                width: 258,
+                ..whole
+            },
+            PhysicalRect {
+                x: 1499,
+                width: 180,
+                ..whole
+            },
+            PhysicalRect {
+                y: 113,
+                width: 180,
+                ..whole
+            },
+        ] {
+            assert!(retry.target(whole, &[row("the edge", bounds)]).is_none());
+        }
+        let contained = PhysicalRect {
+            x: 1600,
+            width: 100,
+            ..whole
+        };
+        assert!(matches!(
+            retry.target(whole, &[row("the edge", contained)]),
+            Some(SeamTarget::Replace(0))
+        ));
+        assert!(
+            retry
+                .target(
+                    whole,
+                    &[
+                        fragment.clone(),
+                        row(
+                            "after",
+                            PhysicalRect {
+                                x: 1860,
+                                width: 90,
+                                ..whole
+                            }
+                        )
+                    ],
+                )
+                .is_none()
+        );
+        assert!(
+            retry
+                .target(
+                    whole,
+                    &[fragment, row("nearby", PhysicalRect { y: 133, ..whole })],
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_retried_detection_must_cross_both_internal_edges() {
+        let size = (5120, 2880);
+        let tiles = native_tiles(size).collect::<Vec<_>>();
+        let (top, bottom) = (tiles[0], tiles[3]);
+        let column = |y, height| PhysicalRect {
+            x: 120,
+            y,
+            width: 14,
+            height,
+        };
+        let start = bottom.y - 2;
+        let end = top.bottom() + 2;
+        let upper = column(start as i32, top.bottom() - start);
+        let lower = column(0, end - bottom.y);
+        let a = seam_fragment(top, upper, size).unwrap();
+        let b = seam_fragment(bottom, lower, size).unwrap();
+        let retries = seam_retries(&[a, b], size, &[]);
+        let [retry] = retries.as_slice() else {
+            panic!("expected one retry for the same column");
+        };
+        assert!(retry.covers(column(start as i32, end - start)));
+        assert!(!retry.covers(upper));
+        assert!(!retry.covers(column(bottom.y as i32, lower.height)));
+        assert!(
+            seam_fragment(
+                top,
+                PhysicalRect {
+                    x: top.right() as i32 - 14,
+                    ..upper
+                },
+                size,
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn native_tiles_cover_a_5k_capture_and_share_text_at_internal_edges() {
