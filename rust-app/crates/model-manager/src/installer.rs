@@ -115,17 +115,17 @@ impl ModelInstaller {
         fetcher: &dyn ArtifactFetcher,
         mut progress: impl FnMut(DownloadProgress),
     ) -> Result<PathBuf, ModelInstallError> {
-        if self.is_installed(model)? {
+        let final_path = self.model_path(model);
+        if self.is_installed(model)? || restore_previous_model(&final_path, model)? {
             progress(DownloadProgress {
                 phase: InstallPhase::Ready,
                 bytes_received: model.artifact.bytes,
                 total_bytes: model.artifact.bytes,
             });
-            return Ok(self.model_path(model));
+            return Ok(final_path);
         }
 
         fs::create_dir_all(&self.root)?;
-        let final_path = self.model_path(model);
         let temporary_path = final_path.with_extension("download");
         if temporary_path
             .metadata()
@@ -146,7 +146,7 @@ impl ModelInstaller {
                 bytes_received: model.artifact.bytes,
                 total_bytes: model.artifact.bytes,
             });
-            let mut file = open_staged_file(&temporary_path)?;
+            let mut file = open_for_verification(&temporary_path, true)?;
             let mut stamp = verify_file(&mut file, model.artifact.bytes, &model.artifact.sha256)?;
             progress(DownloadProgress {
                 phase: InstallPhase::Installing,
@@ -157,7 +157,7 @@ impl ModelInstaller {
                 // A filesystem without a stable identity cannot vouch for
                 // the staging path across the progress callback.
                 drop(file);
-                file = open_staged_file(&temporary_path)?;
+                file = open_for_verification(&temporary_path, true)?;
                 stamp = verify_file(&mut file, model.artifact.bytes, &model.artifact.sha256)?;
             }
             // Flush the same handle that supplied the verified bytes.
@@ -166,16 +166,8 @@ impl ModelInstaller {
                 return Err(changed_during_verification());
             }
             let destination = &final_path;
-            let published_stamp = install_verified_file(&temporary_path, destination, move || {
-                let mut published = File::open(destination)?;
-                let current = FileStamp::for_file(&published, &published.metadata()?);
-                if let (Some(before), Some(after)) = (stamp, current)
-                    && before.matches_after_rename(after)
-                    && FileStamp::for_file(&file, &file.metadata()?) == Some(after)
-                {
-                    return Ok(Some(after));
-                }
-                verify_file(&mut published, model.artifact.bytes, &model.artifact.sha256)
+            let published_stamp = install_verified_file(&temporary_path, destination, || {
+                confirm_published_model(destination, &file, stamp, model)
             })?;
             if let Some(stamp) = published_stamp {
                 write_verification_receipt(&final_path, model, stamp)?;
@@ -329,9 +321,9 @@ fn verification_receipt_path(path: &Path) -> PathBuf {
     PathBuf::from(value)
 }
 
-fn open_staged_file(path: &Path) -> io::Result<File> {
+fn open_for_verification(path: &Path, write_access: bool) -> io::Result<File> {
     let mut options = File::options();
-    options.read(true).write(true);
+    options.read(true).write(write_access);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -344,23 +336,87 @@ fn open_staged_file(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
+fn confirm_published_model(
+    destination: &Path,
+    verified_file: &File,
+    stamp: Option<FileStamp>,
+    model: &ModelDescriptor,
+) -> Result<Option<FileStamp>, ModelInstallError> {
+    let mut published = File::open(destination)?;
+    let current = FileStamp::for_file(&published, &published.metadata()?);
+    if let (Some(before), Some(after)) = (stamp, current)
+        && before.matches_after_rename(after)
+        && FileStamp::for_file(verified_file, &verified_file.metadata()?) == Some(after)
+    {
+        return Ok(Some(after));
+    }
+    verify_file(&mut published, model.artifact.bytes, &model.artifact.sha256)
+}
+
+fn restore_previous_model(
+    final_path: &Path,
+    model: &ModelDescriptor,
+) -> Result<bool, ModelInstallError> {
+    let backup_path = final_path.with_extension("previous");
+    if !regular_backup_exists(&backup_path)? {
+        return Ok(false);
+    }
+    let mut file = open_for_verification(&backup_path, false)?;
+    let stamp = match verify_file(&mut file, model.artifact.bytes, &model.artifact.sha256) {
+        Ok(stamp) => stamp,
+        Err(
+            ModelInstallError::ChecksumMismatch { .. } | ModelInstallError::SizeMismatch { .. },
+        ) => {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    if stamp.is_some_and(|stamp| FileStamp::for_path(&backup_path) != Some(stamp)) {
+        return Err(changed_during_verification());
+    }
+    fs::rename(&backup_path, final_path)?;
+    match confirm_published_model(final_path, &file, stamp, model) {
+        Ok(Some(stamp)) => {
+            tolerate_read_only_receipt_cache(write_verification_receipt(final_path, model, stamp))?;
+        }
+        Ok(None) => {}
+        Err(error) => {
+            let _ = fs::rename(final_path, &backup_path);
+            return Err(error);
+        }
+    }
+    Ok(true)
+}
+
+fn regular_backup_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "model backup is not a regular file",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn install_verified_file(
     temporary_path: &Path,
     final_path: &Path,
     confirm_published: impl FnOnce() -> Result<Option<FileStamp>, ModelInstallError>,
 ) -> Result<Option<FileStamp>, ModelInstallError> {
     let backup_path = final_path.with_extension("previous");
-    if backup_path.exists() {
-        fs::remove_file(&backup_path)?;
-    }
-
-    let had_previous = final_path.exists();
-    if had_previous {
+    // Keep a backup from an interrupted replacement until the replacement
+    // is confirmed. This can be the only copy when the last process stopped
+    // between moving the old file aside and publishing the new one.
+    let has_backup = regular_backup_exists(&backup_path)?;
+    let made_backup = !has_backup && final_path.try_exists()?;
+    if made_backup {
         fs::rename(final_path, &backup_path)?;
     }
 
     if let Err(error) = fs::rename(temporary_path, final_path) {
-        if had_previous {
+        if made_backup {
             let _ = fs::rename(&backup_path, final_path);
         }
         return Err(error.into());
@@ -369,7 +425,7 @@ fn install_verified_file(
     let stamp = match confirm_published() {
         Ok(stamp) => stamp,
         Err(error) => {
-            if had_previous {
+            if has_backup || made_backup {
                 let _ = fs::rename(&backup_path, final_path);
             } else {
                 let _ = fs::remove_file(final_path);
@@ -377,7 +433,7 @@ fn install_verified_file(
             return Err(error);
         }
     };
-    if backup_path.exists() {
+    if has_backup || made_backup {
         fs::remove_file(backup_path)?;
     }
     Ok(stamp)
@@ -417,6 +473,7 @@ mod tests {
 
     struct BytesFetcher(Vec<u8>);
     struct InterruptedFetcher;
+    struct NoDownload;
 
     impl ArtifactFetcher for BytesFetcher {
         fn fetch(
@@ -449,6 +506,18 @@ mod tests {
             Err(ModelInstallError::Download(
                 "connection interrupted".to_owned(),
             ))
+        }
+    }
+
+    impl ArtifactFetcher for NoDownload {
+        fn fetch(
+            &self,
+            _url: &str,
+            _destination: &Path,
+            _expected_bytes: u64,
+            _progress: &mut dyn FnMut(DownloadProgress),
+        ) -> Result<(), ModelInstallError> {
+            panic!("a verified backup should be restored without downloading");
         }
     }
 
@@ -603,6 +672,11 @@ mod tests {
         let installer = ModelInstaller::new(directory.path().to_owned());
         let model = model();
         fs::write(installer.model_path(&model), b"older").unwrap();
+        fs::write(
+            installer.model_path(&model).with_extension("previous"),
+            b"stale",
+        )
+        .unwrap();
 
         installer
             .ensure_installed(&model, &BytesFetcher(b"hello".to_vec()), |_| {})
@@ -615,6 +689,52 @@ mod tests {
                 .with_extension("previous")
                 .exists()
         );
+    }
+
+    #[test]
+    fn a_verified_backup_can_restore_a_missing_or_invalid_primary_offline() {
+        for primary_exists in [false, true] {
+            let directory = tempdir().unwrap();
+            let installer = ModelInstaller::new(directory.path().to_owned());
+            let model = model();
+            let final_path = installer.model_path(&model);
+            let backup = final_path.with_extension("previous");
+            let partial = final_path.with_extension("download");
+            if primary_exists {
+                fs::write(&final_path, b"wrong").unwrap();
+            }
+            fs::write(&backup, b"hello").unwrap();
+            fs::write(&partial, b"hel").unwrap();
+
+            let restored = installer
+                .ensure_installed(&model, &NoDownload, |_| {})
+                .unwrap();
+
+            assert_eq!(restored, final_path);
+            assert!(installer.is_installed(&model).unwrap());
+            assert!(!backup.exists());
+            assert_eq!(fs::read(partial).unwrap(), b"hel");
+        }
+    }
+
+    #[test]
+    fn a_failed_retry_keeps_the_older_backup_for_recovery() {
+        let directory = tempdir().unwrap();
+        let final_path = directory.path().join("model.bin");
+        let backup = final_path.with_extension("previous");
+        let temporary = final_path.with_extension("download");
+        fs::write(&backup, b"older").unwrap();
+
+        let error = super::install_verified_file(&temporary, &final_path, || unreachable!());
+        assert!(error.is_err());
+        assert_eq!(fs::read(&backup).unwrap(), b"older");
+
+        fs::write(&temporary, b"newer").unwrap();
+        let error = super::install_verified_file(&temporary, &final_path, || {
+            Err(super::changed_during_verification())
+        });
+        assert!(error.is_err());
+        assert_eq!(fs::read(final_path).unwrap(), b"older");
     }
 
     #[test]
