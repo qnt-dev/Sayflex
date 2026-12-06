@@ -12,7 +12,7 @@ use reqwest::blocking::Client;
 
 use crate::{
     failure::{ProviderFailure, classify_response},
-    request::{ReadAnswer, RequestPlan, read_answer},
+    request::{ReadAnswer, RequestPlan, read_answer, read_batch_answer},
     router::RequestExecutor,
 };
 
@@ -45,8 +45,12 @@ impl HttpExecutor {
     }
 }
 
-impl RequestExecutor for HttpExecutor {
-    fn execute(&self, plan: &RequestPlan, budget: Duration) -> Result<String, ProviderFailure> {
+impl HttpExecutor {
+    fn response_body(
+        &self,
+        plan: &RequestPlan,
+        budget: Duration,
+    ) -> Result<String, ProviderFailure> {
         let mut request = self
             .client
             .post(&plan.url)
@@ -85,17 +89,34 @@ impl RequestExecutor for HttpExecutor {
                 &body,
             ));
         }
-        match read_answer(plan.shape, &body) {
-            ReadAnswer::Translated(text) => Ok(text),
-            // Parsed, understood, and carrying nothing. Only this stops the
-            // walk, because only this is the service telling us something true
-            // about the text rather than about itself.
-            ReadAnswer::Empty => Err(ProviderFailure::Empty),
-            // A success status wrapped around something this service does not
-            // answer in. That is the service being broken, not the text being
-            // untranslatable, so the next one is asked.
-            ReadAnswer::Malformed(detail) => Err(ProviderFailure::Unavailable(detail)),
-        }
+        Ok(body)
+    }
+}
+
+impl RequestExecutor for HttpExecutor {
+    fn execute(&self, plan: &RequestPlan, budget: Duration) -> Result<String, ProviderFailure> {
+        let body = self.response_body(plan, budget)?;
+        translation_text(read_answer(plan.shape, &body))
+    }
+
+    fn execute_batch(
+        &self,
+        plan: &RequestPlan,
+        budget: Duration,
+        expected: usize,
+    ) -> Result<Vec<Result<String, ProviderFailure>>, ProviderFailure> {
+        let body = self.response_body(plan, budget)?;
+        read_batch_answer(plan.shape, &body, expected)
+            .map(|answers| answers.into_iter().map(translation_text).collect())
+            .map_err(ProviderFailure::Unavailable)
+    }
+}
+
+fn translation_text(answer: ReadAnswer) -> Result<String, ProviderFailure> {
+    match answer {
+        ReadAnswer::Translated(text) => Ok(text),
+        ReadAnswer::Empty => Err(ProviderFailure::Empty),
+        ReadAnswer::Malformed(detail) => Err(ProviderFailure::Unavailable(detail)),
     }
 }
 

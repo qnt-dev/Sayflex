@@ -1,6 +1,9 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    io::Read,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use base64::Engine as _;
@@ -163,36 +166,48 @@ pub fn decode_rgba_request(
     if encoded_bytes > MAX_OCR_IMAGE_BYTES || contiguous_bytes > MAX_OCR_IMAGE_BYTES {
         return Err(OcrError::ImageTooLarge);
     }
-    let maximum_base64_len = encoded_bytes
-        .checked_add(2)
-        .and_then(|value| value.checked_div(3))
-        .and_then(|value| value.checked_mul(4))
-        .and_then(|value| value.checked_add(4))
-        .ok_or(OcrError::ImageTooLarge)?;
-    if rgba_base64.len() > maximum_base64_len {
+    let expected_base64_len =
+        base64::encoded_len(encoded_bytes, true).ok_or(OcrError::ImageTooLarge)?;
+    if rgba_base64.len() != expected_base64_len {
         return Err(OcrError::InvalidImage);
     }
 
-    let mut decoded = vec![0_u8; encoded_bytes];
-    let decoded_len = base64::engine::general_purpose::STANDARD
-        .decode_slice(rgba_base64, &mut decoded)
-        .map_err(|_| OcrError::InvalidImage)?;
-    if decoded_len != encoded_bytes {
-        return Err(OcrError::InvalidImage);
-    }
-
-    let pixels = if stride == row_bytes {
-        decoded
-    } else {
-        let mut pixels = vec![0_u8; contiguous_bytes];
-        for row in 0..usize::try_from(height).map_err(|_| OcrError::ImageTooLarge)? {
-            let source_start = row * stride;
-            let destination_start = row * row_bytes;
-            pixels[destination_start..destination_start + row_bytes]
-                .copy_from_slice(&decoded[source_start..source_start + row_bytes]);
+    let engine = &base64::engine::general_purpose::STANDARD;
+    let mut pixels = vec![0_u8; contiguous_bytes];
+    if stride == row_bytes {
+        if engine
+            .decode_slice(rgba_base64, &mut pixels)
+            .map_err(|_| OcrError::InvalidImage)?
+            != contiguous_bytes
+        {
+            return Err(OcrError::InvalidImage);
         }
-        pixels
-    };
+    } else {
+        // Decode into the final image and consume padding with a small
+        // reusable buffer. The stride never determines a second allocation.
+        let mut decoder = base64::read::DecoderReader::new(rgba_base64.as_bytes(), engine);
+        let mut padding = [0; 4096];
+        for row in pixels.chunks_exact_mut(row_bytes) {
+            decoder
+                .read_exact(row)
+                .map_err(|_| OcrError::InvalidImage)?;
+            let mut remaining = stride - row_bytes;
+            while remaining != 0 {
+                let length = remaining.min(padding.len());
+                decoder
+                    .read_exact(&mut padding[..length])
+                    .map_err(|_| OcrError::InvalidImage)?;
+                remaining -= length;
+            }
+        }
+        if decoder
+            .read(&mut padding[..1])
+            .map_err(|_| OcrError::InvalidImage)?
+            != 0
+        {
+            return Err(OcrError::InvalidImage);
+        }
+    }
     RgbaImage::from_raw(width, height, pixels).ok_or(OcrError::InvalidImage)
 }
 
@@ -486,6 +501,36 @@ mod tests {
     fn rejects_invalid_base64() {
         assert_eq!(
             decode_rgba_request(1, 1, 4, "not base64"),
+            Err(OcrError::InvalidImage)
+        );
+    }
+
+    #[test]
+    fn padded_image_decodes_only_visible_pixels_and_requires_the_entire_payload() {
+        use base64::Engine as _;
+
+        let engine = base64::engine::general_purpose::STANDARD;
+        let pixels = [1, 2, 3, 255, 99, 5, 6, 7, 255, 98, 97];
+        let image = decode_rgba_request(1, 1, 11, &engine.encode(pixels)).unwrap();
+        assert_eq!(image.into_raw(), [1, 2, 3, 255]);
+
+        let extra = [pixels.as_slice(), &[1]].concat();
+        for bytes in [&pixels[..10], extra.as_slice()] {
+            let encoded = engine.encode(bytes);
+            assert_eq!(encoded.len(), engine.encode(pixels).len());
+            assert_eq!(
+                decode_rgba_request(1, 1, 11, &encoded),
+                Err(OcrError::InvalidImage)
+            );
+        }
+        let rows = engine.encode([1, 2, 3, 255, 99, 5, 6, 7, 255, 98]);
+        let image = decode_rgba_request(1, 2, 5, &rows).unwrap();
+        assert_eq!(image.into_raw(), [1, 2, 3, 255, 5, 6, 7, 255]);
+
+        let mut malformed_padding = engine.encode(pixels).into_bytes();
+        malformed_padding[13] = b'!';
+        assert_eq!(
+            decode_rgba_request(1, 1, 11, std::str::from_utf8(&malformed_padding).unwrap()),
             Err(OcrError::InvalidImage)
         );
     }

@@ -1635,7 +1635,9 @@ impl LlamaRuntime {
             .arg(model_path)
             .args(["-c", &context_size.to_string()])
             .args(["-np", "1"])
-            .args(["-ngl", "all"])
+            // b10164 can reduce GPU layers to fit free device memory only when
+            // layers are automatic. Reserve VRAM for the desktop and other apps.
+            .args(["-ngl", "auto", "--fit", "on", "--fit-target", "1024"])
             .args(["--host", "127.0.0.1"])
             .args(["--port", &port.to_string()])
             .args(["--no-ui", "--offline"])

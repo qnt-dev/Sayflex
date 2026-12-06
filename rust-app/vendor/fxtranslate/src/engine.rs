@@ -334,18 +334,31 @@ impl Engine {
         text: &str,
         seg: &dyn crate::segment::Segmenter,
     ) -> CheckedTranslation {
+        self.translate_segmented_while(text, seg, &|| true)
+            .expect("an unconditional translation cannot be cancelled")
+    }
+
+    fn translate_segmented_while(
+        &self,
+        text: &str,
+        seg: &dyn crate::segment::Segmenter,
+        should_continue: &impl Fn() -> bool,
+    ) -> Option<CheckedTranslation> {
+        if !should_continue() {
+            return None;
+        }
         let spans = seg.sentences(text);
         let mut outputs = Vec::with_capacity(spans.len());
         let mut terminations = Vec::new();
         for span in &spans {
-            let translated = self.translate_within_window_checked(span.of(text));
+            let translated = self.translate_within_window_while(span.of(text), should_continue)?;
             outputs.push(translated.text);
             terminations.extend(translated.terminations);
         }
-        CheckedTranslation {
+        should_continue().then(|| CheckedTranslation {
             text: crate::segment::reassemble(text, &spans, &outputs),
             terminations,
-        }
+        })
     }
 
     /// Translate long `text` with the best available segmenter: the Unicode
@@ -358,13 +371,28 @@ impl Engine {
     /// [`translate_long`](Self::translate_long) with explicit per-segment
     /// decoder termination.
     pub fn translate_long_checked(&self, text: &str) -> CheckedTranslation {
+        self.translate_long_while(text, &|| true)
+            .expect("an unconditional translation cannot be cancelled")
+    }
+
+    /// Check for cancellation between encoder layers and decoder steps. No
+    /// incomplete result is returned on cancellation.
+    pub fn translate_long_while(
+        &self,
+        text: &str,
+        should_continue: &impl Fn() -> bool,
+    ) -> Option<CheckedTranslation> {
         #[cfg(feature = "icu-segmenter")]
         {
-            self.translate_segmented_checked(text, &crate::segment::IcuSegmenter::new())
+            self.translate_segmented_while(
+                text,
+                &crate::segment::IcuSegmenter::new(),
+                should_continue,
+            )
         }
         #[cfg(not(feature = "icu-segmenter"))]
         {
-            self.translate_segmented_checked(text, &crate::segment::BasicSegmenter)
+            self.translate_segmented_while(text, &crate::segment::BasicSegmenter, should_continue)
         }
     }
 
@@ -373,30 +401,37 @@ impl Engine {
     /// otherwise it is hard-wrapped into window-sized token slices whose
     /// translations are concatenated — accepting a seam. Marian does the same
     /// (`max-length-break` wrapping); a single sentence over ~127 tokens is rare.
-    fn translate_within_window_checked(&self, sentence: &str) -> CheckedTranslation {
+    fn translate_within_window_while(
+        &self,
+        sentence: &str,
+        should_continue: &impl Fn() -> bool,
+    ) -> Option<CheckedTranslation> {
+        if !should_continue() {
+            return None;
+        }
         let mut ids = self.src_vocab.encode(sentence);
         let eos = self.src_vocab.eos_id();
         if ids.len() <= crate::segment::MAX_SOURCE_TOKENS {
             ids.push(eos);
-            let (out, termination) = self.greedy_checked(&ids);
-            return CheckedTranslation {
+            let (out, termination) = self.greedy_while(&ids, should_continue)?;
+            return Some(CheckedTranslation {
                 text: self.trg_vocab.decode(&out),
                 terminations: vec![termination],
-            };
+            });
         }
         let mut out = String::new();
         let mut terminations = Vec::new();
         for slice in ids.chunks(crate::segment::MAX_SOURCE_TOKENS) {
             let mut piece = slice.to_vec();
             piece.push(eos);
-            let (translated, termination) = self.greedy_checked(&piece);
+            let (translated, termination) = self.greedy_while(&piece, should_continue)?;
             out.push_str(&self.trg_vocab.decode(&translated));
             terminations.push(termination);
         }
-        CheckedTranslation {
+        Some(CheckedTranslation {
             text: out,
             terminations,
-        }
+        })
     }
 
     /// Like [`translate`], but returns wall-clock [`Timing`] for the perf harness
@@ -453,20 +488,35 @@ impl Engine {
     }
 
     fn greedy_checked(&self, src_ids: &[u32]) -> (Vec<u32>, DecodeTermination) {
-        let context = self.encode(src_ids);
+        self.greedy_while(src_ids, &|| true)
+            .expect("an unconditional decode cannot be cancelled")
+    }
+
+    fn greedy_while(
+        &self,
+        src_ids: &[u32],
+        should_continue: &impl Fn() -> bool,
+    ) -> Option<(Vec<u32>, DecodeTermination)> {
+        let context = self.encode_while(src_ids, should_continue)?;
         let candidates = self
             .shortlist
             .as_ref()
             .map(|s| s.candidates(src_ids, self.shared_vocab));
-        self.greedy_from_context(&context, src_ids.len(), candidates.as_deref())
+        self.greedy_from_context_while(
+            &context,
+            src_ids.len(),
+            candidates.as_deref(),
+            should_continue,
+        )
     }
 
-    fn greedy_from_context(
+    fn greedy_from_context_while(
         &self,
         context: &[f32],
         seq: usize,
         candidates: Option<&[u32]>,
-    ) -> (Vec<u32>, DecodeTermination) {
+        should_continue: &impl Fn() -> bool,
+    ) -> Option<(Vec<u32>, DecodeTermination)> {
         let d = self.config.dim_emb;
         let eos = self.trg_vocab.eos_id();
 
@@ -480,6 +530,9 @@ impl Engine {
         let mut prev = eos; // placeholder: target position zero ignores the token embedding
         let mut eos_seen = false;
         for step in 0..max_len {
+            if !should_continue() {
+                return None;
+            }
             let top = self.decode_step(prev, step, context, seq, &mut cells);
             let next = self.project_argmax(&top, candidates);
             if next == eos {
@@ -489,7 +542,7 @@ impl Engine {
             out.push(next);
             prev = next;
         }
-        (out, decode_termination(eos_seen))
+        should_continue().then(|| (out, decode_termination(eos_seen)))
     }
 
     /// Pick the next token for each active row of one decode step, updating
@@ -593,12 +646,27 @@ impl Engine {
 
     /// Run the encoder over the source ids, returning the context `[seq, dim]`.
     pub fn encode(&self, src_ids: &[u32]) -> Vec<f32> {
+        self.encode_while(src_ids, &|| true)
+            .expect("an unconditional encode cannot be cancelled")
+    }
+
+    fn encode_while(
+        &self,
+        src_ids: &[u32],
+        should_continue: &impl Fn() -> bool,
+    ) -> Option<Vec<f32>> {
+        if !should_continue() {
+            return None;
+        }
         let seq = src_ids.len();
         let mut x = self.embed(src_ids, 0, Side::Source);
         for layer in 1..=self.config.enc_depth {
+            if !should_continue() {
+                return None;
+            }
             x = self.encoder_layer(layer, &x, seq);
         }
-        x
+        should_continue().then_some(x)
     }
 
     fn encoder_layer(&self, layer: usize, x: &[f32], seq: usize) -> Vec<f32> {

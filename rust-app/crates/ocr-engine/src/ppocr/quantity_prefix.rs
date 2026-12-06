@@ -28,7 +28,12 @@ impl PpOcrAdapter {
                 image::Rgb([r, g, b])
             });
             // A single detection and recognition pass, without this outer repair step.
-            match self.recognize_once(&proposal.patch, &rgb, policy, cancellation) {
+            match self.recognize_once(
+                &proposal.patch,
+                &std::sync::Arc::new(rgb),
+                policy,
+                cancellation,
+            ) {
                 Ok(document) => {
                     if let [reading] = document.lines.as_slice()
                         && confirmed_reading(reading, &expected, proposal.ink)

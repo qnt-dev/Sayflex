@@ -69,7 +69,7 @@ pub fn deliver(
     // Only the same top-level window counts as the target coming back. A
     // different window of the same program may be a different conversation,
     // so it is never accepted here.
-    let baseline = ensure_insertion_allowed_with_grace(target_snapshot).map_err(|error| {
+    let _ = ensure_insertion_allowed_with_grace(target_snapshot).map_err(|error| {
         let mut failure = injection_failure(InsertionMethod::NativeEditMessage, error);
         failure.stage = "precheck";
         failure
@@ -151,11 +151,6 @@ pub fn deliver(
     // result is a terminal denial independently of that optional text.
     let verification_disabled_for_smoke =
         std::env::var("SAYFLEX_INSERTION_SMOKE_DISABLE_UIA_VERIFY").as_deref() == Ok("1");
-    let baseline = if verification_disabled_for_smoke {
-        None
-    } else {
-        baseline
-    };
     let mut last_observation = Instant::now() - Duration::from_millis(75);
     clipboard::dispatch_paste(
         clipboard_host,
@@ -163,10 +158,7 @@ pub fn deliver(
         // 2026-10-24 one instant without the target in front cancelled a paste
         // into a window that never changed, and the notice said it had.
         || target_is_foreground_with_grace(target_snapshot),
-        || {
-            let Some(baseline) = baseline.as_deref() else {
-                return false;
-            };
+        |baseline| {
             if last_observation.elapsed() < Duration::from_millis(60) {
                 return false;
             }
@@ -177,19 +169,21 @@ pub fn deliver(
                 .is_some_and(|current| payload_was_inserted(baseline, &current, payload))
         },
         || {
-            // Snapshotting/publishing can take time; protection and focus
-            // must be checked again at the actual fallback dispatch.
-            ensure_insertion_allowed_with_grace(target_snapshot)
-                .map(|_| ())
-                .map_err(|error| match error {
-                    inject::InjectionError::Protected => clipboard::ClipboardError::Protected,
-                    inject::InjectionError::TargetChanged => {
-                        clipboard::ClipboardError::TargetChanged
-                    }
-                    _ => clipboard::ClipboardError::Paste,
-                })
+            // Refresh the witness and protection after the clipboard snapshot.
+            // Probe the destination last, since reading UIA can itself take time.
+            let baseline = ensure_insertion_allowed_with_grace(target_snapshot)
+                .map_err(clipboard_precheck_error)?;
+            inject::check_paste_target_responsive(target_snapshot)
+                .map_err(clipboard_precheck_error)?;
+            Ok(if verification_disabled_for_smoke {
+                None
+            } else {
+                baseline
+            })
         },
         || {
+            inject::ensure_target_not_protected(target_snapshot)
+                .map_err(clipboard_precheck_error)?;
             inject::paste_shortcut(target_snapshot, shortcut).map_err(|error| match error {
                 inject::InjectionError::TargetChanged => clipboard::ClipboardError::TargetChanged,
                 inject::InjectionError::Partial { sent, .. } if sent != 0 => {
@@ -199,7 +193,7 @@ pub fn deliver(
             })
         },
         on_dispatched,
-        target_snapshot.process_id,
+        target_snapshot,
         payload,
     )
     .map(|receipt| {
@@ -243,6 +237,14 @@ pub fn deliver(
         },
         message: error.to_string(),
     })
+}
+
+fn clipboard_precheck_error(error: inject::InjectionError) -> clipboard::ClipboardError {
+    match error {
+        inject::InjectionError::Protected => clipboard::ClipboardError::Protected,
+        inject::InjectionError::TargetChanged => clipboard::ClipboardError::TargetChanged,
+        _ => clipboard::ClipboardError::Paste,
+    }
 }
 
 fn observed_focused_text(target: TargetSnapshot) -> Result<Option<String>, inject::InjectionError> {

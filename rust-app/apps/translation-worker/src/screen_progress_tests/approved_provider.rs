@@ -98,22 +98,39 @@ fn provider_receives_only_original_rows_without_a_safe_exact_approval() {
     publish_approved_provider_blocks(&plan, &writer, ctx, &mut published, &glossary, &|| true)
         .unwrap();
     let mut routed = Vec::new();
-    let rows =
-        translate_provider_blocks(&plan, &writer, ctx, &mut published, &|| true, |block, _| {
-            routed.push(block.source_text.clone());
-            let translated = match block.source_text.as_str() {
-                "Rate 52%" => "Ставка 52%",
-                "Pressure 25% today" => "Давление сегодня 25%",
-                _ => "ответ сервиса",
-            };
-            Routed::Translated {
-                provider: "fixture".into(),
-                text: translated.into(),
-                attempts: Vec::new(),
-            }
-        })
-        .unwrap()
-        .unwrap();
+    let rows = translate_provider_batches(
+        &plan,
+        &writer,
+        ctx,
+        &mut published,
+        &|| true,
+        16,
+        |blocks, _| {
+            routed.push(
+                blocks
+                    .iter()
+                    .map(|block| block.source_text.clone())
+                    .collect::<Vec<_>>(),
+            );
+            blocks
+                .iter()
+                .map(|block| {
+                    let translated = match block.source_text.as_str() {
+                        "Rate 52%" => "Ставка 52%",
+                        "Pressure 25% today" => "Давление сегодня 25%",
+                        _ => "ответ сервиса",
+                    };
+                    Routed::Translated {
+                        provider: "fixture".into(),
+                        text: translated.into(),
+                        attempts: Vec::new(),
+                    }
+                })
+                .collect()
+        },
+    )
+    .unwrap()
+    .unwrap();
     publish_screen_blocks(
         &writer,
         ctx,
@@ -125,13 +142,13 @@ fn provider_receives_only_original_rows_without_a_safe_exact_approval() {
     .unwrap();
     assert_eq!(
         routed,
-        [
+        [[
             "Rate 52%",
             "Reading",
             "Open",
             "Status",
             "Pressure 25% today"
-        ]
+        ]]
     );
     let messages: Vec<_> = received.try_iter().collect();
     assert_eq!(messages.len(), plan.blocks.len() + 1);

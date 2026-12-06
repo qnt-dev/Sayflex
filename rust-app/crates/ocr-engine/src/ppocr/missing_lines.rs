@@ -116,7 +116,7 @@ impl PpOcrAdapter {
             boost_contrast(&mut patch, paper, gain);
         }
         let rgb = DynamicImage::ImageRgba8(patch.clone()).to_rgb8();
-        self.recognize_once(&patch, &rgb, policy, cancellation)
+        self.recognize_once(&patch, &std::sync::Arc::new(rgb), policy, cancellation)
     }
 
     pub(super) fn recover_missing_detections(

@@ -278,6 +278,8 @@ struct WorkerState {
     keep_warm: bool,
     local_model_enabled: bool,
     engine: Option<TranslationEngine>,
+    /// Keep only the most recent Compact pair, under the same unload rules as the selected engine.
+    compact_pivot: Option<compact_pivot::CompactPivot>,
     /// When the resident engine finished loading or last finished a request.
     engine_last_used: Option<Instant>,
     locale: String,
@@ -381,7 +383,7 @@ impl std::error::Error for LocalPackSelectionError {}
 
 enum RequestEngine<'a> {
     Direct(&'a mut TranslationEngine),
-    ViaEnglish(Box<compact_pivot::CompactPivot>),
+    ViaEnglish(&'a mut compact_pivot::CompactPivot),
 }
 
 fn compact_pivot_packs(
@@ -533,6 +535,7 @@ impl WorkerState {
             keep_warm: true,
             local_model_enabled: true,
             engine: None,
+            compact_pivot: None,
             engine_last_used: None,
             locale: system_language(),
             history,
@@ -620,6 +623,7 @@ impl WorkerState {
             return Err(anyhow!("llama.cpp translation runtime is not installed"));
         }
         let runtime_path = self.runtime.runtime_path();
+        self.compact_pivot = None;
         let released_catalog_id = self
             .engine
             .as_ref()
@@ -716,29 +720,38 @@ impl WorkerState {
             });
             compact_pivot::check_active(deadline, is_current)?;
             installation?;
-            // These request-local legs load lazily and leave the user's selected
-            // pack and resident engine alone. Load only the direction each leg uses.
-            let leg = |pack: &TranslationPackDescriptor, from, to| {
-                let root = self.installer.bundle_path(&pack.as_bundle());
-                let mut pack = pack.clone();
-                if let rust_translation_engine::TranslationBackendDescriptor::Firefox {
-                    directions,
-                } = &mut pack.backend
-                {
-                    directions
-                        .retain(|direction| direction.source == from && direction.target == to);
-                }
-                TranslationEngine::new(pack, root, self.runtime.runtime_path())
-            };
-            let english = TranslationLanguage::English;
-            return Ok(RequestEngine::ViaEnglish(Box::new(
-                compact_pivot::CompactPivot::new(
+            if self
+                .compact_pivot
+                .as_ref()
+                .is_none_or(|pivot| !pivot.matches(source, target, &first.id, &second.id))
+            {
+                // Load only the directions used by these two legs. The selected
+                // pack and the identity shown in Settings stay independent.
+                let leg = |pack: &TranslationPackDescriptor, from, to| {
+                    let root = self.installer.bundle_path(&pack.as_bundle());
+                    let mut pack = pack.clone();
+                    if let rust_translation_engine::TranslationBackendDescriptor::Firefox {
+                        directions,
+                    } = &mut pack.backend
+                    {
+                        directions
+                            .retain(|direction| direction.source == from && direction.target == to);
+                    }
+                    TranslationEngine::new(pack, root, self.runtime.runtime_path())
+                };
+                let english = TranslationLanguage::English;
+                self.compact_pivot = Some(compact_pivot::CompactPivot::new(
                     leg(first, source, english),
                     leg(second, english, target),
                     source,
                     target,
-                ),
-            )));
+                ));
+            }
+            return self
+                .compact_pivot
+                .as_mut()
+                .map(RequestEngine::ViaEnglish)
+                .ok_or_else(|| anyhow!("compact translation pair failed to initialize"));
         }
         self.ensure_engine(writer, source, target, deadline, is_current)?;
         Ok(RequestEngine::Direct(self.engine.as_mut().ok_or_else(
@@ -1164,6 +1177,7 @@ fn run_install(
         } => {
             let mut state = recover_lock(state);
             state.keep_warm = keep_warm;
+            state.compact_pivot = None;
             state.local_model_enabled = prepare_local_model;
             let selection = state.initial_selection(selected_catalog_id.as_deref(), selected_tier);
             state.selected_catalog_id = selection.as_ref().map(|(id, _)| id.clone());
@@ -1202,6 +1216,10 @@ fn run_install(
         }
         InstallCommand::EnsureModel { catalog_id } => {
             let mut state = recover_lock(state);
+            // Bundle repair can replace a file already mapped by a pivot leg.
+            if !state.model_installed(&catalog_id) {
+                state.compact_pivot = None;
+            }
             let pack = state.pack(&catalog_id)?.clone();
             let tier = pack.tier;
             let bundle = pack.as_bundle();
@@ -1279,6 +1297,8 @@ fn run_install(
                 state.selected_catalog_id = None;
                 state.selected_tier = None;
             }
+            // A cached mapped model must close before Windows can remove its files.
+            state.compact_pivot = None;
             let mut removed = state.installer.remove_complete(&pack.as_bundle())?;
             let last_llama_pack_removed = !state
                 .catalog
@@ -1348,6 +1368,7 @@ fn run_install(
             }
             state.local_model_enabled = enabled;
             if !enabled {
+                state.compact_pivot = None;
                 let had_engine = state.engine.take().is_some();
                 let unloaded = if had_engine {
                     state.selected_catalog_id.clone()
@@ -1379,6 +1400,7 @@ fn run_install(
         }
         InstallCommand::UnloadResident => {
             let mut state = recover_lock(state);
+            state.compact_pivot = None;
             let catalog_id = state
                 .engine
                 .as_ref()
@@ -1824,7 +1846,7 @@ fn translate_text_request(
         let mut last_partial_at = None;
         let mut last_partial_text = String::new();
         let output = match engine {
-            RequestEngine::ViaEnglish(mut pivot) => pivot.translate(&text, deadline, &is_current),
+            RequestEngine::ViaEnglish(pivot) => pivot.translate(&text, deadline, &is_current),
             RequestEngine::Direct(engine) => engine.translate_streaming_until(
                 &text,
                 Some(source),
@@ -1983,18 +2005,23 @@ fn translate_blocks_request(
             glossary,
             &is_current,
         )?;
-        if let Some(translated) = translate_provider_blocks(
+        if let Some(translated) = translate_provider_batches(
             &plan,
             writer,
             publication_context,
             &mut published,
             &is_current,
-            |block, block_started| {
-                snapshot.translate_started(
-                    &block.source_text,
+            16,
+            |blocks, started| {
+                let texts = blocks
+                    .iter()
+                    .map(|block| block.source_text.as_str())
+                    .collect::<Vec<_>>();
+                snapshot.translate_batch(
+                    &texts,
                     Some(source.code()),
                     target.code(),
-                    block_started,
+                    started,
                     &is_current,
                 )
             },
@@ -2120,7 +2147,7 @@ fn translate_blocks_request(
             }
         };
         let output = match engine {
-            RequestEngine::ViaEnglish(mut pivot) => {
+            RequestEngine::ViaEnglish(pivot) => {
                 pivot.translate_blocks(&local_plan.blocks, local_deadline, &is_current, on_block)
             }
             RequestEngine::Direct(engine) => engine.translate_blocks_streaming_until(
@@ -2539,6 +2566,9 @@ fn with_request_engine<T>(
     let result = operation(&mut state);
     state.engine_last_used = Some(Instant::now());
     let keep_warm = state.keep_warm;
+    if !keep_warm || state.engine.is_none() {
+        state.compact_pivot = None;
+    }
     // Keep ownership until the request's resident allocation has been released.
     // An installer or a subsequent request must not replace it between the
     // operation and cleanup. Preserve the original failure if output is closed.
@@ -2609,6 +2639,7 @@ fn publish_approved_provider_blocks(
     Ok(())
 }
 
+#[cfg(test)]
 fn translate_provider_blocks(
     plan: &BlockTranslationPlan,
     writer: &EventWriter,
@@ -2617,113 +2648,175 @@ fn translate_provider_blocks(
     is_current: &impl Fn() -> bool,
     mut route: impl FnMut(&ScreenTextBlock, Instant) -> Routed,
 ) -> Result<Option<Vec<TranslatedScreenBlock>>> {
+    translate_provider_batches(
+        plan,
+        writer,
+        context,
+        published,
+        is_current,
+        1,
+        |blocks, started| blocks.iter().map(|block| route(block, started)).collect(),
+    )
+}
+
+fn translate_provider_batches(
+    plan: &BlockTranslationPlan,
+    writer: &EventWriter,
+    context: ScreenBlockPublicationContext,
+    published: &mut HashMap<ScreenBlockId, String>,
+    is_current: &impl Fn() -> bool,
+    max_blocks: usize,
+    mut route: impl FnMut(&[&ScreenTextBlock], Instant) -> Vec<Routed>,
+) -> Result<Option<Vec<TranslatedScreenBlock>>> {
     let already_in_target = |text: &str| {
         context.direction.is_some_and(|pair| {
             screen_text_already_in_target(text, pair.source_language, pair.target_language)
         })
     };
-    let mut translated = Vec::with_capacity(plan.blocks.len());
+    let mut translated = vec![None; plan.blocks.len()];
+    let mut pending = Vec::new();
     for (index, block) in plan.blocks.iter().enumerate() {
-        if !is_current() {
-            return Err(TranslationCancelled.into());
-        }
         if let Some(accepted) = published.get(&block.block_id) {
-            translated.push(TranslatedScreenBlock {
+            translated[index] = Some(TranslatedScreenBlock {
                 block_id: block.block_id.clone(),
                 translated_text: accepted.clone(),
                 completion: BlockCompletion::Completed,
                 failure_message: None,
             });
-            continue;
-        }
-        if already_in_target(&block.source_text) {
-            // If routing later falls back to a different pair, decide again
-            // with the local target before publishing any of these rows.
-            translated.push(unchanged_screen_block(block));
-            continue;
-        }
-        // Share the budget across providers for this block. Accepted work on
-        // earlier blocks uses none of the next block's response time.
-        match route(block, Instant::now()) {
-            Routed::Translated { text, .. } => {
-                let mut translated_block = TranslatedScreenBlock {
-                    block_id: block.block_id.clone(),
-                    translated_text: text,
-                    completion: BlockCompletion::Completed,
-                    failure_message: None,
-                };
-                if let Err(error) = validate_partial_block(plan, &translated_block) {
-                    let Some(content_error) =
-                        error.downcast_ref::<block_translation::BlockContentError>()
-                    else {
-                        return Err(error);
-                    };
-                    let code = content_error.code();
-                    eprintln!(
-                        "screen_translation_block request_id={} ordinal={} block_id={:?} code={code}",
-                        context.request_id,
-                        index + 1,
-                        translated_block.block_id.diagnostic_id()
-                    );
-                    translated_block.translated_text.clear();
-                    translated_block.completion = BlockCompletion::Failed;
-                    translated_block.failure_message = Some(code.to_owned());
-                } else {
-                    publish_screen_block(
-                        writer,
-                        context,
-                        &translated_block,
-                        published,
-                        is_current,
-                    )?;
-                }
-                translated.push(translated_block);
-            }
-            Routed::UseLocalEngine { .. } => return Ok(None),
-            Routed::Cancelled => return Err(TranslationCancelled.into()),
-            Routed::Exhausted { failure } => {
-                let provider = failure
-                    .provider_id
-                    .as_deref()
-                    .filter(|id| rust_cloud_translation::ProviderId::KNOWN.contains(id))
-                    .unwrap_or("unknown");
-                eprintln!(
-                    "screen_translation request={} stage=provider ordinal={} block_id={:?} result=failed kind={:?} provider={provider:?}",
-                    context.request_id,
-                    index + 1,
-                    block.block_id.diagnostic_id(),
-                    failure.kind,
-                );
-                // Row-specific failures leave the rest of the capture eligible for translation.
-                let code = match failure.kind {
-                    TranslationFailureKind::Timeout => "operation_deadline",
-                    TranslationFailureKind::EmptyResponse => {
-                        block_translation::BlockContentError::Empty.code()
-                    }
-                    _ => {
-                        // This request has no fallback. Keep confirmed target
-                        // rows even when the remaining translations failed.
-                        publish_screen_passthrough(
-                            plan,
-                            writer,
-                            context,
-                            published,
-                            already_in_target,
-                            is_current,
-                        )?;
-                        return Err(TranslationRequestFailure(failure).into());
-                    }
-                };
-                translated.push(TranslatedScreenBlock {
-                    block_id: block.block_id.clone(),
-                    translated_text: String::new(),
-                    completion: BlockCompletion::Failed,
-                    failure_message: Some(code.into()),
-                });
-            }
+        } else if already_in_target(&block.source_text) {
+            // Re-evaluate the local target before publishing these rows if the
+            // route changes languages while falling back to the local engine.
+            translated[index] = Some(unchanged_screen_block(block));
+        } else {
+            pending.push((index, block));
         }
     }
-    Ok(Some(translated))
+    let mut pending = pending.as_slice();
+    while !pending.is_empty() {
+        if !is_current() {
+            return Err(TranslationCancelled.into());
+        }
+        // Bounded network and publication latency. Even worst-case JSON escaping
+        // for this many raw UTF-8 bytes fits DeepL's 128 KiB body limit.
+        const MAX_BATCH_SOURCE_BYTES: usize = 12 * 1024;
+        let mut bytes = 0;
+        let count = pending
+            .iter()
+            .take(max_blocks)
+            .take_while(|(_, block)| {
+                bytes += block.source_text.len();
+                bytes <= MAX_BATCH_SOURCE_BYTES
+            })
+            .count()
+            .max(1);
+        let (batch, remaining) = pending.split_at(count);
+        pending = remaining;
+        let inputs = batch.iter().map(|(_, block)| *block).collect::<Vec<_>>();
+        let outcomes = route(&inputs, Instant::now());
+        if !is_current() {
+            return Err(TranslationCancelled.into());
+        }
+        if outcomes.len() != batch.len() {
+            bail!("screen translation route returned an unexpected number of translations");
+        }
+        let mut use_local = false;
+        let mut terminal_failure = None;
+        for (&(index, block), outcome) in batch.iter().zip(outcomes) {
+            match outcome {
+                Routed::Translated { text, .. } => {
+                    let mut translated_block = TranslatedScreenBlock {
+                        block_id: block.block_id.clone(),
+                        translated_text: text,
+                        completion: BlockCompletion::Completed,
+                        failure_message: None,
+                    };
+                    if let Err(error) = validate_partial_block(plan, &translated_block) {
+                        let Some(content_error) =
+                            error.downcast_ref::<block_translation::BlockContentError>()
+                        else {
+                            return Err(error);
+                        };
+                        let code = content_error.code();
+                        eprintln!(
+                            "screen_translation_block request_id={} ordinal={} block_id={:?} code={code}",
+                            context.request_id,
+                            index + 1,
+                            translated_block.block_id.diagnostic_id()
+                        );
+                        translated_block.translated_text.clear();
+                        translated_block.completion = BlockCompletion::Failed;
+                        translated_block.failure_message = Some(code.to_owned());
+                    } else {
+                        publish_screen_block(
+                            writer,
+                            context,
+                            &translated_block,
+                            published,
+                            is_current,
+                        )?;
+                    }
+                    translated[index] = Some(translated_block);
+                }
+                Routed::UseLocalEngine { .. } => use_local = true,
+                Routed::Cancelled => return Err(TranslationCancelled.into()),
+                Routed::Exhausted { failure } => {
+                    let provider = failure
+                        .provider_id
+                        .as_deref()
+                        .filter(|id| rust_cloud_translation::ProviderId::KNOWN.contains(id))
+                        .unwrap_or("unknown");
+                    eprintln!(
+                        "screen_translation request={} stage=provider ordinal={} block_id={:?} result=failed kind={:?} provider={provider:?}",
+                        context.request_id,
+                        index + 1,
+                        block.block_id.diagnostic_id(),
+                        failure.kind,
+                    );
+                    // Row-specific failures leave the rest of the capture eligible for translation.
+                    let code = match failure.kind {
+                        TranslationFailureKind::Timeout => "operation_deadline",
+                        TranslationFailureKind::EmptyResponse => {
+                            block_translation::BlockContentError::Empty.code()
+                        }
+                        _ => {
+                            terminal_failure.get_or_insert(failure);
+                            continue;
+                        }
+                    };
+                    translated[index] = Some(TranslatedScreenBlock {
+                        block_id: block.block_id.clone(),
+                        translated_text: String::new(),
+                        completion: BlockCompletion::Failed,
+                        failure_message: Some(code.into()),
+                    });
+                }
+            }
+        }
+        // Publish any accepted siblings in this batch before reporting a
+        // terminal error or falling back. The next route sees only the rest.
+        if let Some(failure) = terminal_failure {
+            publish_screen_passthrough(
+                plan,
+                writer,
+                context,
+                published,
+                already_in_target,
+                is_current,
+            )?;
+            return Err(TranslationRequestFailure(failure).into());
+        }
+        if use_local {
+            return Ok(None);
+        }
+    }
+    if !is_current() {
+        return Err(TranslationCancelled.into());
+    }
+    translated
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .map(Some)
+        .ok_or_else(|| anyhow!("screen translation route omitted a screen block"))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2876,7 +2969,7 @@ mod screen_progress_tests {
 
             write_stub_compact_pack(&mut worker, id);
         }
-        let RequestEngine::ViaEnglish(mut pivot) = worker
+        let RequestEngine::ViaEnglish(pivot) = worker
             .request_engine(&writer, spanish, russian, deadline, &|| true)
             .unwrap()
         else {
@@ -2895,6 +2988,10 @@ mod screen_progress_tests {
         );
         assert_eq!(worker.selected_tier, Some(TranslationTier::Compact));
         assert!(worker.engine.is_none());
+        let worker = Mutex::new(worker);
+        assert!(recover_lock(&worker).compact_pivot.is_some());
+        with_request_engine(&worker, &writer, |_| Ok(())).unwrap();
+        assert!(recover_lock(&worker).compact_pivot.is_none());
         assert!(received.try_iter().next().is_none());
         history.shutdown();
         history_thread.join().unwrap();

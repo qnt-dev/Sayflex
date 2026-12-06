@@ -12,7 +12,7 @@ use crate::{
     ProviderEntry, ProviderId,
     chain::{Chain, Ledger},
     failure::{ProviderFailure, redact_secret},
-    request::{PlanError, RequestPlan, plan_request},
+    request::{PlanError, RequestPlan, plan_batch_request},
 };
 
 /// The whole walk, however many providers it touches.
@@ -38,6 +38,23 @@ impl<F: Fn() -> bool> CancelSignal for F {
 pub trait RequestExecutor {
     /// Returns the translated text, or why this provider did not produce one.
     fn execute(&self, plan: &RequestPlan, budget: Duration) -> Result<String, ProviderFailure>;
+
+    /// Executes one provider-native batch. The outer error belongs to the
+    /// request, while each inner result belongs to one fixed input position.
+    fn execute_batch(
+        &self,
+        plan: &RequestPlan,
+        budget: Duration,
+        expected: usize,
+    ) -> Result<Vec<Result<String, ProviderFailure>>, ProviderFailure> {
+        if expected == 1 {
+            Ok(vec![self.execute(plan, budget)])
+        } else {
+            Err(ProviderFailure::Unsupported(
+                "this transport does not support batch translation".into(),
+            ))
+        }
+    }
 }
 
 /// What one provider did when it was asked.
@@ -79,7 +96,7 @@ pub enum RouteOutcome {
 #[derive(Debug, Clone, Copy)]
 pub struct Translation<'a> {
     pub text: &'a str,
-    /// `None` asks the service to detect it, which all three can do.
+    /// `None` asks the service to detect it, which both providers can do.
     pub source: Option<&'a str>,
     pub target: &'a str,
 }
@@ -138,23 +155,47 @@ impl Router {
         executor: &impl RequestExecutor,
         cancel: &impl CancelSignal,
     ) -> RouteOutcome {
-        let Translation {
-            text,
-            source,
-            target,
-        } = asked;
+        self.translate_batch(
+            &[asked.text],
+            asked.source,
+            asked.target,
+            started,
+            secret_for,
+            executor,
+            cancel,
+        )
+        .remove(0)
+    }
+
+    /// Walks the configured providers once per batch. A later provider sees
+    /// only inputs the earlier ones could not translate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn translate_batch(
+        &mut self,
+        texts: &[&str],
+        source: Option<&str>,
+        target: &str,
+        started: Instant,
+        secret_for: &impl Fn(&ProviderId) -> Option<String>,
+        executor: &impl RequestExecutor,
+        cancel: &impl CancelSignal,
+    ) -> Vec<RouteOutcome> {
         let candidates = self.chain.candidates(&self.ledger, started, |id| {
             !id.needs_credential() || secret_for(id).is_some()
         });
-        let mut attempts = Vec::new();
+        let mut results = vec![None; texts.len()];
+        let mut pending = (0..texts.len()).collect::<Vec<_>>();
+        let mut attempts = vec![Vec::new(); texts.len()];
         let deadline = started + TOTAL_DEADLINE;
+        let mut use_local = false;
 
         for id in candidates {
-            if cancel.is_cancelled() {
-                return RouteOutcome::Cancelled { attempts };
+            if pending.is_empty() || cancel.is_cancelled() {
+                break;
             }
             if id.is_local() {
-                return RouteOutcome::UseLocalEngine { attempts };
+                use_local = true;
+                break;
             }
             let Some(entry) = self.chain.entry(&id).cloned() else {
                 continue;
@@ -162,68 +203,104 @@ impl Router {
             let Some(secret) = secret_for(&id) else {
                 continue;
             };
-            let plan = match plan_request(&entry, &secret, text, source, target) {
+            let inputs = pending
+                .iter()
+                .map(|&index| texts[index])
+                .collect::<Vec<_>>();
+            let plan = match plan_batch_request(&entry, &secret, &inputs, source, target) {
                 Ok(plan) => plan,
                 Err(error) => {
-                    // A setting that is missing is the user's to fix, and
-                    // remembering it keeps the row out of the walk until they
-                    // do rather than failing on every translation.
                     let failure = plan_failure(&entry, &error);
                     self.ledger.record_failure(&id, &failure, Instant::now());
-                    attempts.push(Attempt {
-                        provider: id,
-                        outcome: AttemptOutcome::Failed(failure),
-                    });
+                    for &index in &pending {
+                        attempts[index].push(Attempt {
+                            provider: id.clone(),
+                            outcome: AttemptOutcome::Failed(failure.clone()),
+                        });
+                    }
                     continue;
                 }
             };
 
-            let now = Instant::now();
-            let Some(budget) = remaining_budget(now, deadline) else {
-                attempts.push(Attempt {
-                    provider: id,
-                    outcome: AttemptOutcome::Skipped(
-                        "not enough time left before the deadline".to_owned(),
-                    ),
-                });
+            let Some(budget) = remaining_budget(Instant::now(), deadline) else {
+                for &index in &pending {
+                    attempts[index].push(Attempt {
+                        provider: id.clone(),
+                        outcome: AttemptOutcome::Skipped(
+                            "not enough time left before the deadline".to_owned(),
+                        ),
+                    });
+                }
                 continue;
             };
 
-            let response = executor.execute(&plan, budget);
-            // A request can be superseded while the HTTP call is blocked. The
-            // pre-flight check above cannot protect the result that returns
-            // later: accepting it would let an older selection overwrite the
-            // new translation and would also teach the shared ledger from a
-            // request the user no longer owns.
+            let response = executor.execute_batch(&plan, budget, pending.len());
             if cancel.is_cancelled() {
-                return RouteOutcome::Cancelled { attempts };
+                break;
             }
-            match response {
-                Ok(translated) => {
-                    self.ledger.record_success(&id);
-                    return RouteOutcome::Translated {
-                        provider: id,
-                        text: translated,
-                        attempts,
-                    };
-                }
-                Err(failure) => {
-                    // Whatever the service said about itself must not carry the
-                    // key into the log on its way to being recorded.
-                    let failure = redact(failure, &secret);
-                    self.ledger.record_failure(&id, &failure, Instant::now());
-                    let should_continue = failure.should_fail_over();
-                    attempts.push(Attempt {
-                        provider: id,
-                        outcome: AttemptOutcome::Failed(failure),
-                    });
-                    if !should_continue {
-                        return RouteOutcome::Exhausted { attempts };
+            let answers = match response {
+                Ok(answers) if answers.len() == pending.len() => answers,
+                Ok(_) => vec![
+                    Err(ProviderFailure::Unavailable(
+                        "the transport returned an unexpected number of translations".into()
+                    ));
+                    pending.len()
+                ],
+                Err(failure) => vec![Err(failure); pending.len()],
+            };
+            let (mut answered, mut first_failure) = (false, None);
+            let mut unresolved = Vec::new();
+            for (index, answer) in pending.into_iter().zip(answers) {
+                match answer {
+                    Ok(text) => {
+                        answered = true;
+                        results[index] = Some(RouteOutcome::Translated {
+                            provider: id.clone(),
+                            text,
+                            attempts: std::mem::take(&mut attempts[index]),
+                        });
+                    }
+                    Err(failure) => {
+                        let failure = redact(failure, &secret);
+                        let can_fail_over = failure.should_fail_over();
+                        first_failure.get_or_insert_with(|| failure.clone());
+                        attempts[index].push(Attempt {
+                            provider: id.clone(),
+                            outcome: AttemptOutcome::Failed(failure),
+                        });
+                        if can_fail_over {
+                            unresolved.push(index);
+                        } else {
+                            results[index] = Some(RouteOutcome::Exhausted {
+                                attempts: std::mem::take(&mut attempts[index]),
+                            });
+                        }
                     }
                 }
             }
+            if answered {
+                self.ledger.record_success(&id);
+            } else if let Some(failure) = first_failure {
+                self.ledger.record_failure(&id, &failure, Instant::now());
+            }
+            pending = unresolved;
         }
-        RouteOutcome::Exhausted { attempts }
+        let cancelled = cancel.is_cancelled();
+        results
+            .into_iter()
+            .zip(attempts)
+            .map(|(result, attempts)| {
+                result.unwrap_or_else(|| {
+                    if cancelled {
+                        RouteOutcome::Cancelled { attempts }
+                    } else if use_local {
+                        RouteOutcome::UseLocalEngine { attempts }
+                    } else {
+                        RouteOutcome::Exhausted { attempts }
+                    }
+                })
+            })
+            .collect()
     }
 }
 
@@ -231,6 +308,7 @@ fn plan_failure(entry: &ProviderEntry, error: &PlanError) -> ProviderFailure {
     match error {
         PlanError::MissingSetting(_) => ProviderFailure::Misconfigured(error.to_string()),
         PlanError::Unsupported(_) => ProviderFailure::Unsupported(error.to_string()),
+        PlanError::RequestTooLarge => ProviderFailure::Rejected(error.to_string()),
         PlanError::NoTargetLanguage => {
             ProviderFailure::Rejected(format!("{} was asked for no language", entry.id.as_str()))
         }
@@ -316,6 +394,79 @@ mod tests {
             }
             self.answers.borrow_mut().remove(0)
         }
+    }
+
+    #[test]
+    fn batch_failover_asks_the_next_provider_only_for_unresolved_slots() {
+        #[derive(Default)]
+        struct BatchFixture {
+            bodies: RefCell<Vec<serde_json::Value>>,
+        }
+        impl RequestExecutor for BatchFixture {
+            fn execute(&self, _: &RequestPlan, _: Duration) -> Result<String, ProviderFailure> {
+                panic!("a native batch must stay an array even on the last unmatched row")
+            }
+
+            fn execute_batch(
+                &self,
+                plan: &RequestPlan,
+                _: Duration,
+                expected: usize,
+            ) -> Result<Vec<Result<String, ProviderFailure>>, ProviderFailure> {
+                self.bodies
+                    .borrow_mut()
+                    .push(serde_json::from_str(&plan.body).unwrap());
+                match plan.provider.as_str() {
+                    ProviderId::DEEPL => {
+                        assert_eq!(expected, 3);
+                        Ok(vec![
+                            Ok("один".into()),
+                            Err(ProviderFailure::Empty),
+                            Ok("три".into()),
+                        ])
+                    }
+                    ProviderId::AZURE => {
+                        assert_eq!(expected, 1);
+                        Ok(vec![Ok("два".into())])
+                    }
+                    other => panic!("unexpected provider {other}"),
+                }
+            }
+        }
+        let executor = BatchFixture::default();
+        let mut router = Router::new(chain(&[
+            ProviderId::DEEPL,
+            ProviderId::AZURE,
+            ProviderId::LOCAL,
+        ]));
+        let output = router.translate_batch(
+            &["one", "two", "three"],
+            Some("en"),
+            "ru",
+            Instant::now(),
+            &|_| Some("example-key".into()),
+            &executor,
+            &|| false,
+        );
+        assert_eq!(output.len(), 3);
+        assert!(
+            matches!(&output[0], RouteOutcome::Translated { provider, text, attempts }
+            if provider.as_str() == ProviderId::DEEPL && text == "один" && attempts.is_empty())
+        );
+        assert!(
+            matches!(&output[1], RouteOutcome::Translated { provider, text, attempts }
+            if provider.as_str() == ProviderId::AZURE && text == "два" && attempts.len() == 1)
+        );
+        assert!(
+            matches!(&output[2], RouteOutcome::Translated { provider, text, attempts }
+            if provider.as_str() == ProviderId::DEEPL && text == "три" && attempts.is_empty())
+        );
+        let bodies = executor.bodies.borrow();
+        assert_eq!(
+            bodies[0]["text"],
+            serde_json::json!(["one", "two", "three"])
+        );
+        assert_eq!(bodies[1], serde_json::json!([{ "Text": "two" }]));
     }
 
     struct CancelsBeforeReturning {

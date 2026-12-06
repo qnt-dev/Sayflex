@@ -126,12 +126,15 @@ impl FirefoxRuntime {
             text,
             source,
             target,
-            should_continue,
+            &should_continue,
             |_, _, paragraph| {
                 let translated = match title_head {
-                    Some(head) => engine.translate_ru_title_field_checked(paragraph, head),
-                    None => engine.translate_long_checked(paragraph),
-                };
+                    Some(head) => {
+                        engine.translate_ru_title_field_while(paragraph, head, &should_continue)
+                    }
+                    None => engine.translate_long_while(paragraph, &should_continue),
+                }
+                .ok_or(TranslationCancelled)?;
                 Ok(FragmentTranslation {
                     text: translated.text,
                     completion: completion_from_terminations(&translated.terminations),
@@ -265,6 +268,9 @@ fn translate_paragraphs_with(
         if !content.is_empty() {
             let model_input = normalize_named_date_input(content, source);
             let translated = translate(source, target, &model_input)?;
+            if !should_continue() {
+                return Err(TranslationCancelled.into());
+            }
             if translated.text.trim().is_empty() {
                 bail!("compact translation runtime returned an empty result");
             }
@@ -604,6 +610,28 @@ mod tests {
                 .is_some()
         );
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn cancelled_final_paragraph_does_not_publish_a_result() {
+        let cancelled = Cell::new(false);
+        let partials = Cell::new(0_u32);
+        let result = translate_paragraphs_with(
+            "One paragraph.",
+            TranslationLanguage::English,
+            TranslationLanguage::Russian,
+            || !cancelled.get(),
+            |_, _, _| {
+                cancelled.set(true);
+                Ok(FragmentTranslation::completed("Один абзац."))
+            },
+            |_, _, _| {
+                partials.set(partials.get() + 1);
+                true
+            },
+        );
+        assert!(result.unwrap_err().is::<TranslationCancelled>());
+        assert_eq!(partials.get(), 0);
     }
 
     #[test]

@@ -252,7 +252,9 @@ impl WorkerRuntime {
         cancellation: CancellationToken,
     ) {
         let started = Instant::now();
-        let result = decode_rgba_request(width, height, stride, &rgba_base64).and_then(|image| {
+        let image = decode_rgba_request(width, height, stride, &rgba_base64);
+        drop(rgba_base64);
+        let result = image.and_then(|image| {
             if cancellation.is_cancelled() {
                 return Err(OcrError::Cancelled);
             }
@@ -262,7 +264,6 @@ impl WorkerRuntime {
                 .ok_or(OcrError::ModelUnavailable)?
                 .recognize(&image, &language_policy, &cancellation)
         });
-        drop(rgba_base64);
 
         if !self.finish_if_current(request_id, generation) {
             return;
@@ -516,6 +517,7 @@ fn main() -> Result<()> {
             eprintln!("ocr invalid_command");
             continue;
         };
+        drop(line);
         if !runtime.handle(command) {
             break;
         }

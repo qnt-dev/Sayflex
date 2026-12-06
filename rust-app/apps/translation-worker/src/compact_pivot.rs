@@ -45,6 +45,19 @@ impl CompactPivot {
         }
     }
 
+    pub(super) fn matches(
+        &self,
+        source: TranslationLanguage,
+        target: TranslationLanguage,
+        first_id: &str,
+        second_id: &str,
+    ) -> bool {
+        self.source == source
+            && self.target == target
+            && self.first.catalog_id() == first_id
+            && self.second.catalog_id() == second_id
+    }
+
     pub(super) fn translate(
         &mut self,
         text: &str,

@@ -245,7 +245,17 @@ impl PpOcrAdapter {
         if cancellation.is_cancelled() {
             return Err(OcrError::Cancelled);
         }
-        let image = Arc::new(image.clone());
+        self.detect_shared_lines(Arc::new(image.clone()), cancellation)
+    }
+
+    fn detect_shared_lines(
+        &self,
+        image: Arc<image::RgbImage>,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<CroppedLine>, OcrError> {
+        if cancellation.is_cancelled() {
+            return Err(OcrError::Cancelled);
+        }
         let detection = self
             .detector
             .execute(
@@ -1370,7 +1380,7 @@ impl InferenceAdapter for PpOcrAdapter {
         cancellation: &CancellationToken,
     ) -> Result<OcrDocument, OcrError> {
         let started = std::time::Instant::now();
-        let rgb: image::RgbImage = image::buffer::ConvertBuffer::convert(image);
+        let rgb = Arc::new(image::buffer::ConvertBuffer::convert(image));
         let converted = std::time::Instant::now();
         let mut document = self.recognize_once(image, &rgb, language_policy, cancellation)?;
         let recognized = std::time::Instant::now();
@@ -1398,11 +1408,11 @@ impl PpOcrAdapter {
     fn recognize_once(
         &self,
         image: &RgbaImage,
-        rgb: &image::RgbImage,
+        rgb: &Arc<image::RgbImage>,
         language_policy: &OcrLanguagePolicy,
         cancellation: &CancellationToken,
     ) -> Result<OcrDocument, OcrError> {
-        let mut crops = self.detect_lines(rgb, cancellation)?;
+        let mut crops = self.detect_shared_lines(Arc::clone(rgb), cancellation)?;
         let image_size = (image.width(), image.height());
         let (language, lines, first_disputed_byte) = match language_policy {
             OcrLanguagePolicy::Prefer(languages) => {

@@ -5,30 +5,49 @@ impl Engine {
     /// Opt-in decoder for a short English field ending in a title-cased noun.
     /// Source tokens and encoder state are identical in both decoder passes.
     pub fn translate_ru_title_field_checked(&self, text: &str, head: &str) -> CheckedTranslation {
+        self.translate_ru_title_field_while(text, head, &|| true)
+            .expect("an unconditional translation cannot be cancelled")
+    }
+
+    /// The title vocabulary retry shares the same cancellation as the first pass.
+    pub fn translate_ru_title_field_while(
+        &self,
+        text: &str,
+        head: &str,
+        should_continue: &impl Fn() -> bool,
+    ) -> Option<CheckedTranslation> {
+        if !should_continue() {
+            return None;
+        }
         let Some(shortlist) = &self.shortlist else {
-            return self.translate_long_checked(text);
+            return self.translate_long_while(text, should_continue);
         };
         let src = self.src_vocab.encode_with_eos(text);
         if text.split_whitespace().next_back() != Some(head)
             || src.len() > crate::segment::MAX_SOURCE_TOKENS
         {
-            return self.translate_long_checked(text);
+            return self.translate_long_while(text, should_continue);
         }
-        let context = self.encode(&src);
+        let context = self.encode_while(&src, should_continue)?;
         let decode = |candidates: &[u32]| {
-            let (tokens, stop) = self.greedy_from_context(&context, src.len(), Some(candidates));
-            CheckedTranslation {
+            let (tokens, stop) = self.greedy_from_context_while(
+                &context,
+                src.len(),
+                Some(candidates),
+                should_continue,
+            )?;
+            Some(CheckedTranslation {
                 text: self.trg_vocab.decode(&tokens),
                 terminations: vec![stop],
-            }
+            })
         };
         let candidates = shortlist.candidates(&src, self.shared_vocab);
-        let first = decode(&candidates);
+        let first = decode(&candidates)?;
         if !first.is_complete() {
-            return first;
+            return Some(first);
         }
         let Some((prefix, word, suffix)) = last_word(&first.text) else {
-            return first;
+            return Some(first);
         };
         let head_ids = self.src_vocab.encode(head);
         // Only a piece listed as a translation of *every* subword in this noun
@@ -38,7 +57,7 @@ impl Engine {
             .into_iter()
             .map(|id| self.trg_vocab.piece(id));
         let Some(root) = partial_russian_root(word, roots) else {
-            return first;
+            return Some(first);
         };
         let mut letters = root.chars();
         let capitalized: String = letters
@@ -49,20 +68,22 @@ impl Engine {
             .collect();
         let pieces = self.trg_vocab.encode(&capitalized);
         if self.trg_vocab.decode(&pieces) != capitalized {
-            return first;
+            return Some(first);
         }
         let mut expanded: BTreeSet<_> = candidates.iter().copied().collect();
         expanded.extend(pieces);
         if expanded.len() == candidates.len() {
-            return first;
+            return Some(first);
         }
 
-        let second = decode(&shortlist.padded(expanded));
-        if second.is_complete() && restores_field_value(&second.text, prefix, suffix, root) {
-            second
-        } else {
-            first
-        }
+        let second = decode(&shortlist.padded(expanded))?;
+        Some(
+            if second.is_complete() && restores_field_value(&second.text, prefix, suffix, root) {
+                second
+            } else {
+                first
+            },
+        )
     }
 }
 

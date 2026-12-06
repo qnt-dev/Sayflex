@@ -14,7 +14,7 @@ use std::{collections::HashMap, path::PathBuf, time::Instant};
 use rust_app_core::credentials::CredentialStore;
 use rust_cloud_translation::{
     Attempt, AttemptOutcome, Chain, DEFAULT_TIMEOUT, HttpExecutor, ProviderEntry, ProviderId,
-    RouteOutcome, Router, Translation, Unavailable,
+    RouteOutcome, Router, Unavailable,
 };
 use rust_platform_windows::credentials::DpapiCipher;
 use rust_protocol::{
@@ -170,30 +170,30 @@ impl ProvidersSnapshot {
         target: &str,
         is_current: &impl Fn() -> bool,
     ) -> Routed {
-        self.translate_started(text, source, target, Instant::now(), is_current)
+        self.translate_batch(&[text], source, target, Instant::now(), is_current)
+            .remove(0)
     }
 
-    /// Tracks one text's elapsed time across the configured providers. Screen
-    /// translation supplies a fresh timestamp when it starts each block.
-    pub fn translate_started(
+    pub fn translate_batch(
         &mut self,
-        text: &str,
+        texts: &[&str],
         source: Option<&str>,
         target: &str,
         started: Instant,
         is_current: &impl Fn() -> bool,
-    ) -> Routed {
+    ) -> Vec<Routed> {
+        if !is_current() {
+            return texts.iter().map(|_| Routed::Cancelled).collect();
+        }
         let Some(executor) = self.executor.as_ref() else {
-            return if self
+            let local_enabled = self
                 .router
                 .chain()
                 .entries()
                 .iter()
-                .any(|entry| entry.enabled && entry.id.is_local())
-            {
-                Routed::UseLocalEngine {
-                    attempts: Vec::new(),
-                }
+                .any(|entry| entry.enabled && entry.id.is_local());
+            return texts.iter().map(|_| if local_enabled {
+                Routed::UseLocalEngine { attempts: Vec::new() }
             } else {
                 Routed::Exhausted {
                     failure: TranslationFailureReport {
@@ -201,45 +201,46 @@ impl ProvidersSnapshot {
                         provider_id: None,
                         retry_after_ms: None,
                         required_catalog_id: None,
-                        detail: "No network client could be created, and the local engine is switched off in the translation order."
-                            .to_owned(),
+                        detail: "No network client could be created, and the local engine is switched off in the translation order.".to_owned(),
                         attempts: Vec::new(),
                     },
                 }
-            };
+            }).collect();
         };
-        let outcome = self.router.translate(
-            Translation {
-                text,
-                source,
-                target,
-            },
+        let outcomes = self.router.translate_batch(
+            texts,
+            source,
+            target,
             started,
             &|id: &ProviderId| self.secrets.get(id.as_str()).cloned(),
             executor,
             &|| !is_current(),
         );
-        for attempt in attempts_of(&outcome) {
-            eprintln!("{}", provider_attempt_diagnostic(attempt));
-        }
-        match outcome {
-            RouteOutcome::Translated {
-                provider,
-                text,
-                attempts,
-            } => Routed::Translated {
-                provider: provider.as_str().to_owned(),
-                text,
-                attempts: attempts.iter().map(report_attempt).collect(),
-            },
-            RouteOutcome::UseLocalEngine { attempts } => Routed::UseLocalEngine {
-                attempts: attempts.iter().map(report_attempt).collect(),
-            },
-            RouteOutcome::Cancelled { .. } => Routed::Cancelled,
-            RouteOutcome::Exhausted { attempts } => Routed::Exhausted {
-                failure: failure_report(&attempts),
-            },
-        }
+        outcomes.into_iter().map(worker_outcome).collect()
+    }
+}
+
+fn worker_outcome(outcome: RouteOutcome) -> Routed {
+    for attempt in attempts_of(&outcome) {
+        eprintln!("{}", provider_attempt_diagnostic(attempt));
+    }
+    match outcome {
+        RouteOutcome::Translated {
+            provider,
+            text,
+            attempts,
+        } => Routed::Translated {
+            provider: provider.as_str().to_owned(),
+            text,
+            attempts: attempts.iter().map(report_attempt).collect(),
+        },
+        RouteOutcome::UseLocalEngine { attempts } => Routed::UseLocalEngine {
+            attempts: attempts.iter().map(report_attempt).collect(),
+        },
+        RouteOutcome::Cancelled { .. } => Routed::Cancelled,
+        RouteOutcome::Exhausted { attempts } => Routed::Exhausted {
+            failure: failure_report(&attempts),
+        },
     }
 }
 

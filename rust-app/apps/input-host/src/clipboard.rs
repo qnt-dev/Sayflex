@@ -191,7 +191,7 @@ struct ClipboardRenderState {
     target_process_id: u32,
     target_window_handle: u64,
     generation: u64,
-    active: bool,
+    accepts_render_requests: bool,
     rendered: bool,
     target_requested: bool,
     render_failed: bool,
@@ -216,7 +216,7 @@ impl ClipboardRenderState {
     }
 
     fn retire_payload(&mut self) {
-        self.active = false;
+        self.accepts_render_requests = false;
         self.payload.clear();
     }
 }
@@ -303,7 +303,6 @@ impl ClipboardPasteHost {
                     target_process_id,
                     target_window_handle,
                     generation,
-                    active: true,
                     ..ClipboardRenderState::default()
                 };
                 // A null handle advertises delayed rendering. Windows sends
@@ -624,7 +623,7 @@ unsafe extern "system" fn clipboard_render_window_proc(
     let Ok(mut state) = state.try_borrow_mut() else {
         return 0;
     };
-    if !state.active {
+    if !state.accepts_render_requests {
         return 0;
     }
 
@@ -1354,11 +1353,11 @@ pub struct ClipboardPasteReceipt {
 pub fn dispatch_paste(
     host: &mut ClipboardPasteHost,
     target_still_focused: impl Fn() -> bool,
-    target_contains_payload: impl FnMut() -> bool,
-    validate_before_dispatch: impl FnOnce() -> Result<(), ClipboardError>,
+    mut target_contains_payload: impl FnMut(&str) -> bool,
+    validate_before_publish: impl FnOnce() -> Result<Option<String>, ClipboardError>,
     send_paste: impl FnOnce() -> Result<(), ClipboardError>,
     on_dispatched: &mut dyn FnMut(),
-    target_process_id: u32,
+    target: TargetSnapshot,
     payload: &str,
 ) -> Result<ClipboardPasteReceipt, ClipboardError> {
     // The insertion adapter owns the transaction guard across route selection
@@ -1368,13 +1367,18 @@ pub fn dispatch_paste(
     }
     retry_pending_restore(host.hwnd, &host.state, false)?;
     let (snapshot, original_sequence) = ClipboardSnapshot::capture_consistent()?;
-    let target_window_handle = crate::inject::foreground_window_handle();
+    // Capturing delayed clipboard formats can take time. Revalidate before
+    // publishing, while no background reader can request this dictation.
+    let baseline = validate_before_publish()?;
+    if host.shutting_down.load(Ordering::Acquire) {
+        return Err(ClipboardError::TargetChanged);
+    }
     let previous_generation = host.state.borrow().generation;
     let publication = match host.publish_if_unchanged(
         original_sequence,
         payload,
-        target_process_id,
-        target_window_handle,
+        target.process_id,
+        target.window_handle,
     ) {
         Ok(publication) => publication,
         Err(error) => {
@@ -1398,14 +1402,15 @@ pub fn dispatch_paste(
         let _ = host.finish_publication(snapshot, publication)?;
         return Err(ClipboardError::TargetChanged);
     }
-    let dispatch = validate_before_dispatch().and_then(|()| {
-        // A provider check may take time: recheck our publication afterwards,
-        // immediately before injecting, so a new Copy never becomes payload.
+    let dispatch =
         if host.shutting_down.load(Ordering::Acquire) || !host.owns_publication(publication) {
-            return Err(ClipboardError::Superseded);
-        }
-        send_paste()
-    });
+            Err(ClipboardError::Superseded)
+        } else {
+            // Ignore clipboard readers during preparation and focus recovery.
+            // Delayed rendering becomes eligible only at the delivery boundary.
+            host.state.borrow_mut().accepts_render_requests = true;
+            send_paste()
+        };
     if let Err(error) = dispatch {
         if let Err(restore_error) = host.finish_publication(snapshot, publication) {
             crate::diagnostic_line(&format!(
@@ -1416,7 +1421,11 @@ pub fn dispatch_paste(
     }
     on_dispatched();
 
-    let outcome = host.await_target_read(target_still_focused, target_contains_payload);
+    let outcome = host.await_target_read(target_still_focused, || {
+        baseline
+            .as_deref()
+            .is_some_and(&mut target_contains_payload)
+    });
     let ansi_renders = host.state.borrow().ansi_renders;
     let restored = host.finish_publication(snapshot, publication);
     let disposition = settled_disposition(outcome?, restored)?;
@@ -1748,13 +1757,13 @@ mod tests {
     #[test]
     fn finishing_a_publication_disarms_delayed_rendering_without_changing_its_generation() {
         let mut state = ClipboardRenderState {
-            active: true,
+            accepts_render_requests: true,
             generation: 7,
             payload: "unconfirmed dictation".to_owned(),
             ..Default::default()
         };
         state.retire_payload();
-        assert!(!state.active);
+        assert!(!state.accepts_render_requests);
         assert!(state.payload.is_empty());
         assert_eq!(state.generation, 7);
     }
