@@ -10,6 +10,7 @@ use oar_ocr::oarocr::{EdgeProcessor, TextCroppingProcessor};
 use oar_ocr_core::{
     core::{
         config::{OrtExecutionProvider, OrtSessionConfig},
+        constants::{DEFAULT_MAX_IMG_WIDTH, DEFAULT_REC_IMAGE_SHAPE},
         traits::{
             OrtConfigurable,
             adapter::{AdapterBuilder, ModelAdapter},
@@ -179,6 +180,7 @@ const ROTATION_NONLETTER_RETRY_CONFIDENCE_MILLI: u16 = 600;
 const ROTATION_ACCEPT_CONFIDENCE_MILLI: u16 = 900;
 const ROTATION_CONFIDENCE_GAIN_MILLI: u16 = 120;
 const WORD_REREAD_LIMIT: usize = 16;
+const MAX_LINES_PER_BATCH: usize = 16;
 const DISPUTED_LINE_MIN_CONFIDENCE: u16 = 750;
 const DISPUTED_LINE_MAX_DIFFERENCE: u16 = 60;
 const CONFIRMED_WORD_MIN_CONFIDENCE: u16 = 930;
@@ -424,6 +426,7 @@ impl PpOcrAdapter {
             let dictionary = std::fs::read_to_string(self.paths.dictionary(family))
                 .map_err(|_| OcrError::ModelUnavailable)?;
             let recognizer = TextRecognitionAdapterBuilder::new()
+                .model_input_shape(DEFAULT_REC_IMAGE_SHAPE)
                 .character_dict(dictionary.lines().map(str::to_owned).collect())
                 // The explicit CPU provider releases temporary buffers between
                 // requests instead of retaining an arena for each language.
@@ -436,9 +439,7 @@ impl PpOcrAdapter {
                 .map_err(|_| OcrError::Engine)?;
             entry.insert(recognizer);
         }
-        // The recognizer pads the batch to its widest line. Group similarly
-        // shaped lines, keep each tensor bounded, then restore detection order.
-        const MAX_LINES_PER_BATCH: usize = 16;
+        // Each result still goes back to its original detection index.
         let adapter = recognizers.get(&family).ok_or(OcrError::Engine)?;
         let mut readings = vec![(String::new(), 0.0); images.len()];
         let mut images: Vec<_> = images.into_iter().enumerate().collect();
@@ -447,7 +448,12 @@ impl PpOcrAdapter {
                 u64::from(image.width()) * 256 / u64::from(image.height().max(1))
             });
         }
-        for chunk in images.chunks(MAX_LINES_PER_BATCH) {
+        let chunks = images.chunks_mut(MAX_LINES_PER_BATCH).flat_map(|batch| {
+            split_recognition_batch(batch, |(_, image)| {
+                recognition_tensor_width(image.dimensions())
+            })
+        });
+        for chunk in chunks.filter(|chunk| !chunk.is_empty()) {
             if cancellation.is_cancelled() {
                 return Err(OcrError::Cancelled);
             }
@@ -1892,6 +1898,44 @@ fn bounds_for(bounds: &BoundingBox, image_width: u32, image_height: u32) -> Phys
     }
 }
 
+fn recognition_tensor_width((width, height): (u32, u32)) -> usize {
+    // Match the recognizer's dynamic width, including its default floor and cap.
+    let [_, input_height, input_width] = DEFAULT_REC_IMAGE_SHAPE;
+    let ratio = (width as f32 / height.max(1) as f32).max(input_width as f32 / input_height as f32);
+    ((input_height as f32 * ratio) as usize).min(DEFAULT_MAX_IMG_WIDTH)
+}
+
+fn split_recognition_batch<T>(batch: &mut [T], width: impl Fn(&T) -> usize) -> [&[T]; 2] {
+    if batch.len() < 3 {
+        return [batch, &[]];
+    }
+    let mut sorted = [0; MAX_LINES_PER_BATCH];
+    let widths = &mut sorted[..batch.len()];
+    for (width_slot, item) in widths.iter_mut().zip(batch.iter()) {
+        *width_slot = width(item);
+    }
+    widths.sort_unstable();
+    let widest = widths[widths.len() - 1];
+    let original_cost = widths.len() * widest;
+    let split = (1..widths.len())
+        .map(|index| {
+            (
+                index,
+                index * widths[index - 1] + (widths.len() - index) * widest,
+            )
+        })
+        .min_by_key(|&(_, cost)| cost);
+    // Pay for one extra inference call only if the two smaller tensors
+    // together use at most half the elements of the original batch tensor.
+    if let Some((index, _)) = split.filter(|&(_, cost)| cost <= original_cost / 2) {
+        batch.sort_by_key(width);
+        let (first, second) = batch.split_at(index);
+        [first, second]
+    } else {
+        [batch, &[]]
+    }
+}
+
 fn confidence_milli(confidence: Option<f32>) -> u16 {
     (confidence.unwrap_or_default().clamp(0.0, 1.0) * 1000.0).round() as u16
 }
@@ -1913,6 +1957,32 @@ fn postprocess_text(family: ModelFamily, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{ModelFamily, postprocess_text, preferred_model_families};
+
+    #[test]
+    fn recognition_batches_split_a_wide_outlier_and_keep_ordinary_inputs_in_order() {
+        let short = super::recognition_tensor_width((64, 24));
+        let wide = super::recognition_tensor_width((1600, 24));
+        assert_eq!((short, wide), (320, 3200));
+        assert_eq!(super::recognition_tensor_width((1200, 24)), 2400);
+
+        let mut batch: [_; super::MAX_LINES_PER_BATCH] =
+            std::array::from_fn(|index| (index, if index == 7 { wide } else { short }));
+        let [narrow, wide] = super::split_recognition_batch(&mut batch, |&(_, width)| width);
+        assert_eq!(wide, [(7, 3200)]);
+        assert!(
+            narrow
+                .iter()
+                .all(|&(index, width)| index != 7 && width == short)
+        );
+        assert_eq!(narrow.len(), 15);
+        assert!(narrow.windows(2).all(|pair| pair[0].0 < pair[1].0));
+
+        let mut ordinary = [(0, 640), (1, 320), (2, 480)];
+        let original = ordinary;
+        let [unchanged, empty] = super::split_recognition_batch(&mut ordinary, |&(_, width)| width);
+        assert_eq!(unchanged, original);
+        assert!(empty.is_empty());
+    }
 
     #[test]
     fn weak_or_missing_lines_need_a_convincing_rotated_reading() {

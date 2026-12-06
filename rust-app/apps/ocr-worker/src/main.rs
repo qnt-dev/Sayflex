@@ -338,6 +338,11 @@ impl WorkerRuntime {
         language_policy: rust_protocol::OcrLanguagePolicy,
         cancellation: CancellationToken,
     ) {
+        // The inference loop is serialized, so these markers identify the
+        // adapter's diagnostics even when successive images have the same size.
+        eprintln!(
+            "ocr_job request={request_id} generation={generation} stage=started dimensions={width}x{height}"
+        );
         let started = Instant::now();
         let image = if cancellation.is_cancelled() {
             Err(OcrError::Cancelled)
@@ -356,10 +361,20 @@ impl WorkerRuntime {
                 .recognize(&image, &language_policy, &cancellation)
         });
 
-        if !self.finish_if_current(request_id, generation) {
+        let current = self.finish_if_current(request_id, generation);
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let outcome = match (&result, current) {
+            (_, false) => "discarded",
+            (Ok(_), true) => "recognized",
+            (Err(OcrError::Cancelled), true) => "cancelled",
+            (Err(_), true) => "failed",
+        };
+        eprintln!(
+            "ocr_job request={request_id} generation={generation} stage=finished outcome={outcome} duration_ms={elapsed_ms}"
+        );
+        if !current {
             return;
         }
-        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         match result {
             Ok(document) => {
                 let average_confidence = if document.lines.is_empty() {
