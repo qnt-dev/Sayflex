@@ -7,11 +7,12 @@ pub(super) fn repair_screen_translation(
     translated: &str,
     source: TranslationLanguage,
     target: TranslationLanguage,
+    original_block: Option<&str>,
 ) -> Option<String> {
     if source != TranslationLanguage::Spanish || target != TranslationLanguage::Russian {
         return None;
     }
-    let price = repair_price_emphasis(original, translated, source, target);
+    let price = repair_price_emphasis(original, translated, source, target, original_block);
     let cursor =
         repair_cursor_translation(original, price.as_deref().unwrap_or(translated)).or(price);
     let assignment =
@@ -33,10 +34,14 @@ fn repair_price_emphasis(
     russian: &str,
     source: TranslationLanguage,
     target: TranslationLanguage,
+    original_block: Option<&str>,
 ) -> Option<String> {
+    // Applying an approved glossary sentence can split a block before decoding.
+    // Use the full source for appraisal context and the fragment for alignment.
+    let context = original_block.unwrap_or(spanish);
     let (source_phrase, calque, replacement) =
         rust_translation_engine::compact_screen_appraisal_candidate(
-            spanish, russian, source, target,
+            context, russian, source, target,
         )?;
     let originals = rust_translation_engine::compact_sentence_ranges(spanish);
     let translations = rust_translation_engine::compact_sentence_ranges(russian);
@@ -47,17 +52,22 @@ fn repair_price_emphasis(
         .iter()
         .position(|span| &spanish[span.clone()] == source_phrase)?;
     let target = &translations[index];
-    if &russian[target.clone()] != calque
-        || inside_quote(&spanish[..originals[index].start])
-        || inside_quote(&russian[..target.start])
-    {
+    if &russian[target.clone()] != calque || inside_quote(&russian[..target.start]) {
         return None;
     }
-    if originals.len() > 1 {
+    let context_sentences = original_block.map(rust_translation_engine::compact_sentence_ranges);
+    let context_sentences = context_sentences.as_deref().unwrap_or(&originals);
+    let context_index = context_sentences
+        .iter()
+        .position(|span| &context[span.clone()] == source_phrase)?;
+    if inside_quote(&context[..context_sentences[context_index].start]) {
+        return None;
+    }
+    if originals.len() > 1 || context_index > 0 {
         // After a quantity, “más” can refer to additional items. Require a short
         // appraisal when the surrounding sentences are available.
-        let previous = originals.get(index.checked_sub(1)?)?;
-        let appraisal = spanish[previous.clone()].strip_suffix('.')?.to_lowercase();
+        let previous = context_sentences.get(context_index.checked_sub(1)?)?;
+        let appraisal = context[previous.clone()].strip_suffix('.')?.to_lowercase();
         let appraisal = appraisal.strip_suffix(", parece").unwrap_or(&appraisal);
         if !matches!(
             appraisal,
@@ -452,7 +462,8 @@ mod tests {
 
     #[test]
     fn spanish_price_emphasis_repairs_the_attested_sentence_without_changing_its_neighbors() {
-        let repair = |source, result| repair_screen_translation(source, result, Spanish, Russian);
+        let repair =
+            |source, result| repair_screen_translation(source, result, Spanish, Russian, None);
         assert_eq!(
             repair("Y más por este precio.", "И больше по этой цене.").as_deref(),
             Some("Особенно за такую цену.")
@@ -504,12 +515,12 @@ mod tests {
             (phrase, "Особенно за такую цену."),
         ] {
             assert!(
-                repair_screen_translation(source, result, Spanish, Russian).is_none(),
+                repair_screen_translation(source, result, Spanish, Russian, None).is_none(),
                 "{source} / {result}"
             );
         }
-        assert!(repair_screen_translation(phrase, literal, English, Russian).is_none());
-        assert!(repair_screen_translation(phrase, literal, Spanish, English).is_none());
+        assert!(repair_screen_translation(phrase, literal, English, Russian, None).is_none());
+        assert!(repair_screen_translation(phrase, literal, Spanish, English, None).is_none());
     }
 
     #[test]
@@ -569,17 +580,20 @@ mod tests {
         let translation =
             "Открой Settings. Перемесьте курсор вниз к экранной клавиатуре. Нажмите Enter.";
         assert_eq!(
-            repair_screen_translation(source, translation, Spanish, Russian).as_deref(),
+            repair_screen_translation(source, translation, Spanish, Russian, None).as_deref(),
             Some("Открой Settings. Переместите курсор вниз к экранной клавиатуре. Нажмите Enter.")
         );
         let ambiguous = "Pulsa Settings. Usa el cursor para bajar el archivo. Pulsa Enter.";
-        assert!(repair_screen_translation(ambiguous, translation, Spanish, Russian).is_none());
+        assert!(
+            repair_screen_translation(ambiguous, translation, Spanish, Russian, None).is_none()
+        );
         assert!(
             repair_screen_translation(
                 source,
                 "Перемесьте курсор вниз к экранной клавиатуре.",
                 Spanish,
-                Russian
+                Russian,
+                None,
             )
             .is_none()
         );
@@ -600,7 +614,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                repair_screen_translation(source, old, Spanish, Russian).as_deref(),
+                repair_screen_translation(source, old, Spanish, Russian, None).as_deref(),
                 Some(expected)
             );
         }
@@ -611,7 +625,7 @@ mod tests {
         let source = "Para asignar tecla por tecla, abre el editor.";
         let bad_target = "Чтобы назначить клавишу по ключу, откройте редактор.";
         assert_eq!(
-            repair_screen_translation(source, bad_target, Spanish, Russian).as_deref(),
+            repair_screen_translation(source, bad_target, Spanish, Russian, None).as_deref(),
             Some("Чтобы назначить каждую клавишу отдельно, откройте редактор.")
         );
         assert_eq!(
@@ -620,6 +634,7 @@ mod tests {
                 "Чтобы настроить клавиатуру, выберите слой и назначите клавишу.",
                 Spanish,
                 Russian,
+                None,
             )
             .as_deref(),
             Some("Чтобы настроить клавиатуру, выберите слой и назначите каждую клавишу отдельно.")
@@ -627,7 +642,7 @@ mod tests {
         let instruction =
             r#"Запустить "Tools.exe" в \Release, назначить клавишу по ключу и Download."#;
         assert_eq!(
-            repair_screen_translation(source, instruction, Spanish, Russian).as_deref(),
+            repair_screen_translation(source, instruction, Spanish, Russian, None).as_deref(),
             Some(
                 r#"Запустить "Tools.exe" в \Release, назначить каждую клавишу отдельно и Download."#
             )
@@ -651,7 +666,7 @@ mod tests {
             (source, "Назначить каждую клавишу отдельно."),
         ] {
             assert!(
-                repair_screen_translation(source, russian, Spanish, Russian).is_none(),
+                repair_screen_translation(source, russian, Spanish, Russian, None).is_none(),
                 "{source} / {russian}"
             );
         }
@@ -711,7 +726,7 @@ mod tests {
         let source = r#"Aunque el soft algo limitado. Ejecutar "Tools 2.exe" en \Release."#;
         let translated = r#"Хотя ПО ограничено. Бег "Tools 2.exe" в \Release."#;
         assert_eq!(
-            repair_screen_translation(source, translated, Spanish, Russian).as_deref(),
+            repair_screen_translation(source, translated, Spanish, Russian, None).as_deref(),
             Some(r#"Хотя ПО ограничено. Запустить "Tools 2.exe" в \Release."#)
         );
         for other in [
@@ -719,14 +734,15 @@ mod tests {
             r#"Ejecutar "Other.exe" en \Release."#,
             r#"El título es «Ejecutar "Tools 2.exe" en \Release»."#,
         ] {
-            assert!(repair_screen_translation(other, translated, Spanish, Russian).is_none());
+            assert!(repair_screen_translation(other, translated, Spanish, Russian, None).is_none());
         }
         assert!(
             repair_screen_translation(
                 source,
                 r#"Бег на дорожке. Указан "Tools 2.exe" в \Release."#,
                 Spanish,
-                Russian
+                Russian,
+                None,
             )
             .is_none()
         );

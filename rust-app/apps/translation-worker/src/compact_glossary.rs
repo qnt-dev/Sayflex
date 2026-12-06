@@ -837,7 +837,17 @@ mod tests {
         };
         let result = plan
             .translate(&block, |fragment| match fragment {
-                "Y más por este precio." => Ok(completed("Особенно за такую цену.")),
+                "Y más por este precio." => {
+                    let decoded = "И больше по этой цене.";
+                    let repaired = crate::compact_spanish::repair_screen_translation(
+                        fragment,
+                        decoded,
+                        TranslationLanguage::Spanish,
+                        TranslationLanguage::Russian,
+                        Some(&block.source_text),
+                    );
+                    Ok(completed(repaired.as_deref().unwrap_or(decoded)))
+                }
                 "USB" => Ok(completed("USB")),
                 _ => panic!("unexpected model input {fragment}"),
             })
@@ -846,6 +856,41 @@ mod tests {
             result.translated_text,
             format!("Особенно за такую цену. {target} USB")
         );
+    }
+
+    #[test]
+    fn price_emphasis_uses_the_preceding_approved_sentence() {
+        use TranslationLanguage::{Russian, Spanish};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = GlossaryStore::empty(directory.path().join("glossary.json"));
+        let fragment = "Y más por este precio.";
+        let decoded = "И больше по этой цене.";
+        for (preceding, approved, expected) in [
+            ("Cuesta 25 euros.", "Цена 25 евро.", decoded),
+            ("Me gusta.", "Мне нравится.", "Особенно за такую цену."),
+        ] {
+            let entry = store.save(draft(preceding, approved, "review"), 1).unwrap();
+            let block = row(&format!("{preceding} {fragment}"));
+            let CompactRow::Sentences(plan) = prepare_row(&block, [&entry]) else {
+                panic!("the glossary must split the block at the approved sentence");
+            };
+            let result = plan
+                .translate(&block, |text| {
+                    assert_eq!(text, fragment);
+                    let repaired = crate::compact_spanish::repair_screen_translation(
+                        text,
+                        decoded,
+                        Spanish,
+                        Russian,
+                        Some(&block.source_text),
+                    );
+                    Ok(completed(repaired.as_deref().unwrap_or(decoded)))
+                })
+                .unwrap();
+            assert_eq!(result.completion, BlockCompletion::Completed);
+            assert_eq!(result.translated_text, format!("{approved} {expected}"));
+        }
     }
 
     #[test]

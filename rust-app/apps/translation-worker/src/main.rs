@@ -2368,8 +2368,8 @@ fn translate_compact_screen_plan(
             if !is_current() {
                 return Err(TranslationCancelled.into());
             }
-            // Glossary matching uses the original bytes. Use the full block only as
-            // local evidence when an approved sentence has split the model input.
+            // Glossary matching uses the original bytes. Keep the full block as
+            // local context when an approved sentence has split the model input.
             let original_block =
                 matches!(&prepared, CompactRow::Sentences(_)).then_some(block.source_text.as_str());
             let mut input = block.clone();
@@ -2395,6 +2395,7 @@ fn translate_compact_screen_plan(
                         &row.translated_text,
                         source,
                         target,
+                        original_block,
                     )
                 {
                     row.translated_text = repaired;
