@@ -1,3 +1,4 @@
+mod artifact_verification;
 mod bundle;
 mod catalog;
 mod cuda_runtime;

@@ -1,15 +1,20 @@
 use std::{
     ffi::OsString,
     fs::{self, File},
-    io::{self, Read},
+    io,
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::ModelDescriptor;
+use crate::{
+    ModelDescriptor,
+    artifact_verification::{
+        FileStamp, changed_during_verification, tolerate_read_only_receipt_cache, verify_file,
+        write_receipt,
+    },
+};
 
 /// Files removed from one catalog-owned model installation.
 ///
@@ -73,27 +78,35 @@ impl ModelInstaller {
 
     pub fn is_installed(&self, model: &ModelDescriptor) -> Result<bool, ModelInstallError> {
         let path = self.model_path(model);
-        if !path.exists() {
-            return Ok(false);
-        }
-        if verification_receipt_matches(&path, model)? {
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let stamp = FileStamp::for_file(&file, &file.metadata()?);
+        if stamp.is_some_and(|stamp| verification_receipt_matches(&path, model, stamp)) {
             return Ok(true);
         }
-        verify_file(&path, model)
-            .and_then(|()| write_verification_receipt(&path, model))
-            .map(|()| true)
-            .or_else(|error| {
-                if matches!(
-                    error,
-                    ModelInstallError::SizeMismatch { .. }
-                        | ModelInstallError::ChecksumMismatch { .. }
-                ) {
-                    let _ = fs::remove_file(verification_receipt_path(&path));
-                    Ok(false)
-                } else {
-                    Err(error)
+        match verify_file(&mut file, model.artifact.bytes, &model.artifact.sha256) {
+            Ok(stamp) => {
+                if let Some(stamp) = stamp {
+                    if FileStamp::for_path(&path) != Some(stamp) {
+                        return Ok(false);
+                    }
+                    tolerate_read_only_receipt_cache(write_verification_receipt(
+                        &path, model, stamp,
+                    ))?;
                 }
-            })
+                Ok(true)
+            }
+            Err(
+                ModelInstallError::SizeMismatch { .. } | ModelInstallError::ChecksumMismatch { .. },
+            ) => {
+                let _ = fs::remove_file(verification_receipt_path(&path));
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub fn ensure_installed(
@@ -133,14 +146,40 @@ impl ModelInstaller {
                 bytes_received: model.artifact.bytes,
                 total_bytes: model.artifact.bytes,
             });
-            verify_file(&temporary_path, model)?;
+            let mut file = open_staged_file(&temporary_path)?;
+            let mut stamp = verify_file(&mut file, model.artifact.bytes, &model.artifact.sha256)?;
             progress(DownloadProgress {
                 phase: InstallPhase::Installing,
                 bytes_received: model.artifact.bytes,
                 total_bytes: model.artifact.bytes,
             });
-            install_verified_file(&temporary_path, &final_path)?;
-            write_verification_receipt(&final_path, model)?;
+            if stamp.is_none() {
+                // A filesystem without a stable identity cannot vouch for
+                // the staging path across the progress callback.
+                drop(file);
+                file = open_staged_file(&temporary_path)?;
+                stamp = verify_file(&mut file, model.artifact.bytes, &model.artifact.sha256)?;
+            }
+            // Flush the same handle that supplied the verified bytes.
+            file.sync_all()?;
+            if stamp.is_some_and(|stamp| FileStamp::for_path(&temporary_path) != Some(stamp)) {
+                return Err(changed_during_verification());
+            }
+            let destination = &final_path;
+            let published_stamp = install_verified_file(&temporary_path, destination, move || {
+                let mut published = File::open(destination)?;
+                let current = FileStamp::for_file(&published, &published.metadata()?);
+                if let (Some(before), Some(after)) = (stamp, current)
+                    && before.matches_after_rename(after)
+                    && FileStamp::for_file(&file, &file.metadata()?) == Some(after)
+                {
+                    return Ok(Some(after));
+                }
+                verify_file(&mut published, model.artifact.bytes, &model.artifact.sha256)
+            })?;
+            if let Some(stamp) = published_stamp {
+                write_verification_receipt(&final_path, model, stamp)?;
+            }
             progress(DownloadProgress {
                 phase: InstallPhase::Ready,
                 bytes_received: model.artifact.bytes,
@@ -256,48 +295,32 @@ fn measure_path(path: &Path, metadata: &fs::Metadata) -> Result<RemovalReceipt, 
 struct VerificationReceipt {
     bytes: u64,
     sha256: String,
-    modified_unix_nanos: u128,
+    stamp: FileStamp,
 }
 
-fn verification_receipt_matches(
-    path: &Path,
-    model: &ModelDescriptor,
-) -> Result<bool, ModelInstallError> {
-    let receipt_path = verification_receipt_path(path);
-    if !receipt_path.exists() {
-        return Ok(false);
-    }
-    let receipt: VerificationReceipt = match fs::read(&receipt_path)
+fn verification_receipt_matches(path: &Path, model: &ModelDescriptor, stamp: FileStamp) -> bool {
+    let receipt = fs::read(verification_receipt_path(path))
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-    {
-        Some(receipt) => receipt,
-        None => return Ok(false),
-    };
-    let metadata = fs::metadata(path)?;
-    Ok(metadata.len() == model.artifact.bytes
-        && receipt.bytes == model.artifact.bytes
-        && receipt.sha256.eq_ignore_ascii_case(&model.artifact.sha256)
-        && receipt.modified_unix_nanos == modified_unix_nanos(&metadata)?)
+        .and_then(|bytes| serde_json::from_slice::<VerificationReceipt>(&bytes).ok());
+    receipt.is_some_and(|receipt| {
+        stamp.bytes() == model.artifact.bytes
+            && receipt.bytes == model.artifact.bytes
+            && receipt.sha256.eq_ignore_ascii_case(&model.artifact.sha256)
+            && receipt.stamp == stamp
+    })
 }
 
 fn write_verification_receipt(
     path: &Path,
     model: &ModelDescriptor,
+    stamp: FileStamp,
 ) -> Result<(), ModelInstallError> {
     let receipt = VerificationReceipt {
         bytes: model.artifact.bytes,
         sha256: model.artifact.sha256.clone(),
-        modified_unix_nanos: modified_unix_nanos(&fs::metadata(path)?)?,
+        stamp,
     };
-    let receipt_path = verification_receipt_path(path);
-    let temporary = receipt_path.with_extension("tmp");
-    fs::write(&temporary, serde_json::to_vec_pretty(&receipt)?)?;
-    if receipt_path.exists() {
-        fs::remove_file(&receipt_path)?;
-    }
-    fs::rename(temporary, receipt_path)?;
-    Ok(())
+    write_receipt(&verification_receipt_path(path), &receipt)
 }
 
 fn verification_receipt_path(path: &Path) -> PathBuf {
@@ -306,24 +329,26 @@ fn verification_receipt_path(path: &Path) -> PathBuf {
     PathBuf::from(value)
 }
 
-fn modified_unix_nanos(metadata: &fs::Metadata) -> Result<u128, ModelInstallError> {
-    Ok(metadata
-        .modified()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| ModelInstallError::VerificationTime(error.to_string()))?
-        .as_nanos())
+fn open_staged_file(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Hold off other writers while this handle is being verified and
+        // synced. The installer can still rename its path while it is open.
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_DELETE: u32 = 4;
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+    }
+    options.open(path)
 }
 
 fn install_verified_file(
     temporary_path: &Path,
     final_path: &Path,
-) -> Result<(), ModelInstallError> {
-    // The verification receipt can skip re-hashing a known install. Flush the
-    // exact verified bytes before publishing the name the receipt describes.
-    fs::OpenOptions::new()
-        .write(true)
-        .open(temporary_path)?
-        .sync_all()?;
+    confirm_published: impl FnOnce() -> Result<Option<FileStamp>, ModelInstallError>,
+) -> Result<Option<FileStamp>, ModelInstallError> {
     let backup_path = final_path.with_extension("previous");
     if backup_path.exists() {
         fs::remove_file(&backup_path)?;
@@ -341,39 +366,21 @@ fn install_verified_file(
         return Err(error.into());
     }
 
+    let stamp = match confirm_published() {
+        Ok(stamp) => stamp,
+        Err(error) => {
+            if had_previous {
+                let _ = fs::rename(&backup_path, final_path);
+            } else {
+                let _ = fs::remove_file(final_path);
+            }
+            return Err(error);
+        }
+    };
     if backup_path.exists() {
         fs::remove_file(backup_path)?;
     }
-    Ok(())
-}
-
-fn verify_file(path: &Path, model: &ModelDescriptor) -> Result<(), ModelInstallError> {
-    let metadata = fs::metadata(path)?;
-    if metadata.len() != model.artifact.bytes {
-        return Err(ModelInstallError::SizeMismatch {
-            expected: model.artifact.bytes,
-            actual: metadata.len(),
-        });
-    }
-
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 1024 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    let actual = format!("{:x}", hasher.finalize());
-    if !actual.eq_ignore_ascii_case(&model.artifact.sha256) {
-        return Err(ModelInstallError::ChecksumMismatch {
-            expected: model.artifact.sha256.clone(),
-            actual,
-        });
-    }
-    Ok(())
+    Ok(stamp)
 }
 
 #[derive(Debug, Error)]
@@ -477,6 +484,95 @@ mod tests {
         assert_eq!(fs::read(path).unwrap(), b"hello");
         assert!(installer.is_installed(&model).unwrap());
         assert!(super::verification_receipt_path(&installer.model_path(&model)).exists());
+    }
+
+    #[test]
+    fn receipt_rejects_replaced_model_with_same_size_and_mtime() {
+        let directory = tempdir().unwrap();
+        let installer = ModelInstaller::new(directory.path().to_owned());
+        let model = model();
+        let path = installer
+            .ensure_installed(&model, &BytesFetcher(b"hello".to_vec()), |_| {})
+            .unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let replacement = directory.path().join("replacement.bin");
+        fs::write(&replacement, b"wrong").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        fs::rename(&path, directory.path().join("original.bin")).unwrap();
+        fs::rename(replacement, &path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+
+        assert!(!installer.is_installed(&model).unwrap());
+    }
+
+    #[test]
+    fn receipt_rejects_overwritten_model_with_same_size_and_mtime() {
+        let directory = tempdir().unwrap();
+        let installer = ModelInstaller::new(directory.path().to_owned());
+        let model = model();
+        let path = installer
+            .ensure_installed(&model, &BytesFetcher(b"hello".to_vec()), |_| {})
+            .unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        // Windows may record adjacent changes in the same timestamp tick.
+        std::thread::sleep(std::time::Duration::from_millis(32));
+        let mut file = fs::File::options().write(true).open(&path).unwrap();
+        file.write_all(b"wrong").unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+
+        assert!(!installer.is_installed(&model).unwrap());
+    }
+
+    #[test]
+    fn legacy_receipt_requires_a_checksum_before_it_can_be_reused() {
+        let directory = tempdir().unwrap();
+        let installer = ModelInstaller::new(directory.path().to_owned());
+        let model = model();
+        let path = installer.model_path(&model);
+        fs::write(&path, b"wrong").unwrap();
+        let modified = fs::metadata(&path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        fs::write(
+            super::verification_receipt_path(&path),
+            format!(
+                r#"{{"bytes":5,"sha256":"{}","modified_unix_nanos":{modified}}}"#,
+                model.artifact.sha256
+            ),
+        )
+        .unwrap();
+
+        assert!(!installer.is_installed(&model).unwrap());
+        fs::write(path, b"hello").unwrap();
+        assert!(installer.is_installed(&model).unwrap());
+    }
+
+    #[test]
+    fn installation_rejects_a_download_replaced_after_verification() {
+        let directory = tempdir().unwrap();
+        let installer = ModelInstaller::new(directory.path().to_owned());
+        let model = model();
+        let staged = installer.model_path(&model).with_extension("download");
+        let result = installer.ensure_installed(&model, &BytesFetcher(b"hello".to_vec()), |step| {
+            if step.phase == super::InstallPhase::Installing {
+                fs::rename(&staged, directory.path().join("verified-original.bin")).unwrap();
+                fs::write(&staged, b"wrong").unwrap();
+            }
+        });
+
+        assert!(result.is_err());
+        assert!(!installer.model_path(&model).exists());
     }
 
     #[test]

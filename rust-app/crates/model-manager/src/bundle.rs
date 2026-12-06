@@ -2,15 +2,18 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs::{self, File},
-    io::{self, Read},
+    io,
     path::{Component, Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::{
     ArtifactFetcher, DownloadProgress, InstallPhase, ModelInstallError, RemovalReceipt,
+    artifact_verification::{
+        FileStamp, changed_during_verification, tolerate_read_only_receipt_cache, verify_file,
+        write_receipt,
+    },
     installer::{ensure_direct_child, remove_path_accounted, validate_direct_child_name},
 };
 
@@ -130,16 +133,21 @@ impl BundleInstaller {
         if !root.is_dir() {
             return Ok(false);
         }
-        if bundle_receipt_matches(&root, bundle)? {
+        if bundle_receipt_matches(&root, bundle) {
             return Ok(true);
         }
+        let mut artifacts = Vec::with_capacity(bundle.artifacts.len());
         for artifact in &bundle.artifacts {
-            if verify_installed_artifact(&root.join(&artifact.relative_path), artifact).is_err() {
+            let path = root.join(&artifact.relative_path);
+            let Ok(stamp) = verify_installed_artifact(&path, artifact) else {
                 let _ = fs::remove_file(bundle_receipt_path(&root));
                 return Ok(false);
-            }
+            };
+            artifacts.push(artifact_receipt(artifact, stamp));
         }
-        tolerate_read_only_receipt_cache(write_bundle_receipt(&root, bundle))?;
+        if artifacts.iter().all(|artifact| artifact.stamp.is_some()) {
+            tolerate_read_only_receipt_cache(write_bundle_receipt(&root, bundle, artifacts))?;
+        }
         Ok(true)
     }
 
@@ -168,6 +176,7 @@ impl BundleInstaller {
         let total_bytes = bundle.total_bytes();
         let mut completed_bytes = 0_u64;
         let result = (|| {
+            let mut artifacts = Vec::with_capacity(bundle.artifacts.len());
             for artifact in &bundle.artifacts {
                 let destination = temporary_path.join(&artifact.relative_path);
                 if let Some(parent) = destination.parent() {
@@ -199,15 +208,21 @@ impl BundleInstaller {
                     bytes_received: completed_bytes.saturating_add(artifact.bytes),
                     total_bytes,
                 });
-                verify_downloaded_artifact(&download_destination, artifact)?;
-                match artifact.compression {
-                    None => {}
+                let downloaded = verify_file(
+                    &mut File::open(&download_destination)?,
+                    artifact.bytes,
+                    &artifact.sha256,
+                )?;
+                let stamp = match artifact.compression {
+                    None => downloaded,
                     Some(BundleCompression::Zstd) => {
                         expand_zstd(&download_destination, &destination)?;
-                        verify_installed_artifact(&destination, artifact)?;
+                        let stamp = verify_installed_artifact(&destination, artifact)?;
                         fs::remove_file(&download_destination)?;
+                        stamp
                     }
-                }
+                };
+                artifacts.push(artifact_receipt(artifact, stamp));
                 completed_bytes = completed_bytes.saturating_add(artifact.bytes);
             }
 
@@ -216,7 +231,17 @@ impl BundleInstaller {
                 bytes_received: total_bytes,
                 total_bytes,
             });
-            write_bundle_receipt(&temporary_path, bundle)?;
+            for (artifact, receipt) in bundle.artifacts.iter().zip(&mut artifacts) {
+                let path = temporary_path.join(&artifact.relative_path);
+                if let Some(stamp) = receipt.stamp {
+                    if FileStamp::for_path(&path) != Some(stamp) {
+                        return Err(changed_during_verification());
+                    }
+                } else {
+                    receipt.stamp = verify_installed_artifact(&path, artifact)?;
+                }
+            }
+            write_bundle_receipt(&temporary_path, bundle, artifacts)?;
             install_verified_directory(&temporary_path, &final_path)?;
             progress(DownloadProgress {
                 phase: InstallPhase::Ready,
@@ -270,23 +295,29 @@ struct ArtifactReceipt {
     relative_path: String,
     bytes: u64,
     sha256: String,
-    modified_unix_nanos: u128,
+    stamp: Option<FileStamp>,
 }
 
-fn bundle_receipt_matches(
-    root: &Path,
-    bundle: &BundleDescriptor,
-) -> Result<bool, ModelInstallError> {
+fn artifact_receipt(artifact: &BundleArtifact, stamp: Option<FileStamp>) -> ArtifactReceipt {
+    ArtifactReceipt {
+        relative_path: artifact.relative_path.clone(),
+        bytes: artifact.installed_bytes(),
+        sha256: artifact.installed_sha256().to_owned(),
+        stamp,
+    }
+}
+
+fn bundle_receipt_matches(root: &Path, bundle: &BundleDescriptor) -> bool {
     let receipt_path = bundle_receipt_path(root);
     let receipt: BundleReceipt = match fs::read(&receipt_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
     {
         Some(receipt) => receipt,
-        None => return Ok(false),
+        None => return false,
     };
     if receipt.bundle_id != bundle.id || receipt.artifacts.len() != bundle.artifacts.len() {
-        return Ok(false);
+        return false;
     }
     for artifact in &bundle.artifacts {
         let Some(stored) = receipt
@@ -294,118 +325,48 @@ fn bundle_receipt_matches(
             .iter()
             .find(|stored| stored.relative_path == artifact.relative_path)
         else {
-            return Ok(false);
-        };
-        let path = root.join(&artifact.relative_path);
-        let Ok(metadata) = fs::metadata(path) else {
-            return Ok(false);
+            return false;
         };
         if stored.bytes != artifact.installed_bytes()
-            || metadata.len() != artifact.installed_bytes()
             || !stored
                 .sha256
                 .eq_ignore_ascii_case(artifact.installed_sha256())
-            || stored.modified_unix_nanos != modified_unix_nanos(&metadata)?
+            || !stored.stamp.is_some_and(|stamp| {
+                stamp.bytes() == artifact.installed_bytes()
+                    && FileStamp::for_path(&root.join(&artifact.relative_path)) == Some(stamp)
+            })
         {
-            return Ok(false);
+            return false;
         }
     }
-    Ok(true)
+    true
 }
 
-fn write_bundle_receipt(root: &Path, bundle: &BundleDescriptor) -> Result<(), ModelInstallError> {
-    let artifacts = bundle
-        .artifacts
-        .iter()
-        .map(|artifact| {
-            let metadata = fs::metadata(root.join(&artifact.relative_path))?;
-            Ok(ArtifactReceipt {
-                relative_path: artifact.relative_path.clone(),
-                bytes: artifact.installed_bytes(),
-                sha256: artifact.installed_sha256().to_owned(),
-                modified_unix_nanos: modified_unix_nanos(&metadata)?,
-            })
-        })
-        .collect::<Result<Vec<_>, ModelInstallError>>()?;
+fn write_bundle_receipt(
+    root: &Path,
+    bundle: &BundleDescriptor,
+    artifacts: Vec<ArtifactReceipt>,
+) -> Result<(), ModelInstallError> {
     let receipt = BundleReceipt {
         bundle_id: bundle.id.clone(),
         artifacts,
     };
-    let path = bundle_receipt_path(root);
-    let temporary = path.with_extension("tmp");
-    fs::write(&temporary, serde_json::to_vec_pretty(&receipt)?)?;
-    if path.exists() {
-        fs::remove_file(&path)?;
-    }
-    fs::rename(temporary, path)?;
-    Ok(())
-}
-
-fn tolerate_read_only_receipt_cache(
-    result: Result<(), ModelInstallError>,
-) -> Result<(), ModelInstallError> {
-    match result {
-        Err(ModelInstallError::Io(error))
-            if error.kind() == std::io::ErrorKind::PermissionDenied =>
-        {
-            Ok(())
-        }
-        other => other,
-    }
+    write_receipt(&bundle_receipt_path(root), &receipt)
 }
 
 fn bundle_receipt_path(root: &Path) -> PathBuf {
     root.join("bundle.verified.json")
 }
 
-fn verify_downloaded_artifact(
-    path: &Path,
-    artifact: &BundleArtifact,
-) -> Result<(), ModelInstallError> {
-    verify_file(path, artifact.bytes, &artifact.sha256)
-}
-
 fn verify_installed_artifact(
     path: &Path,
     artifact: &BundleArtifact,
-) -> Result<(), ModelInstallError> {
+) -> Result<Option<FileStamp>, ModelInstallError> {
     verify_file(
-        path,
+        &mut File::open(path)?,
         artifact.installed_bytes(),
         artifact.installed_sha256(),
     )
-}
-
-fn verify_file(
-    path: &Path,
-    expected_bytes: u64,
-    expected_sha256: &str,
-) -> Result<(), ModelInstallError> {
-    let metadata = fs::metadata(path)?;
-    if metadata.len() != expected_bytes {
-        return Err(ModelInstallError::SizeMismatch {
-            expected: expected_bytes,
-            actual: metadata.len(),
-        });
-    }
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 1024 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    let actual = format!("{:x}", hasher.finalize());
-    if !actual.eq_ignore_ascii_case(expected_sha256) {
-        return Err(ModelInstallError::ChecksumMismatch {
-            expected: expected_sha256.to_owned(),
-            actual,
-        });
-    }
-    Ok(())
 }
 
 fn expand_zstd(source: &Path, destination: &Path) -> Result<(), ModelInstallError> {
@@ -448,14 +409,6 @@ fn remove_directory_if_present(path: &Path) -> Result<(), ModelInstallError> {
         fs::remove_dir_all(path)?;
     }
     Ok(())
-}
-
-fn modified_unix_nanos(metadata: &fs::Metadata) -> Result<u128, ModelInstallError> {
-    Ok(metadata
-        .modified()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| ModelInstallError::VerificationTime(error.to_string()))?
-        .as_nanos())
 }
 
 #[cfg(test)]
@@ -619,6 +572,35 @@ mod tests {
 
         assert_eq!(fs::read(path.join("ru-en/model.bin")).unwrap(), b"hello");
         assert!(installer.is_installed(&bundle()).unwrap());
+    }
+
+    #[test]
+    fn receipt_rejects_a_replaced_bundle_asset_with_same_size_and_mtime() {
+        let directory = tempdir().unwrap();
+        let installer = BundleInstaller::new(directory.path().to_owned());
+        let bundle = bundle();
+        let fetcher = MapFetcher(HashMap::from([
+            ("fixture:model".to_owned(), b"hello".to_vec()),
+            ("fixture:config".to_owned(), b"{}".to_vec()),
+        ]));
+        let root = installer
+            .ensure_installed(&bundle, &fetcher, |_| {})
+            .unwrap();
+        let path = root.join("ru-en/model.bin");
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let replacement = directory.path().join("replacement.bin");
+        fs::write(&replacement, b"wrong").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        fs::rename(&path, directory.path().join("original.bin")).unwrap();
+        fs::rename(replacement, &path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+
+        assert!(!installer.is_installed(&bundle).unwrap());
     }
 
     #[test]
