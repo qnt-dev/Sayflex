@@ -7693,9 +7693,11 @@ reason=translation_disabled"
             language_policy,
         })
     {
-        let mut app = state.borrow_mut();
-        app.pending_translations.remove(&request_id);
-        app.selection_release_gates.remove(&request_id);
+        {
+            let mut app = state.borrow_mut();
+            app.pending_translations.remove(&request_id);
+            app.selection_release_gates.remove(&request_id);
+        }
         translation_previews
             .borrow_mut()
             .clear_current_request(request_id);
