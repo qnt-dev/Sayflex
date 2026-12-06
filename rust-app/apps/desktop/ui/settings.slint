@@ -213,6 +213,7 @@ export component SettingsWindow inherits Window {
     in property <string> translation-note-action: "";
     in property <bool> translation-note-signal: false;
     in-out property <bool> screenshot-retention-enabled: false;
+    in property <string> screenshot-retention-problem;
     in property <string> screenshot-retention-summary: @tr("Temporary screen captures are kept for up to 24 hours and 500 MB. The size limit can remove older captures sooner.");
 
     // ── the lists ──
@@ -537,7 +538,8 @@ export component SettingsWindow inherits Window {
                     note-action: root.translation-note-action;
                     note-signal: root.translation-note-signal;
                     screenshot-retention-enabled: root.screenshot-retention-enabled;
-                    screenshot-retention-summary: root.screenshot-retention-summary;
+                    screenshot-retention-summary: root.screenshot-retention-problem == ""
+                        ? root.screenshot-retention-summary : root.screenshot-retention-problem;
                     set-enabled(next) => { root.set-translation-enabled(next); }
                     set-delivery(value) => { root.set-translation-delivery(value); }
                     set-text-action(value) => { root.set-text-action-mode(value); }

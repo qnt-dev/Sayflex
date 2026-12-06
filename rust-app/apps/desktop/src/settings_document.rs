@@ -70,6 +70,11 @@ impl SettingsStorage {
         self.primary.with_extension("installer-language.tmp")
     }
 
+    #[cfg(feature = "screen-translation")]
+    fn screenshot_retention_temporary(&self) -> PathBuf {
+        self.primary.with_extension("screenshot-retention.tmp")
+    }
+
     /// Reads the newest valid candidate left by either a completed or an
     /// interrupted replacement. Invalid candidates are retained under a
     /// diagnostic name instead of being silently overwritten.
@@ -127,26 +132,27 @@ impl SettingsStorage {
                 ),
                 Err(_) => continue,
             };
-            let bytes = if let Some(migrated) = migrated {
-                if let Err(error) = Self::replace_migrated_candidate(&path, &migrated, modified) {
+            let (bytes, materialized) = if let Some(migrated) = migrated {
+                let result = Self::replace_migrated_candidate(&path, &migrated, modified);
+                if let Err(error) = &result {
                     rust_app_core::diagnostics::log_line(&format!(
                         "settings migration=visualizer source={} retry=pending error={error}",
                         path.display()
                     ));
                 }
-                migrated
+                (migrated, result.is_ok())
             } else {
-                bytes
+                (bytes, true)
             };
             if let Some(settings) = settings.filter(|_| participates_in_recovery) {
-                valid.push((path, bytes, modified, settings));
+                valid.push((path, bytes, materialized, settings));
             }
         }
         for (path, error) in invalid {
             self.quarantine(&path, &error);
         }
 
-        let Some((source, bytes, _, mut settings)) = valid.into_iter().next() else {
+        let Some((source, bytes, materialized, mut settings)) = valid.into_iter().next() else {
             let mut settings = SavedSettings::default();
             if let Some(language) = language {
                 settings.ui_locale = language.locale();
@@ -164,13 +170,28 @@ impl SettingsStorage {
                 needs_first_run_choice: true,
             };
         };
-        if source != self.primary
-            && let Err(error) = self.replace_bytes_atomically(&bytes)
-        {
-            rust_app_core::diagnostics::log_line(&format!(
-                "settings recovery=loaded source={} reinstall=failed error={error}",
-                source.display()
-            ));
+        if source != self.primary {
+            let restored = if source == temporary {
+                if materialized {
+                    // Reopening the recovery file could truncate the only copy.
+                    rust_platform_windows::replace_file_atomically(
+                        &self.primary,
+                        &source,
+                        &previous,
+                    )
+                } else {
+                    // Preserve the original recovery candidate for another migration attempt.
+                    Err(io::Error::other("the recovered file could not be migrated"))
+                }
+            } else {
+                self.replace_bytes_atomically(&bytes)
+            };
+            if let Err(error) = restored {
+                rust_app_core::diagnostics::log_line(&format!(
+                    "settings recovery=loaded source={} reinstall=failed error={error}",
+                    source.display()
+                ));
+            }
         }
         if let Some(crate::installer_locale::InstallerLanguage::Request {
             locale,
@@ -256,6 +277,14 @@ impl SettingsStorage {
         // recovery inspects .tmp. Retain its separate temporary for diagnosis;
         // only the atomic primary replacement consumes locale and ID together.
         self.replace_bytes_using_temporary(&bytes, &self.installer_language_temporary())
+    }
+
+    #[cfg(feature = "screen-translation")]
+    fn replace_screenshot_retention_atomically(&self, settings: &SavedSettings) -> io::Result<()> {
+        let bytes = self.bytes_for_save(settings)?;
+        // An opt-in that failed to replace the primary must not take effect
+        // when startup recovers ordinary settings.
+        self.replace_bytes_using_temporary(&bytes, &self.screenshot_retention_temporary())
     }
 
     fn replace_bytes_using_temporary(&self, bytes: &[u8], temporary: &Path) -> io::Result<()> {
@@ -856,11 +885,24 @@ pub(crate) fn save_first_run_settings(settings: &SavedSettings) -> Result<(), Bo
 pub(crate) fn save_settings(state: &AppState) -> Result<(), Box<dyn Error>> {
     SettingsStorage::new(settings_path())
         .replace_atomically(&SavedSettings::from_state(state))
-        .inspect_err(|error| {
-            rust_app_core::diagnostics::log_line(&format!("settings save=failed error={error}"));
-            crate::dispatch_runtime_event(crate::RuntimeEvent::SettingsSaveFailed);
-        })?;
+        .inspect_err(report_settings_save_failure)?;
     Ok(())
+}
+
+#[cfg(feature = "screen-translation")]
+pub(crate) fn save_screenshot_retention(state: &AppState, enabled: bool) -> io::Result<()> {
+    let settings = SavedSettings {
+        screenshot_retention_enabled: enabled,
+        ..SavedSettings::from_state(state)
+    };
+    SettingsStorage::new(settings_path())
+        .replace_screenshot_retention_atomically(&settings)
+        .inspect_err(report_settings_save_failure)
+}
+
+fn report_settings_save_failure(error: &io::Error) {
+    rust_app_core::diagnostics::log_line(&format!("settings save=failed error={error}"));
+    crate::dispatch_runtime_event(crate::RuntimeEvent::SettingsSaveFailed);
 }
 
 #[cfg(test)]
@@ -1400,17 +1442,60 @@ mod settings_document_tests {
             serde_json::to_vec(&history_setting(true)).unwrap(),
         )
         .unwrap();
-        thread::sleep(Duration::from_millis(20));
+        let temporary = storage.temporary();
         fs::write(
-            primary.with_extension("tmp"),
+            &temporary,
             serde_json::to_vec(&history_setting(false)).unwrap(),
         )
         .unwrap();
+        let recovered_time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_001);
+        for (path, modified) in [
+            (storage.previous(), recovered_time - Duration::from_secs(1)),
+            (temporary, recovered_time),
+        ] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        }
 
         let loaded = storage.load_recovering();
 
         assert!(!loaded.history_enabled);
-        assert_eq!(parse_settings(&fs::read(primary).unwrap()), loaded);
+        assert_eq!(parse_settings(&fs::read(&primary).unwrap()), loaded);
+        assert_eq!(
+            fs::metadata(primary).unwrap().modified().unwrap(),
+            recovered_time
+        );
+    }
+
+    #[cfg(feature = "screen-translation")]
+    #[test]
+    fn an_uncommitted_screen_history_opt_in_does_not_enable_it_on_restart() {
+        let directory = tempdir().unwrap();
+        let primary = directory.path().join("settings.json");
+        let storage = SettingsStorage::new(primary.clone());
+        storage
+            .replace_atomically(&SavedSettings::default())
+            .unwrap();
+
+        let temporary = storage.screenshot_retention_temporary();
+        let enabled = SavedSettings {
+            screenshot_retention_enabled: true,
+            ..SavedSettings::default()
+        };
+        fs::write(&temporary, serde_json::to_vec(&enabled).unwrap()).unwrap();
+        let newer = fs::metadata(primary).unwrap().modified().unwrap() + Duration::from_secs(2);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&temporary)
+            .unwrap()
+            .set_modified(newer)
+            .unwrap();
+
+        assert!(!storage.load_recovering().screenshot_retention_enabled);
     }
 
     #[test]

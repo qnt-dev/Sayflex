@@ -990,6 +990,26 @@ enum InsertLastResolution {
     Unavailable(&'static str),
 }
 
+struct SpeechInstallFailure {
+    catalog_id: String,
+    cancelled: bool,
+    message: String,
+}
+
+impl SpeechInstallFailure {
+    fn status(&self, locale: UiLocale) -> String {
+        if self.cancelled {
+            text(locale, UiText::InstallCancelled).to_owned()
+        } else {
+            render(
+                locale,
+                UiText::TechnicalFailure,
+                &[("code", "model_install"), ("message", &self.message)],
+            )
+        }
+    }
+}
+
 struct AppState {
     registry: SessionRegistry,
     targets: HashMap<SessionId, TargetSnapshot>,
@@ -1030,6 +1050,8 @@ struct AppState {
     /// Whisper model that route will never reach.
     speech_worker_ready: bool,
     speech_ready: bool,
+    speech_install_attempt: Option<(String, RequestId)>,
+    speech_install_failure: Option<SpeechInstallFailure>,
     /// A user-requested memory release keeps the installed selection. The
     /// next local dictation may therefore start the worker's lazy reload.
     speech_reload_on_next_use: bool,
@@ -1173,6 +1195,8 @@ impl AppState {
             input_paused: false,
             speech_worker_ready: false,
             speech_ready: false,
+            speech_install_attempt: None,
+            speech_install_failure: None,
             speech_reload_on_next_use: false,
             speech_unloading: false,
             indicator_session: None,
@@ -1310,6 +1334,21 @@ impl AppState {
 
     fn speech_waits_for_local(&self) -> bool {
         self.speech_route_prefers_local() && !self.speech_ready
+    }
+
+    fn begin_speech_model_install(&mut self, catalog_id: String, request_id: RequestId) {
+        if self.selected_model_id == catalog_id {
+            self.speech_install_failure = None;
+        }
+        self.speech_install_attempt = Some((catalog_id, request_id));
+    }
+
+    fn selected_speech_install_failure(&self) -> Option<&SpeechInstallFailure> {
+        self.speech_install_failure.as_ref().filter(|failure| {
+            self.local_speech_enabled()
+                && self.speech_waits_for_local()
+                && failure.catalog_id == self.selected_model_id
+        })
     }
 
     fn expect_speech_capture_reply(
@@ -3076,23 +3115,42 @@ fn dispatch_glossary_action(
 
 #[cfg(feature = "screen-translation")]
 fn update_screenshot_retention(enabled: bool, runtime: &RuntimeUi) {
-    let retention = {
-        let mut state = runtime.state.borrow_mut();
-        state.screenshot_retention_enabled = enabled;
-        let _ = save_settings(&state);
-        ScreenshotRetention {
-            enabled,
-            ttl: std::time::Duration::from_secs(
-                u64::from(state.screenshot_retention_hours).saturating_mul(60 * 60),
-            ),
-            max_bytes: state.screenshot_retention_max_bytes,
+    let apply_retention = || {
+        let retention = {
+            let mut state = runtime.state.borrow_mut();
+            state.screenshot_retention_enabled = enabled;
+            ScreenshotRetention {
+                enabled,
+                ttl: std::time::Duration::from_secs(
+                    u64::from(state.screenshot_retention_hours).saturating_mul(60 * 60),
+                ),
+                max_bytes: state.screenshot_retention_max_bytes,
+            }
+        };
+        if let Some(store) = &runtime.screenshot_store {
+            store.set_retention(retention);
         }
     };
-    if let Some(store) = &runtime.screenshot_store {
-        store.set_retention(retention);
+
+    // Stop taking new history entries immediately. Start only after the
+    // requested opt-in is durable.
+    if !enabled {
+        apply_retention();
+    }
+    let saved =
+        settings_document::save_screenshot_retention(&runtime.state.borrow(), enabled).is_ok();
+    if enabled && saved {
+        apply_retention();
     }
     if let Some(settings) = runtime.settings.upgrade() {
-        settings.set_screenshot_retention_enabled(enabled);
+        settings
+            .set_screenshot_retention_enabled(runtime.state.borrow().screenshot_retention_enabled);
+        let problem = if saved {
+            ""
+        } else {
+            state_text(&runtime.state, UiText::SettingsSaveFailed)
+        };
+        settings.set_screenshot_retention_problem(problem.into());
     }
 }
 
@@ -6745,6 +6803,19 @@ fn handle_input_event(event: InputHostEvent, runtime: &RuntimeUi) {
                 )
             };
             if !path_ready {
+                let app = state.borrow();
+                if let Some(failure) = app
+                    .selected_speech_install_failure()
+                    .filter(|_| worker_ready)
+                {
+                    let status = failure.status(active_locale(app.ui_locale));
+                    if failure.cancelled {
+                        set_indicator_status(settings, &status);
+                    } else {
+                        set_status_problem(settings, &status);
+                    }
+                    return;
+                }
                 let message = if !worker_ready {
                     UiText::SpeechServiceStarting
                 } else if waits_for_local {
@@ -8530,56 +8601,58 @@ fn apply_audio_level(
         .set_microphone_signal(peak, &spectrum);
 }
 
-/// The speech installer is serial and emits its terminal event before the next
-/// queued model can emit progress. Its legacy Failed event has no catalog ID:
-/// clear only known speech progress, never a guessed selection or text download.
 fn handle_speech_install_terminal_event(
     event: &SpeechWorkerEvent,
     settings: &slint::Weak<SettingsWindow>,
     state: &Rc<RefCell<AppState>>,
 ) -> bool {
-    let SpeechWorkerEvent::Failed {
-        session_id: None,
-        code,
+    let SpeechWorkerEvent::ModelInstallFailed {
+        catalog_id,
+        request_id,
+        cancelled,
         message,
-        ..
     } = event
     else {
         return false;
     };
-    if !matches!(code.as_str(), "model_install" | "model_install_cancelled") {
-        return false;
-    }
-    let selected_model_missing = {
+    let (selected_failed, status) = {
         let mut app = state.borrow_mut();
-        let speech_ids = app
-            .models
-            .iter()
-            .map(|model| model.catalog_id.clone())
-            .collect::<HashSet<_>>();
-        app.downloads
-            .retain(|catalog_id, _| !speech_ids.contains(catalog_id));
-        app.speech_waits_for_local()
-            && app
-                .models
-                .iter()
-                .any(|model| model.catalog_id == app.selected_model_id && !model.installed)
+        if app
+            .speech_install_attempt
+            .take_if(|(active_model, active_request)| {
+                active_model.as_str() == catalog_id.as_str() && *active_request == *request_id
+            })
+            .is_none()
+        {
+            return false;
+        }
+        app.downloads.remove(catalog_id);
+        let failure = SpeechInstallFailure {
+            catalog_id: catalog_id.clone(),
+            cancelled: *cancelled,
+            message: message.clone(),
+        };
+        let status = failure.status(active_locale(app.ui_locale));
+        let selected = *catalog_id == app.selected_model_id;
+        if selected && app.local_speech_enabled() && !app.speech_ready {
+            app.speech_install_failure = Some(failure);
+        }
+        (
+            selected && app.selected_speech_install_failure().is_some(),
+            status,
+        )
     };
+    rust_app_core::diagnostics::log_line(&format!(
+        "speech_model install_finished request={request_id} model={catalog_id} cancelled={cancelled} message={message}"
+    ));
     sync_models(settings, state);
-    if selected_model_missing {
+    if selected_failed {
         set_runtime_status(settings, state_text(state, UiText::NotReady));
     }
-    if code == "model_install_cancelled" {
-        set_indicator_status(settings, state_text(state, UiText::InstallCancelled));
+    if *cancelled {
+        set_indicator_status(settings, &status);
     } else {
-        set_status_problem(
-            settings,
-            &state_message(
-                state,
-                UiText::TechnicalFailure,
-                &[("code", code), ("message", message)],
-            ),
-        );
+        set_status_problem(settings, &status);
     }
     true
 }
@@ -8592,9 +8665,6 @@ fn handle_speech_event(
     workers: &Rc<Workers>,
     indicator_animation: &Rc<RefCell<IndicatorAnimation>>,
 ) {
-    // Keep normal Failed diagnostics, but do not overwrite the install helper's
-    // terminal footer with the generic progress-severity message below.
-    let install_terminal_handled = handle_speech_install_terminal_event(&event, settings, state);
     match event {
         SpeechWorkerEvent::Ready {
             protocol_version,
@@ -8614,6 +8684,8 @@ fn handle_speech_event(
             {
                 let mut state = state.borrow_mut();
                 state.speech_worker_ready = true;
+                state.speech_install_attempt = None;
+                state.speech_install_failure = None;
                 state.selected_model_id = selected_model_id;
                 state.models = models;
             }
@@ -8632,6 +8704,30 @@ fn handle_speech_event(
             let _ = workers.speech.send(&SpeechWorkerCommand::GetHistory {
                 limit: HISTORY_LIMIT,
             });
+        }
+        SpeechWorkerEvent::ModelInstallStarted {
+            catalog_id,
+            request_id,
+        } => {
+            let preparing_selected_model = {
+                let mut app = state.borrow_mut();
+                let preparing = app.selected_model_id == catalog_id
+                    && app.local_speech_enabled()
+                    && app.speech_waits_for_local();
+                app.begin_speech_model_install(catalog_id, request_id);
+                preparing
+            };
+            if preparing_selected_model {
+                sync_models(settings, state);
+                set_runtime_status(settings, state_text(state, UiText::PreparingModel));
+                set_indicator_status(
+                    settings,
+                    state_text(state, UiText::OverviewSpeechInstalling),
+                );
+            }
+        }
+        event @ SpeechWorkerEvent::ModelInstallFailed { .. } => {
+            handle_speech_install_terminal_event(&event, settings, state);
         }
         SpeechWorkerEvent::ModelDownloadProgress {
             catalog_id,
@@ -8666,6 +8762,9 @@ fn handle_speech_event(
             finish_download(state, &catalog_id);
             {
                 let mut state = state.borrow_mut();
+                state
+                    .speech_install_attempt
+                    .take_if(|(active_model, _)| active_model.as_str() == catalog_id.as_str());
                 if let Some(model) = state
                     .models
                     .iter_mut()
@@ -9223,7 +9322,7 @@ retryable={retryable} message={message}"
                     settings,
                     state_text(state, UiText::DictationInsertionFailed),
                 );
-            } else if !install_terminal_handled {
+            } else {
                 set_indicator_status(
                     settings,
                     &state_message(

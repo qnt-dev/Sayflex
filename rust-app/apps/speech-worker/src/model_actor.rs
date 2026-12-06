@@ -21,7 +21,7 @@ use rust_model_manager::{
     CancelToken, HttpFetcher, InstallPhase, ModelCatalog, ModelDescriptor, ModelInstallError,
     ModelInstaller, ModelTier,
 };
-use rust_protocol::{ModelSummary, SpeechWorkerEvent};
+use rust_protocol::{ModelSummary, RequestId, SpeechWorkerEvent};
 
 use crate::inference::InferenceHandle;
 
@@ -118,14 +118,30 @@ pub fn start(
                         // A cancellation older than this request must not
                         // cancel it; a newer one already skipped it above.
                         installer_cancellation.reset();
-                        match ensure_model(&catalog, &installer, &fetcher, &catalog_id, &events) {
+                        if !model_request_is_current(
+                            request.cancels_at_send,
+                            worker_cancels.load(Ordering::Acquire),
+                        ) {
+                            continue;
+                        }
+                        let request_id = RequestId::new();
+                        let _ = events.send(SpeechWorkerEvent::ModelInstallStarted {
+                            catalog_id: catalog_id.clone(),
+                            request_id,
+                        });
+
+                        let result =
+                            ensure_model(&catalog, &installer, &fetcher, &catalog_id, &events);
+                        let result = if model_request_is_current(
+                            request.cancels_at_send,
+                            worker_cancels.load(Ordering::Acquire),
+                        ) {
+                            result
+                        } else {
+                            Err(ModelInstallError::Cancelled.into())
+                        };
+                        match result {
                             Ok(path) => {
-                                if !model_request_is_current(
-                                    request.cancels_at_send,
-                                    worker_cancels.load(Ordering::Acquire),
-                                ) {
-                                    continue;
-                                }
                                 let _ = events.send(SpeechWorkerEvent::ModelInstalled {
                                     catalog_id: catalog_id.clone(),
                                     path: path.display().to_string(),
@@ -137,21 +153,12 @@ pub fn start(
                                     error.downcast_ref::<ModelInstallError>().is_some_and(
                                         |error| matches!(error, ModelInstallError::Cancelled),
                                     );
-                                if cancelled {
-                                    let _ = events.send(SpeechWorkerEvent::Failed {
-                                        session_id: None,
-                                        code: "model_install_cancelled".to_owned(),
-                                        message: "Model installation was cancelled.".to_owned(),
-                                        retryable: true,
-                                    });
-                                } else {
-                                    let _ = events.send(SpeechWorkerEvent::Failed {
-                                        session_id: None,
-                                        code: "model_install".to_owned(),
-                                        message: format!("{error:#}"),
-                                        retryable: true,
-                                    });
-                                }
+                                let _ = events.send(SpeechWorkerEvent::ModelInstallFailed {
+                                    catalog_id,
+                                    request_id,
+                                    cancelled,
+                                    message: format!("{error:#}"),
+                                });
                             }
                         }
                     }

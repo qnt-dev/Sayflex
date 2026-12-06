@@ -188,7 +188,86 @@ fn local_selection_model_wait_expires_and_worker_exit_drains_the_next_wait() {
 fn speech_install_failure_and_cancel_replace_stale_preparing_footer() {
     use std::{cell::RefCell, rc::Rc};
 
-    use rust_protocol::{ModelSummary, SpeechOutputMode, SpeechWorkerEvent};
+    use rust_protocol::{ModelSummary, RequestId, SpeechOutputMode, SpeechWorkerEvent};
+    use slint::{ComponentHandle, Model};
+
+    use super::{AppState, SavedSettings, SettingsWindow, SpeechBackend, localization::UiLocale};
+
+    i_slint_backend_testing::init_no_event_loop();
+    let settings = SettingsWindow::new().unwrap();
+    slint::select_bundled_translation("en").unwrap();
+    let state = Rc::new(RefCell::new(AppState::new(
+        "selected".into(),
+        SpeechOutputMode::OriginalLanguage,
+        SpeechBackend::Cpu,
+        &SavedSettings::default(),
+    )));
+    {
+        let mut app = state.borrow_mut();
+        app.ui_locale = UiLocale::English;
+        app.input_ready = true;
+        app.speech_worker_ready = true;
+        app.models.push(ModelSummary {
+            catalog_id: "selected".into(),
+            display_name: "Whisper".into(),
+            description: String::new(),
+            size_bytes: 100,
+            installed: true,
+            selected: true,
+            recommended: true,
+            supports_speech_translation: true,
+        });
+    }
+
+    for (cancelled, status) in [
+        (false, "model_install: model file unavailable"),
+        (true, "Install cancelled. The partial file is kept."),
+    ] {
+        let request_id = RequestId::new();
+        state
+            .borrow_mut()
+            .begin_speech_model_install("selected".into(), request_id);
+        settings.set_runtime_status("Preparing model".into());
+
+        let result = SpeechWorkerEvent::ModelInstallFailed {
+            catalog_id: "selected".into(),
+            request_id,
+            message: "model file unavailable".into(),
+            cancelled,
+        };
+        assert!(super::handle_speech_install_terminal_event(
+            &result,
+            &settings.as_weak(),
+            &state,
+        ));
+        assert_eq!(settings.get_runtime_status(), "Not ready");
+        assert_eq!(settings.get_overview_statement(), "Not ready");
+        assert_eq!(settings.get_overview_sub(), status);
+        assert!(state.borrow().models[0].installed);
+        let row = settings.get_model_rows().row_data(0).unwrap();
+        assert_eq!(row.action, "Retry");
+        assert_eq!(row.action_key, "retry");
+
+        super::settings_view::sync_idle_status(&settings.as_weak(), &state);
+        assert_eq!(settings.get_runtime_status(), "Not ready");
+        assert_eq!(settings.get_indicator_status(), status);
+        assert_eq!(settings.get_status_is_a_problem(), !cancelled);
+    }
+    state
+        .borrow_mut()
+        .begin_speech_model_install("selected".into(), RequestId::new());
+    super::sync_models(&settings.as_weak(), &state);
+    assert_eq!(settings.get_overview_statement(), "Starting up");
+    assert_eq!(settings.get_model_rows().row_data(0).unwrap().action, "");
+}
+
+#[test]
+fn speech_install_terminal_events_affect_only_the_matching_request_and_model() {
+    use std::{cell::RefCell, rc::Rc};
+
+    use rust_protocol::{
+        ModelSummary, RequestId, SpeechOutputMode, SpeechWorkerEvent, TranscriptionProviderStatus,
+    };
     use slint::ComponentHandle;
 
     use super::{
@@ -200,93 +279,76 @@ fn speech_install_failure_and_cancel_replace_stale_preparing_footer() {
     let settings = SettingsWindow::new().unwrap();
     slint::select_bundled_translation("en").unwrap();
     let state = Rc::new(RefCell::new(AppState::new(
-        "missing-selected".into(),
+        "selected".into(),
         SpeechOutputMode::OriginalLanguage,
         SpeechBackend::Cpu,
         &SavedSettings::default(),
     )));
-    state.borrow_mut().ui_locale = UiLocale::English;
-    state.borrow_mut().models.push(ModelSummary {
-        catalog_id: "missing-selected".into(),
-        display_name: "Whisper".into(),
-        description: String::new(),
-        size_bytes: 100,
-        installed: false,
-        selected: true,
-        recommended: true,
-        supports_speech_translation: true,
-    });
+    {
+        let mut app = state.borrow_mut();
+        app.ui_locale = UiLocale::English;
+        app.speech_worker_ready = true;
+        for id in ["selected", "optional"] {
+            app.models.push(ModelSummary {
+                catalog_id: id.into(),
+                display_name: id.into(),
+                description: String::new(),
+                size_bytes: 100,
+                installed: true,
+                selected: id == "selected",
+                recommended: false,
+                supports_speech_translation: true,
+            });
+        }
+    }
 
-    for code in ["model_install", "model_install_cancelled"] {
-        if code == "model_install_cancelled" {
-            state.borrow_mut().downloads.insert(
-                "missing-selected".into(),
+    let fail = |catalog_id: &str, request_id: RequestId| {
+        super::handle_speech_install_terminal_event(
+            &SpeechWorkerEvent::ModelInstallFailed {
+                catalog_id: catalog_id.into(),
+                request_id,
+                message: "fixture".into(),
+                cancelled: false,
+            },
+            &settings.as_weak(),
+            &state,
+        )
+    };
+    let optional_request = RequestId::new();
+    {
+        let mut app = state.borrow_mut();
+        app.begin_speech_model_install("optional".into(), optional_request);
+        for id in ["optional", "translation-download"] {
+            app.downloads.insert(
+                id.into(),
                 Download {
                     downloaded_bytes: 35,
                     total_bytes: 100,
                 },
             );
         }
-        // A connection refusal can terminate before the first progress event;
-        // cancellation here exercises the same footer after real progress.
-        settings.set_runtime_status("Preparing model".into());
-        settings.set_indicator_status("Installing model".into());
-        settings.set_status_is_a_problem(false);
-        assert!(super::handle_speech_install_terminal_event(
-            &SpeechWorkerEvent::Failed {
-                session_id: None,
-                code: code.into(),
-                message: "connection refused".into(),
-                retryable: true,
-            },
-            &settings.as_weak(),
-            &state,
-        ));
-        assert_eq!(settings.get_runtime_status(), "Not ready");
-        assert_eq!(settings.get_status_is_a_problem(), code == "model_install");
-        assert_eq!(
-            settings.get_indicator_status(),
-            if code == "model_install" {
-                "model_install: connection refused"
-            } else {
-                "Install cancelled. The partial file is kept."
-            }
-        );
-        assert_eq!(
-            settings.get_overview_statement(),
-            "The selected speech model is not installed."
-        );
-        assert_eq!(settings.get_overview_note_action(), "Install");
-        assert!(!state.borrow().speech_ready);
-        assert!(state.borrow().downloads.is_empty());
     }
+    settings.set_runtime_status("Preparing model".into());
+    assert!(!fail("optional", RequestId::new()));
+    assert!(!fail("selected", optional_request));
+    assert!(state.borrow().downloads.contains_key("optional"));
+    assert!(fail("optional", optional_request));
+    assert!(!state.borrow().downloads.contains_key("optional"));
+    assert!(
+        state
+            .borrow()
+            .downloads
+            .contains_key("translation-download")
+    );
+    assert_eq!(settings.get_runtime_status(), "Preparing model");
+    assert_eq!(settings.get_overview_statement(), "Starting up");
 
-    // Failing an optional install must not relabel an already loaded route or
-    // an installed selected model that is still genuinely warming up.
-    state.borrow_mut().models[0].installed = true;
-    for (ready, expected) in [(false, "Preparing model"), (true, "Ready")] {
-        state.borrow_mut().speech_ready = ready;
-        settings.set_runtime_status(expected.into());
-        assert!(super::handle_speech_install_terminal_event(
-            &SpeechWorkerEvent::Failed {
-                session_id: None,
-                code: "model_install".into(),
-                message: "optional install failed".into(),
-                retryable: true,
-            },
-            &settings.as_weak(),
-            &state,
-        ));
-        assert_eq!(settings.get_runtime_status(), expected);
-    }
-
+    let selected_request = RequestId::new();
     {
         let mut app = state.borrow_mut();
-        app.models[0].installed = false;
-        app.speech_ready = false;
-        app.speech_worker_ready = true;
+        app.begin_speech_model_install("selected".into(), selected_request);
         app.transcription_providers
-            .push(rust_protocol::TranscriptionProviderStatus {
+            .push(TranscriptionProviderStatus {
                 id: "groq".into(),
                 position: 0,
                 enabled: true,
@@ -297,138 +359,9 @@ fn speech_install_failure_and_cancel_replace_stale_preparing_footer() {
             });
     }
     settings.set_runtime_status("Ready".into());
-    assert!(super::handle_speech_install_terminal_event(
-        &SpeechWorkerEvent::Failed {
-            session_id: None,
-            code: "model_install".into(),
-            message: "optional local install failed".into(),
-            retryable: true,
-        },
-        &settings.as_weak(),
-        &state,
-    ));
+    assert!(fail("selected", selected_request));
     assert_eq!(settings.get_runtime_status(), "Ready");
     assert_eq!(settings.get_overview_statement(), "Ready");
-}
-
-#[test]
-fn speech_install_terminal_events_clear_speech_progress_and_refresh_overview_only() {
-    use std::{cell::RefCell, rc::Rc};
-
-    use rust_protocol::{ModelSummary, SpeechOutputMode, SpeechWorkerEvent};
-    use slint::ComponentHandle;
-
-    use super::{
-        AppState, SavedSettings, SettingsWindow, SpeechBackend, localization::UiLocale,
-        settings_projection::Download,
-    };
-
-    i_slint_backend_testing::init_no_event_loop();
-    let settings = SettingsWindow::new().unwrap();
-    slint::select_bundled_translation("en").unwrap();
-    let state = Rc::new(RefCell::new(AppState::new(
-        "queued-next".into(),
-        SpeechOutputMode::OriginalLanguage,
-        SpeechBackend::Cpu,
-        &SavedSettings::default(),
-    )));
-    state.borrow_mut().ui_locale = UiLocale::English;
-    for id in ["previous-active", "queued-next"] {
-        state.borrow_mut().models.push(ModelSummary {
-            catalog_id: id.into(),
-            display_name: id.into(),
-            description: String::new(),
-            size_bytes: 100,
-            installed: false,
-            selected: id == "queued-next",
-            recommended: false,
-            supports_speech_translation: true,
-        });
-    }
-    let progress = Download {
-        downloaded_bytes: 35,
-        total_bytes: 100,
-    };
-    for code in ["model_install", "model_install_cancelled"] {
-        // Selection can already point at a queued model. Only progress emitted
-        // by the serial speech installer belongs to the terminating operation.
-        for id in [
-            "previous-active",
-            "translation-download",
-            "unknown-download",
-        ] {
-            state.borrow_mut().downloads.insert(id.into(), progress);
-        }
-        settings.set_overview_statement("stale progress".into());
-        assert!(super::handle_speech_install_terminal_event(
-            &SpeechWorkerEvent::Failed {
-                session_id: None,
-                code: code.into(),
-                message: "fixture".into(),
-                retryable: true
-            },
-            &settings.as_weak(),
-            &state,
-        ));
-        assert!(!state.borrow().downloads.contains_key("previous-active"));
-        assert!(
-            state
-                .borrow()
-                .downloads
-                .contains_key("translation-download")
-        );
-        assert!(state.borrow().downloads.contains_key("unknown-download"));
-        assert_eq!(state.borrow().selected_model_id, "queued-next");
-        assert_eq!(
-            settings.get_overview_statement(),
-            "The selected speech model is not installed."
-        );
-
-        // The next queued install emits progress only after the terminal event.
-        state
-            .borrow_mut()
-            .downloads
-            .insert("queued-next".into(), progress);
-        super::sync_models(&settings.as_weak(), &state);
-        assert_eq!(
-            settings.get_overview_statement(),
-            "Downloading speech model"
-        );
-        state.borrow_mut().downloads.remove("queued-next");
-    }
-    for code in [
-        "model_prepare",
-        "model_busy",
-        "model_remove",
-        "transcription",
-    ] {
-        state
-            .borrow_mut()
-            .downloads
-            .insert("previous-active".into(), progress);
-        assert!(!super::handle_speech_install_terminal_event(
-            &SpeechWorkerEvent::Failed {
-                session_id: None,
-                code: code.into(),
-                message: "fixture".into(),
-                retryable: true
-            },
-            &settings.as_weak(),
-            &state,
-        ));
-        assert!(state.borrow().downloads.contains_key("previous-active"));
-    }
-    assert!(!super::handle_speech_install_terminal_event(
-        &SpeechWorkerEvent::Failed {
-            session_id: Some(rust_protocol::SessionId::new()),
-            code: "model_install".into(),
-            message: "fixture".into(),
-            retryable: true
-        },
-        &settings.as_weak(),
-        &state,
-    ));
-    assert!(state.borrow().downloads.contains_key("previous-active"));
 }
 
 fn input_ready(instance_id: u64) -> RuntimeEvent {

@@ -309,13 +309,24 @@ pub(crate) fn sync_models(settings: &slint::Weak<SettingsWindow>, state: &Rc<Ref
         .models
         .iter()
         .map(|model| {
-            speech_model_row_localized(
+            let mut row = speech_model_row_localized(
                 model,
                 state.downloads.get(&model.catalog_id).copied(),
                 state.speech_loaded_model_id.as_deref() == Some(model.catalog_id.as_str()),
                 state.removing_models.contains(&model.catalog_id),
                 locale,
-            )
+            );
+            if !row.removing
+                && state
+                    .selected_speech_install_failure()
+                    .is_some_and(|failure| failure.catalog_id == model.catalog_id)
+            {
+                row.state = text(locale, UiText::NotReady).into();
+                row.tone = tone::REFUSED.into();
+                row.action = text(locale, UiText::Retry).into();
+                row.action_key = "retry".into();
+            }
+            row
         })
         .collect();
     rows.extend(state.translation_models.iter().map(|model| {
@@ -1114,6 +1125,11 @@ fn sync_overview(settings: &SettingsWindow, state: &AppState) {
         )
     } else if let Some(progress) = &selected_download {
         progress.clone()
+    } else if let Some(failure) = state.selected_speech_install_failure() {
+        (
+            text(locale, UiText::NotReady).to_owned(),
+            failure.status(locale),
+        )
     } else if speech_waits_for_local && !installed_speech {
         (
             text(locale, UiText::OverviewSelectedSpeechMissing).to_owned(),
@@ -1472,6 +1488,16 @@ pub(crate) fn sync_idle_status(
             text(locale, UiText::ReadyTitle).to_owned(),
             Severity::Progress,
             ready_to_speak_status(&state),
+        )
+    } else if let Some(failure) = state.selected_speech_install_failure() {
+        (
+            text(locale, UiText::NotReady).to_owned(),
+            if failure.cancelled {
+                Severity::Progress
+            } else {
+                Severity::Trouble
+            },
+            failure.status(locale),
         )
     } else if state.speech_waits_for_local()
         && state

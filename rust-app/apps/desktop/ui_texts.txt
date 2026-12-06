@@ -372,6 +372,7 @@ CudaActivationBusy|Wait for recording, processing and model downloads to finish,
 CudaActivationFallback|CUDA could not start. SayFlex continues using Vulkan or CPU. Check your GPU compatibility and NVIDIA driver.
 CudaAcceptDownload|Accept and download
 CudaRetryDownload|Retry download
+Retry|Retry
 CudaGpuDetected|Detected GPU: {gpu}. Compatibility is checked when you activate.
 CudaNoGpuDetected|No NVIDIA GPU was detected. A compatible NVIDIA GPU is required for activation.
 CudaGpuUnknown|GPU detection was unavailable. Activation checks NVIDIA compatibility.
