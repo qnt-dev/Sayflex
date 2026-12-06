@@ -1545,7 +1545,9 @@ export component ScreenTranslationWindow inherits Window {
     // retain their existing resize floor; small ones fit the image and notice.
     min-height: root.screen-editor-visible
         ? (340 + root.screen-notice-height) * 1px
-        : min(340px, root.preferred-height);
+        : root.screen-preserved-min-height > 0
+            ? root.screen-preserved-min-height * 1px
+            : min(340px, root.preferred-height);
     no-frame: true;
     always-on-top: false;
     background: transparent;
@@ -1583,8 +1585,8 @@ export component ScreenTranslationWindow inherits Window {
     out property <float> screen-notice-height: image-view.notice-height / 1px;
     property <float> previous-notice-height: 0;
     changed screen-notice-height => {
-        if root.screen-view-mode != 0 && !root.screen-editor-visible
-            && root.screen-total-content-height <= root.screen-content-height
+        if root.screen-preserved-min-height == 0 && root.screen-view-mode != 0
+            && !root.screen-editor-visible && root.screen-total-content-height <= root.screen-content-height
             && root.screen-content-height + 38 + max(root.previous-notice-height, root.screen-notice-height) <= 340
             && abs(root.height - (root.screen-content-height + 38 + root.previous-notice-height) * 1px) <= 1px {
             // A compact window that is still fitted should reserve only the current footer.
@@ -1600,6 +1602,7 @@ export component ScreenTranslationWindow inherits Window {
     in-out property <[ScreenConnectorOverlay]> screen-connectors;
     in-out property <float> screen-content-width: 960;
     in-out property <float> screen-content-height: 576;
+    in property <float> screen-preserved-min-height: 0;
     in-out property <float> screen-image-content-width: 960;
     in-out property <float> screen-image-content-height: 576;
     in-out property <float> screen-total-content-height: 576;

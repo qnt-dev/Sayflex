@@ -302,6 +302,10 @@ enum RuntimeEvent {
         mode: i32,
     },
     #[cfg(feature = "screen-translation")]
+    ScreenResultDpiChanged {
+        window_handle: u64,
+    },
+    #[cfg(feature = "screen-translation")]
     ScreenTargetLanguageRequested {
         window_handle: u64,
         code: String,
@@ -3724,7 +3728,11 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
         RuntimeEvent::ScreenViewModeChanged {
             window_handle,
             mode,
-        } => reflow_screen_result_view(window_handle, mode, runtime),
+        } => reflow_screen_result_view(window_handle, Some(mode), runtime),
+        #[cfg(feature = "screen-translation")]
+        RuntimeEvent::ScreenResultDpiChanged { window_handle } => {
+            reflow_screen_result_view(window_handle, None, runtime);
+        }
         #[cfg(feature = "screen-translation")]
         RuntimeEvent::ScreenTargetLanguageRequested {
             window_handle,
@@ -5048,7 +5056,7 @@ fn refresh_screen_result_preview(request_id: RequestId, selected_block: i32, run
 }
 
 #[cfg(feature = "screen-translation")]
-fn reflow_screen_result_view(window_handle: u64, requested_mode: i32, runtime: &RuntimeUi) {
+fn reflow_screen_result_view(window_handle: u64, requested_mode: Option<i32>, runtime: &RuntimeUi) {
     let Some(slot) = runtime
         .screen_result_windows
         .borrow()
@@ -5066,11 +5074,13 @@ fn reflow_screen_result_view(window_handle: u64, requested_mode: i32, runtime: &
     };
     let selected_block = slot.window.get_screen_selected_block();
     let editor_visible = slot.window.get_screen_editor_visible();
-    slot.window
-        .set_screen_view_mode(screen_result_view::visible_ui_mode(
-            requested_mode,
-            snapshot.crop.is_some(),
-        ));
+    if let Some(mode) = requested_mode {
+        slot.window
+            .set_screen_view_mode(screen_result_view::visible_ui_mode(
+                mode,
+                snapshot.crop.is_some(),
+            ));
+    }
     if let Err(error) = slot.apply_snapshot(&snapshot) {
         rust_app_core::diagnostics::log_line(&format!(
             "screen_translation request={request_id} stage=view_reflow result=failed error={error}"

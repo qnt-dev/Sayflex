@@ -3252,7 +3252,28 @@ fn clear_warning_edge_segment(
 pub(crate) fn apply_snapshot(
     preview: &ScreenTranslationWindow,
     snapshot: &ScreenResultSnapshot,
+    display_region: Option<PhysicalRect>,
 ) -> Result<Vec<BlockLayout>, String> {
+    let measure_display = |region: PhysicalRect| {
+        rust_platform_windows::screen_result_logical_work_area((
+            region.x,
+            region.y,
+            region.width,
+            region.height,
+        ))
+        .ok()
+    };
+    let capture_display = measure_display(snapshot.crop_rect).unwrap_or((1280.0, 720.0, 1.0));
+    let result_display = display_region
+        .and_then(measure_display)
+        .unwrap_or(capture_display);
+    let (screen_width, screen_height, pixel_to_logical) = result_display;
+    if result_display != capture_display && preview.get_screen_preserved_min_height() == 0.0 {
+        let min_height =
+            (preview.get_screen_content_height() + 38.0 + preview.get_screen_notice_height())
+                .min(340.0);
+        preview.set_screen_preserved_min_height(min_height);
+    }
     let requested_mode = preview.get_screen_view_mode();
     apply_route_capabilities(preview, snapshot.route_capabilities);
     preview.set_screen_copy_ready_blocks(
@@ -3298,14 +3319,6 @@ pub(crate) fn apply_snapshot(
             confidence_milli: block.confidence_milli,
         })
         .collect::<Vec<_>>();
-    let (screen_width, screen_height, pixel_to_logical) =
-        rust_platform_windows::screen_result_logical_work_area((
-            snapshot.crop_rect.x,
-            snapshot.crop_rect.y,
-            snapshot.crop_rect.width,
-            snapshot.crop_rect.height,
-        ))
-        .unwrap_or((1280.0, 720.0, 1.0));
     // Reserve room for the footer in the initial fit, regardless of its
     // current visibility, so translation status cannot change the image scale.
     let work_area = LogicalWorkArea {
@@ -3550,8 +3563,11 @@ pub(crate) fn apply_snapshot(
     preview.set_screen_image_content_width(plan.image_width as f32);
     preview.set_screen_image_content_height(plan.image_height as f32);
     preview.set_screen_total_content_height(plan.content_height as f32);
-    preview.set_screen_content_width(plan.content_width as f32);
-    preview.set_screen_content_height(plan.viewport_height as f32);
+    // After a monitor change, reflow the canvas inside the user's current window.
+    if preview.get_screen_preserved_min_height() == 0.0 {
+        preview.set_screen_content_width(plan.content_width as f32);
+        preview.set_screen_content_height(plan.viewport_height as f32);
+    }
     preview.set_screen_image_expired(snapshot.crop.is_none());
     preview.set_screen_view_mode(visible_ui_mode(requested_mode, snapshot.crop.is_some()));
     if snapshot.crop.is_none()
@@ -7857,6 +7873,44 @@ mod tests {
             fitted_viewport(crop_size(900, 600), work_area, 0.5),
             (450, 300)
         );
+    }
+
+    #[test]
+    fn moving_a_result_keeps_image_and_source_hit_target_at_native_pixel_size() {
+        let bounds = local_rect(450, 210, 90, 30);
+        let blocks = [BlockLayoutInput {
+            block_id: ScreenBlockId::from("heading"),
+            source: "Heading".into(),
+            translation: "Heading".into(),
+            bounds,
+            fragments: vec![bounds],
+            quad: None,
+            fragment_quads: vec![],
+            complete: true,
+            confidence_milli: 1000,
+        }];
+        let layout = |device_scale: f32| {
+            super::plan_screen_result_layout_for_display(
+                crop_size(900, 600),
+                &blocks,
+                ResultViewMode::Original,
+                LogicalWorkArea {
+                    width: 1280.0,
+                    height: 720.0,
+                },
+                &normal_measurer(),
+                None,
+                1.0 / device_scale,
+            )
+        };
+        for (device_scale, expected_width) in [(1.0, 900), (1.5, 600)] {
+            let plan = layout(device_scale);
+            let row = &plan.blocks[0];
+            assert_eq!(plan.image_width, expected_width);
+            assert!((plan.image_width as f32 * device_scale - 900.0).abs() < 0.1);
+            assert!((row.source_x * device_scale - 450.0).abs() < 0.1);
+            assert!((row.source_width * device_scale - 90.0).abs() < 0.1);
+        }
     }
 
     #[test]

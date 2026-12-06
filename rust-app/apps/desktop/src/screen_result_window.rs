@@ -17,7 +17,8 @@ use std::{
 
 use rust_protocol::{PhysicalRect, RequestId};
 use slint::{
-    ComponentHandle, Model, PhysicalPosition, PhysicalSize, winit_030::WinitWindowAccessor,
+    ComponentHandle, Model, PhysicalPosition, PhysicalSize,
+    winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent},
 };
 
 use crate::{
@@ -87,6 +88,8 @@ pub(crate) struct ScreenResultReplacementView {
     scroll: (f32, f32),
     pinned: bool,
     pose: Option<(PhysicalPosition, PhysicalSize)>,
+    content_size: (f32, f32),
+    preserved_min_height: f32,
 }
 
 #[derive(Clone)]
@@ -110,7 +113,11 @@ pub(crate) struct ScreenResultWindowSlot {
 
 impl ScreenResultWindowSlot {
     pub(crate) fn apply_snapshot(&self, snapshot: &ScreenResultSnapshot) -> Result<(), String> {
-        let layout = screen_result_view::apply_snapshot(&self.window, snapshot)?;
+        let layout = screen_result_view::apply_snapshot(
+            &self.window,
+            snapshot,
+            self.result_layout_region(),
+        )?;
         self.capture_id.set(snapshot.capture_id);
         // Accepted partials can advance before the queued refresh updates the copy menu.
         {
@@ -140,6 +147,37 @@ impl ScreenResultWindowSlot {
             ));
         }
         Ok(())
+    }
+
+    fn result_layout_region(&self) -> Option<PhysicalRect> {
+        if self.is_presented() {
+            return self
+                .window
+                .window()
+                .with_winit_window(|native| {
+                    native.current_monitor().map(|monitor| {
+                        let position = monitor.position();
+                        let size = monitor.size();
+                        PhysicalRect {
+                            x: position.x,
+                            y: position.y,
+                            width: size.width,
+                            height: size.height,
+                        }
+                    })
+                })
+                .flatten();
+        }
+        // A fresh result fits the capture monitor. A replacement keeps the pose
+        // of the previous result, which may have moved before the retry.
+        self.inherited_pose
+            .get()
+            .map(|(position, size)| PhysicalRect {
+                x: position.x,
+                y: position.y,
+                width: size.width,
+                height: size.height,
+            })
     }
 
     pub(crate) fn replacement_view(&self) -> ScreenResultReplacementView {
@@ -178,6 +216,11 @@ impl ScreenResultWindowSlot {
             }),
             pinned: self.is_pinned(),
             pose,
+            content_size: (
+                window.get_screen_content_width(),
+                window.get_screen_content_height(),
+            ),
+            preserved_min_height: window.get_screen_preserved_min_height(),
         }
     }
 
@@ -185,6 +228,10 @@ impl ScreenResultWindowSlot {
         self.window.set_screen_view_mode(state.mode);
         self.pinned.set(state.pinned);
         self.window.set_pinned(state.pinned);
+        self.window.set_screen_content_width(state.content_size.0);
+        self.window.set_screen_content_height(state.content_size.1);
+        self.window
+            .set_screen_preserved_min_height(state.preserved_min_height);
         self.inherited_pose.set(state.pose);
         self.inherited_scroll.set(Some(state.scroll));
     }
@@ -923,6 +970,21 @@ fn wire_screen_result_window(window: &ScreenTranslationWindow) {
                     mode,
                 });
             }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        window.window().on_winit_window_event(move |_, event| {
+            if matches!(event, WindowEvent::ScaleFactorChanged { .. })
+                && let Some(window) = weak.upgrade()
+                && window.get_prepared()
+                && let Some(window_handle) = slint_window_handle(window.window())
+            {
+                // Reflow after Slint has processed the DPI event. The normal
+                // view refresh leaves the user's native window pose in place.
+                dispatch_runtime_event(RuntimeEvent::ScreenResultDpiChanged { window_handle });
+            }
+            EventResult::Propagate
         });
     }
     {
