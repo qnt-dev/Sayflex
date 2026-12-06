@@ -241,15 +241,26 @@ impl ScreenshotStore {
         }
 
         let image_was_missing = !image.is_file();
-        if image_was_missing {
-            write_png(&image_temporary, crop)?;
-            rust_platform_windows::replace_file_atomically(
-                &image,
-                &image_temporary,
-                &image_previous,
-            )?;
+        // Prepare the sidecar before publishing a new PNG. A failed sidecar
+        // write must not leave a capture on disk that history cannot open.
+        let staged = write_json(&document_temporary, &metadata).and_then(|()| {
+            if image_was_missing {
+                write_png(&image_temporary, crop)?;
+                rust_platform_windows::replace_file_atomically(
+                    &image,
+                    &image_temporary,
+                    &image_previous,
+                )?;
+            }
+            Ok(())
+        });
+        if let Err(error) = staged {
+            let _ = fs::remove_file(&document_temporary);
+            if image_was_missing {
+                let _ = fs::remove_file(&image_temporary);
+            }
+            return Err(error);
         }
-        write_json(&document_temporary, &metadata)?;
         if let Err(error) = rust_platform_windows::replace_file_atomically(
             &document,
             &document_temporary,
@@ -1775,6 +1786,35 @@ mod tests {
         }));
         let forbidden = ["Desktop", "Capture"].concat();
         assert!(!include_str!("screenshot_store.rs").contains(&forbidden));
+    }
+
+    #[test]
+    fn failed_staging_leaves_no_capture_and_allows_the_same_capture_to_retry() {
+        for blocked_suffix in ["json.tmp", "png.tmp"] {
+            let directory = tempdir().unwrap();
+            let path = directory.path();
+            let store = ScreenshotStore::open_at(path, ScreenshotRetention::default()).unwrap();
+            let request_id = RequestId::new();
+            let stem = super::request_stem(request_id);
+            let blocker = path.join(format!("{stem}.{blocked_suffix}"));
+            fs::create_dir(&blocker).unwrap();
+
+            assert!(
+                store
+                    .persist_crop(metadata(request_id, 100, 200), &frame(7))
+                    .is_err()
+            );
+            assert!(blocker.is_dir());
+            assert!(!path.join(format!("{stem}.png")).exists());
+            assert!(!path.join(format!("{stem}.json")).exists());
+            assert_eq!(fs::read_dir(path).unwrap().count(), 1);
+
+            fs::remove_dir(&blocker).unwrap();
+            store
+                .persist_crop(metadata(request_id, 100, 200), &frame(7))
+                .unwrap();
+            assert_eq!(store.load_crop(request_id).unwrap().unwrap().crop, frame(7));
+        }
     }
 
     #[test]
