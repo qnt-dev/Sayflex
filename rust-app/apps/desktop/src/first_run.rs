@@ -72,7 +72,7 @@ pub(crate) fn configure_first_run_window(
 }
 
 pub(crate) fn request_first_run_choice(
-    instance_name: &str,
+    set_activation_target: impl FnOnce(slint::Weak<FirstRunWindow>),
 ) -> Result<Option<FirstRunChoice>, Box<dyn Error>> {
     let window = FirstRunWindow::new()?;
     let speech_model_id = configure_first_run_window(&window, true)?;
@@ -90,19 +90,9 @@ pub(crate) fn request_first_run_choice(
         let _ = slint::quit_event_loop();
     });
 
-    let weak = window.as_weak();
-    let _activation = rust_platform_windows::listen_for_activation(instance_name, move || {
-        let weak = weak.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(window) = weak.upgrade()
-                && let Some(handle) = crate::slint_window_handle(window.window())
-            {
-                rust_platform_windows::activate_window(handle);
-            }
-        });
-    });
     window.show()?;
     configure_standard_app_window(&window, "First run");
+    set_activation_target(window.as_weak());
     slint::run_event_loop()?;
     window.hide()?;
     Ok(decision.get())

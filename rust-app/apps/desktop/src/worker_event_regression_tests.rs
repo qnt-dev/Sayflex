@@ -3,6 +3,188 @@ use rust_protocol::{InputHostEvent, TranslationWorkerEvent};
 use super::{RuntimeEvent, WorkerKind};
 
 #[test]
+fn translator_model_wait_expires_independently_of_explicit_pack_install() {
+    use std::time::Instant;
+
+    use rust_protocol::{
+        RequestId, SpeechOutputMode, TranslationLanguage, TranslationLanguagePolicy,
+    };
+
+    use super::{
+        AppState, ModelWaitFailure, PendingTranslation, QueuedModelTranslation, SavedSettings,
+        SpeechBackend, TRANSLATION_DEADLINE, TranslationOrigin,
+    };
+
+    let mut app = AppState::new(
+        "unused".into(),
+        SpeechOutputMode::OriginalLanguage,
+        SpeechBackend::Cpu,
+        &SavedSettings::default(),
+    );
+    let started = Instant::now();
+    let deadline = started + TRANSLATION_DEADLINE;
+    let request_id = RequestId::new();
+    app.queued_model_translation = Some(QueuedModelTranslation {
+        catalog_id: "fixture".into(),
+        request_id,
+        pending: PendingTranslation {
+            origin: TranslationOrigin::Translator,
+            source_text: "text".into(),
+            source_language: None,
+            target_language: None,
+            language_policy: TranslationLanguagePolicy {
+                primary: TranslationLanguage::English,
+                secondary: TranslationLanguage::German,
+            },
+            started,
+            request_started_unix_ms: 0,
+            first_partial_shown: false,
+            stable_paragraphs: None,
+        },
+        model_wait_deadline: None,
+    });
+
+    assert!(!app.model_wait_has_timed_out(deadline));
+    assert!(
+        app.take_failed_translator_wait(ModelWaitFailure::Timeout(deadline))
+            .is_none()
+    );
+    assert!(
+        app.take_failed_translator_wait(ModelWaitFailure::WorkerExit)
+            .is_none()
+    );
+
+    app.queued_model_translation
+        .as_mut()
+        .unwrap()
+        .model_wait_deadline = Some(deadline);
+    assert!(!app.model_wait_has_timed_out(started));
+    assert!(app.model_wait_has_timed_out(deadline));
+    assert_eq!(
+        app.take_failed_translator_wait(ModelWaitFailure::Timeout(deadline))
+            .map(|queued| queued.request_id),
+        Some(request_id)
+    );
+    assert!(app.queued_model_translation.is_none());
+}
+
+#[cfg(feature = "screen-translation")]
+#[test]
+fn stale_model_wait_timeout_leaves_the_new_screen_request_pending() {
+    use std::time::Instant;
+
+    use rust_protocol::{PhysicalRect, RequestId, SpeechOutputMode};
+
+    use super::{
+        AppState, ModelWaitFailure, SavedSettings, ScreenTranslationRequest, SpeechBackend,
+        TRANSLATION_DEADLINE, WaitingForModel,
+    };
+
+    let mut app = AppState::new(
+        "unused".into(),
+        SpeechOutputMode::OriginalLanguage,
+        SpeechBackend::Cpu,
+        &SavedSettings::default(),
+    );
+    let old_deadline = Instant::now();
+    let request_id = RequestId::new();
+    app.queued_screen_translation = Some(WaitingForModel {
+        request: ScreenTranslationRequest {
+            request_id,
+            anchor: PhysicalRect {
+                x: 0,
+                y: 0,
+                width: 20,
+                height: 20,
+            },
+            request_started_unix_ms: 0,
+            source_language: None,
+            target_language: None,
+        },
+        deadline: old_deadline + TRANSLATION_DEADLINE,
+    });
+
+    assert!(
+        app.take_failed_screen_wait(ModelWaitFailure::Timeout(old_deadline))
+            .is_none()
+    );
+    assert_eq!(
+        app.take_failed_screen_wait(ModelWaitFailure::WorkerExit)
+            .map(|request| request.request_id),
+        Some(request_id)
+    );
+    assert!(app.queued_screen_translation.is_none());
+}
+
+#[test]
+fn local_selection_model_wait_expires_and_worker_exit_drains_the_next_wait() {
+    use std::time::{Duration, Instant};
+
+    use rust_protocol::{RequestId, SpeechOutputMode, TargetSnapshot};
+
+    use super::{
+        AppState, ModelWaitFailure, SavedSettings, SelectionReleaseGate,
+        SelectionTranslationRequest, SpeechBackend, TRANSLATION_DEADLINE, TranslationDelivery,
+        WaitingForModel,
+    };
+
+    let mut app = AppState::new(
+        "unused".into(),
+        SpeechOutputMode::OriginalLanguage,
+        SpeechBackend::Cpu,
+        &SavedSettings::default(),
+    );
+    let now = Instant::now();
+    let queue = |app: &mut AppState, deadline| {
+        let request_id = RequestId::new();
+        app.selection_release_gates
+            .insert(request_id, SelectionReleaseGate::Pending);
+        app.queued_selection_translation = Some(WaitingForModel {
+            request: SelectionTranslationRequest {
+                request_id,
+                target: TargetSnapshot::default(),
+                text: "selection".into(),
+                delivery: TranslationDelivery::Preview,
+                request_started_unix_ms: 0,
+                source_language: None,
+                target_language: None,
+            },
+            deadline,
+        });
+        request_id
+    };
+
+    let deadline = now + TRANSLATION_DEADLINE;
+    let expired = queue(&mut app, deadline);
+    assert!(
+        app.take_failed_selection_wait(ModelWaitFailure::Timeout(
+            deadline - Duration::from_secs(1)
+        ))
+        .is_none()
+    );
+    assert!(app.selection_release_gates.contains_key(&expired));
+    assert_eq!(
+        app.take_failed_selection_wait(ModelWaitFailure::Timeout(deadline))
+            .map(|request| request.request_id),
+        Some(expired)
+    );
+    assert!(!app.selection_release_gates.contains_key(&expired));
+
+    let next = queue(&mut app, deadline + TRANSLATION_DEADLINE);
+    assert!(
+        app.take_failed_selection_wait(ModelWaitFailure::Timeout(deadline))
+            .is_none()
+    );
+    assert_eq!(
+        app.take_failed_selection_wait(ModelWaitFailure::WorkerExit)
+            .map(|request| request.request_id),
+        Some(next)
+    );
+    assert!(!app.selection_release_gates.contains_key(&next));
+    assert!(app.queued_selection_translation.is_none());
+}
+
+#[test]
 fn speech_install_failure_and_cancel_replace_stale_preparing_footer() {
     use std::{cell::RefCell, rc::Rc};
 

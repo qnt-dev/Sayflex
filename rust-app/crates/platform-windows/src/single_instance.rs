@@ -9,36 +9,42 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow},
 };
 
-pub struct SingleInstanceGuard(HANDLE);
+pub struct SingleInstanceGuard {
+    mutex: HANDLE,
+    activation: HANDLE,
+}
 
 impl SingleInstanceGuard {
     /// Takes the per-user instance mutex. When another instance holds it, that
     /// instance is asked to show its window before this one exits: a click on
     /// the shortcut used to do nothing visible while SayFlex sat in the tray.
     pub fn acquire(name: &str) -> Result<Option<Self>, String> {
+        // Keep the auto-reset event alive before publishing the mutex so a
+        // second launch can signal while the first is still preparing its UI.
+        let activation = create_activation_event(name);
         let wide = wide(name);
-        let handle = unsafe { CreateMutexW(ptr::null(), 0, wide.as_ptr()) };
-        if handle.is_null() {
+        let mutex = unsafe { CreateMutexW(ptr::null(), 0, wide.as_ptr()) };
+        let guard = Self { mutex, activation };
+        if mutex.is_null() {
             return Err("Windows could not create the single-instance mutex".to_owned());
         }
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            unsafe {
-                let _ = CloseHandle(handle);
-            }
             signal_running_instance(name);
             return Ok(None);
         }
-        Ok(Some(Self(handle)))
+        Ok(Some(guard))
     }
 }
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                let _ = CloseHandle(self.0);
+        unsafe {
+            if !self.mutex.is_null() {
+                let _ = CloseHandle(self.mutex);
             }
-            self.0 = ptr::null_mut();
+            if !self.activation.is_null() {
+                let _ = CloseHandle(self.activation);
+            }
         }
     }
 }
@@ -49,6 +55,11 @@ fn wide(value: &str) -> Vec<u16> {
 
 fn activation_event_name(instance_name: &str) -> Vec<u16> {
     wide(&format!("{instance_name}.Activate"))
+}
+
+fn create_activation_event(instance_name: &str) -> HANDLE {
+    let name = activation_event_name(instance_name);
+    unsafe { CreateEventW(ptr::null(), 0, 0, name.as_ptr()) }
 }
 
 fn signal_running_instance(instance_name: &str) {
@@ -84,10 +95,9 @@ pub fn listen_for_activation(
     instance_name: &str,
     on_activate: impl Fn() + Send + 'static,
 ) -> Result<ActivationListener, String> {
-    let name = activation_event_name(instance_name);
     let (activate, stop) = unsafe {
         // Auto-reset: one wake-up per signal.
-        let activate = CreateEventW(ptr::null(), 0, 0, name.as_ptr());
+        let activate = create_activation_event(instance_name);
         let stop = CreateEventW(ptr::null(), 1, 0, ptr::null());
         if activate.is_null() || stop.is_null() {
             if !activate.is_null() {
@@ -146,11 +156,26 @@ mod tests {
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
+            mpsc,
         },
         time::{Duration, Instant},
     };
 
     use super::{SingleInstanceGuard, listen_for_activation};
+
+    #[test]
+    fn a_second_instance_during_startup_wakes_the_listener_when_it_is_ready() {
+        let name = format!("Local\\SayFlex.Test.Startup.{}", std::process::id());
+        let _first = SingleInstanceGuard::acquire(&name).unwrap().unwrap();
+        assert!(SingleInstanceGuard::acquire(&name).unwrap().is_none());
+
+        let (woken, wake) = mpsc::channel();
+        let _listener = listen_for_activation(&name, move || {
+            let _ = woken.send(());
+        })
+        .unwrap();
+        wake.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
 
     #[test]
     fn a_second_instance_wakes_the_first_and_is_refused() {

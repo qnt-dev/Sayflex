@@ -37,8 +37,8 @@ use crate::{
     ActionPalette, AppState, AppTray, Fact, HISTORY_LIMIT, HistoryRow, HotkeyRow,
     MAX_TRANSLATION_BLUR_RADIUS, ModelRow, PendingCredential, PendingSelection, PendingTranslation,
     QueuedModelMatch, QueuedModelTranslation, RecordingOverlays, RuntimeEvent, SelectionChooser,
-    SelectionTranslationRequest, SettingsWindow, TextActionMode, TranslationDelivery,
-    TranslationOrigin, TranslatorWindow, begin_selection_translation,
+    SelectionTranslationRequest, SettingsWindow, TRANSLATION_DEADLINE, TextActionMode,
+    TranslationDelivery, TranslationOrigin, TranslatorWindow, begin_selection_translation,
     configure_standard_app_window, discard_matching_queued_model_translation,
     dispatch_or_defer_selection_replacement, dispatch_runtime_event, flow_sphere,
     localization::{UiLocale, UiText, active_locale, render, text},
@@ -3382,6 +3382,7 @@ pub(crate) fn wire_translator(
                 state.borrow_mut().queued_model_translation = Some(QueuedModelTranslation {
                     catalog_id: catalog_id.clone(),
                     request_id,
+                    model_wait_deadline: Some(pending.started + TRANSLATION_DEADLINE),
                     pending,
                 });
                 if reload_on_next_use

@@ -389,6 +389,7 @@ enum RuntimeEvent {
         request_id: RequestId,
     },
     ConfirmQueuedModelInstall,
+    TranslationModelWaitWatchdog,
     ScreenSelectionPointer(rust_platform_windows::region_selection::PointerEvent),
     ScreenSelectionWatchdog {
         request_id: RequestId,
@@ -684,6 +685,8 @@ struct QueuedModelTranslation {
     catalog_id: String,
     request_id: RequestId,
     pending: PendingTranslation,
+    /// Only a request waiting for an existing local model has this deadline.
+    model_wait_deadline: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -774,6 +777,7 @@ fn confirm_queued_model_install(runtime: &RuntimeUi) {
         .borrow()
         .queued_model_translation
         .as_ref()
+        .filter(|queued| queued.model_wait_deadline.is_none())
         .map(|queued| {
             (
                 queued.catalog_id.clone(),
@@ -911,6 +915,44 @@ struct ScreenTranslationRequest {
     target_language: Option<TranslationLanguage>,
 }
 
+const TRANSLATION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(180);
+
+struct WaitingForModel<T> {
+    request: T,
+    deadline: Instant,
+}
+
+impl<T> WaitingForModel<T> {
+    fn new(request: T) -> Self {
+        Self {
+            request,
+            deadline: Instant::now() + TRANSLATION_DEADLINE,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ModelWaitFailure {
+    Timeout(Instant),
+    WorkerExit,
+}
+
+impl ModelWaitFailure {
+    fn matches(self, deadline: Instant) -> bool {
+        match self {
+            Self::Timeout(now) => now >= deadline,
+            Self::WorkerExit => true,
+        }
+    }
+
+    fn feedback(self) -> (UiText, &'static str) {
+        match self {
+            Self::Timeout(_) => (UiText::TranslationFailedTryAgain, "ModelWaitTimeout"),
+            Self::WorkerExit => (UiText::WorkerUnavailable, "WorkerExit"),
+        }
+    }
+}
+
 struct PendingInsertLast {
     session_id: Option<SessionId>,
     target: TargetSnapshot,
@@ -1012,9 +1054,9 @@ struct AppState {
     /// installed. The installer owns the model operation; this keeps the one
     /// original request so it can resume without making the user click twice.
     queued_model_translation: Option<QueuedModelTranslation>,
-    queued_selection_translation: Option<SelectionTranslationRequest>,
+    queued_selection_translation: Option<WaitingForModel<SelectionTranslationRequest>>,
     #[cfg(feature = "screen-translation")]
-    queued_screen_translation: Option<ScreenTranslationRequest>,
+    queued_screen_translation: Option<WaitingForModel<ScreenTranslationRequest>>,
     translation_history: Vec<TranslationHistoryEntry>,
     /// Installs in flight, by catalog id. The workers report progress for
     /// exactly as long as a download runs, so an entry here is the same fact
@@ -1288,6 +1330,59 @@ impl AppState {
         }
     }
 
+    fn model_wait_has_timed_out(&self, now: Instant) -> bool {
+        let failure = ModelWaitFailure::Timeout(now);
+        #[cfg(feature = "screen-translation")]
+        if self
+            .queued_screen_translation
+            .as_ref()
+            .is_some_and(|wait| failure.matches(wait.deadline))
+        {
+            return true;
+        }
+        self.queued_selection_translation
+            .as_ref()
+            .is_some_and(|wait| failure.matches(wait.deadline))
+            || self
+                .queued_model_translation
+                .as_ref()
+                .and_then(|queued| queued.model_wait_deadline)
+                .is_some_and(|deadline| failure.matches(deadline))
+    }
+
+    fn take_failed_selection_wait(
+        &mut self,
+        failure: ModelWaitFailure,
+    ) -> Option<SelectionTranslationRequest> {
+        let wait = self
+            .queued_selection_translation
+            .take_if(|wait| failure.matches(wait.deadline))?;
+        self.selection_release_gates
+            .remove(&wait.request.request_id);
+        Some(wait.request)
+    }
+
+    fn take_failed_translator_wait(
+        &mut self,
+        failure: ModelWaitFailure,
+    ) -> Option<QueuedModelTranslation> {
+        self.queued_model_translation.take_if(|queued| {
+            queued
+                .model_wait_deadline
+                .is_some_and(|deadline| failure.matches(deadline))
+        })
+    }
+
+    #[cfg(feature = "screen-translation")]
+    fn take_failed_screen_wait(
+        &mut self,
+        failure: ModelWaitFailure,
+    ) -> Option<ScreenTranslationRequest> {
+        self.queued_screen_translation
+            .take_if(|wait| failure.matches(wait.deadline))
+            .map(|wait| wait.request)
+    }
+
     fn latest_transcript(&self) -> Option<&Transcript> {
         self.registry
             .latest_transcript()
@@ -1502,6 +1597,46 @@ fn run_desktop() -> Result<(), Box<dyn Error>> {
     let mut run_session =
         rust_app_core::lifecycle::RunSession::begin(&data_root(), env!("CARGO_PKG_VERSION"))?;
     let settings = SettingsWindow::new()?;
+    let first_run_target = Arc::new(Mutex::new(None::<slint::Weak<FirstRunWindow>>));
+    // Keep one listener through first run and resolve its target on the UI
+    // thread, where a queued activation can follow the window handoff.
+    let _activation = {
+        let settings = settings.as_weak();
+        let first_run_target = Arc::clone(&first_run_target);
+        rust_platform_windows::listen_for_activation(&instance_name, move || {
+            let settings = settings.clone();
+            let first_run_target = Arc::clone(&first_run_target);
+            let _ = slint::invoke_from_event_loop(move || {
+                let first_run = first_run_target
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .and_then(slint::Weak::upgrade);
+                if let Some(window) = first_run {
+                    if let Some(handle) = slint_window_handle(window.window()) {
+                        rust_platform_windows::activate_window(handle);
+                    }
+                    return;
+                }
+                let Some(settings) = settings.upgrade() else {
+                    return;
+                };
+                rust_app_core::diagnostics::log_line(
+                    "desktop lifecycle=activated_by_second_launch",
+                );
+                let _ = settings_view::present_settings_window(&settings);
+                if let Some(handle) = slint_window_handle(settings.window()) {
+                    rust_platform_windows::activate_window(handle);
+                }
+            });
+        })
+        .map_err(|error| {
+            rust_app_core::diagnostics::log_line(&format!(
+                "desktop lifecycle=activation_listener_failed error={error}"
+            ));
+        })
+        .ok()
+    };
     settings_view::release_native_window_on_close(&settings);
     if rust_app_core::product::is_test_build() {
         settings.set_window_title("SayFlex Test".into());
@@ -1550,7 +1685,12 @@ fn run_desktop() -> Result<(), Box<dyn Error>> {
     let system_locale = rust_platform_windows::user_locale_name();
     slint::select_bundled_translation(saved_settings.ui_locale.resolved_code(&system_locale))?;
     if loaded_settings.needs_first_run_choice {
-        let Some(choice) = first_run::request_first_run_choice(&instance_name)? else {
+        let Some(choice) = first_run::request_first_run_choice(|window| {
+            *first_run_target
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(window);
+        })?
+        else {
             rust_app_core::diagnostics::log_line(
                 "desktop lifecycle=startup_aborted reason=first_run_not_confirmed",
             );
@@ -1856,9 +1996,7 @@ fn run_desktop() -> Result<(), Box<dyn Error>> {
             std::time::Duration::from_secs(5),
             move || {
                 const SPEECH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
-                const TRANSLATION_DEADLINE: std::time::Duration =
-                    std::time::Duration::from_secs(180);
-                let (stall_speech, stall_text) = {
+                let (stall_speech, stall_text, model_wait_timed_out) = {
                     let state = state.borrow();
                     let speech = state.registry.active_session().is_none()
                         && state.release_started.iter().any(|(id, started)| {
@@ -1870,8 +2008,11 @@ fn run_desktop() -> Result<(), Box<dyn Error>> {
                         .pending_translations
                         .values()
                         .any(|pending| pending.started.elapsed() >= TRANSLATION_DEADLINE);
-                    (speech, text)
+                    (speech, text, state.model_wait_has_timed_out(Instant::now()))
                 };
+                if model_wait_timed_out {
+                    dispatch_runtime_event(RuntimeEvent::TranslationModelWaitWatchdog);
+                }
                 let stall_screen = screen_translation
                     .borrow()
                     .translation_is_stalled(TRANSLATION_DEADLINE);
@@ -2001,31 +2142,6 @@ fn run_desktop() -> Result<(), Box<dyn Error>> {
         settings_view::present_settings_window(&settings)?;
     }
     settings.on_animation_wanted(visualizer::wake_animation);
-    // A second launch (the shortcut, the Start menu) shows these settings.
-    let _activation = {
-        let settings = settings.as_weak();
-        rust_platform_windows::listen_for_activation(&instance_name, move || {
-            let settings = settings.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                let Some(settings) = settings.upgrade() else {
-                    return;
-                };
-                rust_app_core::diagnostics::log_line(
-                    "desktop lifecycle=activated_by_second_launch",
-                );
-                let _ = settings_view::present_settings_window(&settings);
-                if let Some(handle) = slint_window_handle(settings.window()) {
-                    rust_platform_windows::activate_window(handle);
-                }
-            });
-        })
-        .map_err(|error| {
-            rust_app_core::diagnostics::log_line(&format!(
-                "desktop lifecycle=activation_listener_failed error={error}"
-            ));
-        })
-        .ok()
-    };
     tray.show()?;
     slint::run_event_loop()?;
     #[cfg(feature = "screen-translation")]
@@ -3484,6 +3600,9 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
         RuntimeEvent::ConfirmQueuedModelInstall => {
             confirm_queued_model_install(runtime);
         }
+        RuntimeEvent::TranslationModelWaitWatchdog => {
+            fail_waiting_for_translation_model(runtime, ModelWaitFailure::Timeout(Instant::now()));
+        }
         RuntimeEvent::SessionEnd(event) => {
             handle_session_end(event, runtime);
         }
@@ -4869,10 +4988,53 @@ const fn worker_exit_affects_dictation(kind: WorkerKind) -> bool {
     matches!(kind, WorkerKind::Input | WorkerKind::Speech)
 }
 
-/// Ends a translation request whose worker exited before answering.
+fn fail_waiting_for_translation_model(runtime: &RuntimeUi, failure: ModelWaitFailure) -> bool {
+    let (selection, translator) = {
+        let mut state = runtime.state.borrow_mut();
+        (
+            state.take_failed_selection_wait(failure),
+            state.take_failed_translator_wait(failure),
+        )
+    };
+    #[cfg(feature = "screen-translation")]
+    let screen = runtime.state.borrow_mut().take_failed_screen_wait(failure);
+    let (status, reason) = failure.feedback();
+    let message = state_text(&runtime.state, status);
+    if let Some(request) = selection.as_ref() {
+        set_status_problem(&runtime.settings, message);
+        rust_app_core::diagnostics::log_line(&format!(
+            "translation_pipeline request={} stage=failed kind={reason}",
+            request.request_id
+        ));
+    }
+    if let Some(queued) = translator {
+        fail_orphaned_translation(queued.request_id, queued.pending, failure, runtime);
+    }
+
+    #[cfg(feature = "screen-translation")]
+    if let Some(request) = screen {
+        let request_id = request.request_id;
+        let active = runtime
+            .screen_translation
+            .borrow()
+            .is_active_work_request(request_id);
+        if active {
+            runtime.screen_translation.borrow_mut().complete(request_id);
+            show_screen_translation_error(request_id, request.anchor, message, runtime);
+            rust_app_core::diagnostics::log_line(&format!(
+                "screen_translation request={request_id} stage=failed kind={reason}"
+            ));
+            return true;
+        }
+    }
+    selection.is_some()
+}
+
+/// Ends a translation request whose worker cannot answer.
 fn fail_orphaned_translation(
     request_id: RequestId,
     pending: PendingTranslation,
+    failure: ModelWaitFailure,
     runtime: &RuntimeUi,
 ) {
     runtime
@@ -4880,7 +5042,8 @@ fn fail_orphaned_translation(
         .borrow_mut()
         .selection_release_gates
         .remove(&request_id);
-    let message = state_text(&runtime.state, UiText::WorkerUnavailable);
+    let (status, reason) = failure.feedback();
+    let message = state_text(&runtime.state, status);
     match pending.origin {
         TranslationOrigin::Translator => {
             if let Some(translator) = runtime.translator.upgrade() {
@@ -4916,7 +5079,7 @@ fn fail_orphaned_translation(
         TranslationOrigin::ScreenRegion { .. } => {}
     }
     rust_app_core::diagnostics::log_line(&format!(
-        "translation_pipeline request={request_id} stage=failed kind=WorkerExit"
+        "translation_pipeline request={request_id} stage=failed kind={reason}"
     ));
 }
 
@@ -4995,6 +5158,8 @@ fn handle_worker_exit(
     // speech model's own task — so its exit must leave a recording, its
     // overlay and the healthy speech worker alone.
     let affects_dictation = worker_exit_affects_dictation(kind);
+    let failed_model_wait = kind == WorkerKind::Translation
+        && fail_waiting_for_translation_model(runtime, ModelWaitFailure::WorkerExit);
 
     #[cfg(feature = "screen-translation")]
     let failed_screen_translation = (kind == WorkerKind::Translation)
@@ -5078,7 +5243,7 @@ fn handle_worker_exit(
     // Requests the dead worker can no longer answer end visibly instead of
     // leaving the translator busy or a selection card waiting forever.
     for (request_id, pending) in orphaned_translations {
-        fail_orphaned_translation(request_id, pending, runtime);
+        fail_orphaned_translation(request_id, pending, ModelWaitFailure::WorkerExit, runtime);
     }
     if kind == WorkerKind::Input {
         settings_view::fail_translator_copy_on_worker_exit(
@@ -5181,10 +5346,11 @@ fn handle_worker_exit(
             // Reading that out of the sentence is what the old classifier got
             // wrong in both directions.
             match initialization {
-                Ok(()) => set_indicator_status(
+                Ok(()) if !failed_model_wait => set_indicator_status(
                     &runtime.settings,
                     state_text(&runtime.state, UiText::WorkerRestarted),
                 ),
+                Ok(()) => {}
                 Err(error) => {
                     rust_app_core::diagnostics::log_line(&format!(
                         "worker kind={kind:?} recovery=initialization_failed error={error}"
@@ -5281,7 +5447,7 @@ fn apply_screen_translation_cancellation(
             if state
                 .queued_screen_translation
                 .as_ref()
-                .is_some_and(|request| request.request_id == request_id)
+                .is_some_and(|wait| wait.request.request_id == request_id)
             {
                 state.queued_screen_translation = None;
             }
@@ -5867,13 +6033,14 @@ fn begin_screen_translation(request: ScreenTranslationRequest, runtime: &Runtime
         return false;
     }
     if !path_ready {
-        state.borrow_mut().queued_screen_translation = Some(ScreenTranslationRequest {
-            request_id,
-            anchor,
-            request_started_unix_ms,
-            source_language,
-            target_language,
-        });
+        state.borrow_mut().queued_screen_translation =
+            Some(WaitingForModel::new(ScreenTranslationRequest {
+                request_id,
+                anchor,
+                request_started_unix_ms,
+                source_language,
+                target_language,
+            }));
         if reload_on_next_use
             && let Some(catalog_id) = selected_catalog_id
             && let Err(error) = workers
@@ -7103,6 +7270,14 @@ fn begin_selection_translation(
         source_language,
         target_language,
     } = request;
+    {
+        let mut state = state.borrow_mut();
+        if let Some(wait) = state.queued_selection_translation.take() {
+            state
+                .selection_release_gates
+                .remove(&wait.request.request_id);
+        }
+    }
     let (
         enabled,
         selected_tier,
@@ -7147,15 +7322,16 @@ reason=translation_disabled"
         return;
     }
     if !path_ready {
-        state.borrow_mut().queued_selection_translation = Some(SelectionTranslationRequest {
-            request_id,
-            target,
-            text,
-            delivery,
-            request_started_unix_ms,
-            source_language,
-            target_language,
-        });
+        state.borrow_mut().queued_selection_translation =
+            Some(WaitingForModel::new(SelectionTranslationRequest {
+                request_id,
+                target,
+                text,
+                delivery,
+                request_started_unix_ms,
+                source_language,
+                target_language,
+            }));
         if reload_on_next_use
             && let Some(catalog_id) = selected_catalog_id
             && let Err(error) = workers
@@ -9029,7 +9205,7 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
             if let Some(probe) = runtime.screen_replay.as_ref() {
                 probe.borrow_mut().loaded_model_id = Some(catalog_id.clone());
             }
-            let (queued_selection_translation, queued_model_translation) = {
+            {
                 let mut state = state.borrow_mut();
                 state.selected_translation_model_id = Some(catalog_id.clone());
                 state.selected_translation_tier = Some(tier);
@@ -9042,20 +9218,7 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
                         model.installed = true;
                     }
                 }
-                let queued_selection = state.queued_selection_translation.take();
-                let queued_model = if state
-                    .queued_model_translation
-                    .as_ref()
-                    .is_some_and(|queued| queued.catalog_id == catalog_id)
-                {
-                    state.queued_model_translation.take()
-                } else {
-                    None
-                };
-                (queued_selection, queued_model)
-            };
-            #[cfg(feature = "screen-translation")]
-            let queued_screen_translation = state.borrow_mut().queued_screen_translation.take();
+            }
             let _ = save_settings(&state.borrow());
             sync_translation_models(settings, state);
             sync_action_settings(settings, state);
@@ -9071,9 +9234,27 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
                 translator,
                 state_text(state, UiText::ReadyDirectionDetected),
             );
-            if let Some(request) = queued_selection_translation {
+            // Readiness can arrive after the deadline and before the next watchdog tick.
+            fail_waiting_for_translation_model(runtime, ModelWaitFailure::Timeout(Instant::now()));
+            let queued_selection_translation =
+                state.borrow_mut().queued_selection_translation.take();
+            let queued_model_translation = state
+                .borrow_mut()
+                .queued_model_translation
+                .take_if(|queued| queued.catalog_id == catalog_id);
+            #[cfg(feature = "screen-translation")]
+            let queued_screen_translation = state
+                .borrow_mut()
+                .queued_screen_translation
+                .take()
+                .filter(|wait| {
+                    screen_translation
+                        .borrow()
+                        .is_active_work_request(wait.request.request_id)
+                });
+            if let Some(wait) = queued_selection_translation {
                 begin_selection_translation(
-                    request,
+                    wait.request,
                     settings,
                     translation_previews,
                     state,
@@ -9152,8 +9333,8 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
                 }
             }
             #[cfg(feature = "screen-translation")]
-            if let Some(request) = queued_screen_translation {
-                begin_screen_translation(request, runtime);
+            if let Some(wait) = queued_screen_translation {
+                begin_screen_translation(wait.request, runtime);
             }
         }
         TranslationWorkerEvent::ModelSelected { catalog_id, tier } => {
@@ -9651,6 +9832,7 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
                     catalog_id: offer.catalog_id.clone(),
                     request_id,
                     pending: pending_translation,
+                    model_wait_deadline: None,
                 });
                 match origin {
                     TranslationOrigin::Translator => {
@@ -9963,7 +10145,7 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
                     .borrow_mut()
                     .queued_selection_translation
                     .take()
-                    .map(|request| request.request_id)
+                    .map(|wait| wait.request.request_id)
             } else {
                 None
             };
@@ -9975,7 +10157,11 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
             }
             #[cfg(feature = "screen-translation")]
             let queued_screen = if request_id.is_none() {
-                state.borrow_mut().queued_screen_translation.take()
+                state
+                    .borrow_mut()
+                    .queued_screen_translation
+                    .take()
+                    .map(|wait| wait.request)
             } else {
                 None
             };
@@ -11537,6 +11723,7 @@ mod compact_model_install_tests {
         let mut queued = Some(QueuedModelTranslation {
             catalog_id: "firefox-de-en-v3".to_owned(),
             request_id: first_request,
+            model_wait_deadline: None,
             pending: PendingTranslation {
                 origin: TranslationOrigin::Translator,
                 source_text: "Hallo".to_owned(),
