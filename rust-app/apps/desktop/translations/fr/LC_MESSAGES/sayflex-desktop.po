@@ -1958,8 +1958,8 @@ msgstr "Enregistrement du PNG original…"
 msgid "Saving the translated PNG…"
 msgstr "Enregistrement du PNG traduit…"
 
-msgid "Translated PNG saved. Text applied to {applied} of {total} blocks."
-msgstr "PNG traduit enregistré. Texte ajouté dans {applied} blocs sur {total}."
+msgid "Translated PNG saved. Blocks with text applied: {applied} / {total}."
+msgstr "PNG traduit enregistré. Blocs avec texte ajouté : {applied} / {total}."
 
 msgid "Original PNG saved."
 msgstr "PNG original enregistré."

@@ -356,7 +356,7 @@ ScreenImageSaved|Original PNG saved.
 ScreenTranslatedImageSaving|Saving the translated PNG…
 ScreenTranslatedImagePreparing|Preparing the translated PNG…
 ScreenTranslatedImageNoLabels|No translated text fits on the image.
-ScreenTranslatedImageSaved|Translated PNG saved. Text applied to {applied} of {total} blocks.
+ScreenTranslatedImageSaved|Translated PNG saved. Blocks with text applied: {applied} / {total}.
 ScreenImageSaveFailed|Could not save the PNG. Check the destination and try again.
 ScreenImageDeleteFailed|Could not delete the screenshot. It may be open in another app.
 CompactModelDownloadOffer|Download {model} ({size}) to translate this language pair.

@@ -134,7 +134,8 @@ impl ExportReplay {
                 }
                 "translated" => {
                     let template = state_text(&runtime.state, UiText::ScreenTranslatedImageSaved);
-                    template.split_once("{applied}").is_some_and(|(prefix, _)| {
+                    // Localized templates may put either count first.
+                    template.split_once('{').is_some_and(|(prefix, _)| {
                         !prefix.is_empty() && notice.as_str().starts_with(prefix)
                     })
                 }

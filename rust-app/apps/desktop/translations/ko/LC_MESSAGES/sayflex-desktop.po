@@ -1958,8 +1958,8 @@ msgstr "원본 PNG 저장 중…"
 msgid "Saving the translated PNG…"
 msgstr "번역된 PNG를 저장하는 중…"
 
-msgid "Translated PNG saved. Text applied to {applied} of {total} blocks."
-msgstr "번역된 PNG를 저장했습니다. 전체 {total}개 블록 중 {applied}개에 텍스트를 적용했습니다."
+msgid "Translated PNG saved. Blocks with text applied: {applied} / {total}."
+msgstr "번역된 PNG를 저장했습니다. 텍스트를 적용한 블록: {applied} / {total}."
 
 msgid "Original PNG saved."
 msgstr "원본 PNG를 저장했습니다."
