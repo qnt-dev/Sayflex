@@ -1303,7 +1303,7 @@ pub(crate) trait SelectionEnvironment {
     fn teardown_surfaces(&mut self);
     fn arm_watchdog(&mut self, request_id: RequestId, after: Duration);
     fn disarm_watchdog(&mut self);
-    fn desktop_layout_current(&self) -> bool;
+    fn desktop_layout_current(&self, capture: &DesktopCapture) -> bool;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1430,7 +1430,9 @@ impl<E: SelectionEnvironment> ScreenSelectionCoordinator<E> {
     }
 
     pub(crate) fn handle_pointer(&mut self, event: PointerEvent) -> Option<SelectionTerminal> {
-        if !matches!(event, PointerEvent::Move { .. }) && !self.environment.desktop_layout_current()
+        let capture = &self.active.as_ref()?.capture;
+        if !matches!(event, PointerEvent::Move { .. })
+            && !self.environment.desktop_layout_current(capture)
         {
             return self.desktop_disconnected();
         }
@@ -1648,6 +1650,9 @@ impl SelectionEnvironment for DesktopSelectionEnvironment {
             return Ok(SurfacePresentation::Preparing);
         }
         surfaces.verify_regions(&current_regions)?;
+        if !capture.captured_gdi_layout_is_current() {
+            return Err(SELECTION_LAYOUT_CHANGED.into());
+        }
         surfaces.present(capture)?;
         self.surface_ready_deadline = None;
         self.surface_ready_retry.stop();
@@ -1689,7 +1694,7 @@ impl SelectionEnvironment for DesktopSelectionEnvironment {
         self.watchdog.stop();
     }
 
-    fn desktop_layout_current(&self) -> bool {
+    fn desktop_layout_current(&self, capture: &DesktopCapture) -> bool {
         let Ok(current) = rust_platform_windows::region_selection::attached_monitor_regions()
         else {
             return false;
@@ -1697,6 +1702,7 @@ impl SelectionEnvironment for DesktopSelectionEnvironment {
         self.surfaces
             .as_ref()
             .is_some_and(|surfaces| surfaces.regions_match(&current))
+            && capture.captured_gdi_layout_is_current()
     }
 }
 
@@ -2266,7 +2272,7 @@ mod tests {
 
         fn disarm_watchdog(&mut self) {}
 
-        fn desktop_layout_current(&self) -> bool {
+        fn desktop_layout_current(&self, _capture: &DesktopCapture) -> bool {
             self.layout_current
         }
     }
@@ -2317,6 +2323,32 @@ mod tests {
                 "selected:-10,10,30,20",
             ]
         );
+    }
+
+    #[test]
+    fn a_layout_change_during_drag_prevents_submitting_the_frozen_crop() {
+        let mut coordinator = ScreenSelectionCoordinator::new(FakeEnvironment::successful());
+        assert!(coordinator.begin(RequestId::new()).is_none());
+        assert!(
+            coordinator
+                .handle_pointer(PointerEvent::Down { x: -10, y: 10 })
+                .is_none()
+        );
+        coordinator.environment.layout_current = false;
+        assert!(
+            coordinator
+                .handle_pointer(PointerEvent::Move { x: 20, y: 30 })
+                .is_none()
+        );
+
+        assert!(matches!(
+            coordinator.handle_pointer(PointerEvent::Up { x: 20, y: 30 }),
+            Some(SelectionTerminal::Failed {
+                error: super::SelectionFailure::Runtime(error),
+                ..
+            }) if error == super::SELECTION_LAYOUT_CHANGED
+        ));
+        assert_eq!(coordinator.environment().visible_surfaces, 0);
     }
 
     #[test]

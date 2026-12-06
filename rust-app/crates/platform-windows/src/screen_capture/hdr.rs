@@ -1,15 +1,12 @@
 use std::{mem::size_of, num::NonZeroU32, sync::OnceLock};
 
-use windows::Win32::{
-    Devices::Display::{
-        DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-        DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
-        DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
-        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
-        QueryDisplayConfig,
-    },
-    Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS},
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
 };
+
+use super::display_layout::active_display_paths;
 
 /// The DXGI GDI name identifies the CCD source. SDR white belongs to its target.
 /// If a cloned source has conflicting targets, keep the legacy DXGI conversion.
@@ -56,42 +53,6 @@ pub(super) fn sdr_white_level(device_name: &[u16; 32]) -> Option<NonZeroU32> {
 fn wide_name(buffer: &[u16; 32]) -> Option<&[u16]> {
     let end = buffer.iter().position(|&unit| unit == 0)?;
     (end > 0).then_some(&buffer[..end])
-}
-
-fn active_display_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
-    // The topology can change between measuring and filling its buffers.
-    for _ in 0..3 {
-        let mut path_count = 0;
-        let mut mode_count = 0;
-        if unsafe {
-            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
-        } != ERROR_SUCCESS
-        {
-            return None;
-        }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-        // The sizes above describe the allocated buffers. No topology ID is
-        // allowed with QDC_ONLY_ACTIVE_PATHS.
-        let result = unsafe {
-            QueryDisplayConfig(
-                QDC_ONLY_ACTIVE_PATHS,
-                &mut path_count,
-                paths.as_mut_ptr(),
-                &mut mode_count,
-                modes.as_mut_ptr(),
-                None,
-            )
-        };
-        if result == ERROR_SUCCESS {
-            paths.truncate(path_count as usize);
-            return Some(paths);
-        }
-        if result != ERROR_INSUFFICIENT_BUFFER {
-            return None;
-        }
-    }
-    None
 }
 
 /// Converts compositor FP16 scRGB into the existing opaque SDR RGBA8 format.

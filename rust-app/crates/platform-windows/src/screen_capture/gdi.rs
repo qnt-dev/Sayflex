@@ -15,6 +15,7 @@ use rust_protocol::PhysicalRect;
 
 use super::{
     CaptureError, CapturedOutput, DesktopCapture, DesktopCaptureBackend, Rotation,
+    display_layout::{DisplayLayout, active_layout},
     next_capture_generation,
 };
 
@@ -28,6 +29,7 @@ impl DesktopCaptureBackend for GdiDesktopCaptureBackend {
 }
 
 fn capture_virtual_desktop() -> Result<DesktopCapture, CaptureError> {
+    let layout_before = active_layout();
     // GetSystemMetrics reports the virtual desktop in the calling process's
     // physical coordinate space. SayFlex opts into per-monitor DPI awareness
     // before constructing its UI, so no logical-pixel conversion belongs here.
@@ -122,17 +124,18 @@ fn capture_virtual_desktop() -> Result<DesktopCapture, CaptureError> {
             SRCCOPY | CAPTUREBLT,
         );
         let flushed = copied != 0 && GdiFlush() != 0;
-        let result = if let Err(error) = gdi_copy_is_readable(copied != 0, flushed) {
-            Err(error)
-        } else {
+        let result = gdi_copy_is_readable(copied != 0, flushed).and_then(|()| {
+            let layout = DisplayLayout::stable_for_capture(layout_before, active_layout())?;
             let bgra = slice::from_raw_parts(bits.cast::<u8>(), byte_len);
             let mut rgba = vec![0_u8; byte_len];
             for (source, target) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
                 target.copy_from_slice(&[source[2], source[1], source[0], u8::MAX]);
             }
-            CapturedOutput::try_new(bounds, Rotation::Identity, 1_000, stride, rgba)
-                .and_then(|output| DesktopCapture::try_new(next_capture_generation(), vec![output]))
-        };
+            let output = CapturedOutput::try_new(bounds, Rotation::Identity, 1_000, stride, rgba)?;
+            let mut capture = DesktopCapture::try_new(next_capture_generation(), vec![output])?;
+            capture.gdi_layout = layout;
+            Ok(capture)
+        });
 
         let _ = SelectObject(memory_dc, previous);
         let _ = DeleteObject(bitmap);

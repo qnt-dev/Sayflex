@@ -7,6 +7,8 @@ use thiserror::Error;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(windows)]
+mod display_layout;
+#[cfg(windows)]
 mod dxgi;
 #[cfg(windows)]
 mod gdi;
@@ -221,6 +223,8 @@ pub struct DesktopCapture {
     outputs: Vec<CapturedOutput>,
     bounds: PhysicalRect,
     backend: CaptureBackendKind,
+    #[cfg(windows)]
+    gdi_layout: Option<display_layout::DisplayLayout>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -258,6 +262,8 @@ impl DesktopCapture {
             outputs,
             bounds,
             backend: CaptureBackendKind::Unknown,
+            #[cfg(windows)]
+            gdi_layout: None,
         })
     }
 
@@ -274,6 +280,17 @@ impl DesktopCapture {
     #[must_use]
     pub const fn backend(&self) -> CaptureBackendKind {
         self.backend
+    }
+
+    /// Checks the topology saved with a GDI capture. When no snapshot was
+    /// available, callers still use the ordinary capture rectangle checks.
+    #[must_use]
+    pub fn captured_gdi_layout_is_current(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(captured_layout) = &self.gdi_layout {
+            return display_layout::active_layout().as_ref() == Some(captured_layout);
+        }
+        true
     }
 
     fn with_backend(mut self, backend: CaptureBackendKind) -> Self {
