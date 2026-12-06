@@ -6,7 +6,13 @@
       "language": "auto",
       "category": "desktop-form",
       "sha256": "3711b473b5d1b6230e422e9b14646e4a58d01e2d7c8f2e8388f43c9682aa058b",
-      "expected": "Options: Navigation wraps around\nShow animation when switching: Slide\nShow on-screen display when switching: 1000 ms\nShow desktop layout indicators"
+      "expected": "Options: Navigation wraps around\nShow animation when switching: Slide\nShow on-screen display when switching: 1000 ms\nShow desktop layout indicators",
+      "reference_visual_rows": [
+        [0.13484848, 0.07142857, 0.48787879, 0.17460317],
+        [0.25757576, 0.31746032, 0.62272727, 0.42063492],
+        [0.25757576, 0.6031746, 0.72272727, 0.70634921],
+        [0.29242424, 0.84920635, 0.57878788, 0.95238095]
+      ]
     },
     {
       "file": "ubuntu-hardware-settings.png",
@@ -20,14 +26,24 @@
       "language": "auto",
       "category": "document",
       "sha256": "739dfab72bf5a9c9bbdec3a682f8a20fbe976dec0ccdef912e06d5ec913e5e12",
-      "expected": "Writer\nСвободный текстовый процессор"
+      "expected": "Writer\nСвободный текстовый процессор",
+      "reference_visual_rows": [
+        [0.4330413, 0.3537415, 0.56821026, 0.44897959],
+        [0.09887359, 0.51360544, 0.42803504, 0.57482993]
+      ]
     },
     {
       "file": "mediawiki-dark-appearance.png",
       "language": "auto",
       "category": "web-menu",
       "sha256": "091545be88c7a311effdac382cb933bc997e802cf9ba64b7c46ec96b02c86aac",
-      "expected": "Color\nAutomatic\nLight\nDark"
+      "expected": "Color\nAutomatic\nLight\nDark",
+      "reference_visual_rows": [
+        [0.13043478, 0.03787879, 0.26956522, 0.11363636],
+        [0.24782609, 0.31818182, 0.5173913, 0.39393939],
+        [0.25217391, 0.56060606, 0.37826087, 0.65909091],
+        [0.25217391, 0.8030303, 0.37391304, 0.87878788]
+      ]
     },
     {
       "file": "inkscape-japanese-menu.png",

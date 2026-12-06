@@ -8,8 +8,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
+use super::application_text;
+use super::geometry::measure_row_geometry;
 use super::metrics::{character_edits, normalized_cer, word_counts};
-use super::{Args, Fixture, WorkerSession, application_text, sha256_file, worker_lines};
+use super::{
+    Args, Fixture, WorkerSession, application_visual_rows, paragraph_text, sha256_file,
+    worker_lines,
+};
 
 #[derive(Deserialize)]
 struct GroundTruth {
@@ -116,7 +122,23 @@ pub(super) fn measure(
         let (id, event, time) = session.read_image(&image, policy)?;
         let (lines, elapsed_ms) = worker_lines(id, event, time)
             .with_context(|| format!("recognize {}", path.display()))?;
-        let actual = application_text(&lines);
+        let visual_rows = application_visual_rows(&lines);
+        let paragraphs = reconstruct_visual_paragraphs(&visual_rows);
+        let actual = paragraph_text(&paragraphs);
+        let reconstructed_cer = normalized_cer(&fixture.expected, &actual);
+        let image_size = (image.width(), image.height());
+        let raw_geometry = measure_row_geometry(
+            fixture.reference_visual_rows.as_deref(),
+            lines.iter().map(|line| line.bounds),
+            image_size,
+        )
+        .with_context(|| format!("score raw OCR geometry for {}", path.display()))?;
+        let geometry = measure_row_geometry(
+            fixture.reference_visual_rows.as_deref(),
+            visual_rows.iter().map(|row| row.bounds),
+            image_size,
+        )
+        .with_context(|| format!("score source geometry for {}", path.display()))?;
         let (reference_words, recognized_words, matched_words) =
             word_counts(&fixture.expected, &actual);
         let recall = (reference_words != 0).then(|| matched_words as f64 / reference_words as f64);
@@ -125,10 +147,18 @@ pub(super) fn measure(
         let record = json!({
             "fixture": fixture.file, "sha256": sha256, "worker_sha256": worker_sha256,
             "language": fixture.language, "width": image.width(), "height": image.height(),
-            "normalized_char_distance": normalized_cer(&fixture.expected, &actual),
+            "normalized_char_distance": reconstructed_cer,
             "reference_words": reference_words, "recognized_words": recognized_words,
             "matched_words": matched_words, "word_recall": recall, "word_precision": precision,
             "raw_worker_accuracy": raw_worker_accuracy(&fixture.expected, &lines),
+            "raw_worker_geometry": raw_geometry,
+            "reconstructed_text_accuracy": {
+                "normalized_char_distance": reconstructed_cer,
+                "word_recall": recall, "word_precision": precision,
+                "visual_rows": visual_rows.len(), "paragraphs": paragraphs.len()
+            },
+            "reconstructed_geometry": geometry,
+            "rendered_delivery": { "status": "not_measured" },
             "elapsed_ms": elapsed_ms
         });
         serde_json::to_writer(&mut *output, &record)?;

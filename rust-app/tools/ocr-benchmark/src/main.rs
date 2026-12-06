@@ -1,5 +1,6 @@
 #[cfg(feature = "comparators")]
 mod comparators;
+mod geometry;
 mod metrics;
 mod shipped_fixtures;
 
@@ -73,6 +74,8 @@ struct Fixture {
     expected: String,
     #[serde(default)]
     sha256: Option<String>,
+    #[serde(default)]
+    reference_visual_rows: Option<Vec<geometry::NormalizedBounds>>,
 }
 
 fn automatic_language() -> String {
@@ -236,24 +239,30 @@ impl Drop for WorkerSession {
     }
 }
 
-/// The text the application builds from the worker's lines: the same
-/// confidence floor and the same row and paragraph reconstruction as screen
-/// translation. Joining raw lines measured a reading order the user never sees.
-fn application_text(lines: &[rust_protocol::OcrLine]) -> String {
+/// Uses the same confidence floor and visual row reconstruction as screen translation.
+fn application_visual_rows(
+    lines: &[rust_protocol::OcrLine],
+) -> Vec<rust_ocr_engine::ReconstructedVisualRow> {
     /// `MIN_ADMITTED_OCR_CONFIDENCE_MILLI` in the desktop.
     const MIN_ADMITTED_OCR_CONFIDENCE_MILLI: u16 = 350;
-    let Ok(reconstructed) =
-        rust_ocr_engine::reconstruct_text(lines, MIN_ADMITTED_OCR_CONFIDENCE_MILLI)
-    else {
-        return String::new();
-    };
-    rust_ocr_engine::reconstruct_visual_paragraphs(&rust_ocr_engine::reconstruct_visual_rows(
-        &reconstructed.elements,
+    rust_ocr_engine::reconstruct_text(lines, MIN_ADMITTED_OCR_CONFIDENCE_MILLI)
+        .map(|reconstructed| rust_ocr_engine::reconstruct_visual_rows(&reconstructed.elements))
+        .unwrap_or_default()
+}
+
+fn paragraph_text(paragraphs: &[rust_ocr_engine::ReconstructedVisualRow]) -> String {
+    paragraphs
+        .iter()
+        .map(|row| row.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(any(feature = "comparators", test))]
+fn application_text(lines: &[rust_protocol::OcrLine]) -> String {
+    paragraph_text(&rust_ocr_engine::reconstruct_visual_paragraphs(
+        &application_visual_rows(lines),
     ))
-    .into_iter()
-    .map(|row| row.text)
-    .collect::<Vec<_>>()
-    .join("\n")
 }
 
 fn worker_lines(

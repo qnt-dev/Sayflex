@@ -46,3 +46,17 @@ Get-Content -Encoding UTF8 $output | ForEach-Object { $_ | ConvertFrom-Json } |
 Use all five rows and keep the JSONL with the candidate revision, benchmark and manifest SHA-256, and bundle identity. The tool records the worker and image hashes. The top-level `normalized_char_distance`, `word_recall` and `word_precision` measure reconstructed text. A different reading order on grid content can raise CER while token recall stays high. Use CER for the Japanese case, where whitespace is less informative. The JSONL contains metrics without reference or recognized strings.
 
 Use `raw_worker_accuracy` for comparisons with the archival raw OCR measurement. `raw_character_error_rate` compares the reference with the worker's emitted lines joined by LF in their original order. It counts Unicode character edits, including case, punctuation and whitespace. `whitespace_folded_raw_character_error_rate` collapses whitespace runs in both strings to single spaces and trims surrounding whitespace. `token_recall` and `token_precision` count exact whitespace-delimited tokens and preserve repeated occurrences.
+
+## Reconstruction geometry and delivery
+
+The KDE form, Writer page, and MediaWiki menu have reference visual rows. The annotation follows the reading order. Each rectangle encloses the visible text of one visual row, with icons, input outlines and table lines excluded when locating the glyphs. The text areas were identified from the PNGs independently of worker output. Within those areas, pixel luminance below 145 on light backgrounds and above 125 on the dark menu bounds the glyphs. The manifest stores the resulting exclusive right and bottom coordinates as fractions of the crop width and height.
+
+Each output row now separates these stages:
+
+- `raw_worker_accuracy` scores the emitted OCR text before reconstruction.
+- `raw_worker_geometry` scores the raw worker line rectangles before reconstruction.
+- `reconstructed_text_accuracy` scores the paragraph text and reports the number of visual rows and paragraphs. The previous top-level text scores remain available with the same meaning.
+- `reconstructed_geometry` scores the reconstructed visual rows. Both geometry measurements match rows to the reference rectangles in descending intersection-over-union order, accepting an overlap ratio of at least 0.30. A reference and a detection can each match once. Recall is measured over reference rows and precision over observed rows. Mean IoU covers matched rows, and reading order is reported when at least two rows match. Empty or out-of-crop detections are counted separately.
+- `rendered_delivery.status` is `not_measured`. These measurements stop before translation placement and rendering. Layout at known Windows scale settings needs a separate evaluation with the result view and its text measurement backend.
+
+The Ubuntu grid and Inkscape menu keep their text references. Their visual-row geometry is labeled `not_annotated` because shared vertical positions and wrapped labels make a single row rectangle an ambiguous reference. The added annotations leave all five crop hashes and text references unchanged, so the raw OCR scores remain comparable to the prior manifest.
