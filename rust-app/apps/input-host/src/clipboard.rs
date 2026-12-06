@@ -17,7 +17,7 @@ use windows_sys::Win32::{
         ERROR_SUCCESS, GetLastError, GlobalFree, HANDLE, HWND, LPARAM, LRESULT, SetLastError,
         WPARAM,
     },
-    Globalization::{CP_ACP, GetACP, WideCharToMultiByte},
+    Globalization::{GetACP, MultiByteToWideChar, WideCharToMultiByte},
     System::{
         Com::{STGMEDIUM, STGMEDIUM_0, TYMED_ENHMF, TYMED_GDI, TYMED_HGLOBAL, TYMED_MFPICT},
         DataExchange::{
@@ -191,8 +191,8 @@ const RENDER_WINDOW_CLASS: &[u16] = &[
 #[derive(Default)]
 struct ClipboardRenderState {
     payload: String,
-    target_process_id: u32,
-    target_window_handle: u64,
+    target: TargetSnapshot,
+    paste_focus: u64,
     generation: u64,
     accepts_render_requests: bool,
     rendered: bool,
@@ -290,8 +290,8 @@ impl ClipboardPasteHost {
         &mut self,
         expected_sequence: u32,
         payload: &str,
-        target_process_id: u32,
-        target_window_handle: u64,
+        target: TargetSnapshot,
+        paste_focus: u64,
     ) -> Result<ClipboardPublication, ClipboardError> {
         let mut private_payloads = private_format_payloads()?;
         let generation = self.state.borrow().generation.wrapping_add(1).max(1);
@@ -303,8 +303,8 @@ impl ClipboardPasteHost {
                 }
                 *self.state.borrow_mut() = ClipboardRenderState {
                     payload: payload.to_owned(),
-                    target_process_id,
-                    target_window_handle,
+                    target,
+                    paste_focus,
                     generation,
                     ..ClipboardRenderState::default()
                 };
@@ -645,9 +645,9 @@ unsafe extern "system" fn clipboard_render_window_proc(
     };
     let target_match = request_is_from_target(
         requester_process_id,
-        state.target_process_id,
+        state.target.process_id,
         requester_root as usize as u64,
-        state.target_window_handle,
+        state.target.window_handle,
     );
     if requester_process_id != 0 && !target_match {
         // An identifiable background reader must not materialize dictation.
@@ -656,32 +656,42 @@ unsafe extern "system" fn clipboard_render_window_proc(
             state.foreign_render_logged = true;
             crate::diagnostic_line(&format!(
                 "clipboard_transaction action=render result=deferred_foreign requester_pid={requester_process_id} target_pid={}",
-                state.target_process_id,
+                state.target.process_id,
             ));
         }
         return 0;
     }
-    let rendered = if format == u32::from(CF_TEXT) {
-        let lossy = !fits_ansi_code_page(&state.payload);
+    if let Err(error) = crate::inject::verify_paste_focus(state.target, state.paste_focus) {
+        state.retire_payload();
+        state.render_failed = true;
         crate::diagnostic_line(&format!(
-            "clipboard_transaction action=render format=CF_TEXT requester_pid={requester_process_id} target_pid={} ansi_code_page={} lossy={lossy}",
-            state.target_process_id,
-            unsafe { GetACP() },
+            "clipboard_transaction action=render result=destination_changed error={error}"
         ));
-        render_ansi_payload(&mut state).map(|()| {
-            state.ansi_renders = state.ansi_renders.saturating_add(1);
+        return 0;
+    }
+    let rendered = if format == u32::from(CF_TEXT) {
+        let code_page = unsafe { GetACP() };
+        render_ansi_payload(&state, code_page).inspect(|&delivered| {
+            crate::diagnostic_line(&format!(
+                "clipboard_transaction action=render format=CF_TEXT requester_pid={requester_process_id} target_pid={} ansi_code_page={code_page} lossy={}",
+                state.target.process_id,
+                !delivered,
+            ));
+            if delivered {
+                state.ansi_renders = state.ansi_renders.saturating_add(1);
+            }
         })
     } else {
         crate::diagnostic_line(&format!(
             "clipboard_transaction action=render requester_pid={requester_process_id} target_pid={} requester_root_hwnd={} target_hwnd={} target_match={target_match}",
-            state.target_process_id, requester_root as usize as u64, state.target_window_handle,
+            state.target.process_id, requester_root as usize as u64, state.target.window_handle,
         ));
-        render_payload(&mut state)
+        render_payload(&mut state).map(|()| true)
     };
-    if rendered.is_ok() {
-        state.target_requested |= target_match;
-    } else {
-        state.render_failed = true;
+    match rendered {
+        Ok(true) => state.target_requested |= target_match,
+        Ok(false) => {}
+        Err(_) => state.render_failed = true,
     }
     0
 }
@@ -700,36 +710,78 @@ fn render_payload(state: &mut ClipboardRenderState) -> Result<(), ClipboardError
     Ok(())
 }
 
-fn render_ansi_payload(state: &mut ClipboardRenderState) -> Result<(), ClipboardError> {
-    let mut payload = GlobalAllocation::from_ansi(&state.payload)?;
+fn render_ansi_payload(
+    state: &ClipboardRenderState,
+    code_page: u32,
+) -> Result<bool, ClipboardError> {
+    let Some(bytes) = lossless_ansi_bytes(&state.payload, code_page)? else {
+        // Keep Unicode available if the client can fall back to it. Do not
+        // turn a request for a lossy representation into delivery evidence.
+        return Ok(false);
+    };
+    let mut payload = GlobalAllocation::from_bytes(bytes.as_ptr(), bytes.len())?;
     let accepted = unsafe { SetClipboardData(u32::from(CF_TEXT), payload.handle) };
     if accepted.is_null() {
         return Err(ClipboardError::Allocation);
     }
     payload.release_to_clipboard();
-    Ok(())
+    Ok(true)
 }
 
-/// Whether every character survives the system ANSI code page unchanged.
-fn fits_ansi_code_page(text: &str) -> bool {
+/// Encode for CF_TEXT only if every UTF-16 code unit survives the round trip.
+fn lossless_ansi_bytes(text: &str, code_page: u32) -> Result<Option<Vec<u8>>, ClipboardError> {
     let wide = text.encode_utf16().collect::<Vec<_>>();
     if wide.is_empty() {
-        return true;
+        return Ok(Some(vec![0]));
     }
-    let mut used_default = 0_i32;
-    let written = unsafe {
+    let wide_len = i32::try_from(wide.len()).map_err(|_| ClipboardError::InvalidData)?;
+    let needed = unsafe {
         WideCharToMultiByte(
-            CP_ACP,
+            code_page,
             0,
             wide.as_ptr(),
-            wide.len() as i32,
+            wide_len,
             ptr::null_mut(),
             0,
             ptr::null(),
-            &mut used_default,
+            ptr::null_mut(),
         )
     };
-    written > 0 && used_default == 0
+    if needed <= 0 {
+        return Err(ClipboardError::InvalidData);
+    }
+    let mut bytes = vec![0; needed as usize];
+    let written = unsafe {
+        WideCharToMultiByte(
+            code_page,
+            0,
+            wide.as_ptr(),
+            wide_len,
+            bytes.as_mut_ptr(),
+            needed,
+            ptr::null(),
+            ptr::null_mut(),
+        )
+    };
+    if written != needed {
+        return Err(ClipboardError::InvalidData);
+    }
+    let mut decoded = vec![0; wide.len()];
+    let decoded_len = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            0,
+            bytes.as_ptr(),
+            written,
+            decoded.as_mut_ptr(),
+            wide_len,
+        )
+    };
+    if decoded_len != wide_len || decoded != wide {
+        return Ok(None);
+    }
+    bytes.push(0);
+    Ok(Some(bytes))
 }
 
 fn request_is_from_target(
@@ -885,46 +937,6 @@ impl GlobalAllocation {
             utf16.as_ptr().cast::<u8>(),
             utf16.len() * mem::size_of::<u16>(),
         )
-    }
-
-    fn from_ansi(text: &str) -> Result<Self, ClipboardError> {
-        let wide = text.encode_utf16().collect::<Vec<_>>();
-        if wide.is_empty() {
-            return Self::from_bytes([0_u8].as_ptr(), 1);
-        }
-        let needed = unsafe {
-            WideCharToMultiByte(
-                CP_ACP,
-                0,
-                wide.as_ptr(),
-                wide.len() as i32,
-                ptr::null_mut(),
-                0,
-                ptr::null(),
-                ptr::null_mut(),
-            )
-        };
-        if needed <= 0 {
-            return Err(ClipboardError::InvalidData);
-        }
-        let mut bytes = vec![0_u8; needed as usize + 1];
-        let written = unsafe {
-            WideCharToMultiByte(
-                CP_ACP,
-                0,
-                wide.as_ptr(),
-                wide.len() as i32,
-                bytes.as_mut_ptr(),
-                needed,
-                ptr::null(),
-                ptr::null_mut(),
-            )
-        };
-        if written <= 0 {
-            return Err(ClipboardError::InvalidData);
-        }
-        bytes.truncate(written as usize + 1);
-        Self::from_bytes(bytes.as_ptr(), bytes.len())
     }
 
     fn from_u32(value: u32) -> Result<Self, ClipboardError> {
@@ -1361,6 +1373,7 @@ pub fn dispatch_paste(
     send_paste: impl FnOnce() -> Result<(), ClipboardError>,
     on_dispatched: &mut dyn FnMut(),
     target: TargetSnapshot,
+    paste_focus: u64,
     payload: &str,
 ) -> Result<ClipboardPasteReceipt, ClipboardError> {
     // The insertion adapter owns the transaction guard across route selection
@@ -1377,28 +1390,24 @@ pub fn dispatch_paste(
         return Err(ClipboardError::TargetChanged);
     }
     let previous_generation = host.state.borrow().generation;
-    let publication = match host.publish_if_unchanged(
-        original_sequence,
-        payload,
-        target.process_id,
-        target.window_handle,
-    ) {
-        Ok(publication) => publication,
-        Err(error) => {
-            // Even failure cleanup must check ownership inside OpenClipboard.
-            // Sampling a sequence after an outside owner check could adopt a
-            // newer user Copy as if it were our failed publication.
-            let generation = host.state.borrow().generation;
-            if generation != previous_generation {
-                let failed_publication = ClipboardPublication {
-                    generation,
-                    replacement_sequence: original_sequence,
-                };
-                let _ = host.finish_publication(snapshot, failed_publication)?;
+    let publication =
+        match host.publish_if_unchanged(original_sequence, payload, target, paste_focus) {
+            Ok(publication) => publication,
+            Err(error) => {
+                // Even failure cleanup must check ownership inside OpenClipboard.
+                // Sampling a sequence after an outside owner check could adopt a
+                // newer user Copy as if it were our failed publication.
+                let generation = host.state.borrow().generation;
+                if generation != previous_generation {
+                    let failed_publication = ClipboardPublication {
+                        generation,
+                        replacement_sequence: original_sequence,
+                    };
+                    let _ = host.finish_publication(snapshot, failed_publication)?;
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-    };
+        };
     let replacement_sequence = publication.replacement_sequence;
 
     if !target_still_focused() {
@@ -1772,11 +1781,24 @@ mod tests {
         ClipboardRenderState, ClipboardSnapshot, GMEM_MOVEABLE, GlobalAlloc,
         acknowledged_read_outcome, begin_clipboard_transaction, claim_copied_text_using,
         clipboard_sequence_still_owned, collect_preservable_formats, is_retryable_capture_error,
-        is_transient_read_error, publication_still_owned, publish_if_sequence_current,
-        publish_precondition_holds, request_is_from_target, restore_preserved_formats_if_current,
-        restore_preserved_formats_if_publication_owned,
+        is_transient_read_error, lossless_ansi_bytes, publication_still_owned,
+        publish_if_sequence_current, publish_precondition_holds, request_is_from_target,
+        restore_preserved_formats_if_current, restore_preserved_formats_if_publication_owned,
     };
     use std::{cell::Cell, time::Duration};
+
+    #[test]
+    fn ansi_payload_is_only_available_after_an_exact_round_trip() {
+        assert_eq!(
+            lossless_ansi_bytes("résumé", 1252).unwrap(),
+            Some(b"r\xe9sum\xe9\0".to_vec())
+        );
+        assert_eq!(lossless_ansi_bytes("Привет ∞", 1252).unwrap(), None);
+        assert_eq!(
+            lossless_ansi_bytes("Привет 🧪", 65001).unwrap(),
+            Some("Привет 🧪\0".as_bytes().to_vec())
+        );
+    }
 
     #[test]
     fn finishing_a_publication_disarms_delayed_rendering_without_changing_its_generation() {

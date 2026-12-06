@@ -141,7 +141,7 @@ pub fn deliver(
             });
     }
 
-    inject::check_paste_target_responsive(target_snapshot).map_err(|error| {
+    let paste_focus = inject::check_paste_target_responsive(target_snapshot).map_err(|error| {
         let mut failure = injection_failure(InsertionMethod::ClipboardTransaction, error);
         failure.stage = "precheck";
         failure
@@ -163,18 +163,25 @@ pub fn deliver(
                 return false;
             }
             last_observation = Instant::now();
-            observed_focused_text(target_snapshot)
+            if inject::verify_paste_focus(target_snapshot, paste_focus).is_err() {
+                return false;
+            }
+            let verified_text = observed_focused_text(target_snapshot)
                 .ok()
                 .flatten()
-                .is_some_and(|current| payload_was_inserted(baseline, &current, payload))
+                .is_some_and(|current| payload_was_inserted(baseline, &current, payload));
+            verified_text && inject::verify_paste_focus(target_snapshot, paste_focus).is_ok()
         },
         || {
             // Refresh the witness and protection after the clipboard snapshot.
             // Probe the destination last, since reading UIA can itself take time.
             let baseline = ensure_insertion_allowed_with_grace(target_snapshot)
                 .map_err(clipboard_precheck_error)?;
-            inject::check_paste_target_responsive(target_snapshot)
+            let checked_focus = inject::check_paste_target_responsive(target_snapshot)
                 .map_err(clipboard_precheck_error)?;
+            if checked_focus != paste_focus {
+                return Err(clipboard::ClipboardError::TargetChanged);
+            }
             Ok(if verification_disabled_for_smoke {
                 None
             } else {
@@ -182,18 +189,22 @@ pub fn deliver(
             })
         },
         || {
-            inject::ensure_target_not_protected(target_snapshot)
-                .map_err(clipboard_precheck_error)?;
-            inject::paste_shortcut(target_snapshot, shortcut).map_err(|error| match error {
-                inject::InjectionError::TargetChanged => clipboard::ClipboardError::TargetChanged,
-                inject::InjectionError::Partial { sent, .. } if sent != 0 => {
-                    clipboard::ClipboardError::DeliveryUnconfirmed
+            inject::paste_shortcut(target_snapshot, shortcut, paste_focus).map_err(|error| {
+                match error {
+                    inject::InjectionError::TargetChanged => {
+                        clipboard::ClipboardError::TargetChanged
+                    }
+                    inject::InjectionError::Protected => clipboard::ClipboardError::Protected,
+                    inject::InjectionError::Partial { sent, .. } if sent != 0 => {
+                        clipboard::ClipboardError::DeliveryUnconfirmed
+                    }
+                    _ => clipboard::ClipboardError::Paste,
                 }
-                _ => clipboard::ClipboardError::Paste,
             })
         },
         on_dispatched,
         target_snapshot,
+        paste_focus,
         payload,
     )
     .map(|receipt| {

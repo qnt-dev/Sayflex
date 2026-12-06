@@ -199,8 +199,10 @@ pub fn copy_shortcut(
 pub fn paste_shortcut(
     target: TargetSnapshot,
     shortcut: PasteShortcut,
+    paste_focus: u64,
 ) -> Result<(), InjectionError> {
     let layout = foreground_shortcut_layout(target)?;
+    verify_paste_focus(target, paste_focus)?;
     match shortcut {
         PasteShortcut::ControlV => send_control_shortcut(layout, VK_V, false),
         PasteShortcut::ControlShiftV => send_control_shortcut(layout, VK_V, true),
@@ -223,7 +225,7 @@ fn foreground_shortcut_layout(target: TargetSnapshot) -> Result<HKL, InjectionEr
     Ok(layout)
 }
 
-pub fn check_paste_target_responsive(target: TargetSnapshot) -> Result<(), InjectionError> {
+pub fn check_paste_target_responsive(target: TargetSnapshot) -> Result<u64, InjectionError> {
     let focused = ensure_target_not_protected(target)?;
     let window = if focused == 0 {
         target.window_handle
@@ -245,7 +247,12 @@ pub fn check_paste_target_responsive(target: TargetSnapshot) -> Result<(), Injec
     if responded == 0 {
         return Err(InjectionError::TargetUnavailable);
     }
-    if focused != ensure_target_not_protected(target)? {
+    verify_paste_focus(target, focused)?;
+    Ok(focused)
+}
+
+pub fn verify_paste_focus(target: TargetSnapshot, expected: u64) -> Result<(), InjectionError> {
+    if ensure_target_not_protected(target)? != expected {
         return Err(InjectionError::TargetChanged);
     }
     Ok(())
