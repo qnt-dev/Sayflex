@@ -223,6 +223,9 @@ component TranslatedLabel inherits Rectangle {
     // fading the whole block let the original glyphs under its plate show
     // through the translation.
     property <float> ink-opacity: root.dimmed ? 0.38 : 1;
+    // Keep the text clear of the overflow badge. The Rust planner uses the same inset.
+    property <length> overflow-badge-width: 18px;
+    property <length> label-text-width: root.width - 8px - (root.overflow ? root.overflow-badge-width : 0px);
     accessible-role: button;
     // Five blocks with one name were indistinguishable to a screen reader.
     accessible-label: root.accessible-text != "" ? root.accessible-text : @tr("Editable translated image text");
@@ -249,7 +252,7 @@ component TranslatedLabel inherits Rectangle {
     if root.shadow.alpha > 0: Text {
         x: 5px;
         y: 2px;
-        width: parent.width - 8px;
+        width: root.label-text-width;
         height: parent.height - 3px;
         text: translated-text-item.text;
         color: root.shadow;
@@ -263,7 +266,7 @@ component TranslatedLabel inherits Rectangle {
     translated-text-item := Text {
         x: 4px;
         y: root.reflowed ? 0px : 1px;
-        width: parent.width - 8px;
+        width: root.label-text-width;
         height: parent.height - 2 * self.y;
         text: root.dual
             ? root.source-text + "\n" + root.translated-text
@@ -277,9 +280,9 @@ component TranslatedLabel inherits Rectangle {
         vertical-alignment: top;
     }
     if root.overflow: Rectangle {
-        x: parent.width - 20px;
+        x: parent.width - root.overflow-badge-width - 2px;
         y: parent.height - 18px;
-        width: 18px;
+        width: root.overflow-badge-width;
         height: 16px;
         background: #9b5b20ff;
         border-radius: 3px;

@@ -2,6 +2,7 @@ use rust_ocr_engine::is_russian_read_more_label;
 use rust_platform_windows::screen_capture::RgbaFrame;
 use rust_protocol::{BlockCompletion, PhysicalQuad, PhysicalRect, ScreenBlockId};
 use slint::{Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::screen_geometry::{OrientedBox, repair_oriented};
 use crate::screen_inpaint::{
@@ -20,6 +21,8 @@ const MIN_FONT_SIZE: f32 = 12.0;
 const MAX_FONT_SIZE: f32 = 120.0;
 type LayoutRect = (f32, f32, f32, f32);
 const TEXT_HORIZONTAL_PADDING: f32 = 8.0;
+// The overflow badge takes the same space in TranslatedLabel in screen_translation.slint.
+const OVERFLOW_PREVIEW_HORIZONTAL_PADDING: f32 = TEXT_HORIZONTAL_PADDING + 18.0;
 const TEXT_VERTICAL_PADDING: f32 = 2.0;
 const MAX_IMAGE_SCALE: f32 = 1.0;
 /// Share of a label's height that a neighbour's line box may cover: the
@@ -2727,10 +2730,29 @@ fn in_place_candidate(
         source.2.min(remaining.0),
         source.3.max(minimum_preview_height).min(remaining.1),
     );
-    let preview = (rect.2 > TEXT_HORIZONTAL_PADDING
+    let preview = (rect.2 > OVERFLOW_PREVIEW_HORIZONTAL_PADDING
         && rect.3 + 0.5 >= minimum_preview_height
         && accepts(rect))
-    .then_some(rect);
+    .then_some(rect)
+    .filter(|rect| {
+        let first = text
+            .grapheme_indices(true)
+            .take_while(|(_, grapheme)| !grapheme.contains(['\r', '\n']))
+            .find(|(_, grapheme)| !grapheme.chars().all(char::is_whitespace));
+        let Some((start, grapheme)) = first else {
+            return false;
+        };
+        let prefix = measurer.measure(
+            &text[..start + grapheme.len()],
+            UNBOUNDED_WIDTH,
+            MIN_FONT_SIZE,
+            bold,
+        );
+        prefix.width > 0.0
+            && prefix.width <= rect.2 - OVERFLOW_PREVIEW_HORIZONTAL_PADDING
+            && prefix.height > 0.0
+            && prefix.height <= rect.3 - TEXT_VERTICAL_PADDING + 0.5
+    });
     (preview, MIN_FONT_SIZE, false)
 }
 
@@ -6982,6 +7004,55 @@ mod tests {
                 .iter()
                 .all(|row| !row.callout && !row.not_placeable)
         );
+    }
+
+    #[test]
+    fn overflow_preview_leaves_the_source_visible_when_the_first_grapheme_does_not_fit() {
+        let translation = "A\u{0301} compact translated paragraph that needs several lines";
+        let short = BlockLayoutInput {
+            block_id: ScreenBlockId::from("short"),
+            source: "ON".into(),
+            translation: "ДА".into(),
+            bounds: local_rect(0, 0, 32, 20),
+            fragments: Vec::new(),
+            quad: None,
+            fragment_quads: Vec::new(),
+            complete: true,
+            confidence_milli: 999,
+        };
+        let long_id = ScreenBlockId::from("long");
+        for (width, preview_fits) in [(16, false), (36, false), (68, true)] {
+            let long = BlockLayoutInput {
+                block_id: long_id.clone(),
+                source: "A".into(),
+                translation: translation.into(),
+                bounds: local_rect(44, 0, width, 20),
+                ..short.clone()
+            };
+            let plan = plan_screen_result_layout(
+                crop_size(44 + width, 20),
+                &[short.clone(), long],
+                ResultViewMode::OnImage,
+                LogicalWorkArea {
+                    width: 300.0,
+                    height: 200.0,
+                },
+                &normal_measurer(),
+            );
+            let [short_row, long_row] = plan.blocks.as_slice() else {
+                panic!("expected one layout row per translation");
+            };
+            assert!(short_row.placed && !short_row.overflow && !short_row.dual_pair);
+            assert_eq!(long_row.placed, preview_fits, "preview width = {width}");
+            assert_eq!(long_row.replace_source, preview_fits);
+            assert_eq!(long_row.not_placeable, !preview_fits);
+            assert!(long_row.dual_pair);
+            assert_eq!(long_row.display_translation, translation);
+            assert_eq!(
+                plan.masks.iter().any(|mask| mask.block_id == long_id),
+                preview_fits
+            );
+        }
     }
 
     #[test]
