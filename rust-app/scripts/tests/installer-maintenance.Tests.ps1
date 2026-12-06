@@ -151,7 +151,7 @@ Describe 'Installer retired path coverage' {
     }
 }
 
-Describe 'Installer maintenance decisions and language requests' {
+Describe 'Installer maintenance decisions and language requests' -Tag 'InstallerCompiler' {
     It 'runs the compiled maintenance helpers and upgrade cleanup in isolated install directories' {
         $retiredNames = Get-RetiredFixtureNames
         $compiler = Resolve-ReleaseInnoCompiler
@@ -160,6 +160,7 @@ Describe 'Installer maintenance decisions and language requests' {
             $fixture = Join-Path $TestDrive ([Guid]::NewGuid().ToString('N'))
             New-Item -ItemType Directory -Path $fixture | Out-Null
             Set-Content -LiteralPath (Join-Path $fixture 'SayFlex.exe') -Value 'fixture'
+            Set-Content -LiteralPath (Join-Path $fixture 'LICENSE.txt') -Value 'license fixture' -Encoding ascii
             Set-Content -LiteralPath (Join-Path $fixture 'sayflex-test-channel') -Value 'test-nvidia'
             $processed = Join-Path $fixture 'policy.iss'
             $wrapper = Join-Path $fixture 'preprocess.iss'

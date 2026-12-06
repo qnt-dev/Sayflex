@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot '..\release-toolchain.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot '..\release-validation.psm1') -Force
 
-Describe 'Durable installer locale handoff' {
+Describe 'Durable installer locale handoff' -Tag 'InstallerCompiler' {
     It 'compiles both channels with locale persistence independent of the optional app launch' {
         $compiler = Resolve-ReleaseInnoCompiler
         $installer = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\installer\SayFlex.iss'))
@@ -10,6 +10,7 @@ Describe 'Durable installer locale handoff' {
             $fixture = Join-Path $TestDrive ([Guid]::NewGuid().ToString('N'))
             New-Item -ItemType Directory -Path $fixture | Out-Null
             Set-Content -LiteralPath (Join-Path $fixture 'SayFlex.exe') -Value 'fixture'
+            Set-Content -LiteralPath (Join-Path $fixture 'LICENSE.txt') -Value 'license fixture' -Encoding ascii
             Set-Content -LiteralPath (Join-Path $fixture 'sayflex-test-channel') -Value 'test-nvidia'
             $wrapper = Join-Path $fixture 'locale.iss'
             $processed = Join-Path $fixture 'policy.iss'
