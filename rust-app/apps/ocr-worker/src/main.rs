@@ -17,12 +17,17 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 #[cfg(feature = "screen-translation")]
 use oar_ocr_core::core::OrtGlobalThreadPoolOptions;
-use rust_ocr_engine::{CancellationToken, OcrEngine, OcrError, decode_rgba_request};
+use rust_ocr_engine::{
+    CancellationToken, MAX_OCR_IMAGE_BYTES, OcrEngine, OcrError, decode_rgba_request,
+};
 #[cfg(feature = "screen-translation")]
 use rust_ocr_engine::{PpOcrAdapter, PpOcrModelPaths};
 use rust_protocol::{
     OcrFailureKind, OcrWireCommand, OcrWorkerCommand, OcrWorkerEvent, PROTOCOL_VERSION, RequestId,
 };
+
+// A full RGBA image encoded as padded Base64, plus the JSON envelope.
+const MAX_OCR_COMMAND_BYTES: usize = MAX_OCR_IMAGE_BYTES.div_ceil(3) * 4 + 16 * 1024;
 
 #[derive(Clone)]
 struct EventWriter {
@@ -87,6 +92,49 @@ impl EncodedPixels {
         match self {
             Self::InCommand { line, span } => &line[span.clone()],
             Self::Owned(encoded) => encoded,
+        }
+    }
+}
+
+enum CommandLine {
+    Bytes(Vec<u8>),
+    TooLong,
+}
+
+fn read_command_line(reader: &mut impl BufRead, limit: usize) -> io::Result<Option<CommandLine>> {
+    let mut bytes = Vec::new();
+    loop {
+        let buffer = match reader.fill_buf() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if buffer.is_empty() {
+            return Ok((!bytes.is_empty()).then_some(CommandLine::Bytes(bytes)));
+        }
+
+        let newline = buffer.iter().position(|&byte| byte == b'\n');
+        let data_len = newline.unwrap_or(buffer.len());
+        let consumed = data_len + usize::from(newline.is_some());
+        if data_len > limit - bytes.len() {
+            drop(bytes);
+            reader.consume(consumed);
+            if newline.is_none() {
+                reader.skip_until(b'\n')?;
+            }
+            return Ok(Some(CommandLine::TooLong));
+        }
+
+        let total = bytes.len() + data_len;
+        if total > bytes.capacity() {
+            let capacity = bytes.capacity().saturating_mul(2).max(total).min(limit);
+            bytes
+                .try_reserve_exact(capacity - bytes.len())
+                .map_err(io::Error::other)?;
+        }
+        bytes.extend_from_slice(&buffer[..data_len]);
+        reader.consume(consumed);
+        if newline.is_some() {
+            return Ok(Some(CommandLine::Bytes(bytes)));
         }
     }
 }
@@ -561,8 +609,18 @@ fn main() -> Result<()> {
     })?;
     let runtime = WorkerRuntime::new(engine, writer.clone());
     let stdin = io::stdin();
-    for line in BufReader::new(stdin.lock()).lines() {
-        let line = line.context("failed to read OCR command")?;
+    let mut input = BufReader::new(stdin.lock());
+    while let Some(line) = read_command_line(&mut input, MAX_OCR_COMMAND_BYTES)
+        .context("failed to read OCR command")?
+    {
+        let CommandLine::Bytes(bytes) = line else {
+            eprintln!("ocr invalid_command reason=frame_too_large");
+            continue;
+        };
+        let Ok(line) = String::from_utf8(bytes) else {
+            eprintln!("ocr invalid_command reason=invalid_utf8");
+            continue;
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -586,6 +644,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use std::{
+        io::BufReader,
         path::{Path, PathBuf},
         sync::{
             Arc, Condvar, Mutex,
@@ -602,7 +661,42 @@ mod tests {
         PhysicalRect, RequestId,
     };
 
-    use super::{EncodedPixels, EventWriter, WorkerRuntime, ocr_bundle_candidates, parse_command};
+    use super::{
+        CommandLine, EncodedPixels, EventWriter, WorkerRuntime, ocr_bundle_candidates,
+        parse_command, read_command_line,
+    };
+
+    #[test]
+    fn oversized_ocr_frames_do_not_discard_the_next_command() {
+        let mut input = BufReader::with_capacity(3, &b"abcd\n0123456789\nab\r\nend"[..]);
+        assert!(matches!(
+            read_command_line(&mut input, 4).unwrap(),
+            Some(CommandLine::Bytes(bytes)) if bytes.as_slice() == b"abcd"
+        ));
+        assert!(matches!(
+            read_command_line(&mut input, 4).unwrap(),
+            Some(CommandLine::TooLong)
+        ));
+        assert!(matches!(
+            read_command_line(&mut input, 4).unwrap(),
+            Some(CommandLine::Bytes(bytes)) if bytes.as_slice() == b"ab\r"
+        ));
+        assert!(matches!(
+            read_command_line(&mut input, 4).unwrap(),
+            Some(CommandLine::Bytes(bytes)) if bytes.as_slice() == b"end"
+        ));
+        assert!(read_command_line(&mut input, 4).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_unterminated_oversized_ocr_frame_is_discarded_at_eof() {
+        let mut input = BufReader::with_capacity(2, &b"0123456789"[..]);
+        assert!(matches!(
+            read_command_line(&mut input, 2).unwrap(),
+            Some(CommandLine::TooLong)
+        ));
+        assert!(read_command_line(&mut input, 2).unwrap().is_none());
+    }
 
     struct FixtureAdapter;
 
