@@ -7,15 +7,19 @@ param(
     [switch]$RequireSignature,
     [string]$VulkanTarget,
     [switch]$KeepBuildArtifacts,
-    [switch]$TestNvidia
+    [switch]$TestNvidia,
+    [switch]$PublicRelease
 )
 
 $ErrorActionPreference = 'Stop'
-if ($TestNvidia -and ($RequireSignature -or -not [string]::IsNullOrWhiteSpace($SigningThumbprint))) {
-    throw 'The local test installer cannot use public-release signing options.'
+if ($TestNvidia -and ($PublicRelease -or $RequireSignature -or -not [string]::IsNullOrWhiteSpace($SigningThumbprint))) {
+    throw 'The local test installer cannot use public-release mode or signing options.'
 }
 if ($RequireSignature -and [string]::IsNullOrWhiteSpace($SigningThumbprint)) {
     throw '-RequireSignature requires -SigningThumbprint.'
+}
+if ($PublicRelease -and $SkipPublish) {
+    throw 'Public release packaging requires fresh staging.'
 }
 $rustRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 Import-Module (Join-Path $PSScriptRoot 'release-toolchain.psm1') -Force
@@ -30,6 +34,10 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     throw "Installer version $Version does not match workspace version $workspaceVersion."
 }
 
+if ($PublicRelease) {
+    Import-Module (Join-Path $PSScriptRoot 'release-validation.psm1') -Force
+    Assert-SayFlexPublicReleaseSource -RepositoryPath $rustRoot -Version $workspaceVersion
+}
 $compiler = Resolve-ReleaseInnoCompiler
 $compilerToolchain = Get-ReleaseInnoToolchain $compiler
 $installerPins = @{}
@@ -48,7 +56,8 @@ if (-not $SkipPublish) {
         -InstallerCompilerSha256 $compilerToolchain.inno_setup_sha256 `
         -InstallerCompilerEngineSha256 $compilerToolchain.inno_setup_engine_sha256 `
         -KeepBuildArtifacts:$KeepBuildArtifacts `
-        -TestNvidia:$TestNvidia
+        -TestNvidia:$TestNvidia `
+        -PublicRelease:$PublicRelease
     if ($LASTEXITCODE -ne 0) {
         throw 'Rust publishing failed.'
     }

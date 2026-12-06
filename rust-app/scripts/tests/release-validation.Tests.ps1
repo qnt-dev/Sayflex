@@ -3,6 +3,68 @@ $ErrorActionPreference = 'Stop'
 $module = Join-Path $PSScriptRoot '..\release-validation.psm1'
 Import-Module $module -Force
 
+Describe 'SayFlex public release source' {
+    BeforeEach {
+        $fixture = Join-Path $TestDrive ([Guid]::NewGuid().ToString('N'))
+        $repository = Join-Path $fixture 'checkout'
+        $origin = Join-Path $fixture 'origin.git'
+        New-Item -ItemType Directory -Path $repository -Force | Out-Null
+        & git -C $repository init --quiet
+        $identity = @('-c', 'user.name=PackagingTest', '-c', 'user.email=test@example.invalid')
+        & git -C $repository @identity commit --quiet --allow-empty --no-gpg-sign -m baseline
+        $baseline = (& git -C $repository rev-parse HEAD).Trim()
+        & git -C $repository @identity commit --quiet --allow-empty --no-gpg-sign -m release
+        $commit = (& git -C $repository rev-parse HEAD).Trim()
+        & git clone --quiet --bare $repository $origin
+        & git -C $repository remote add origin $origin
+        $version = '0.8.13'
+        $tag = "v$version"
+    }
+
+    It 'accepts the exact version when origin has a matching lightweight tag' {
+        & git -C $repository tag --no-sign $tag $commit
+        & git -C $origin tag --no-sign $tag $commit
+
+        Assert-SayFlexPublicReleaseSource -RepositoryPath $repository -Version $version
+    }
+
+    It 'compares the peeled commit when origin has an annotated tag' {
+        & git -C $repository @identity tag --no-sign -a $tag -m local $commit
+        & git -C $origin @identity tag --no-sign -a $tag -m origin $commit
+
+        Assert-SayFlexPublicReleaseSource -RepositoryPath $repository -Version $version
+    }
+
+    It 'rejects a local tag when origin has only a branch reaching the commit' {
+        & git -C $repository tag --no-sign $tag $commit
+
+        { Assert-SayFlexPublicReleaseSource -RepositoryPath $repository -Version $version } | Should Throw 'Origin did not confirm'
+    }
+
+    It 'rejects an origin tag that names a different commit' {
+        & git -C $repository tag --no-sign $tag $commit
+        & git -C $origin @identity tag --no-sign -a $tag -m origin $baseline
+
+        { Assert-SayFlexPublicReleaseSource -RepositoryPath $repository -Version $version } | Should Throw 'does not point to the source commit'
+    }
+
+    It 'requires the expected local version tag to point to HEAD' {
+        & git -C $repository tag --no-sign $tag $baseline
+        & git -C $origin tag --no-sign $tag $commit
+
+        { Assert-SayFlexPublicReleaseSource -RepositoryPath $repository -Version $version } | Should Throw 'must point to HEAD'
+    }
+
+    It 'rejects reuse and test channel packaging in public mode before tool discovery' {
+        $installer = Join-Path $PSScriptRoot '..\build-installer.ps1'
+        $publish = Join-Path $PSScriptRoot '..\publish.ps1'
+
+        { & $installer -PublicRelease -SkipPublish } | Should Throw 'Public release packaging requires fresh staging'
+        { & $installer -PublicRelease -TestNvidia } | Should Throw 'cannot use public-release'
+        { & $publish -PublicRelease -TestNvidia } | Should Throw 'cannot use public-release'
+    }
+}
+
 Describe 'SayFlex public repository presentation' {
     It 'presents the current product instead of the retired Keyboop release' {
         $repositoryReadme = Join-Path $PSScriptRoot '..\..\..\README.md'

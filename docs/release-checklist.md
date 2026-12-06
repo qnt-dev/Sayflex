@@ -17,13 +17,14 @@ because both builds own the same global shortcuts and tray identity.
   suites before building the candidate. Provision Windows PowerShell with Pester
   3.4.0 and Inno Setup 6 on the release runner. The suites use temporary payloads
   and test directories, and the candidate still needs the checks below.
-- Check that the release tag names the version in `rust-app/Cargo.toml` and
-  points to the exact candidate source. Record its published commit.
+- Public packaging uses `-PublicRelease`. The local and origin tags for the version
+  in `rust-app/Cargo.toml` must both point to the commit being packaged. Record the
+  published commit. Public packaging stages a fresh payload.
 - Public Windows builds currently use the unsigned route. Enable the
   `SAYFLEX_REQUIRE_SIGNATURE` repository variable and provide an approved
   Authenticode certificate when switching to signed releases.
-- Record the build tool versions in `build-manifest.json` and archive the
-  PDBs for the eight SayFlex programs with the matching installer.
+- The build records tool versions in `build-manifest.json`. CI archives the eight PDBs
+  in a separate symbols artifact named with the matching installer commit.
 
 To repeat a toolchain selection, set the `SAYFLEX_TOOLCHAIN_VERSIONS` repository
 variable for a tag build, or the environment variable of the same name locally.

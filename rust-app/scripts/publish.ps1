@@ -11,12 +11,13 @@ param(
     # its clean-source gate; this mode never uploads anything.
     [switch]$TestNvidia,
     [string]$InstallerCompilerSha256,
-    [string]$InstallerCompilerEngineSha256
+    [string]$InstallerCompilerEngineSha256,
+    [switch]$PublicRelease
 )
 
 $ErrorActionPreference = 'Stop'
-if ($TestNvidia -and ($RequireSignature -or -not [string]::IsNullOrWhiteSpace($SigningThumbprint))) {
-    throw 'The local test package cannot use public-release signing options.'
+if ($TestNvidia -and ($PublicRelease -or $RequireSignature -or -not [string]::IsNullOrWhiteSpace($SigningThumbprint))) {
+    throw 'The local test package cannot use public-release mode or signing options.'
 }
 if ($RequireSignature -and [string]::IsNullOrWhiteSpace($SigningThumbprint)) {
     throw '-RequireSignature requires -SigningThumbprint.'
@@ -24,6 +25,7 @@ if ($RequireSignature -and [string]::IsNullOrWhiteSpace($SigningThumbprint)) {
 $rustRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 Import-Module (Join-Path $PSScriptRoot 'speech-native-build.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'release-toolchain.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'release-validation.psm1') -Force
 $toolchainPins = ConvertFrom-ReleaseToolchainPins $env:SAYFLEX_TOOLCHAIN_VERSIONS
 $gitCommit = (& git -C $rustRoot rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0 -or $gitCommit -notmatch '^[0-9a-f]{40}$') {
@@ -32,6 +34,13 @@ if ($LASTEXITCODE -ne 0 -or $gitCommit -notmatch '^[0-9a-f]{40}$') {
 $dirty = @(& git -C $rustRoot status --porcelain)
 if ($LASTEXITCODE -ne 0 -or (-not $TestNvidia -and $dirty.Count -ne 0)) {
     throw 'A release must be built from a clean committed worktree.'
+}
+$sourceVersion = (
+    Select-String -Path (Join-Path $rustRoot 'Cargo.toml') -Pattern '^version = "(.+)"' |
+        Select-Object -First 1
+).Matches[0].Groups[1].Value
+if ($PublicRelease) {
+    Assert-SayFlexPublicReleaseSource -RepositoryPath $rustRoot -Version $sourceVersion
 }
 if ($TestNvidia) {
     Import-Module (Join-Path $PSScriptRoot 'test-nvidia-packaging.psm1') -Force
@@ -376,7 +385,8 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
                 'compact_spanish::tests::spanish_executable_instruction_does_not_translate_run_as_a_noun'
                 'compact_spanish::tests::spanish_price_emphasis_repairs_the_attested_sentence_without_changing_its_neighbors'
                 'direction_tests::english_specification_table_routes_to_installed_compact_without_french_pivot'
-                'compact_pivot::tests::each_leg_rejects_changed_numbers_and_paths_before_their_output_can_escape'
+                'compact_pivot::tests::the_first_leg_rejects_changed_values_before_starting_the_second_leg'
+                'compact_pivot::tests::a_final_leg_value_mismatch_requires_text_review_and_rejects_screen_rows'
                 'screen_progress_tests::automatic_compact_review_reports_missing_direct_pack_instead_of_changing_languages'
                 'screen_progress_tests::automatic_game_labels_choose_english_before_provider_routing_with_or_without_russian_chrome'
                 'screen_progress_tests::isolated_numeric_counter_keeps_mixed_menu_direction_and_unchanged_partial'
@@ -422,8 +432,10 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
             Remove-Item -Recurse -Force
         foreach ($sourceName in $binaryMap.Keys) {
             $pdb = Join-Path $cpuTarget ("$artifactProfileDirectory\" + ($sourceName -replace '-', '_' -replace '\.exe$', '.pdb'))
-            if (Test-Path -LiteralPath $pdb) {
+            if (Test-Path -LiteralPath $pdb -PathType Leaf) {
                 Copy-Item -LiteralPath $pdb -Destination $symbolsOutput
+            } elseif (-not $TestNvidia -and $Configuration -eq 'Release') {
+                throw "Missing debug symbols for $sourceName from the staged build."
             }
         }
 
@@ -615,7 +627,6 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
 
         $executables = Get-ChildItem -LiteralPath $output -Filter '*.exe' -File |
             Select-Object -ExpandProperty FullName
-        Import-Module (Join-Path $PSScriptRoot 'release-validation.psm1') -Force
         foreach ($executable in $executables) {
             Assert-SayFlexControlFlowGuard -Path $executable
         }
@@ -672,10 +683,6 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
         } finally {
             Remove-Item -LiteralPath $protocolOutput -Force -ErrorAction SilentlyContinue
         }
-        $sourceVersion = (
-            Select-String -Path (Join-Path $rustRoot 'Cargo.toml') -Pattern '^version = "(.+)"' |
-                Select-Object -First 1
-        ).Matches[0].Groups[1].Value
         $payloadFiles = @(
             Get-ChildItem -LiteralPath $output -File -Recurse |
                 Where-Object Name -ne 'build-manifest.json' |

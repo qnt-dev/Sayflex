@@ -1,5 +1,49 @@
 Set-StrictMode -Version Latest
 
+function Assert-SayFlexPublicReleaseSource {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$RepositoryPath,
+        [Parameter(Mandatory)]
+        [ValidatePattern('^[0-9A-Za-z][0-9A-Za-z.+-]*$')]
+        [string]$Version
+    )
+
+    $tag = "v$Version"
+    $tagRef = "refs/tags/$tag"
+    $peeledTagRef = "$tagRef^{}"
+    $commit = (& git -C $RepositoryPath rev-parse --verify HEAD) -join ''
+    if ($LASTEXITCODE -ne 0 -or $commit -cnotmatch '^[0-9a-f]{40}$') {
+        throw 'The public release source commit could not be identified.'
+    }
+
+    $localCommit = (& git -C $RepositoryPath rev-parse --verify --quiet "$tagRef^{commit}") -join ''
+    if ($LASTEXITCODE -ne 0 -or $localCommit -cne $commit) {
+        throw "The local public release tag $tag must point to HEAD."
+    }
+
+    $advertisedRefs = @(& git -C $RepositoryPath ls-remote --exit-code --tags origin $tagRef $peeledTagRef 2>$null)
+    if ($LASTEXITCODE -ne 0) {
+        throw "Origin did not confirm the public release tag $tag."
+    }
+
+    $remoteCommit = $null
+    foreach ($line in $advertisedRefs) {
+        $objectId, $ref = $line -split "`t", 2
+        if ($ref -ceq $peeledTagRef) {
+            $remoteCommit = $objectId
+            break
+        }
+        if ($ref -ceq $tagRef) {
+            $remoteCommit = $objectId
+        }
+    }
+    if ($remoteCommit -cne $commit) {
+        throw "The origin public release tag $tag does not point to the source commit $commit."
+    }
+}
+
 function Get-SayFlexInteractiveSmokeCheckIds {
     @(
         'dictation_editor'
@@ -721,4 +765,4 @@ function Assert-SayFlexControlFlowGuard {
     }
 }
 
-Export-ModuleMember -Function Assert-SayFlexControlFlowGuard, Get-SayFlexInteractiveSmokeCheckIds, Get-SayFlexAutomatedSmokeCheckIds, Get-InstallerArtifactFailures, Get-SmokeEvidenceFailures, Get-DelayedClipboardImageReceiptFailures, Get-MsixLayoutFailures, Get-MsixArtifactFailures, Get-DesktopInferenceImportFailures, Get-InstalledPayloadFilePaths, Get-RetiredCompanionPayloadFailures
+Export-ModuleMember -Function Assert-SayFlexPublicReleaseSource, Assert-SayFlexControlFlowGuard, Get-SayFlexInteractiveSmokeCheckIds, Get-SayFlexAutomatedSmokeCheckIds, Get-InstallerArtifactFailures, Get-SmokeEvidenceFailures, Get-DelayedClipboardImageReceiptFailures, Get-MsixLayoutFailures, Get-MsixArtifactFailures, Get-DesktopInferenceImportFailures, Get-InstalledPayloadFilePaths, Get-RetiredCompanionPayloadFailures

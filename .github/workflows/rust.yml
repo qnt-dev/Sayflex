@@ -137,7 +137,7 @@ jobs:
           }
           [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "thumbprint=$($certificate.Thumbprint)`n")
       - name: Build unsigned developer installer
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/v')
         run: ./scripts/build-installer.ps1
       - name: Build public installer
         id: public-installer
@@ -157,7 +157,7 @@ jobs:
             $signingOptions.SigningThumbprint = $thumbprint
             $signingOptions.RequireSignature = $true
           }
-          ./scripts/build-installer.ps1 @signingOptions
+          ./scripts/build-installer.ps1 -PublicRelease @signingOptions
           $signed = ([bool]$signingOptions.RequireSignature).ToString().ToLowerInvariant()
           [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "signed=$signed`n")
       # Witness the immutable candidate by hash, including in unsigned mode.
@@ -171,8 +171,14 @@ jobs:
             rust-app/dist/SayFlex-*-win-x64-setup.exe.sha256
             rust-app/dist/app/
             rust-app/scripts/smoke-evidence.schema.json
+      - name: Archive debug symbols for the exact release candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: SayFlex-${{ github.sha }}-symbols
+          if-no-files-found: error
+          path: rust-app/dist/symbols/**/*.pdb
       - name: Install developer candidate silently
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/v')
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           $installer = Join-Path $PWD "dist\SayFlex-$version-win-x64-setup.exe"
@@ -181,7 +187,7 @@ jobs:
             -PassThru -Wait
           if ($process.ExitCode -ne 0) { throw "Installer exited $($process.ExitCode)." }
       - name: Record developer installed smoke receipt
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/v')
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           $installer = Join-Path $PWD "dist\SayFlex-$version-win-x64-setup.exe"
@@ -189,7 +195,7 @@ jobs:
             -InstallerPath $installer `
             -ReceiptPath (Join-Path $PWD 'dist\smoke-receipt.json')
       - name: Upload developer smoke receipt
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: SayFlex-${{ github.sha }}-developer-smoke
