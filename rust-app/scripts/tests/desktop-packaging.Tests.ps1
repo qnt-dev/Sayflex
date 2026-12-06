@@ -37,6 +37,48 @@ Describe 'Desktop build feature isolation' {
     }
 }
 
+Describe 'Visual C++ runtime staging' {
+    It 'makes the selected runtime available before tests and the first staged OCR launch' {
+        $publish = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PSScriptRoot '..\publish.ps1'), [ref]$null, [ref]$null)
+        $buildPath = $publish.Find({ param($node)
+            $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                $node.Left.Extent.Text -ceq '$buildPath'
+        }, $true)
+        $toolPath = $publish.Find({ param($node)
+            $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                $node.Left.Extent.Text -ceq '$vsEnvironment.PATH'
+        }, $true)
+        $copy = $publish.Find({ param($node)
+            $node -is [System.Management.Automation.Language.ForEachStatementAst] -and
+                $node.Condition.Extent.Text -ceq '$crtFiles'
+        }, $true)
+        $cargoTests = $publish.Find({ param($node)
+            $node -is [System.Management.Automation.Language.CommandAst] -and
+                $node.Extent.Text -cmatch '^& \$cargoPath test '
+        }, $true)
+        $benchmark = $publish.Find({ param($node)
+            $node -is [System.Management.Automation.Language.CommandAst] -and
+                $node.Extent.Text -cmatch '^& \$ocrFixtureRunner '
+        }, $true)
+        $ocr = $publish.FindAll({ param($node)
+            $node -is [System.Management.Automation.Language.CommandAst] -and
+                $node.GetCommandName() -ceq 'Start-Process' -and
+                $node.Extent.Text -match 'SayFlex\.Ocr\.exe'
+        }, $true)
+
+        $buildPath.Right.Extent.Text | Should Match '\$crtRoot\.FullName'
+        $toolPath.Right.Extent.Text | Should Match '\$buildPath'
+        ($toolPath.Extent.EndOffset -lt $cargoTests.Extent.StartOffset) | Should Be $true
+        ($toolPath.Extent.EndOffset -lt $benchmark.Extent.StartOffset) | Should Be $true
+        $copy.Body.Extent.Text | Should Match 'Copy-Item -LiteralPath \$source -Destination \$output'
+        $ocr.Count | Should Be 2
+        foreach ($launch in $ocr) {
+            ($copy.Extent.EndOffset -lt $launch.Extent.StartOffset) | Should Be $true
+        }
+    }
+}
+
 Describe 'Screen translation release tests' {
     $publish = [System.Management.Automation.Language.Parser]::ParseFile(
         (Join-Path $PSScriptRoot '..\publish.ps1'), [ref]$null, [ref]$null)

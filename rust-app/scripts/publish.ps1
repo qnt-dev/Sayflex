@@ -159,6 +159,14 @@ if (-not $crtRoot) {
     throw "Visual C++ x64 redistributable files were not found for the selected instance and version '$($toolchainPins.vc_redist)'."
 }
 
+$crtFiles = foreach ($dll in 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll') {
+    $source = Join-Path $crtRoot.FullName $dll
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+        throw "The Visual C++ runtime is incomplete: $source is missing."
+    }
+    $source
+}
+
 $cudaCompilerVersion = Get-ReleaseToolVersionOutput $nvcc
 $cudaVersionFile = Join-Path $cudaRoot 'version.json'
 $cudaVersion = if (Test-Path -LiteralPath $cudaVersionFile -PathType Leaf) {
@@ -223,7 +231,8 @@ $cargoJson = '--message-format=json,json-render-diagnostics'
 try {
     # Use one x64 developer environment for Cargo and all native backends.
     # Exclude Git's GNU linker and put the selected CMake ahead of VS's copy.
-    $buildPath = @((Split-Path -Parent $cmake), (Split-Path -Parent $ninja), $libclang)
+    # Tests and the OCR benchmark run outside the staging directory.
+    $buildPath = @($crtRoot.FullName, (Split-Path -Parent $cmake), (Split-Path -Parent $ninja), $libclang)
     $buildPath += $vsEnvironment.PATH -split ';' |
         Where-Object { $_ -and $_ -notmatch '\\Git\\usr\\bin' -and $_ -notmatch '\\Git\\bin$' }
     $vsEnvironment.PATH = $buildPath -join ';'
@@ -440,6 +449,11 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
             }
         }
 
+        # Supply the selected app-local runtime before starting the staged worker.
+        foreach ($source in $crtFiles) {
+            Copy-Item -LiteralPath $source -Destination $output
+        }
+
         $env:SAYFLEX_OCR_BUNDLE = Join-Path $output `
             'ocr-models\screen-ocr-ppocrv5-mobile-v3.9.2'
         # Run the installer as its own process. Called inline, its progress on
@@ -490,17 +504,6 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
             if ($LASTEXITCODE -ne 0) {
                 throw "The shipped OCR did not pass the text and geometry fixtures. Receipt: $ocrFixtureReceipt"
             }
-        }
-
-        # Visual C++ runtime beside the executables (app-local deployment, as
-        # the Visual Studio redistribution terms allow). A clean Windows has no
-        # VCRUNTIME140.dll, and every SayFlex process imports it.
-        foreach ($dll in @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll')) {
-            $source = Join-Path $crtRoot.FullName $dll
-            if (-not (Test-Path -LiteralPath $source)) {
-                throw "The Visual C++ runtime is incomplete: $source is missing."
-            }
-            Copy-Item -LiteralPath $source -Destination (Join-Path $output $dll)
         }
 
         # Silero VAD (MIT) keeps silence and noise from becoming text. It is
