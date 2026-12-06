@@ -19,7 +19,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::PathBuf,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError, TryLockError,
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Sender},
     },
@@ -151,6 +151,23 @@ struct QueuedInstallCommand {
     cancels_at_send: u64,
 }
 
+impl QueuedInstallCommand {
+    fn begin(
+        self,
+        cancellation: &CancelToken,
+        current_cancels: impl FnOnce() -> u64,
+    ) -> Option<InstallCommand> {
+        if matches!(self.command, InstallCommand::Shutdown) {
+            return Some(self.command);
+        }
+        // Clear cancellation from the previous command before sampling the
+        // generation. A cancellation after that sample must stay set for
+        // the command we are about to run.
+        cancellation.reset();
+        command_after_queued_cancellation(self.command, self.cancels_at_send, current_cancels())
+    }
+}
+
 /// Applies cancellations that happened while a command was waiting in the
 /// mailbox. Expensive work and a request to re-enable the local engine may be
 /// superseded. Initialization still has to announce Ready, but must no longer
@@ -202,19 +219,14 @@ impl InstallActor {
             .name("translation-model-installer".to_owned())
             .spawn(move || {
                 for request in requests {
-                    let Some(command) = command_after_queued_cancellation(
-                        request.command,
-                        request.cancels_at_send,
-                        worker_cancels.load(Ordering::Acquire),
-                    ) else {
+                    let Some(command) = request.begin(&worker_cancellation, || {
+                        worker_cancels.load(Ordering::Acquire)
+                    }) else {
                         continue;
                     };
                     if matches!(command, InstallCommand::Shutdown) {
                         break;
                     }
-                    // A cancellation raised while nothing was installing must
-                    // not cancel this operation.
-                    worker_cancellation.reset();
                     // Read before the command is consumed: a failure has to say
                     // which row it belongs to, and after this the command is
                     // gone.
@@ -318,11 +330,19 @@ impl WorkerState {
 /// Checks twice a minute whether a contextual model has gone unused.
 fn start_idle_release(state: Arc<Mutex<WorkerState>>, writer: EventWriter) -> Result<Periodic> {
     Periodic::start("translation-idle-release", IDLE_RELEASE_CHECK, move || {
-        // An error means the desktop closed our output; the worker is ending.
-        recover_lock(&state)
-            .release_idle_contextual_engine(&writer, Instant::now())
-            .is_ok()
+        poll_idle_release(&state, &writer, Instant::now())
     })
+}
+
+fn poll_idle_release(state: &Mutex<WorkerState>, writer: &EventWriter, now: Instant) -> bool {
+    let mut state = match state.try_lock() {
+        Ok(state) => state,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        // A request or installation owns the model. Check again next tick.
+        Err(TryLockError::WouldBlock) => return true,
+    };
+    // An error means the desktop closed our output; the worker is ending.
+    state.release_idle_contextual_engine(writer, now).is_ok()
 }
 
 /// A thread that runs `tick` every `period` until `tick` returns false or the
@@ -920,9 +940,10 @@ fn main() -> Result<()> {
             })?;
         }
     }
+    // Let an active installation stop before waiting for any worker threads.
+    installs.cancel();
     let provider_stopped = coordinator.shutdown();
     idle_release.stop();
-    installs.cancel();
     installs.send(InstallCommand::Shutdown);
     drop(installs);
     let _ = install_thread.join();
@@ -5512,11 +5533,13 @@ mod local_model_policy_tests {
         atomic::{AtomicUsize, Ordering},
     };
 
+    use rust_model_manager::CancelToken;
     use rust_protocol::{TranslationProviderEntry, TranslationTier};
 
     use super::{
-        InstallCommand, command_after_queued_cancellation, install_failure_code,
-        local_translation_enabled, release_resident_resource, replace_resident_resource,
+        InstallCommand, QueuedInstallCommand, command_after_queued_cancellation,
+        install_failure_code, local_translation_enabled, release_resident_resource,
+        replace_resident_resource,
     };
 
     fn entry(id: &str, enabled: bool) -> TranslationProviderEntry {
@@ -5557,6 +5580,42 @@ mod local_model_policy_tests {
             }),
             "translation_worker"
         );
+    }
+
+    #[test]
+    fn cancellation_after_sampling_install_generation_remains_latched() {
+        let cancellation = CancelToken::default();
+        cancellation.cancel();
+        let queued = QueuedInstallCommand {
+            command: InstallCommand::EnsureModel {
+                catalog_id: "firefox-ru-en-v3.1".to_owned(),
+            },
+            cancels_at_send: 4,
+        };
+        let command = queued.begin(&cancellation, || {
+            assert!(
+                !cancellation.is_cancelled(),
+                "stale cancellation was cleared"
+            );
+            let sampled_generation = 4;
+            cancellation.cancel();
+            sampled_generation
+        });
+        assert!(matches!(command, Some(InstallCommand::EnsureModel { .. })));
+        assert!(cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn shutdown_preserves_the_pending_install_cancellation() {
+        let cancellation = CancelToken::default();
+        cancellation.cancel();
+        let queued = QueuedInstallCommand {
+            command: InstallCommand::Shutdown,
+            cancels_at_send: 4,
+        };
+        let command = queued.begin(&cancellation, || panic!("shutdown has no generation gate"));
+        assert!(matches!(command, Some(InstallCommand::Shutdown)));
+        assert!(cancellation.is_cancelled());
     }
 
     #[test]
@@ -5767,6 +5826,32 @@ mod keep_warm_release_tests {
         )));
         history.shutdown();
         history_thread.join().unwrap();
+    }
+
+    #[test]
+    fn idle_release_does_not_wait_for_busy_worker_state() {
+        let root = tempfile::tempdir().unwrap();
+        let (history, history_thread) =
+            super::TranslationHistoryActor::start(root.path().join("history.json")).unwrap();
+        let state = super::Mutex::new(super::WorkerState::new(history.clone()).unwrap());
+        let (events, _received) = mpsc::channel();
+        let writer = EventWriter { events };
+        let completed = std::thread::scope(|scope| {
+            let held = state.lock().unwrap();
+            let state = &state;
+            let (done, completion) = mpsc::channel();
+            scope.spawn(move || {
+                let keep_ticking =
+                    super::poll_idle_release(state, &writer, std::time::Instant::now());
+                let _ = done.send(keep_ticking);
+            });
+            let result = completion.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            result
+        });
+        history.shutdown();
+        history_thread.join().unwrap();
+        assert_eq!(completed, Ok(true));
     }
 
     #[test]
