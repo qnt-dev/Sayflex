@@ -3744,9 +3744,9 @@ const DEFAULT_PLATE: [u8; 3] = [0x12, 0x0e, 0x09];
 const MASK_MARGIN: i64 = 2;
 const DARK_INK: [u8; 3] = [0x14, 0x14, 0x14];
 const LIGHT_INK: [u8; 3] = [0xf3, 0xe9, 0xcf];
-/// Luminance difference from which the source's own text colour still reads
-/// on the rebuilt background.
-const MIN_INK_CONTRAST: f32 = 0.3;
+// Image labels can render at small sizes. Use the same WCAG 2.2 contrast
+// target for all of them against the estimated background.
+const MIN_INK_CONTRAST: f32 = 4.5;
 
 /// The colour around `rect` (layout coordinates) in the captured picture: the
 /// median of a two-pixel ring just outside it. A fixed dark plate looked like
@@ -3793,36 +3793,86 @@ fn surrounding_color(
     }))
 }
 
-fn luminance(color: [u8; 3]) -> f32 {
-    (0.2126 * f32::from(color[0]) + 0.7152 * f32::from(color[1]) + 0.0722 * f32::from(color[2]))
-        / 255.0
+fn relative_luminance(color: [u8; 3]) -> f32 {
+    let [red, green, blue] = color.map(|value| {
+        let srgb = f32::from(value) / 255.0;
+        if srgb <= 0.04045 {
+            srgb / 12.92
+        } else {
+            ((srgb + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    0.2126 * red + 0.7152 * green + 0.0722 * blue
 }
 
-/// Dark ink on a light plate, the design's cream on a dark one.
+fn contrast_ratio(ink_luminance: f32, background_luminance: f32) -> f32 {
+    (ink_luminance.max(background_luminance) + 0.05)
+        / (ink_luminance.min(background_luminance) + 0.05)
+}
+
+/// Keep the design's dark or cream ink when it meets the contrast target.
 fn ink_for(plate: [u8; 3]) -> [u8; 3] {
-    if luminance(plate) > 0.55 {
+    let background = relative_luminance(plate);
+    let dark = contrast_ratio(relative_luminance(DARK_INK), background);
+    let light = contrast_ratio(relative_luminance(LIGHT_INK), background);
+    if dark >= light && dark >= MIN_INK_CONTRAST {
         DARK_INK
-    } else {
+    } else if light >= MIN_INK_CONTRAST {
         LIGHT_INK
+    } else if contrast_ratio(0.0, background) >= contrast_ratio(1.0, background) {
+        [0; 3]
+    } else {
+        [255; 3]
     }
 }
 
-/// The source's own text colour where it still reads on its background;
-/// otherwise the plain ink for that background.
+/// Preserve the source colour when possible and adjust it only as far as
+/// necessary toward black or white to reach the contrast target.
 fn label_ink(source_ink: Option<[u8; 3]>, background: Option<[u8; 3]>) -> [u8; 3] {
     let background = background.unwrap_or(DEFAULT_PLATE);
-    match source_ink {
-        Some(ink) if (luminance(ink) - luminance(background)).abs() >= MIN_INK_CONTRAST => ink,
-        _ => ink_for(background),
+    let Some(ink) = source_ink else {
+        return ink_for(background);
+    };
+    let plate_luminance = relative_luminance(background);
+    let ink_luminance = relative_luminance(ink);
+    if contrast_ratio(ink_luminance, plate_luminance) >= MIN_INK_CONTRAST {
+        return ink;
     }
+
+    let (endpoint, endpoint_luminance) = if ink_luminance <= plate_luminance {
+        (0_u16, 0.0)
+    } else {
+        (255, 1.0)
+    };
+    if contrast_ratio(endpoint_luminance, plate_luminance) < MIN_INK_CONTRAST {
+        return ink_for(background);
+    }
+    let mix = |amount: u16| {
+        ink.map(|channel| {
+            let mixed = u16::from(channel) * (255 - amount) + endpoint * amount;
+            ((mixed + 127) / 255) as u8
+        })
+    };
+    // All channels move in the same direction. Integer interpolation
+    // keeps the search monotonic for the colours actually painted.
+    let (mut low, mut high) = (0, 255);
+    while high - low > 1 {
+        let amount = low + (high - low) / 2;
+        if contrast_ratio(relative_luminance(mix(amount)), plate_luminance) >= MIN_INK_CONTRAST {
+            high = amount;
+        } else {
+            low = amount;
+        }
+    }
+    mix(high)
 }
 
 /// A shadow helps bright ink on a dark image. A light surface or an opaque
 /// plate already provides contrast, and a shifted copy doubles grey text.
 fn shadow_for(ink: [u8; 3], background: Option<[u8; 3]>, plated: bool) -> slint::Color {
     if !plated
-        && luminance(ink) > 0.5
-        && background.is_some_and(|background| luminance(background) <= 0.5)
+        && background
+            .is_some_and(|background| relative_luminance(ink) > relative_luminance(background))
     {
         slint::Color::from_argb_u8(140, 0, 0, 0)
     } else {
@@ -3937,13 +3987,56 @@ mod tests {
     };
 
     #[test]
-    fn grey_date_on_a_light_background_has_no_offset_shadow() {
+    fn grey_date_darkens_for_contrast_without_an_offset_shadow() {
         let ink = [150, 153, 160];
         let page = [248, 249, 251];
-        assert_eq!(super::label_ink(Some(ink), Some(page)), ink);
-        assert_eq!(super::shadow_for(ink, Some(page), false).alpha(), 0);
+        let adjusted = super::label_ink(Some(ink), Some(page));
+        assert!(adjusted[0] < ink[0]);
+        assert!(adjusted[0] > super::DARK_INK[0] && adjusted[0] < adjusted[2]);
+        assert!(
+            super::contrast_ratio(
+                super::relative_luminance(adjusted),
+                super::relative_luminance(page),
+            ) >= super::MIN_INK_CONTRAST
+        );
+        assert_eq!(super::shadow_for(adjusted, Some(page), false).alpha(), 0);
         assert!(super::shadow_for([240; 3], Some([22; 3]), false).alpha() > 0);
         assert_eq!(super::shadow_for([240; 3], Some([22; 3]), true).alpha(), 0);
+    }
+
+    #[test]
+    fn solid_label_backgrounds_get_readable_ink() {
+        for plate in (0..=255)
+            .map(|shade| [shade; 3])
+            .chain([[220, 0, 90], [0, 142, 193]])
+        {
+            let ink = super::ink_for(plate);
+            assert!(
+                super::contrast_ratio(
+                    super::relative_luminance(ink),
+                    super::relative_luminance(plate),
+                ) >= super::MIN_INK_CONTRAST,
+                "{plate:?}, {ink:?}"
+            );
+        }
+        assert_eq!(
+            super::label_ink(Some([0, 80, 175]), Some([250; 3])),
+            [0, 80, 175]
+        );
+        let dark_plate = [70; 3];
+        let adjusted = super::label_ink(Some([140, 150, 160]), Some(dark_plate));
+        assert!(adjusted[0] > 140 && adjusted[0] < adjusted[2]);
+        assert!(
+            super::contrast_ratio(
+                super::relative_luminance(adjusted),
+                super::relative_luminance(dark_plate),
+            ) >= super::MIN_INK_CONTRAST
+        );
+        // White cannot reach the target on this plate, while dark ink can.
+        assert_eq!(
+            super::label_ink(Some([255; 3]), Some([132; 3])),
+            super::DARK_INK
+        );
     }
 
     struct FakeMeasurer {
