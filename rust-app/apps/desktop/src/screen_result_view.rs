@@ -3565,6 +3565,12 @@ pub(crate) fn apply_snapshot(
         Some(frame) => frame_image(frame)?,
         None => Image::default(),
     });
+    preview.set_screen_capture_reported_protection(
+        snapshot
+            .crop
+            .as_deref()
+            .is_some_and(RgbaFrame::display_reported_protected_content),
+    );
     preview.set_screen_use_repaired_image(repaired.is_some());
     preview.set_screen_repaired_image(repaired.unwrap_or_default());
     Ok(layouts.to_vec())

@@ -1751,6 +1751,9 @@ msgstr "Não foi possível traduzir este bloco a tempo."
 msgid "Some parts could not be translated. The original text is marked."
 msgstr "Não foi possível traduzir algumas partes. O texto original está marcado."
 
+msgid "Windows may have hidden protected content in the capture."
+msgstr "O Windows pode ter ocultado conteúdo protegido na captura."
+
 msgid "Retry translation"
 msgstr "Tentar novamente"
 

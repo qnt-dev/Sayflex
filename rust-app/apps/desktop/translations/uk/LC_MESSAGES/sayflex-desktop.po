@@ -1751,6 +1751,9 @@ msgstr "Не вдалося перекласти цей фрагмент вча�
 msgid "Some parts could not be translated. The original text is marked."
 msgstr "Частину тексту не перекладено. Оригінальні фрагменти позначено."
 
+msgid "Windows may have hidden protected content in the capture."
+msgstr "Windows могла приховати захищений вміст на знімку."
+
 msgid "Retry translation"
 msgstr "Повторити переклад"
 

@@ -1751,6 +1751,9 @@ msgstr "Не удалось перевести этот фрагмент вов�
 msgid "Some parts could not be translated. The original text is marked."
 msgstr "Часть текста не переведена. Исходные фрагменты отмечены."
 
+msgid "Windows may have hidden protected content in the capture."
+msgstr "Windows могла скрыть защищённое содержимое на снимке."
+
 msgid "Retry translation"
 msgstr "Повторить перевод"
 

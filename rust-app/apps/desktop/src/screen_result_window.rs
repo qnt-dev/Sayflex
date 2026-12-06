@@ -788,6 +788,7 @@ pub(crate) fn retire_screen_result(slot: &ScreenResultWindowSlot, reason: &str) 
         .set(slot.retire_count.get().saturating_add(1));
     slot.window.set_screen_editor_visible(false);
     slot.window.set_screen_crop_image(slint::Image::default());
+    slot.window.set_screen_capture_reported_protection(false);
     slot.window.set_screen_use_repaired_image(false);
     slot.window
         .set_screen_repaired_image(slint::Image::default());
@@ -1042,6 +1043,52 @@ mod screen_result_window_tests {
         let slot = get_or_create_screen_result_slot(&registry, first_request, || Ok(restored))
             .expect("restored result opens after the earlier window closed");
         assert_eq!(slot.handle(), 43);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn protected_capture_notice_stays_with_its_result_and_yields_to_errors() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::{ComponentHandle, LogicalSize};
+
+        i_slint_backend_testing::init_no_event_loop();
+        let pinned = ScreenResultWindowSlot::test_slot(RequestId::new(), 0);
+        super::pin_screen_result(&pinned, true).unwrap();
+        let current = ScreenResultWindowSlot::test_slot(RequestId::new(), 0);
+        for slot in [&pinned, &current] {
+            slot.window.show().unwrap();
+            slot.window
+                .window()
+                .set_size(LogicalSize::new(420.0, 320.0));
+        }
+        pinned.window.set_screen_capture_reported_protection(true);
+        let visible = |slot: &ScreenResultWindowSlot, text| {
+            ElementHandle::find_by_accessible_label(&*slot.window, text)
+                .next()
+                .is_some()
+        };
+        let warning = "Windows may have hidden protected content in the capture.";
+        assert!(visible(&pinned, warning));
+        assert!(!visible(&current, warning));
+        assert!(!visible(&pinned, "Retry translation"));
+
+        pinned
+            .window
+            .set_screen_translation_notice("Translation failed".into());
+        assert!(visible(&pinned, "Translation failed"));
+        assert!(visible(&pinned, "Retry translation"));
+        assert!(!visible(&pinned, warning));
+
+        pinned.window.set_screen_translation_notice("".into());
+        pinned.window.set_screen_translating(true);
+        assert!(visible(&pinned, "Translating…"));
+        assert!(!visible(&pinned, warning));
+        pinned.window.set_screen_translating(false);
+        assert!(visible(&pinned, warning));
+
+        super::retire_screen_result(&pinned, "test");
+        assert!(!pinned.window.get_screen_capture_reported_protection());
+        assert!(!current.window.get_screen_capture_reported_protection());
     }
 
     #[test]

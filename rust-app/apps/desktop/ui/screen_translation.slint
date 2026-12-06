@@ -857,6 +857,7 @@ export component ScreenImageResult inherits Rectangle {
     in property <[MenuOption]> target-language-options;
     in property <string> translation-notice;
     in property <string> action-notice;
+    in property <bool> capture-reported-protection: false;
     in property <bool> file-save-failed: false;
     in property <bool> saving-file: false;
     in property <bool> can-save-translated: false;
@@ -865,10 +866,13 @@ export component ScreenImageResult inherits Rectangle {
     property <bool> show-translation-status: root.failed-blocks > 0 || root.translating || root.translation-notice != "";
     in property <bool> has-overflow-pairs: false;
     property <bool> show-paired-overflow: root.view-mode == 3 && root.has-overflow-pairs;
-    property <bool> warning-status: root.failed-blocks > 0 || root.file-save-failed || root.translation-notice != "";
+    property <bool> show-capture-warning: root.capture-reported-protection && !root.show-translation-status
+        && !root.source-retained && root.action-notice == "";
+    property <bool> warning-status: root.failed-blocks > 0 || root.file-save-failed
+        || root.translation-notice != "" || root.show-capture-warning;
     in property <length> notice-height-floor: 0px;
     in property <length> notice-height: max(root.notice-height-floor,
-        root.show-translation-status || root.show-paired-overflow
+        root.show-translation-status || root.show-paired-overflow || root.show-capture-warning
         || root.source-retained || root.action-notice != "" ? root.full-notice-height : 0px);
     in property <bool> dim-other-blocks: false;
     in property <bool> use-fixture-blocks: true;
@@ -1111,10 +1115,12 @@ export component ScreenImageResult inherits Rectangle {
                 : self.failure-code == "empty_response" ? @tr("The translator returned no text for this block.")
                 : root.translation-notice != "" ? root.translation-notice
                 : root.source-retained ? @tr("The original text was kept.")
+                : root.show-capture-warning ? @tr("Windows may have hidden protected content in the capture.")
                 : @tr("Some parts could not be translated. The original text is marked.");
             text: root.show-paired-overflow && !root.translating && root.action-notice == ""
                 && (!root.show-translation-status || root.width >= 580px)
-                ? (root.show-translation-status || root.source-retained ? self.operation-status + "\n" : "")
+                ? (root.show-translation-status || root.source-retained || root.show-capture-warning
+                    ? self.operation-status + "\n" : "")
                     + @tr("Some translations are shown below the image.")
                 : self.operation-status;
             accessible-role: AccessibleRole.text;
@@ -1566,6 +1572,7 @@ export component ScreenTranslationWindow inherits Window {
     in-out property <[MenuOption]> screen-target-language-options;
     in-out property <string> screen-translation-notice;
     in-out property <string> screen-action-notice;
+    in property <bool> screen-capture-reported-protection: false;
     in-out property <bool> screen-file-save-failed: false;
     in-out property <bool> screen-saving-file: false;
     in-out property <bool> screen-can-save-translated: false;
@@ -1707,6 +1714,7 @@ export component ScreenTranslationWindow inherits Window {
         target-language-options: root.screen-target-language-options;
         translation-notice: root.screen-translation-notice;
         action-notice: root.screen-action-notice;
+        capture-reported-protection: root.screen-capture-reported-protection;
         file-save-failed: root.screen-file-save-failed;
         saving-file: root.screen-saving-file;
         can-save-translated: root.screen-can-save-translated;

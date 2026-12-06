@@ -94,6 +94,7 @@ pub struct RgbaFrame {
     pub rect: PhysicalRect,
     pub stride: u32,
     pub pixels: Vec<u8>,
+    display_reported_protected_content: bool,
 }
 
 impl RgbaFrame {
@@ -120,7 +121,14 @@ impl RgbaFrame {
             rect,
             stride,
             pixels,
+            display_reported_protected_content: false,
         })
+    }
+
+    /// An intersecting output reported masking somewhere in its desktop frame.
+    #[must_use]
+    pub const fn display_reported_protected_content(&self) -> bool {
+        self.display_reported_protected_content
     }
 
     #[must_use]
@@ -307,12 +315,12 @@ impl DesktopCapture {
             *alpha = u8::MAX;
         }
 
-        let mut overlaps_protected_content = false;
+        let mut display_reported_protected_content = false;
         for output in &self.outputs {
             let Some(copy_rect) = intersection(clipped, output.bounds)? else {
                 continue;
             };
-            overlaps_protected_content |= output.protected_content_masked;
+            display_reported_protected_content |= output.protected_content_masked;
             for desktop_y in copy_rect.y..rect_bottom(copy_rect)? {
                 for desktop_x in copy_rect.x..rect_right(copy_rect)? {
                     let output_x = (i64::from(desktop_x) - i64::from(output.bounds.x)) as u32;
@@ -326,10 +334,11 @@ impl DesktopCapture {
                 }
             }
         }
-        let frame = RgbaFrame::try_new(clipped, stride, pixels)?;
-        if overlaps_protected_content && !frame.has_visible_rgb() {
+        let mut frame = RgbaFrame::try_new(clipped, stride, pixels)?;
+        if display_reported_protected_content && !frame.has_visible_rgb() {
             return Err(CaptureError::ProtectedContent);
         }
+        frame.display_reported_protected_content = display_reported_protected_content;
         Ok(frame)
     }
 }
@@ -516,5 +525,48 @@ mod protected_content_tests {
             capture.crop(rect(0, 0, 2, 2)),
             Err(CaptureError::ProtectedContent)
         );
+    }
+
+    #[test]
+    fn mixed_capture_keeps_pixels_and_reports_protection_only_for_its_display() {
+        let capture = DesktopCapture::try_new(
+            1,
+            vec![
+                CapturedOutput::try_new_with_protection(
+                    rect(0, 0, 2, 1),
+                    Rotation::Identity,
+                    1_000,
+                    8,
+                    vec![0, 0, 0, 255, 40, 50, 60, 255],
+                    true,
+                )
+                .unwrap(),
+                output(rect(2, 0, 1, 1), [70, 80, 90, 255], false),
+            ],
+        )
+        .unwrap();
+
+        let mixed = capture.crop(rect(0, 0, 3, 1)).unwrap();
+        assert_eq!(
+            mixed.pixels,
+            vec![0, 0, 0, 255, 40, 50, 60, 255, 70, 80, 90, 255]
+        );
+        assert!(mixed.display_reported_protected_content());
+
+        let visible = capture.crop(rect(1, 0, 1, 1)).unwrap();
+        assert!(visible.display_reported_protected_content());
+
+        let other_display = capture.crop(rect(2, 0, 1, 1)).unwrap();
+        assert!(!other_display.display_reported_protected_content());
+    }
+
+    #[test]
+    fn black_crop_without_a_display_protection_flag_is_valid() {
+        let bounds = rect(0, 0, 2, 2);
+        let capture =
+            DesktopCapture::try_new(1, vec![output(bounds, [0, 0, 0, 255], false)]).unwrap();
+
+        let crop = capture.crop(bounds).unwrap();
+        assert!(!crop.display_reported_protected_content());
     }
 }
