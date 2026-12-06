@@ -259,21 +259,69 @@ fn join_with_deadline(
     true
 }
 
+enum SpeechActivity {
+    Detected,
+    NoSpeech,
+    Unavailable,
+}
+
+const VAD_RELOAD_COOLDOWN: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct NetworkSpeechGate {
+    gate: Option<SpeechGate>,
+    retry_after: Option<Instant>,
+}
+
+impl NetworkSpeechGate {
+    fn check(&mut self, audio: &[f32]) -> SpeechActivity {
+        if self
+            .retry_after
+            .is_some_and(|retry_after| Instant::now() < retry_after)
+        {
+            return SpeechActivity::Unavailable;
+        }
+        // A failed inference may leave the context unusable. Reload and
+        // check the same samples once before falling back.
+        for _ in 0..2 {
+            if self.gate.is_none() {
+                self.gate = SpeechGate::load_bundled();
+            }
+            let Some(gate) = &mut self.gate else {
+                break;
+            };
+            match gate.speech_extent(audio) {
+                Ok(speech) => {
+                    self.retry_after = None;
+                    return if speech.duration_ms >= MIN_SPEECH_MS {
+                        SpeechActivity::Detected
+                    } else {
+                        SpeechActivity::NoSpeech
+                    };
+                }
+                Err(error) => {
+                    eprintln!("cloud speech activity check failed: {error:#}");
+                    self.gate = None;
+                }
+            }
+        }
+        self.retry_after = Some(Instant::now() + VAD_RELOAD_COOLDOWN);
+        SpeechActivity::Unavailable
+    }
+}
+
 fn network_loop(receiver: TranscriptionMailboxReceiver<NetworkControl, NetworkJob>) {
-    let mut speech_gate = None;
+    let mut speech_gate = NetworkSpeechGate::default();
     while let Some(item) = receiver.recv_next() {
         match item {
             MailboxItem::Control(NetworkControl::Shutdown) => return,
-            MailboxItem::Work(job) => {
-                let gate = speech_gate.get_or_insert_with(SpeechGate::load_bundled);
-                job.run(gate.as_mut());
-            }
+            MailboxItem::Work(job) => job.run(|audio| speech_gate.check(audio)),
         }
     }
 }
 
 impl NetworkJob {
-    fn run(mut self, speech_gate: Option<&mut SpeechGate>) {
+    fn run(mut self, check_speech: impl FnOnce(&[f32]) -> SpeechActivity) {
         let session_id = self.recording.session_id;
         let watcher = self.cancelled.watcher(session_id);
         if watcher.is_cancelled() {
@@ -286,40 +334,11 @@ impl NetworkJob {
         }
 
         let Some(executor) = self.executor.as_ref() else {
-            let local_enabled = self
-                .router
-                .chain()
-                .entries()
-                .iter()
-                .any(|entry| entry.enabled && entry.id.is_local());
-            if local_enabled {
-                self.inference.finalize(
-                    self.recording,
-                    self.output_mode,
-                    self.audio_finalize_ms,
-                    self.release_started,
-                );
-                // The inference actor now owns terminal publication and clears
-                // this shared session tombstone only after it finishes.
-                return;
-            } else {
-                self.inference.finish_session(session_id);
-                if !watcher.try_publish(|| {
-                    let _ = self.events.send(SpeechWorkerEvent::Failed {
-                        session_id: Some(session_id),
-                        code: "transcription_failed".to_owned(),
-                        message:
-                            "No network client could be created, and local speech is switched off."
-                                .to_owned(),
-                        retryable: true,
-                    });
-                }) {
-                    let _ = self
-                        .events
-                        .send(SpeechWorkerEvent::Cancelled { session_id });
-                }
-            }
-            watcher.complete();
+            self.finish_without_cloud(
+                &watcher,
+                "transcription_failed",
+                "No network client could be created, and local speech is switched off.",
+            );
             return;
         };
 
@@ -334,24 +353,27 @@ impl NetworkJob {
             self.recording.sample_rate_hz,
             UPLOAD_SAMPLE_RATE_HZ,
         );
-        let contains_speech = if audio.iter().all(|&sample| sample == 0.0) {
-            false
-        } else if let Some(gate) = speech_gate {
-            match gate.speech_extent(&audio) {
-                Ok(speech) => speech.duration_ms >= MIN_SPEECH_MS,
-                Err(error) => {
-                    eprintln!("cloud speech activity check failed: {error:#}");
-                    true
-                }
-            }
+        let activity = if audio.iter().all(|&sample| sample == 0.0) {
+            SpeechActivity::NoSpeech
         } else {
-            true
+            check_speech(&audio)
         };
-        if !contains_speech {
-            self.inference.finish_session(session_id);
-            self.publish_no_speech(session_id, &watcher);
-            watcher.complete();
-            return;
+        match activity {
+            SpeechActivity::Detected => {}
+            SpeechActivity::NoSpeech => {
+                self.inference.finish_session(session_id);
+                self.publish_no_speech(session_id, &watcher);
+                watcher.complete();
+                return;
+            }
+            SpeechActivity::Unavailable => {
+                self.finish_without_cloud(
+                    &watcher,
+                    "speech_vad_unavailable",
+                    "Voice activity could not be verified. No audio was sent to the cloud. Try dictating again.",
+                );
+                return;
+            }
         }
         let duration_ms = upload_duration_ms(audio.len());
         let wav = encode_wav(&audio, UPLOAD_SAMPLE_RATE_HZ);
@@ -433,18 +455,7 @@ impl NetworkJob {
                         },
                     )
                 };
-                if !watcher.try_publish(|| {
-                    let _ = self.events.send(SpeechWorkerEvent::Failed {
-                        session_id: Some(session_id),
-                        code: "transcription_failed".to_owned(),
-                        message,
-                        retryable: true,
-                    });
-                }) {
-                    let _ = self
-                        .events
-                        .send(SpeechWorkerEvent::Cancelled { session_id });
-                }
+                self.publish_failure(session_id, &watcher, "transcription_failed", message);
             }
         }
         let _ = self.results.send(NetworkLedger {
@@ -456,12 +467,51 @@ impl NetworkJob {
         }
     }
 
+    fn finish_without_cloud(self, watcher: &SessionPublicationGuard, code: &str, message: &str) {
+        if self
+            .router
+            .chain()
+            .entries()
+            .iter()
+            .any(|entry| entry.enabled && entry.id.is_local())
+        {
+            // The local actor takes over the original recording and the
+            // shared session's terminal publication.
+            self.inference.finalize(
+                self.recording,
+                self.output_mode,
+                self.audio_finalize_ms,
+                self.release_started,
+            );
+            return;
+        }
+        let session_id = self.recording.session_id;
+        self.inference.finish_session(session_id);
+        self.publish_failure(session_id, watcher, code, message);
+        watcher.complete();
+    }
+
     fn publish_no_speech(&self, session_id: SessionId, watcher: &SessionPublicationGuard) {
+        self.publish_failure(
+            session_id,
+            watcher,
+            "transcription",
+            "no speech was recognized",
+        );
+    }
+
+    fn publish_failure(
+        &self,
+        session_id: SessionId,
+        watcher: &SessionPublicationGuard,
+        code: &str,
+        message: impl Into<String>,
+    ) {
         if !watcher.try_publish(|| {
             let _ = self.events.send(SpeechWorkerEvent::Failed {
                 session_id: Some(session_id),
-                code: "transcription".to_owned(),
-                message: "no speech was recognized".to_owned(),
+                code: code.to_owned(),
+                message: message.into(),
                 retryable: true,
             });
         }) {

@@ -1199,6 +1199,9 @@ msgstr "La clé n’a pas été enregistrée : {error}"
 msgid "The latest dictation could not be inserted."
 msgstr "La dernière dictée n’a pas pu être insérée."
 
+msgid "Could not check for speech. No audio was uploaded. Please dictate again."
+msgstr "Impossible de vérifier la présence de parole. Aucun audio n’a été envoyé. Dictez à nouveau."
+
 msgid "The latest dictation was cancelled and cannot be inserted."
 msgstr "La dernière dictée a été annulée et ne peut pas être insérée."
 

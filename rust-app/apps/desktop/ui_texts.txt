@@ -311,6 +311,7 @@ PauseResumeAction|Pause / resume
 WorkerRestarted|Worker restarted automatically.
 WorkerRestartFailed|Worker restart failed. See the diagnostic log for details.
 DictationInsertionFailed|The latest dictation could not be inserted.
+CloudSpeechCheckFailed|Could not check for speech. No audio was uploaded. Please dictate again.
 CredentialOutcomeUnknown|No answer arrived from the worker, so whether the key was stored is not known yet. The row will show the stored state when the worker answers; sending again is safe.
 ProviderDidNotConfirm|{provider} did not confirm the key.
 CredentialWorkerStopped|The worker stopped before confirming the key. The row will show the stored state after recovery.

@@ -9536,7 +9536,9 @@ retryable={retryable} message={message}"
                 indicator_animation.borrow_mut().stop();
                 recording_overlays.retire_all("transcription_failed");
             }
-            if insert_was_waiting {
+            if code == "speech_vad_unavailable" {
+                set_indicator_status(settings, state_text(state, UiText::CloudSpeechCheckFailed));
+            } else if insert_was_waiting {
                 set_indicator_status(
                     settings,
                     state_text(state, UiText::DictationInsertionFailed),

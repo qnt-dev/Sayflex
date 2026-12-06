@@ -1199,6 +1199,9 @@ msgstr "Ключ не збережено: {error}"
 msgid "The latest dictation could not be inserted."
 msgstr "Не вдалося вставити останнє диктування."
 
+msgid "Could not check for speech. No audio was uploaded. Please dictate again."
+msgstr "Не вдалося перевірити наявність мовлення. Аудіо не надіслано. Повторіть диктування."
+
 msgid "The latest dictation was cancelled and cannot be inserted."
 msgstr "Останній диктант скасовано, і його неможливо вставити."
 

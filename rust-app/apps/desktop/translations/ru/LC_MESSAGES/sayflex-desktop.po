@@ -1199,6 +1199,9 @@ msgstr "Ключ не сохранён: {error}"
 msgid "The latest dictation could not be inserted."
 msgstr "Не удалось вставить последнюю диктовку."
 
+msgid "Could not check for speech. No audio was uploaded. Please dictate again."
+msgstr "Не удалось проверить наличие речи. Аудио не отправлено. Повторите диктовку."
+
 msgid "The latest dictation was cancelled and cannot be inserted."
 msgstr "Последняя диктовка отменена и не может быть вставлена."
 

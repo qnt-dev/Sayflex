@@ -1199,6 +1199,9 @@ msgstr "키가 저장되지 않았습니다: {error}"
 msgid "The latest dictation could not be inserted."
 msgstr "최신 받아쓰기를 삽입하지 못했습니다."
 
+msgid "Could not check for speech. No audio was uploaded. Please dictate again."
+msgstr "음성이 있는지 확인하지 못했습니다. 오디오가 전송되지 않았습니다. 다시 받아쓰기 해 주세요."
+
 msgid "The latest dictation was cancelled and cannot be inserted."
 msgstr "최근 받아쓰기가 취소되어 삽입할 수 없습니다."
 

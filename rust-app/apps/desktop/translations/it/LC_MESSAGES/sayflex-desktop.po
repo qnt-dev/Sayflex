@@ -1199,6 +1199,9 @@ msgstr "La chiave non è stata salvata: {error}"
 msgid "The latest dictation could not be inserted."
 msgstr "Non è stato possibile inserire l’ultima dettatura."
 
+msgid "Could not check for speech. No audio was uploaded. Please dictate again."
+msgstr "Impossibile verificare la presenza di voce. Nessun audio è stato inviato. Detta di nuovo."
+
 msgid "The latest dictation was cancelled and cannot be inserted."
 msgstr "L'ultimo dettato è stato annullato e non può essere inserito."
 

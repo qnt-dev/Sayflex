@@ -10,7 +10,7 @@ use std::{
 use rust_cloud_speech::{Chain, HttpExecutor, ProviderEntry, ProviderId, Router};
 use rust_protocol::{DictationLanguage, SessionId, SpeechOutputMode, SpeechWorkerEvent};
 
-use super::NetworkJob;
+use super::{NetworkJob, SpeechActivity};
 use crate::{audio::RecordedAudio, history_actor::HistoryCommand, inference::InferenceHandle};
 
 fn job() -> (
@@ -53,14 +53,7 @@ fn job() -> (
     )
 }
 
-// Only transport is synthetic: the real router, publication gate, inference
-// owner and HTTP response parser all run against a loopback endpoint.
-fn provider_response(
-    job: &mut NetworkJob,
-    status: u16,
-    body: &'static str,
-    before_response: impl FnOnce() + Send + 'static,
-) -> thread::JoinHandle<()> {
+fn provider_listener(job: &mut NetworkJob, local_enabled: bool) -> TcpListener {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     job.recording.samples = vec![0.1; 3_200];
@@ -68,10 +61,32 @@ fn provider_response(
     job.recording.duration_ms = 200;
     let mut provider = ProviderEntry::new(ProviderId::GROQ, true);
     provider.endpoint = Some(format!("http://{}", listener.local_addr().unwrap()));
-    job.router = Router::new(Chain::new(vec![provider]));
+    let mut entries = vec![provider];
+    if local_enabled {
+        entries.push(ProviderEntry::new(ProviderId::LOCAL, true));
+    }
+    job.router = Router::new(Chain::new(entries));
     job.secrets
         .insert(ProviderId::GROQ.into(), "fixture-key".into());
     job.executor = Some(HttpExecutor::new(Duration::from_secs(2)).unwrap());
+    listener
+}
+
+fn verified_speech_fixture(audio: &[f32]) -> SpeechActivity {
+    assert_eq!(audio.len(), 3_200);
+    assert!(audio.iter().any(|&sample| sample != 0.0));
+    SpeechActivity::Detected
+}
+
+// Inject the VAD verdict and use a loopback response to exercise the real
+// router, publication gate, inference owner and HTTP response parser.
+fn provider_response(
+    job: &mut NetworkJob,
+    status: u16,
+    body: &'static str,
+    before_response: impl FnOnce() + Send + 'static,
+) -> thread::JoinHandle<()> {
+    let listener = provider_listener(job, false);
     thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(3);
         let (mut socket, _) = loop {
@@ -128,7 +143,7 @@ fn cloud_success_releases_session_so_memory_unload_is_available() {
     job.history = actor.commands();
     let inference = job.inference.clone();
     let server = provider_response(&mut job, 200, r#"{"text":"completed fixture"}"#, || {});
-    job.run(None);
+    job.run(verified_speech_fixture);
     server.join().unwrap();
     assert!(matches!(
         events.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -156,20 +171,11 @@ fn cloud_success_releases_session_so_memory_unload_is_available() {
 #[test]
 fn cloud_rejects_silence_without_contacting_the_provider() {
     let (mut job, events, _) = job();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let mut provider = ProviderEntry::new(ProviderId::GROQ, true);
-    provider.endpoint = Some(format!("http://{}", listener.local_addr().unwrap()));
-    job.router = Router::new(Chain::new(vec![provider]));
-    job.secrets
-        .insert(ProviderId::GROQ.into(), "fixture-key".into());
-    job.executor = Some(HttpExecutor::new(Duration::from_millis(100)).unwrap());
-    job.recording.samples = vec![0.0; 3_200];
-    job.recording.source_total_samples = job.recording.samples.len();
-    job.recording.duration_ms = 200;
+    let listener = provider_listener(&mut job, false);
+    job.recording.samples.fill(0.0);
     let inference = job.inference.clone();
 
-    job.run(None);
+    job.run(|_| panic!("digital silence does not require the VAD model"));
 
     assert_eq!(
         listener.accept().unwrap_err().kind(),
@@ -184,11 +190,61 @@ fn cloud_rejects_silence_without_contacting_the_provider() {
 }
 
 #[test]
+fn unavailable_vad_never_contacts_the_cloud_only_provider() {
+    let (mut job, events, _) = job();
+    let listener = provider_listener(&mut job, false);
+    let inference = job.inference.clone();
+    let session_id = job.recording.session_id;
+
+    job.run(|_| SpeechActivity::Unavailable);
+
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(matches!(
+        events.recv_timeout(Duration::from_secs(1)).unwrap(),
+        SpeechWorkerEvent::Failed { session_id: Some(id), code, retryable: true, .. }
+            if id == session_id && code == "speech_vad_unavailable"
+    ));
+    assert!(!inference.has_active_work());
+    inference.shutdown();
+}
+
+#[test]
+fn unavailable_vad_hands_the_original_recording_to_an_enabled_local_route() {
+    let (mut job, events, _) = job();
+    let listener = provider_listener(&mut job, true);
+    // The local path expects the original source range, not the 16 kHz copy.
+    job.recording.sample_rate_hz = 48_000;
+    job.recording.samples.resize(9_600, 0.1);
+    job.recording.source_total_samples = job.recording.samples.len();
+    let inference = job.inference.clone();
+    let session_id = job.recording.session_id;
+
+    job.run(|audio| {
+        assert_eq!(audio.len(), 3_200);
+        SpeechActivity::Unavailable
+    });
+
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(matches!(
+        events.recv_timeout(Duration::from_secs(2)).unwrap(),
+        SpeechWorkerEvent::Failed { session_id: Some(id), code, message, .. }
+            if id == session_id && code == "transcription" && message == "Whisper model is not prepared"
+    ));
+    inference.shutdown();
+}
+
+#[test]
 fn cloud_no_speech_releases_session() {
     let (mut job, events, _) = job();
     let inference = job.inference.clone();
     let server = provider_response(&mut job, 200, r#"{"text":""}"#, || {});
-    job.run(None);
+    job.run(verified_speech_fixture);
     server.join().unwrap();
     assert!(events.try_iter().any(
         |event| matches!(event, SpeechWorkerEvent::Failed { code, .. } if code == "transcription")
@@ -202,7 +258,7 @@ fn cloud_exhaustion_releases_session() {
     let (mut job, events, _) = job();
     let inference = job.inference.clone();
     let server = provider_response(&mut job, 503, r#"{"error":"fixture unavailable"}"#, || {});
-    job.run(None);
+    job.run(verified_speech_fixture);
     server.join().unwrap();
     assert!(events.try_iter().any(|event| matches!(event, SpeechWorkerEvent::Failed { code, .. } if code == "transcription_failed")));
     assert!(!inference.has_active_session());
@@ -214,7 +270,7 @@ fn cancellation_before_network_execution_releases_session() {
     let (job, events, _) = job();
     let inference = job.inference.clone();
     job.cancelled.cancel(job.recording.session_id);
-    job.run(None);
+    job.run(|_| panic!("a cancelled recording must not be checked"));
     assert!(matches!(
         events.try_recv(),
         Ok(SpeechWorkerEvent::Cancelled { .. })
@@ -232,7 +288,7 @@ fn cancellation_during_network_execution_releases_session_without_history() {
     let server = provider_response(&mut job, 200, r#"{"text":"late fixture"}"#, move || {
         cancellations.cancel(session_id)
     });
-    job.run(None);
+    job.run(verified_speech_fixture);
     server.join().unwrap();
     assert!(matches!(
         events.try_recv(),
@@ -252,7 +308,7 @@ fn cloud_completion_preserves_a_newer_active_session() {
     let server = provider_response(&mut job, 200, r#"{"text":"old fixture"}"#, move || {
         newer_inference.begin_session(newer)
     });
-    job.run(None);
+    job.run(verified_speech_fixture);
     server.join().unwrap();
     assert!(inference.has_active_session());
     inference.cancel_session(newer);
@@ -267,7 +323,7 @@ fn cloud_completion_preserves_a_newer_active_session() {
 fn missing_network_client_releases_session_when_local_is_disabled() {
     let (job, events, _) = job();
     let inference = job.inference.clone();
-    job.run(None);
+    job.run(|_| panic!("without a network client, the VAD gate is unnecessary"));
     assert!(matches!(
         events.try_recv(),
         Ok(SpeechWorkerEvent::Failed { .. })
@@ -287,7 +343,7 @@ fn local_fallback_preserves_a_newer_active_session() {
     let older = job.recording.session_id;
     let newer = SessionId::new();
     inference.begin_session(newer);
-    job.run(None);
+    job.run(|_| panic!("the local handoff does not need a cloud VAD verdict"));
     assert!(
         inference.has_active_session(),
         "handing an older cloud request to local inference must not release newer capture"
