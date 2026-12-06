@@ -912,8 +912,8 @@ impl WorkerState {
             .as_ref()
             .is_none_or(|engine| engine.catalog_id() != catalog_id)
         {
+            let preparation = ModelPreparation::begin(writer);
             if needs_runtime && !self.runtime.is_installed() {
-                let preparation = ModelPreparation::begin(writer);
                 let fetcher = HttpFetcher::https_only("translation")?;
                 // A request owns its cancellation token. A pending install may
                 // have a separate cancellation while it waits for this state.
