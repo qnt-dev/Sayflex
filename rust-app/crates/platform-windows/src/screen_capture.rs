@@ -496,7 +496,10 @@ fn next_capture_generation() -> u64 {
 
 #[cfg(test)]
 mod protected_content_tests {
-    use super::{CaptureError, CapturedOutput, DesktopCapture, Rotation};
+    use super::{
+        CaptureBackendKind, CaptureError, CapturedOutput, DesktopCapture, DesktopCaptureBackend,
+        Rotation, capture_with_fallback,
+    };
     use rust_protocol::PhysicalRect;
 
     fn rect(x: i32, y: i32, width: u32, height: u32) -> PhysicalRect {
@@ -522,6 +525,42 @@ mod protected_content_tests {
             protected,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn all_black_primary_keeps_the_protection_flag_of_the_reporting_monitor() {
+        struct TestBackend<F>(F);
+        impl<F> DesktopCaptureBackend for TestBackend<F>
+        where
+            F: Fn() -> Result<DesktopCapture, CaptureError> + Send + Sync,
+        {
+            fn capture(&self) -> Result<DesktopCapture, CaptureError> {
+                (self.0)()
+            }
+        }
+
+        let masked = rect(0, 0, 1, 1);
+        let unmasked = rect(1, 0, 1, 1);
+        let mut black = output(unmasked, [0, 0, 0, 255], false);
+        black.dpi_scale_milli = 1_500;
+        let desktop =
+            DesktopCapture::try_new(1, vec![output(masked, [0, 0, 0, 255], true), black]).unwrap();
+        let primary = TestBackend(|| Ok(desktop.clone()));
+        let fallback = TestBackend(|| -> Result<DesktopCapture, CaptureError> {
+            panic!("protected primary should not use the fallback")
+        });
+
+        let capture = capture_with_fallback(&primary, &fallback).unwrap();
+
+        assert_eq!(capture.backend(), CaptureBackendKind::Primary);
+        assert_eq!(capture.crop(masked), Err(CaptureError::ProtectedContent));
+        let preview = capture.crop_for_selection_preview(masked).unwrap();
+        assert_eq!(preview.rect, masked);
+        assert_eq!(preview.pixel(0, 0), Some([0, 0, 0, 255]));
+        assert!(preview.display_reported_protected_content());
+        let dark = capture.crop(unmasked).unwrap();
+        assert_eq!(dark.pixel(0, 0), Some([0, 0, 0, 255]));
+        assert!(!dark.display_reported_protected_content());
     }
 
     #[test]
