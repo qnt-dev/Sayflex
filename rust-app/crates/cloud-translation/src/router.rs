@@ -180,6 +180,31 @@ impl Router {
         executor: &impl RequestExecutor,
         cancel: &impl CancelSignal,
     ) -> Vec<RouteOutcome> {
+        self.translate_batch_checked(
+            texts,
+            source,
+            target,
+            started,
+            secret_for,
+            executor,
+            cancel,
+            &|_, _| Ok(()),
+        )
+    }
+
+    /// Checks each answer before removing its input from the fallback queue.
+    #[allow(clippy::too_many_arguments)]
+    pub fn translate_batch_checked(
+        &mut self,
+        texts: &[&str],
+        source: Option<&str>,
+        target: &str,
+        started: Instant,
+        secret_for: &impl Fn(&ProviderId) -> Option<String>,
+        executor: &impl RequestExecutor,
+        cancel: &impl CancelSignal,
+        validate: &impl Fn(&str, &str) -> Result<(), ProviderFailure>,
+    ) -> Vec<RouteOutcome> {
         let candidates = self.chain.candidates(&self.ledger, started, |id| {
             !id.needs_credential() || secret_for(id).is_some()
         });
@@ -251,7 +276,7 @@ impl Router {
             let (mut answered, mut first_failure) = (false, None);
             let mut unresolved = Vec::new();
             for (index, answer) in pending.into_iter().zip(answers) {
-                match answer {
+                match answer.and_then(|text| validate(texts[index], &text).map(|()| text)) {
                     Ok(text) => {
                         answered = true;
                         results[index] = Some(RouteOutcome::Translated {
@@ -404,7 +429,7 @@ mod tests {
         }
         impl RequestExecutor for BatchFixture {
             fn execute(&self, _: &RequestPlan, _: Duration) -> Result<String, ProviderFailure> {
-                panic!("a native batch must stay an array even on the last unmatched row")
+                panic!("a native batch must use the batch transport")
             }
 
             fn execute_batch(
@@ -418,16 +443,17 @@ mod tests {
                     .push(serde_json::from_str(&plan.body).unwrap());
                 match plan.provider.as_str() {
                     ProviderId::DEEPL => {
-                        assert_eq!(expected, 3);
+                        assert_eq!(expected, 4);
                         Ok(vec![
                             Ok("один".into()),
                             Err(ProviderFailure::Empty),
                             Ok("три".into()),
+                            Ok("урон 26".into()),
                         ])
                     }
                     ProviderId::AZURE => {
-                        assert_eq!(expected, 1);
-                        Ok(vec![Ok("два".into())])
+                        assert_eq!(expected, 2);
+                        Ok(vec![Ok("два".into()), Ok("урон 25".into())])
                     }
                     other => panic!("unexpected provider {other}"),
                 }
@@ -439,16 +465,22 @@ mod tests {
             ProviderId::AZURE,
             ProviderId::LOCAL,
         ]));
-        let output = router.translate_batch(
-            &["one", "two", "three"],
+        let output = router.translate_batch_checked(
+            &["one", "two", "three", "damage 25"],
             Some("en"),
             "ru",
             Instant::now(),
             &|_| Some("example-key".into()),
             &executor,
             &|| false,
+            &|source, translated| {
+                if source == "damage 25" && !translated.ends_with("25") {
+                    return Err(ProviderFailure::ProtectedValuesChanged);
+                }
+                Ok(())
+            },
         );
-        assert_eq!(output.len(), 3);
+        assert_eq!(output.len(), 4);
         assert!(
             matches!(&output[0], RouteOutcome::Translated { provider, text, attempts }
             if provider.as_str() == ProviderId::DEEPL && text == "один" && attempts.is_empty())
@@ -461,12 +493,20 @@ mod tests {
             matches!(&output[2], RouteOutcome::Translated { provider, text, attempts }
             if provider.as_str() == ProviderId::DEEPL && text == "три" && attempts.is_empty())
         );
+        assert!(
+            matches!(&output[3], RouteOutcome::Translated { provider, text, attempts }
+            if provider.as_str() == ProviderId::AZURE && text == "урон 25"
+                && matches!(attempts.as_slice(), [Attempt { outcome: AttemptOutcome::Failed(ProviderFailure::ProtectedValuesChanged), .. }]))
+        );
         let bodies = executor.bodies.borrow();
         assert_eq!(
             bodies[0]["text"],
-            serde_json::json!(["one", "two", "three"])
+            serde_json::json!(["one", "two", "three", "damage 25"])
         );
-        assert_eq!(bodies[1], serde_json::json!([{ "Text": "two" }]));
+        assert_eq!(
+            bodies[1],
+            serde_json::json!([{ "Text": "two" }, { "Text": "damage 25" }])
+        );
     }
 
     struct CancelsBeforeReturning {

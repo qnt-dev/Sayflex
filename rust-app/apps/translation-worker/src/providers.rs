@@ -57,6 +57,8 @@ pub enum Routed {
     Cancelled,
     /// Everyone in the list was asked and nobody answered.
     Exhausted { failure: TranslationFailureReport },
+    /// The last provider's answer changed values that the screen block must preserve.
+    ProtectedValuesChanged { failure: TranslationFailureReport },
 }
 
 impl Providers {
@@ -170,17 +172,49 @@ impl ProvidersSnapshot {
         target: &str,
         is_current: &impl Fn() -> bool,
     ) -> Routed {
-        self.translate_batch(&[text], source, target, Instant::now(), is_current)
-            .remove(0)
+        self.translate_batch(
+            &[text],
+            source,
+            target,
+            Instant::now(),
+            is_current,
+            &|_, _| Ok(()),
+        )
+        .remove(0)
     }
 
-    pub fn translate_batch(
+    pub fn translate_screen_batch(
         &mut self,
         texts: &[&str],
         source: Option<&str>,
         target: &str,
         started: Instant,
         is_current: &impl Fn() -> bool,
+    ) -> Vec<Routed> {
+        self.translate_batch(
+            texts,
+            source,
+            target,
+            started,
+            is_current,
+            &|source, translated| {
+                if rust_translation_engine::protected_values_match(source, translated) {
+                    Ok(())
+                } else {
+                    Err(rust_cloud_translation::ProviderFailure::ProtectedValuesChanged)
+                }
+            },
+        )
+    }
+
+    fn translate_batch(
+        &mut self,
+        texts: &[&str],
+        source: Option<&str>,
+        target: &str,
+        started: Instant,
+        is_current: &impl Fn() -> bool,
+        validate: &impl Fn(&str, &str) -> Result<(), rust_cloud_translation::ProviderFailure>,
     ) -> Vec<Routed> {
         if !is_current() {
             return texts.iter().map(|_| Routed::Cancelled).collect();
@@ -207,7 +241,7 @@ impl ProvidersSnapshot {
                 }
             }).collect();
         };
-        let outcomes = self.router.translate_batch(
+        let outcomes = self.router.translate_batch_checked(
             texts,
             source,
             target,
@@ -215,6 +249,7 @@ impl ProvidersSnapshot {
             &|id: &ProviderId| self.secrets.get(id.as_str()).cloned(),
             executor,
             &|| !is_current(),
+            validate,
         );
         outcomes.into_iter().map(worker_outcome).collect()
     }
@@ -238,9 +273,19 @@ fn worker_outcome(outcome: RouteOutcome) -> Routed {
             attempts: attempts.iter().map(report_attempt).collect(),
         },
         RouteOutcome::Cancelled { .. } => Routed::Cancelled,
-        RouteOutcome::Exhausted { attempts } => Routed::Exhausted {
-            failure: failure_report(&attempts),
-        },
+        RouteOutcome::Exhausted { attempts } => {
+            let failure = failure_report(&attempts);
+            if matches!(
+                attempts.last().map(|attempt| &attempt.outcome),
+                Some(AttemptOutcome::Failed(
+                    rust_cloud_translation::ProviderFailure::ProtectedValuesChanged
+                ))
+            ) {
+                Routed::ProtectedValuesChanged { failure }
+            } else {
+                Routed::Exhausted { failure }
+            }
+        }
     }
 }
 
@@ -310,6 +355,9 @@ fn report_failure(
             (TranslationFailureKind::Rejected, None, detail.clone())
         }
         ProviderFailure::Empty => (TranslationFailureKind::EmptyResponse, None, String::new()),
+        ProviderFailure::ProtectedValuesChanged => {
+            (TranslationFailureKind::Rejected, None, failure.describe())
+        }
     }
 }
 

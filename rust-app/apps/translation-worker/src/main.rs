@@ -1979,6 +1979,7 @@ fn translate_text_request(
                 chunk_count: 1,
                 protected_values_changed: false,
             },
+            &is_current,
         );
     }
     let requested_direction = (source, target);
@@ -2049,10 +2050,11 @@ fn translate_text_request(
                         chunk_count: 1,
                         protected_values_changed,
                     },
+                    &is_current,
                 );
             }
             Routed::Cancelled => return Err(TranslationCancelled.into()),
-            Routed::Exhausted { failure } => {
+            Routed::Exhausted { failure } | Routed::ProtectedValuesChanged { failure } => {
                 // Nobody in the list could answer, and the local engine was not
                 // in it or was switched off. Saying which service said what is
                 // the only way the user can fix it.
@@ -2173,7 +2175,7 @@ fn translate_text_request(
             chunk_count: output.chunk_count,
             protected_values_changed: output.protected_values_changed,
         };
-        finish(state, writer, result)
+        finish(state, writer, result, &is_current)
     })
 }
 
@@ -2301,7 +2303,7 @@ fn translate_blocks_request(
                     .iter()
                     .map(|block| block.source_text.as_str())
                     .collect::<Vec<_>>();
-                snapshot.translate_batch(
+                snapshot.translate_screen_batch(
                     &texts,
                     source_language.map(TranslationLanguage::code),
                     target.code(),
@@ -3062,6 +3064,18 @@ fn translate_provider_batches(
                 }
                 Routed::UseLocalEngine { .. } => use_local = true,
                 Routed::Cancelled => return Err(TranslationCancelled.into()),
+                Routed::ProtectedValuesChanged { .. } => {
+                    translated[index] = Some(TranslatedScreenBlock {
+                        block_id: block.block_id.clone(),
+                        translated_text: String::new(),
+                        completion: BlockCompletion::Failed,
+                        failure_message: Some(
+                            block_translation::BlockContentError::ProtectedValuesChanged
+                                .code()
+                                .into(),
+                        ),
+                    });
+                }
                 Routed::Exhausted { failure } => {
                     let provider = failure
                         .provider_id
@@ -5203,12 +5217,17 @@ fn release_engine(
     })
 }
 
-/// Records a finished translation and tells the desktop about it.
-///
-/// Shared by both paths so that a translation from a service is kept, reported
-/// and counted exactly like one from the machine — the only difference being
-/// what the result says about where it came from.
-fn finish(state: &mut WorkerState, writer: &EventWriter, result: TranslationResult) -> Result<()> {
+/// Commits a current text result while holding worker state, after any wait for
+/// model work. History and completion belong to the same decision.
+fn finish(
+    state: &mut WorkerState,
+    writer: &EventWriter,
+    result: TranslationResult,
+    is_current: &impl Fn() -> bool,
+) -> Result<()> {
+    if !is_current() {
+        return Err(TranslationCancelled.into());
+    }
     let created_unix_ms = unix_ms();
     state.history.append(TranslationHistoryEntry {
         result: result.clone(),
@@ -6459,6 +6478,81 @@ mod keep_warm_release_tests {
     }
 
     #[test]
+    fn glossary_completion_cancelled_while_waiting_for_the_model_lock_is_not_published() {
+        use std::{
+            cell::Cell,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let glossary_path = root.path().join("glossary.json");
+        crate::glossary::GlossaryStore::empty(glossary_path.clone())
+            .save(
+                rust_protocol::GlossaryEntryDraft {
+                    source_phrase: "cooldown".into(),
+                    approved_translation: "время перезарядки".into(),
+                    source_language: TranslationLanguage::English,
+                    target_language: TranslationLanguage::Russian,
+                    example: "Reduces the cooldown".into(),
+                    context: rust_protocol::SourceContext::default(),
+                    origin: rust_protocol::GlossaryOrigin::Confirmed,
+                },
+                1,
+            )
+            .unwrap();
+        let (glossary, glossary_thread) = super::GlossaryActor::start(glossary_path).unwrap();
+        let (history, history_thread) =
+            super::TranslationHistoryActor::start(root.path().join("history.json")).unwrap();
+        let state = super::Arc::new(super::Mutex::new(
+            super::WorkerState::new(history.clone()).unwrap(),
+        ));
+        let (events, received) = mpsc::channel();
+        let writer = EventWriter { events };
+        let cancelled = AtomicBool::new(false);
+        let (before_lock, reached) = mpsc::channel();
+        let result = std::thread::scope(|scope| {
+            let held = state.lock().unwrap();
+            let run = scope.spawn(|| {
+                let checks = Cell::new(0);
+                super::translate_text_request(
+                    &state,
+                    None,
+                    &writer,
+                    rust_protocol::RequestId::new(),
+                    "cooldown".into(),
+                    Some(TranslationLanguage::English),
+                    Some(TranslationLanguage::Russian),
+                    rust_protocol::TranslationLanguagePolicy::default(),
+                    Some(&glossary),
+                    || {
+                        let current = !cancelled.load(Ordering::Acquire);
+                        if checks.replace(checks.get() + 1) == 1 {
+                            before_lock.send(()).unwrap();
+                        }
+                        current
+                    },
+                )
+            });
+            reached.recv_timeout(Duration::from_secs(5)).unwrap();
+            cancelled.store(true, Ordering::Release);
+            drop(held);
+            run.join().unwrap()
+        });
+        history.recent(1, writer);
+        let event = received.recv_timeout(Duration::from_secs(5));
+        glossary.shutdown();
+        history.shutdown();
+        glossary_thread.join().unwrap();
+        history_thread.join().unwrap();
+
+        assert!(result.unwrap_err().is::<super::TranslationCancelled>());
+        assert!(matches!(
+            event,
+            Ok(TranslationWorkerEvent::History { entries }) if entries.is_empty()
+        ));
+    }
+
+    #[test]
     fn closed_completion_stream_still_releases_a_cold_engine() {
         let root = tempfile::tempdir().unwrap();
         let (history, history_thread) =
@@ -6487,6 +6581,7 @@ mod keep_warm_release_tests {
                 chunk_count: 1,
                 protected_values_changed: false,
             },
+            &|| true,
         );
         history.shutdown();
         history_thread.join().unwrap();

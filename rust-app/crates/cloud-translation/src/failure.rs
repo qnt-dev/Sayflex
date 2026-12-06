@@ -34,7 +34,7 @@ const DEFAULT_QUOTA_COOLDOWN: Duration = Duration::from_secs(60 * 60);
 /// about its own maintenance, not about our request.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 
-/// Everything a provider can tell us about why it did not answer.
+/// Why a provider could not produce a usable answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderFailure {
     /// The key is missing, wrong, or revoked. Trying again changes nothing, so
@@ -67,6 +67,8 @@ pub enum ProviderFailure {
     /// empty *source* never gets this far — it is refused before anything is
     /// routed, because there is nothing to translate.
     Empty,
+    /// The answer changed values that the caller requires it to preserve.
+    ProtectedValuesChanged,
 }
 
 impl ProviderFailure {
@@ -133,6 +135,7 @@ impl ProviderFailure {
             Self::Unsupported(detail) => format!("Unsupported request: {detail}"),
             Self::Rejected(detail) => format!("Refused this request: {detail}"),
             Self::Empty => "Answered with nothing".to_owned(),
+            Self::ProtectedValuesChanged => "Changed protected values".to_owned(),
         }
     }
 }
