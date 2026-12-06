@@ -6,6 +6,7 @@ use rust_ocr_engine::{reconstruct_text, reconstruct_visual_paragraphs, reconstru
 use rust_protocol::{OcrLanguagePolicy, OcrLine, PhysicalQuad, PhysicalRect};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::metrics::{normalized_cer, word_counts};
 use super::{Args, Fixture, WorkerSession, application_text, sha256_file, worker_lines};
@@ -84,10 +85,29 @@ pub(super) fn measure(
     let mut session = open_shipped_worker(args)?;
     for fixture in fixtures {
         let path = root.join(&fixture.file);
-        let sha256 = sha256_file(&path).with_context(|| format!("read {}", path.display()))?;
-        let image = image::open(&path)
+        // Validate the same bytes we decode, so a receipt cannot identify a
+        // different revision of the fixture than the one the worker saw.
+        let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        if let Some(expected) = &fixture.sha256 {
+            ensure!(
+                expected.eq_ignore_ascii_case(&sha256),
+                "OCR quality fixture hash mismatch: {}",
+                path.display()
+            );
+        }
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes.as_slice()));
+        if let Some(format) = path
+            .extension()
+            .and_then(image::ImageFormat::from_extension)
+        {
+            reader.set_format(format);
+        }
+        let image = reader
+            .decode()
             .with_context(|| format!("decode {}", path.display()))?
             .to_rgba8();
+        drop(bytes);
         let policy = if fixture.language == "auto" {
             OcrLanguagePolicy::Auto
         } else {

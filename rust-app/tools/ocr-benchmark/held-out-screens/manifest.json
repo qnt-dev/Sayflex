@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "fixtures": [
+    {
+      "file": "kde-virtual-desktop-options.png",
+      "language": "auto",
+      "category": "desktop-form",
+      "sha256": "3711b473b5d1b6230e422e9b14646e4a58d01e2d7c8f2e8388f43c9682aa058b",
+      "expected": "Options: Navigation wraps around\nShow animation when switching: Slide\nShow on-screen display when switching: 1000 ms\nShow desktop layout indicators"
+    },
+    {
+      "file": "ubuntu-hardware-settings.png",
+      "language": "auto",
+      "category": "desktop-grid",
+      "sha256": "041aa28630cb63c2f38b16e14d37e04c2762d06bc473928df72f95c9fdb90e44",
+      "expected": "Hardware\nBluetooth Color Energía Monitores Ratón y panel táctil Red Sonido\nTableta Wacom Teclado"
+    },
+    {
+      "file": "writer-document-table.png",
+      "language": "auto",
+      "category": "document",
+      "sha256": "739dfab72bf5a9c9bbdec3a682f8a20fbe976dec0ccdef912e06d5ec913e5e12",
+      "expected": "Writer\nСвободный текстовый процессор"
+    },
+    {
+      "file": "mediawiki-dark-appearance.png",
+      "language": "auto",
+      "category": "web-menu",
+      "sha256": "091545be88c7a311effdac382cb933bc997e802cf9ba64b7c46ec96b02c86aac",
+      "expected": "Color\nAutomatic\nLight\nDark"
+    },
+    {
+      "file": "inkscape-japanese-menu.png",
+      "language": "auto",
+      "category": "desktop-menu",
+      "sha256": "7159a10c19f209213a8757621e08ec95db0c966dff5cc96c5648c00d0ebcbdd4",
+      "expected": "新規ドキュメント 1 - Inkscape\nファイル(F) 編集(E) 表示(V) レイヤー(L) オブジェクト(O) パス(P) テキスト(T) フィルター(S) エクステンション(N) ヘルプ(H)"
+    }
+  ]
+}

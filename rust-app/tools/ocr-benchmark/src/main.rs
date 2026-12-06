@@ -71,6 +71,8 @@ struct Fixture {
     #[cfg(feature = "comparators")]
     category: String,
     expected: String,
+    #[serde(default)]
+    sha256: Option<String>,
 }
 
 fn automatic_language() -> String {
