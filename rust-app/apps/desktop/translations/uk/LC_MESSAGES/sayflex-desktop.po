@@ -1982,5 +1982,8 @@ msgstr "Якщо весь блок точно збігається із запи
 msgid "Engine"
 msgstr "Рушій"
 
+msgid "The original text was kept."
+msgstr "Вихідний текст збережено без змін."
+
 msgid "Some translations are shown below the image."
 msgstr "Частину перекладу показано під знімком."

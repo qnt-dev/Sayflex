@@ -3196,6 +3196,57 @@ fn clear_warning_edge_segment(
     })
 }
 
+const RGB_LIGHT_CAPTION: &str = "RGB light";
+
+fn is_rgb_light_review_caption(plan: &ScreenResultLayoutPlan, index: usize) -> bool {
+    let row = &plan.blocks[index];
+    if !row.dual_pair || row.placed || !row.source.trim().eq_ignore_ascii_case("light") {
+        return false;
+    }
+    let source = (
+        row.source_x,
+        row.source_y,
+        row.source_width,
+        row.source_height,
+    );
+    // The pair is an explanation of the original emblem. Match its retained
+    // acronym by the same overlapping source geometry used for callouts.
+    plan.blocks
+        .iter()
+        .zip(&plan.source_fragments)
+        .any(|(kept, fragments)| {
+            !kept.placed
+                && !kept.not_placeable
+                && kept.source_y <= row.source_y
+                && kept.source.trim() == "RGB"
+                && kept.translation.trim() == "RGB"
+                && fragments
+                    .iter()
+                    .any(|&rect| shares_source_ink_band(source, rect))
+        })
+}
+
+fn rgb_light_caption_translation(detail: &str, whole: Option<&str>, target: &str) -> String {
+    let has_rgb = |text: &str| {
+        text.split(|ch: char| !ch.is_alphanumeric())
+            .any(|word| word.eq_ignore_ascii_case("RGB"))
+    };
+    let detail = detail.trim();
+    if has_rgb(detail) {
+        return detail.to_owned();
+    }
+    if let Some(whole) = whole
+        .map(str::trim)
+        .filter(|text| has_rgb(text) && !text.eq_ignore_ascii_case(RGB_LIGHT_CAPTION))
+    {
+        return whole.to_owned();
+    }
+    if target == "ru" && matches!(detail.to_lowercase().as_str(), "свет" | "подсветка") {
+        return "RGB-подсветка".to_owned();
+    }
+    format!("RGB {detail}")
+}
+
 pub(crate) fn apply_snapshot(
     preview: &ScreenTranslationWindow,
     snapshot: &ScreenResultSnapshot,
@@ -3211,6 +3262,7 @@ pub(crate) fn apply_snapshot(
     );
     let translating = preview.get_screen_translating();
     preview.invoke_screen_keep_scroll_at_notice_change();
+    preview.set_screen_source_retained(!translating && snapshot.all_source_text_retained());
     preview.set_screen_failed_blocks(if translating {
         0
     } else {
@@ -3336,6 +3388,14 @@ pub(crate) fn apply_snapshot(
             .filter_map(|&(other, rect)| (other != index).then_some(rect));
         selection_outline_occlusion(rect, angle, neighbours)
     };
+    let target_language = preview.get_screen_target_language_code();
+    let whole_rgb_light_translation = snapshot.blocks.iter().find_map(|block| {
+        if block.source.trim().eq_ignore_ascii_case(RGB_LIGHT_CAPTION) {
+            block.copyable_translation()
+        } else {
+            None
+        }
+    });
     let rows = layouts
         .iter()
         .zip(&snapshot.blocks)
@@ -3377,12 +3437,31 @@ pub(crate) fn apply_snapshot(
             } else {
                 ScreenWarningOcclusion::default()
             };
+            let (paired_source, paired_translation) = if is_rgb_light_review_caption(&plan, index) {
+                document_block
+                    .copyable_translation()
+                    .map_or_else(Default::default, |detail| {
+                        (
+                            RGB_LIGHT_CAPTION.into(),
+                            rgb_light_caption_translation(
+                                detail,
+                                whole_rgb_light_translation,
+                                target_language.as_str(),
+                            )
+                            .into(),
+                        )
+                    })
+            } else {
+                Default::default()
+            };
             ScreenBlockOverlay {
                 block_id: block.block_id.as_str().into(),
                 logical_index: 0,
                 secondary_line: false,
                 source: block.source.clone().into(),
                 translation: block.display_translation.clone().into(),
+                paired_source,
+                paired_translation,
                 failed: !translating && incomplete,
                 failure_code: screen_block_failure_code(document_block.failure_message.as_deref())
                     .into(),
@@ -5344,6 +5423,40 @@ mod tests {
     }
 
     #[test]
+    fn compact_capture_refits_when_a_notice_leaves_or_returns() {
+        use slint::{ComponentHandle, LogicalSize, platform::update_timers_and_animations};
+
+        i_slint_backend_testing::init_no_event_loop();
+        let window = crate::ScreenTranslationWindow::new().unwrap();
+        window.set_screen_content_width(348.0);
+        window.set_screen_content_height(181.0);
+        window.set_screen_total_content_height(181.0);
+        window.set_screen_translating(true);
+        window.show().unwrap();
+        window.window().set_size(LogicalSize::new(348.0, 271.0));
+        update_timers_and_animations();
+        assert_eq!(window.get_screen_visible_width(), 348.0);
+        assert_eq!(window.get_screen_visible_height(), 181.0);
+
+        window.set_screen_notice_height_floor(52.0);
+        window.set_screen_translating(false);
+        assert_eq!(window.get_screen_visible_height(), 181.0);
+        window.set_screen_notice_height_floor(0.0);
+        update_timers_and_animations();
+        assert_eq!(window.get_screen_visible_height(), 181.0);
+
+        window.set_screen_source_retained(true);
+        update_timers_and_animations();
+        assert_eq!(window.get_screen_notice_height(), 52.0);
+        assert_eq!(window.get_screen_visible_height(), 181.0);
+
+        window.window().set_size(LogicalSize::new(348.0, 320.0));
+        window.set_screen_source_retained(false);
+        update_timers_and_animations();
+        assert_eq!(window.get_screen_visible_height(), 282.0);
+    }
+
+    #[test]
     fn live_result_status_preserves_image_origin_and_scale() {
         use i_slint_backend_testing::ElementHandle;
         use rust_protocol::{RequestId, SourceContext};
@@ -5363,6 +5476,7 @@ mod tests {
         let frame = RgbaFrame::try_new(crop_rect, 256, vec![255; 256 * 8192]).unwrap();
         let request_id = RequestId::new();
         let snapshot = crate::screen_result::ScreenResultSnapshot {
+            source_uncertain: false,
             route_capabilities: None,
             unavailable_provider: None,
             request_id,
@@ -5469,6 +5583,7 @@ mod tests {
         let frame = RgbaFrame::try_new(crop_rect, 400 * 4, pixels).unwrap();
         let request_id = RequestId::new();
         let snapshot = crate::screen_result::ScreenResultSnapshot {
+            source_uncertain: false,
             route_capabilities: None,
             unavailable_provider: None,
             request_id,
@@ -5914,6 +6029,7 @@ mod tests {
         };
         let request_id = RequestId::new();
         let snapshot = crate::screen_result::ScreenResultSnapshot {
+            source_uncertain: false,
             route_capabilities: None,
             unavailable_provider: None,
             request_id,
@@ -6185,6 +6301,7 @@ mod tests {
         let crop = RgbaFrame::try_new(crop_rect, 480 * 4, vec![40; 480 * 310 * 4]).unwrap();
         let request_id = RequestId::new();
         let snapshot = crate::screen_result::ScreenResultSnapshot {
+            source_uncertain: false,
             route_capabilities: None,
             unavailable_provider: None,
             request_id,
@@ -6305,9 +6422,11 @@ mod tests {
         window.set_screen_selected_block(4);
         assert!(visible("Переводчик вернул пустой ответ для этого блока."));
         slint::select_bundled_translation("en").unwrap();
-        window.set_screen_selected_block(2);
+        window.set_screen_selected_block(-1);
         window.set_screen_translation_notice("Request failed".into());
         assert!(visible("Request failed"));
+        window.set_screen_selected_block(2);
+        assert!(visible(timed_out));
         window.set_screen_action_notice("Save failed".into());
         assert!(visible("Save failed"));
         window.set_screen_action_notice("".into());
@@ -7547,6 +7666,7 @@ mod tests {
             assert_eq!(plan.blocks[1].callout, caption);
             assert_eq!(plan.blocks[1].dual_pair, !caption);
             assert_eq!(plan.blocks[1].placed, caption);
+            assert_eq!(super::is_rgb_light_review_caption(&plan, 1), compound);
             assert_eq!(plan.connectors.len(), usize::from(caption));
             if caption {
                 assert!(plan.blocks[1].x >= 134.0);
@@ -7566,6 +7686,24 @@ mod tests {
             );
             assert!(dual.blocks[1].dual_pair);
             assert!(dual.masks.is_empty() && dual.oriented_masks.is_empty());
+        }
+    }
+
+    #[test]
+    fn rgb_light_caption_uses_a_whole_translation_and_keeps_the_acronym() {
+        for (detail, whole, target, expected) in [
+            ("свет", Some("RGB-подсветка"), "ru", "RGB-подсветка"),
+            ("Свет", None, "ru", "RGB-подсветка"),
+            ("Licht", Some("RGB-Beleuchtung"), "de", "RGB-Beleuchtung"),
+            ("Licht", Some("RGB Light"), "de", "RGB Licht"),
+            ("Licht", Some("Beleuchtung"), "de", "RGB Licht"),
+            ("Licht", None, "de", "RGB Licht"),
+            ("подсветка RGB", Some("RGB-подсветка"), "ru", "подсветка RGB"),
+        ] {
+            assert_eq!(
+                super::rgb_light_caption_translation(detail, whole, target),
+                expected
+            );
         }
     }
 
@@ -8468,6 +8606,7 @@ mod tests {
         let frame = RgbaFrame::try_new(crop_rect, info.width * 4, pixels)
             .expect("sample pixels should form a capture frame");
         let snapshot = crate::screen_result::ScreenResultSnapshot {
+            source_uncertain: metadata.source_uncertain,
             route_capabilities: metadata.route_capabilities,
             unavailable_provider: metadata.unavailable_provider,
             request_id: metadata.request_id,

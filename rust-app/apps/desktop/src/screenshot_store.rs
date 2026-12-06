@@ -65,6 +65,8 @@ pub(crate) struct ScreenshotMetadata {
     #[serde(default)]
     pub(crate) source_language: Option<rust_protocol::TranslationLanguage>,
     #[serde(default)]
+    pub(crate) source_uncertain: bool,
+    #[serde(default)]
     /// When the source is still unknown, this stores the explicitly requested target.
     pub(crate) target_language: Option<TranslationLanguage>,
     pub(crate) created_unix_ms: u64,
@@ -353,6 +355,7 @@ impl ScreenshotStore {
                     .collect(),
                 context: snapshot.context.clone(),
                 source_language: direction.map(|pair| pair.source_language),
+                source_uncertain: snapshot.source_uncertain,
                 target_language: direction
                     .map(|pair| pair.target_language)
                     .or(requested_target),
@@ -441,6 +444,7 @@ impl ScreenshotStore {
             );
         let document = ScreenTranslationDocument::restore(PersistedScreenResult {
             request_id: stored.metadata.request_id,
+            source_uncertain: stored.metadata.source_uncertain,
             route_capabilities: stored
                 .metadata
                 .route_capabilities
@@ -1013,6 +1017,7 @@ mod tests {
             translations: Vec::new(),
             context: SourceContext::default(),
             source_language: None,
+            source_uncertain: false,
             target_language: None,
             created_unix_ms: created,
             expires_unix_ms: expires,

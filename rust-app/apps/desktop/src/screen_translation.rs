@@ -191,6 +191,7 @@ impl ScreenSnapshotIo {
             translations: Vec::new(),
             context: document.context.clone(),
             source_language: None,
+            source_uncertain: false,
             target_language: requested_target,
             created_unix_ms: document.created_unix_ms,
             expires_unix_ms: document.expires_unix_ms,
@@ -839,6 +840,13 @@ impl ScreenTranslationCoordinator {
         request_id: RequestId,
     ) -> Option<ScreenTranslationDirection> {
         self.languages.get(&request_id).copied()
+    }
+
+    #[cfg(feature = "screen-translation")]
+    pub(crate) fn set_source_uncertain(&mut self, request_id: RequestId, uncertain: bool) {
+        if let Some(document) = self.documents.get_mut(&request_id) {
+            document.set_source_uncertain(uncertain);
+        }
     }
 
     #[cfg(feature = "screen-translation")]

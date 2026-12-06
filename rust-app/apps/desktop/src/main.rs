@@ -3731,7 +3731,10 @@ fn open_screen_translation_editor(window_handle: u64, block_index: i32, runtime:
     slot.window.set_screen_editor_direction(
         format!(
             "{} → {}",
-            source_language.code().to_ascii_uppercase(),
+            screen_source_language_label(
+                source_language,
+                !slot.window.get_screen_translating() && snapshot.source_uncertain,
+            ),
             target_language.code().to_ascii_uppercase()
         )
         .into(),
@@ -7453,13 +7456,14 @@ fn show_screen_translation_error(
         if slot.window.get_screen_translating()
             && let Some(snapshot) = terminal.as_ref()
         {
-            let locale = active_locale(runtime.state.borrow().ui_locale);
             if let Err(error) =
-                apply_screen_image_snapshot(&slot, snapshot, false, can_retry, locale)
+                apply_screen_image_snapshot(&slot, snapshot, false, can_retry, message.into())
             {
                 fail_screen_result_presentation(request_id, anchor, &error, runtime);
                 return;
             }
+        } else {
+            slot.window.set_screen_translation_notice(message.into());
         }
         slot.window.set_screen_translating(false);
         screen_result_view::apply_route_capabilities(
@@ -7471,8 +7475,12 @@ fn show_screen_translation_error(
         slot.window.set_pin_enabled(terminal.is_some());
         slot.window
             .set_screen_translation_retry_enabled(terminal.is_some() && can_retry);
-        slot.window.set_screen_translation_notice(message.into());
-        sync_screen_languages(&slot.window, request_id, runtime);
+        sync_screen_languages(
+            &slot.window,
+            request_id,
+            runtime,
+            terminal.as_ref().is_some_and(|snapshot| snapshot.source_uncertain),
+        );
         if let Err(error) = present_screen_result(&slot, anchor) {
             fail_screen_result_presentation(request_id, anchor, &error, runtime);
             return;
@@ -7564,10 +7572,20 @@ fn update_screen_result_surface(
     after_layout: impl FnOnce(),
 ) -> Result<(), String> {
     let request_id = slot.request_id();
-    sync_screen_languages(&slot.window, request_id, runtime);
+    sync_screen_languages(
+        &slot.window,
+        request_id,
+        runtime,
+        !translating && snapshot.source_uncertain,
+    );
     let can_retry = runtime.screen_translation.borrow().can_retry(request_id);
-    let locale = active_locale(runtime.state.borrow().ui_locale);
-    apply_screen_image_snapshot(slot, snapshot, translating, can_retry, locale)?;
+    let notice = snapshot
+        .unavailable_provider
+        .filter(|_| !translating)
+        .map_or_else(String::new, |provider| {
+            provider.message(active_locale(runtime.state.borrow().ui_locale))
+        });
+    apply_screen_image_snapshot(slot, snapshot, translating, can_retry, notice.into())?;
     after_layout();
     present_screen_result(slot, anchor)?;
     #[cfg(all(feature = "inspect", windows))]
@@ -7582,6 +7600,7 @@ fn sync_screen_languages(
     window: &ScreenTranslationWindow,
     request_id: RequestId,
     runtime: &RuntimeUi,
+    source_uncertain: bool,
 ) {
     use slint::Model;
 
@@ -7596,8 +7615,9 @@ fn sync_screen_languages(
     let target = direction
         .map(|direction| direction.target_language)
         .or(requested_target);
-    let source_label =
-        source.map_or_else(String::new, |language| language.code().to_ascii_uppercase());
+    let source_label = source.map_or_else(String::new, |language| {
+        screen_source_language_label(language, source_uncertain)
+    });
     let target_code = target.map_or("", TranslationLanguage::code);
     let auto_label = state_text(&runtime.state, UiText::AutoDetect);
     if window.get_screen_source_language_label().as_str() == source_label
@@ -7638,26 +7658,35 @@ fn sync_screen_languages(
 }
 
 #[cfg(feature = "screen-translation")]
+fn screen_source_language_label(language: TranslationLanguage, uncertain: bool) -> String {
+    let mut label = language.code().to_ascii_uppercase();
+    if uncertain {
+        label.push('?');
+    }
+    label
+}
+
+#[cfg(feature = "screen-translation")]
 fn apply_screen_image_snapshot(
     slot: &screen_result_window::ScreenResultWindowSlot,
     snapshot: &screen_result::ScreenResultSnapshot,
     translating: bool,
     can_retry: bool,
-    locale: UiLocale,
+    notice: slint::SharedString,
 ) -> Result<(), String> {
     let window = &slot.window;
+    // Keep the existing footer throughout a synchronous snapshot update.
+    window.set_screen_notice_height_floor(window.get_screen_notice_height());
     window.set_pin_enabled(!translating);
     window.set_screen_saved(false);
     window.set_screen_save_error(false);
     window.invoke_screen_keep_scroll_at_notice_change();
+    window.set_screen_translation_notice(notice);
     window.set_screen_translating(translating);
-    let notice = snapshot
-        .unavailable_provider
-        .filter(|_| !translating)
-        .map_or_else(String::new, |provider| provider.message(locale));
-    window.set_screen_translation_notice(notice.into());
     window.set_screen_translation_retry_enabled(can_retry && !translating);
-    slot.apply_snapshot(snapshot)
+    let result = slot.apply_snapshot(snapshot);
+    window.set_screen_notice_height_floor(0.0);
+    result
 }
 
 #[cfg(feature = "screen-translation")]
@@ -9179,6 +9208,7 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
             blocks,
             source_language,
             target_language,
+            source_uncertain,
             capabilities,
             processing_duration_ms,
         } => {
@@ -9200,6 +9230,9 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
                     target_language,
                     capabilities,
                 );
+                if projection.is_ok() {
+                    coordinator.set_source_uncertain(request_id, source_uncertain);
+                }
                 (anchor, projection)
             };
             match (anchor, projection) {

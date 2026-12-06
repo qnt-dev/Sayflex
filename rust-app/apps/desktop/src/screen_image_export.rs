@@ -266,6 +266,7 @@ mod tests {
             points: [(30, 27), (80, 40), (74, 63), (24, 50)].map(|(x, y)| PhysicalPoint { x, y }),
         };
         let mut snapshot = ScreenResultSnapshot {
+            source_uncertain: false,
             route_capabilities: None,
             unavailable_provider: None,
             request_id: RequestId::new(),
@@ -326,6 +327,7 @@ mod tests {
         pixels.make_mut_slice()[(rect.width * rect.height - 1) as usize] = [0, 255, 0, 255].into();
         let capture = RgbaFrame::try_new(rect, rect.width * 4, pixels.as_bytes().to_vec()).unwrap();
         let snapshot = ScreenResultSnapshot {
+            source_uncertain: false,
             route_capabilities: None,
             unavailable_provider: None,
             request_id: RequestId::new(),

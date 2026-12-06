@@ -466,10 +466,15 @@ fn oriented_fragments_share_row(row: PhysicalQuad, next: PhysicalQuad) -> bool {
     let a = frame.extent(row);
     let b = frame.extent(next);
     let height = (a.3 - a.1).min(b.3 - b.1).max(1.0);
+    // Padded OCR boxes can touch across different lines. A taller word can
+    // still share a baseline with a smaller word in the same line.
+    let vertically_aligned = (a.3 - b.3).abs() <= height * 0.25
+        || ((a.1 + a.3) - (b.1 + b.3)).abs() <= height * 0.70;
     let vertical_overlap = a.3.min(b.3) - a.1.max(b.1);
     let horizontal_overlap = a.2.min(b.2) - a.0.max(b.0);
     let width = (a.2 - a.0).min(b.2 - b.0).max(1.0);
-    vertical_overlap >= height * 0.45
+    vertically_aligned
+        && vertical_overlap >= height * 0.45
         && horizontal_overlap <= width * 0.25
         && -horizontal_overlap <= 12_f64.max(height * 0.5)
 }

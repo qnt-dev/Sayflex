@@ -59,6 +59,14 @@ struct ScreenCopyPresentation {
 impl ScreenCopyPresentation {
     fn contents(&self, window: &ScreenTranslationWindow, mode: ScreenCopyMode) -> Option<String> {
         let selected = usize::try_from(window.get_screen_selected_block()).ok();
+        if mode == ScreenCopyMode::Selected
+            && matches!(window.get_screen_view_mode(), 2 | 3)
+            && let Some(row) = selected.and_then(|index| window.get_screen_blocks().row_data(index))
+            && row.dual_pair
+            && !row.paired_translation.is_empty()
+        {
+            return Some(row.paired_translation.to_string());
+        }
         let not_translated = window.get_screen_untranslated_label();
         self.displayed
             .contents(mode, selected, not_translated.as_str())
@@ -1042,6 +1050,57 @@ mod screen_result_window_tests {
         let slot = get_or_create_screen_result_slot(&registry, first_request, || Ok(restored))
             .expect("restored result opens after the earlier window closed");
         assert_eq!(slot.handle(), 43);
+    }
+
+    #[test]
+    fn selected_caption_copy_uses_the_whole_phrase_only_in_pair_views() {
+        use crate::ScreenBlockOverlay;
+        use slint::{ModelRc, VecModel};
+
+        i_slint_backend_testing::init_no_event_loop();
+        let slot = ScreenResultWindowSlot::test_slot(RequestId::new(), 48);
+        slot.window.set_screen_blocks(ModelRc::new(VecModel::from(vec![ScreenBlockOverlay {
+            source: "light".into(),
+            translation: "свет".into(),
+            paired_source: "RGB light".into(),
+            paired_translation: "RGB-подсветка".into(),
+            dual_pair: true,
+            ..Default::default()
+        }])));
+        slot.window.set_screen_selected_block(0);
+
+        slot.window.set_screen_view_mode(3);
+        assert_eq!(
+            slot.displayed_copy
+                .borrow()
+                .contents(&slot.window, ScreenCopyMode::Selected)
+                .as_deref(),
+            Some("RGB-подсветка")
+        );
+        #[cfg(debug_assertions)]
+        {
+            use i_slint_backend_testing::ElementHandle;
+            use slint::LogicalSize;
+
+            slot.window.set_screen_image_content_width(348.0);
+            slot.window.set_screen_image_content_height(100.0);
+            slot.window.set_screen_total_content_height(100.0);
+            slot.window.set_screen_has_overflow_pairs(true);
+            slot.window.show().unwrap();
+            slot.window.window().set_size(LogicalSize::new(380.0, 320.0));
+            for label in ["RGB light", "RGB-подсветка"] {
+                assert!(ElementHandle::find_by_accessible_label(&*slot.window, label)
+                    .next()
+                    .is_some());
+            }
+        }
+        slot.window.set_screen_view_mode(0);
+        assert!(
+            slot.displayed_copy
+                .borrow()
+                .contents(&slot.window, ScreenCopyMode::Selected)
+                .is_none()
+        );
     }
 
     #[test]

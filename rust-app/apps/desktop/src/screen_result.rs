@@ -152,6 +152,7 @@ pub(crate) struct ScreenResultSnapshot {
     pub(crate) request_id: RequestId,
     pub(crate) capture_id: RequestId,
     pub(crate) revision: u64,
+    pub(crate) source_uncertain: bool,
     pub(crate) route_capabilities: Option<TranslationBackendCapabilities>,
     pub(crate) unavailable_provider: Option<ScreenUnavailableProvider>,
     pub(crate) crop: Option<Arc<RgbaFrame>>,
@@ -192,6 +193,15 @@ impl ScreenResultBlockSnapshot {
 }
 
 impl ScreenResultSnapshot {
+    pub(crate) fn all_source_text_retained(&self) -> bool {
+        self.blocks
+            .iter()
+            .any(|block| block.source.chars().any(char::is_alphabetic))
+            && self.blocks.iter().all(|block| {
+                block.copyable_translation().map(str::trim) == Some(block.source.trim())
+            })
+    }
+
     pub(crate) fn copy_snapshot(&self) -> ScreenCopySnapshot {
         ScreenCopySnapshot {
             rows: self
@@ -315,6 +325,7 @@ pub(crate) struct ScreenTranslationDocument {
     revision: u64,
     machine_base_revision: u64,
     machine_applied: bool,
+    source_uncertain: bool,
     route_capabilities: Option<TranslationBackendCapabilities>,
     unavailable_provider: Option<ScreenUnavailableProvider>,
     retry_blocks: Option<HashSet<ScreenBlockId>>,
@@ -332,6 +343,7 @@ pub(crate) struct PersistedScreenResult {
     pub(crate) crop: Arc<RgbaFrame>,
     pub(crate) blocks: Vec<ScreenTextBlock>,
     pub(crate) translations: Vec<TranslatedScreenBlock>,
+    pub(crate) source_uncertain: bool,
     pub(crate) route_capabilities: Option<TranslationBackendCapabilities>,
     pub(crate) unavailable_provider: Option<ScreenUnavailableProvider>,
     pub(crate) context: SourceContext,
@@ -409,6 +421,7 @@ impl ScreenTranslationDocument {
             revision: 0,
             machine_base_revision: 0,
             machine_applied: false,
+            source_uncertain: false,
             route_capabilities: None,
             unavailable_provider: None,
             retry_blocks: None,
@@ -439,7 +452,12 @@ impl ScreenTranslationDocument {
             document.retain_interrupted_translation(None)?;
         }
         document.revision = document.revision.max(persisted.revision);
+        document.source_uncertain = persisted.source_uncertain;
         Ok(document)
+    }
+
+    pub(crate) fn set_source_uncertain(&mut self, uncertain: bool) {
+        self.source_uncertain = uncertain;
     }
 
     pub(crate) fn request_id(&self) -> RequestId {
@@ -1006,6 +1024,7 @@ impl ScreenTranslationDocument {
             request_id: self.request_id,
             capture_id: self.capture_id,
             revision: self.revision,
+            source_uncertain: self.source_uncertain,
             route_capabilities: self.route_capabilities,
             unavailable_provider: self.unavailable_provider.filter(|_| self.can_retry()),
             crop: self.crop.clone(),
@@ -1419,6 +1438,7 @@ mod tests {
     fn correcting_one_ocr_row_restarts_only_that_row_without_losing_other_edits() {
         let old_id = RequestId::new();
         let mut old = ScreenTranslationDocument::restore(PersistedScreenResult {
+            source_uncertain: false,
             request_id: old_id,
             route_capabilities: None,
             unavailable_provider: None,
@@ -1806,6 +1826,28 @@ mod tests {
     }
 
     #[test]
+    fn retaining_every_source_block_has_its_own_display_status() {
+        use super::ScreenCopyMode;
+
+        let mut snapshot = document().partial_snapshot(&Default::default()).unwrap();
+        assert!(!snapshot.all_source_text_retained());
+        for row in &mut snapshot.blocks {
+            row.translation.clone_from(&row.source);
+            row.completion = BlockCompletion::Completed;
+            row.failure_message = None;
+        }
+        assert!(snapshot.all_source_text_retained());
+        assert_eq!(
+            snapshot
+                .copy_contents(ScreenCopyMode::Translation, None, "Not translated")
+                .as_deref(),
+            Some("Damage 25\n\nCooldown")
+        );
+        snapshot.blocks[0].translation = "Урон 25".into();
+        assert!(!snapshot.all_source_text_retained());
+    }
+
+    #[test]
     fn explicit_copy_choices_handle_ready_and_unfinished_rows() {
         use super::ScreenCopyMode;
         let result = document();
@@ -1844,6 +1886,7 @@ mod tests {
     fn persisted_effective_translation_restores_with_its_monotonic_revision() {
         let request_id = RequestId::new();
         let restored = ScreenTranslationDocument::restore(PersistedScreenResult {
+            source_uncertain: true,
             route_capabilities: None,
             unavailable_provider: None,
             request_id,
@@ -1859,7 +1902,9 @@ mod tests {
 
         assert_eq!(restored.revision(), 7);
         assert_eq!(restored.copy_text().unwrap(), "перезарядка");
-        assert!(restored.result_snapshot().unwrap().crop.is_some());
+        let snapshot = restored.result_snapshot().unwrap();
+        assert!(snapshot.crop.is_some());
+        assert!(snapshot.source_uncertain);
     }
 
     #[test]

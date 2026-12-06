@@ -31,17 +31,18 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
         Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
             GCLP_HICON, GCLP_HICONSM, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, GetCursorPos,
             GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongPtrW,
             GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG,
             ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible, LR_DEFAULTCOLOR, LoadImageW,
-            SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE,
-            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-            SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-            WM_SETICON, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-            WS_THICKFRAME,
+            SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, STYLESTRUCT, SW_HIDE, SW_RESTORE,
+            SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_NOZORDER, SendMessageW, SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW,
+            SetWindowPos, ShowWindow, WM_NCDESTROY, WM_SETICON, WM_STYLECHANGING, WS_CAPTION,
+            WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+            WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
         },
     },
 };
@@ -841,6 +842,10 @@ fn apply_blue_glass_popup_style(hwnd: HWND) {
     }
 }
 
+fn action_window_ex_style(style: u32) -> u32 {
+    (style & !(WS_EX_APPWINDOW | WS_EX_TRANSPARENT)) | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+}
+
 pub fn configure_action_window(window_handle: u64) -> Result<(), String> {
     configure_action_window_with_composition(window_handle, apply_transient_backdrop)
 }
@@ -858,12 +863,12 @@ fn configure_action_window_with_composition(
     // Keeping the editor foreground preserves both its selection and the
     // immutable target captured before the palette was shown.
     unsafe {
-        let current_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let desired_style =
-            (current_style & !(WS_EX_APPWINDOW as isize) & !(WS_EX_TRANSPARENT as isize))
-                | WS_EX_NOACTIVATE as isize
-                | WS_EX_TOOLWINDOW as isize;
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired_style);
+        let current_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        SetWindowLongPtrW(
+            hwnd,
+            GWL_EXSTYLE,
+            action_window_ex_style(current_style) as isize,
+        );
         apply_composition(hwnd);
         if SetWindowPos(
             hwnd,
@@ -1668,10 +1673,36 @@ fn configure_translation_window_at(
 }
 
 pub fn prepare_translation_window(window_handle: u64) -> Result<(), String> {
-    configure_action_window(window_handle)?;
     let hwnd = window_handle as usize as HWND;
+    if hwnd.is_null() {
+        return Err("translation window handle is not available".to_owned());
+    }
+    // Winit may rewrite the extended style after the preview has been parked.
+    // Keep the popup out of the taskbar whenever Windows applies a new style.
+    if unsafe { SetWindowSubclass(hwnd, Some(translation_preview_window_proc), 0, 0) } == 0 {
+        return Err("could not preserve the translation preview window style".to_owned());
+    }
+    configure_action_window(window_handle)?;
     apply_translation_window_contract(hwnd);
     prepare_interactive_window(window_handle)
+}
+
+unsafe extern "system" fn translation_preview_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    subclass_id: usize,
+    _ref_data: usize,
+) -> isize {
+    if message == WM_STYLECHANGING && wparam as i32 == GWL_EXSTYLE && lparam != 0 {
+        // Windows passes a writable STYLESTRUCT for the duration of this message.
+        let style = unsafe { &mut *(lparam as *mut STYLESTRUCT) };
+        style.styleNew = action_window_ex_style(style.styleNew);
+    } else if message == WM_NCDESTROY {
+        unsafe { RemoveWindowSubclass(hwnd, Some(translation_preview_window_proc), subclass_id) };
+    }
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
 fn prepare_interactive_window(window_handle: u64) -> Result<(), String> {
@@ -2509,6 +2540,26 @@ mod screen_result_contract_tests {
         let error = reveal_overlay_window(window.handle())
             .expect_err("an off-screen parked result must not count as presented");
         assert!(error.contains("parked"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn parked_translation_preview_rejects_a_taskbar_style_rewrite() {
+        use super::{
+            SetWindowLongPtrW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            prepare_translation_window,
+        };
+
+        let window = TestWindow::create();
+        prepare_translation_window(window.handle()).unwrap();
+        conceal_overlay_window(window.handle()).unwrap();
+
+        unsafe { SetWindowLongPtrW(window.0, GWL_EXSTYLE, WS_EX_APPWINDOW as isize) };
+
+        let style = unsafe { GetWindowLongPtrW(window.0, GWL_EXSTYLE) };
+        assert_eq!(style & WS_EX_APPWINDOW as isize, 0);
+        let expected = (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as isize;
+        assert_eq!(style & expected, expected);
+        assert!(overlay_window_is_app_cloaked(window.handle()).unwrap());
     }
 
     #[test]

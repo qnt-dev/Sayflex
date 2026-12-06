@@ -1982,5 +1982,8 @@ msgstr "При точном совпадении целого блока мож�
 msgid "Engine"
 msgstr "Движок"
 
+msgid "The original text was kept."
+msgstr "Исходный текст сохранён без изменений."
+
 msgid "Some translations are shown below the image."
 msgstr "Часть перевода показана под снимком."

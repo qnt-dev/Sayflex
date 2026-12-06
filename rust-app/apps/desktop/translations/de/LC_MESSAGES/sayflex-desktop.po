@@ -1982,5 +1982,8 @@ msgstr "Bei exakter Übereinstimmung kann ein Glossareintrag für den gesamten B
 msgid "Engine"
 msgstr "Motor"
 
+msgid "The original text was kept."
+msgstr "Der Originaltext wurde beibehalten."
+
 msgid "Some translations are shown below the image."
 msgstr "Ein Teil der Übersetzung steht unter dem Bild."

@@ -191,6 +191,38 @@ fn positive_and_negative_slopes_keep_distinct_baselines_and_exact_quads() {
 }
 
 #[test]
+fn a_game_caption_below_the_icon_stays_separate_from_a_percent_stat() {
+    let rows = [
+        (
+            element("+ 15% Debuff Duration", 85, 17, 202, 28, 980),
+            [(86, 17), (287, 18), (287, 45), (85, 44)],
+        ),
+        (
+            element("+ 10% Spell Amplification", 86, 39, 226, 29, 992),
+            [(86, 39), (312, 40), (312, 68), (86, 66)],
+        ),
+        (
+            element("Timeless", 21, 52, 65, 22, 1000),
+            [(21, 52), (86, 53), (85, 74), (21, 73)],
+        ),
+    ]
+    .map(|(mut row, points)| {
+        row.quad = Some(PhysicalQuad {
+            points: points.map(|(x, y)| PhysicalPoint { x, y }),
+        });
+        row
+    });
+    let blocks = reconstruct_visual_paragraphs(&reconstruct_visual_rows(&rows));
+
+    assert_eq!(blocks.len(), 3);
+    for (block, row) in blocks.iter().zip(&rows) {
+        assert_eq!(block.text, row.text);
+        assert_eq!(block.fragments, [row.bounds]);
+        assert_eq!(block.quad, row.quad);
+    }
+}
+
+#[test]
 fn tilted_word_fragments_merge_in_local_baseline_coordinates() {
     let first = tilted_element("A complete", 0.0, 0.0, 110.0, 15.0);
     let second = tilted_element("phrase", 118.0, 0.0, 70.0, 15.0);

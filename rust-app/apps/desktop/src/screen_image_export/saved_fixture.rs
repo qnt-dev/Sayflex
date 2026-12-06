@@ -61,6 +61,7 @@ fn saved_png_replaces_the_middle_label_and_preserves_both_overlapping_neighbours
     let source = std::sync::Arc::new(decode_rgba(SOURCE_PNG, capture));
     let request_id = RequestId::new();
     let snapshot = ScreenResultSnapshot {
+        source_uncertain: false,
         route_capabilities: None,
         unavailable_provider: None,
         request_id,

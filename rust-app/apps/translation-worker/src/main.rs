@@ -1489,12 +1489,23 @@ fn resolve_direction(
     Ok((source, target))
 }
 
+#[cfg(test)]
 fn resolve_screen_direction(
     blocks: &[ScreenTextBlock],
     source_language: Option<TranslationLanguage>,
     target_language: Option<TranslationLanguage>,
     language_policy: TranslationLanguagePolicy,
 ) -> Result<(TranslationLanguage, TranslationLanguage), DirectionError> {
+    resolve_screen_direction_with_evidence(blocks, source_language, target_language, language_policy)
+        .map(|(direction, _)| direction)
+}
+
+fn resolve_screen_direction_with_evidence(
+    blocks: &[ScreenTextBlock],
+    source_language: Option<TranslationLanguage>,
+    target_language: Option<TranslationLanguage>,
+    language_policy: TranslationLanguagePolicy,
+) -> Result<((TranslationLanguage, TranslationLanguage), bool), DirectionError> {
     use TranslationLanguage::{English, Russian};
     if source_language.is_none()
         && matches!(target_language, None | Some(Russian))
@@ -1504,10 +1515,11 @@ fn resolve_screen_direction(
         )
         && screen_has_english_interface_labels(blocks)
     {
-        return Ok((English, Russian));
+        return Ok(((English, Russian), false));
     }
     if source_language.is_some() {
-        return resolve_direction("", source_language, target_language, language_policy);
+        return resolve_direction("", source_language, target_language, language_policy)
+            .map(|direction| (direction, false));
     }
     let (evidence, has_literals) = screen_language_evidence(blocks);
     let source_language = if !has_literals {
@@ -1523,6 +1535,21 @@ fn resolve_screen_direction(
         })
     };
     resolve_direction(&evidence, source_language, target_language, language_policy)
+        .map(|direction| (direction, short_latin_screen_evidence(&evidence)))
+}
+
+fn short_latin_screen_evidence(text: &str) -> bool {
+    let words = text
+        .split(|ch: char| !ch.is_alphabetic())
+        .filter(|word| !word.is_empty())
+        .take(3)
+        .count();
+    (1..=2).contains(&words)
+        && text
+            .chars()
+            .filter(|ch| ch.is_alphabetic())
+            .all(|ch| ch.is_ascii_alphabetic())
+        && latin_function_word_language(text).is_none()
 }
 
 fn screen_language_evidence(blocks: &[ScreenTextBlock]) -> (String, bool) {
@@ -1823,19 +1850,23 @@ fn translate_blocks_request(
     is_current: impl Fn() -> bool,
 ) -> Result<()> {
     let started = Instant::now();
-    let (source, target) =
-        resolve_screen_direction(&blocks, source_language, target_language, language_policy)
-            .map_err(|error| {
-                eprintln!(
-                    "{}",
-                    screen_diagnostics::direction_failure_diagnostic(request_id, &error)
-                );
-                request_failure(
-                    TranslationFailureKind::UnsupportedRequest,
-                    error.to_string(),
-                    Vec::new(),
-                )
-            })?;
+    let ((source, target), source_uncertain) = resolve_screen_direction_with_evidence(
+        &blocks,
+        source_language,
+        target_language,
+        language_policy,
+    )
+    .map_err(|error| {
+        eprintln!(
+            "{}",
+            screen_diagnostics::direction_failure_diagnostic(request_id, &error)
+        );
+        request_failure(
+            TranslationFailureKind::UnsupportedRequest,
+            error.to_string(),
+            Vec::new(),
+        )
+    })?;
     if !is_current() {
         return Err(TranslationCancelled.into());
     }
@@ -1862,6 +1893,7 @@ fn translate_blocks_request(
             source_language: source,
             target_language: target,
         }),
+        source_uncertain,
         started,
     };
     publish_numeric_screen_blocks(
@@ -2079,6 +2111,7 @@ fn translate_compact_screen_plan(
     let direction = context
         .direction
         .ok_or_else(|| anyhow!("missing compact screen direction"))?;
+    let keep_timeless = has_timeless_screen_context(direction, plan);
     let mut pending = Vec::new();
     let mut rows = Vec::new();
     for block in unpublished_screen_blocks(plan, published) {
@@ -2091,6 +2124,14 @@ fn translate_compact_screen_plan(
             direction.target_language,
             &plan.context,
         )?;
+        let prepared = if keep_timeless
+            && matches!(&prepared, CompactRow::Plain)
+            && block.source_text.trim().eq_ignore_ascii_case("Timeless")
+        {
+            CompactRow::Fixed(unchanged_screen_block(&block))
+        } else {
+            prepared
+        };
         if let CompactRow::Fixed(row) = prepared {
             if row.completion == BlockCompletion::Completed {
                 validate_partial_block(plan, &row)?;
@@ -2154,7 +2195,24 @@ fn translate_compact_screen_plan(
             let row = match prepared {
                 CompactRow::Sentences(sentences) => sentences.translate(&block, translate)?,
                 CompactRow::Masked(mask) => mask.restore(translate(&mask.input)?),
-                CompactRow::Plain => translate(&block.source_text)?,
+                CompactRow::Plain => {
+                    // Older captures can contain a stat and its caption in one OCR row.
+                    if keep_timeless
+                        && let Some((stat, title_first)) = split_timeless_spell_stat(&block.source_text)
+                    {
+                        let mut row = translate(stat)?;
+                        if row.completion == BlockCompletion::Completed {
+                            row.translated_text = if title_first {
+                                format!("Timeless\n{}", row.translated_text)
+                            } else {
+                                format!("{}\nTimeless", row.translated_text)
+                            };
+                        }
+                        row
+                    } else {
+                        translate(&block.source_text)?
+                    }
+                }
                 CompactRow::Fixed(_) => {
                     unreachable!("approved rows were published before inference")
                 }
@@ -2175,6 +2233,61 @@ fn translate_compact_screen_plan(
         published,
         is_current,
     )
+}
+
+fn has_timeless_screen_context(
+    direction: ScreenTranslationDirection,
+    plan: &BlockTranslationPlan,
+) -> bool {
+    use TranslationLanguage::{English, Russian};
+
+    if (direction.source_language, direction.target_language) != (English, Russian) {
+        return false;
+    }
+    // The title can also appear on a stream or in a capture opened from history.
+    // A selected retry can carry only the caption along with the original context.
+    let recognized_rows = || {
+        plan.blocks
+            .iter()
+            .map(|row| row.source_text.as_str())
+            .chain(
+                plan.context
+                    .nearby_text
+                    .as_deref()
+                    .into_iter()
+                    .flat_map(str::lines),
+            )
+    };
+    plan.context
+        .executable_name
+        .as_deref()
+        .is_some_and(|name| name.eq_ignore_ascii_case("dota2.exe"))
+        || (recognized_rows().any(|text| is_named_game_percentage(text, " Debuff Duration"))
+            && recognized_rows().any(|text| {
+                is_named_game_percentage(text, " Spell Amplification")
+                    || split_timeless_spell_stat(text).is_some()
+            }))
+}
+
+fn split_timeless_spell_stat(text: &str) -> Option<(&str, bool)> {
+    let text = text.trim();
+    let (stat, title_first) = text
+        .strip_prefix("Timeless")
+        .filter(|stat| stat.starts_with(char::is_whitespace))
+        .map(|stat| (stat.trim(), true))
+        .or_else(|| {
+            text.strip_suffix("Timeless")
+                .filter(|stat| stat.ends_with(char::is_whitespace))
+                .map(|stat| (stat.trim(), false))
+        })?;
+    is_named_game_percentage(stat, " Spell Amplification").then_some((stat, title_first))
+}
+
+fn is_named_game_percentage(text: &str, label: &str) -> bool {
+    text.trim()
+        .strip_suffix(label)
+        .and_then(|amount| amount.trim_end().strip_suffix('%'))
+        .is_some_and(rust_app_core::text_values::is_numeric_only_text)
 }
 
 fn translate_compact_screen_fragment(
@@ -2559,6 +2672,7 @@ struct ScreenBlockPublicationContext {
     request_id: RequestId,
     base_revision: u64,
     direction: Option<ScreenTranslationDirection>,
+    source_uncertain: bool,
     started: Instant,
 }
 
@@ -2601,6 +2715,7 @@ fn publish_screen_blocks(
         blocks,
         source_language: direction.source_language,
         target_language: direction.target_language,
+        source_uncertain: context.source_uncertain,
         capabilities,
         processing_duration_ms: elapsed_ms(context.started),
     })
@@ -3246,6 +3361,42 @@ mod screen_progress_tests {
     }
 
     #[test]
+    fn brand_only_screen_capture_has_weak_source_evidence() {
+        use TranslationLanguage::{English, Spanish};
+
+        assert!(short_latin_screen_evidence("ideal\nDepo"));
+        assert!(!short_latin_screen_evidence("Click here to save."));
+        assert!(!short_latin_screen_evidence("Перезарядка"));
+
+        let rows = ["ideal", "Depo"].map(|text| ScreenTextBlock {
+            block_id: ScreenBlockId::from(text),
+            source_text: text.into(),
+            bounds: rust_protocol::PhysicalRect {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+            },
+            quad: None,
+            fragments: Vec::new(),
+            fragment_quads: Vec::new(),
+            confidence_milli: 999,
+            ocr_readings_disagree: false,
+        });
+        let policy = TranslationLanguagePolicy::default();
+        let ((_, target), uncertain) = resolve_screen_direction_with_evidence(
+            &rows, None, Some(TranslationLanguage::Russian), policy,
+        )
+        .unwrap();
+        assert_eq!(target, TranslationLanguage::Russian);
+        assert!(uncertain);
+        assert_eq!(
+            resolve_screen_direction_with_evidence(&rows, Some(Spanish), Some(English), policy),
+            Ok(((Spanish, English), false))
+        );
+    }
+
+    #[test]
     fn protected_screen_literals_do_not_choose_the_source_language() {
         use TranslationLanguage::{English, French, German, Russian};
 
@@ -3417,6 +3568,63 @@ mod screen_progress_tests {
             Err(DirectionError::SourceAndTargetSame)
         ));
         assert!(!screen_has_english_interface_labels(&plan.blocks[6..]));
+    }
+
+    #[test]
+    fn timeless_context_requires_the_game_or_both_stats() {
+        use TranslationLanguage::{English, Russian, Spanish};
+
+        let mut plan = provider_plan();
+        let row = ScreenTextBlock {
+            source_text: "Timeless".into(),
+            ..plan.blocks[0].clone()
+        };
+        let direction = ScreenTranslationDirection {
+            source_language: English,
+            target_language: Russian,
+        };
+        plan.blocks.clear();
+        plan.blocks.push(row.clone());
+        assert!(!has_timeless_screen_context(direction, &plan));
+
+        plan.blocks.push(ScreenTextBlock {
+            block_id: "duration".into(),
+            source_text: "+ 15% Debuff Duration".into(),
+            ..row.clone()
+        });
+        assert!(!has_timeless_screen_context(direction, &plan));
+        plan.blocks.push(ScreenTextBlock {
+            block_id: "amplification".into(),
+            source_text: "+ 10% Spell Amplification".into(),
+            ..row.clone()
+        });
+        assert!(has_timeless_screen_context(direction, &plan));
+        assert!(!has_timeless_screen_context(
+            ScreenTranslationDirection {
+                target_language: Spanish,
+                ..direction
+            },
+            &plan,
+        ));
+
+        plan.blocks[2].source_text = "+ 10% Spell Amplification Timeless".into();
+        assert!(has_timeless_screen_context(direction, &plan));
+        assert_eq!(
+            split_timeless_spell_stat(&plan.blocks[2].source_text),
+            Some(("+ 10% Spell Amplification", false)),
+        );
+        assert_eq!(
+            split_timeless_spell_stat("Timeless + 10% Spell Amplification"),
+            Some(("+ 10% Spell Amplification", true)),
+        );
+        assert_eq!(split_timeless_spell_stat("Timeless design"), None);
+
+        plan.blocks.truncate(1);
+        plan.context.nearby_text = Some("+ 15% Debuff Duration\n+ 10% Spell Amplification".into());
+        assert!(has_timeless_screen_context(direction, &plan));
+        plan.context.nearby_text = None;
+        plan.context.executable_name = Some("Dota2.exe".into());
+        assert!(has_timeless_screen_context(direction, &plan));
     }
 
     #[test]
@@ -4178,6 +4386,7 @@ mod screen_progress_tests {
                 source_language: TranslationLanguage::English,
                 target_language: TranslationLanguage::Russian,
             }),
+            source_uncertain: false,
             started: Instant::now(),
         }
     }

@@ -1982,5 +1982,8 @@ msgstr "블록 전체가 용어집 항목과 정확히 일치하면 해당 번�
 msgid "Engine"
 msgstr "엔진"
 
+msgid "The original text was kept."
+msgstr "원문을 그대로 유지했습니다."
+
 msgid "Some translations are shown below the image."
 msgstr "번역의 일부는 이미지 아래에 표시됩니다."

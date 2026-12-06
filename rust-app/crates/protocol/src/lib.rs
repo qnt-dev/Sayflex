@@ -1759,6 +1759,8 @@ pub enum TranslationWorkerEvent {
         source_language: TranslationLanguage,
         target_language: TranslationLanguage,
         #[serde(default)]
+        source_uncertain: bool,
+        #[serde(default)]
         capabilities: TranslationBackendCapabilities,
         processing_duration_ms: u64,
     },
@@ -2940,6 +2942,7 @@ mod wire_schema_tests {
                 }],
                 source_language: TranslationLanguage::English,
                 target_language: TranslationLanguage::Russian,
+                source_uncertain: false,
                 capabilities: TranslationBackendCapabilities::structured(),
                 processing_duration_ms: 0,
             },
@@ -3694,6 +3697,7 @@ mod complete_wire_schema_tests {
                 }],
                 source_language: TranslationLanguage::English,
                 target_language: TranslationLanguage::Russian,
+                source_uncertain: true,
                 capabilities: TranslationBackendCapabilities::structured(),
                 processing_duration_ms: 1,
             },
@@ -4036,10 +4040,15 @@ mod complete_wire_schema_tests {
     fn screen_block_capabilities_default_for_older_worker_events() {
         let json = r#"{"type":"screen_blocks_completed","payload":{"request_id":"00000000-0000-0000-0000-000000000001","base_revision":7,"blocks":[],"source_language":"english","target_language":"russian","processing_duration_ms":1}}"#;
         let event: TranslationWorkerEvent = serde_json::from_str(json).unwrap();
-        let TranslationWorkerEvent::ScreenBlocksCompleted { capabilities, .. } = event else {
+        let TranslationWorkerEvent::ScreenBlocksCompleted {
+            capabilities,
+            source_uncertain,
+            ..
+        } = event else {
             panic!("wrong event variant");
         };
         assert_eq!(capabilities, TranslationBackendCapabilities::default());
+        assert!(!source_uncertain);
     }
 
     #[test]

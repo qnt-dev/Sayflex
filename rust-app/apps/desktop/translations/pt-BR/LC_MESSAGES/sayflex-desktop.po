@@ -1982,5 +1982,8 @@ msgstr "Se o bloco inteiro corresponder exatamente a uma entrada do glossário, 
 msgid "Engine"
 msgstr "Mecanismo"
 
+msgid "The original text was kept."
+msgstr "O texto original foi mantido."
+
 msgid "Some translations are shown below the image."
 msgstr "Parte da tradução aparece abaixo da imagem."
