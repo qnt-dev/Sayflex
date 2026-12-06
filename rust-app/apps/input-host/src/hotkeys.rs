@@ -42,6 +42,8 @@ const INPUT_K: u32 = 1 << 5;
 const INPUT_V: u32 = 1 << 6;
 const INPUT_F: u32 = 1 << 7;
 const INPUT_G: u32 = 1 << 8;
+const INPUT_SELECTION_TRIGGER: u32 = 1 << 9;
+const KEY_DOWN_BIT: u64 = 1;
 const INJECTION_UNSAFE: u32 = INPUT_CONTROL
     | INPUT_ALT
     | INPUT_SHIFT
@@ -57,6 +59,8 @@ const COMMAND_RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 
 static ACTIONS: OnceLock<Sender<QueuedHookAction>> = OnceLock::new();
 static PHYSICAL_INPUT: AtomicU32 = AtomicU32::new(0);
+// Each value pairs the last observed key state with the time of its edge.
+static KEY_EDGES: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 static MONOTONIC_ORIGIN: OnceLock<Instant> = OnceLock::new();
 static LAST_PHYSICAL_CHANGE_US: AtomicU64 = AtomicU64::new(0);
 static LAST_HOOK_EVENT_US: AtomicU64 = AtomicU64::new(0);
@@ -98,12 +102,22 @@ enum EndReason {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HookAction {
-    DictationStarted { gesture_id: u64 },
-    DictationEnded { gesture_id: u64, reason: EndReason },
+    DictationStarted {
+        gesture_id: u64,
+    },
+    DictationEnded {
+        gesture_id: u64,
+        reason: EndReason,
+    },
     InsertLastRequested,
-    SelectionRequested { intent: TextActionIntent },
+    SelectionRequested {
+        intent: TextActionIntent,
+        shortcut: HotkeySpec,
+    },
     ScreenCaptureRequested,
-    ScreenCaptureCancelled { request_id: RequestId },
+    ScreenCaptureCancelled {
+        request_id: RequestId,
+    },
     PauseToggled,
 }
 
@@ -245,6 +259,11 @@ pub unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, data: LP
         return unsafe { CallNextHookEx(std::ptr::null_mut(), code, message, data) };
     }
 
+    let now = monotonic_us();
+    if let Some(edge) = KEY_EDGES.get(input.vkCode as usize) {
+        edge.store((now << 1) | u64::from(key_down), Ordering::Release);
+    }
+
     if origin == EventOrigin::Physical
         && let Some(decision) = screen_capture_key_event(input.vkCode as u16, key_down, key_up)
     {
@@ -259,7 +278,6 @@ pub unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, data: LP
         };
     }
 
-    let now = monotonic_us();
     let previous_hook_event = LAST_HOOK_EVENT_US.swap(now, Ordering::AcqRel);
     let needs_reconciliation =
         previous_hook_event == 0 || now.saturating_sub(previous_hook_event) >= 1_000_000;
@@ -279,8 +297,8 @@ pub unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, data: LP
         let decision = state.process_event(input.vkCode as u16, key_down, key_up);
         (recovery_action, decision, state.keys.input_mask())
     });
-    PHYSICAL_INPUT.store(physical_mask, Ordering::Release);
     LAST_PHYSICAL_CHANGE_US.store(now, Ordering::Release);
+    PHYSICAL_INPUT.store(physical_mask, Ordering::Release);
 
     if let Some(action) = recovery_action {
         let _ = dispatch_hook_action(action);
@@ -411,19 +429,7 @@ struct Win32RegistrationBackend;
 
 impl RegistrationBackend for Win32RegistrationBackend {
     fn register(&mut self, id: i32, spec: HotkeySpec) -> Result<(), u32> {
-        let mut modifiers = MOD_NOREPEAT;
-        if spec.modifiers.control {
-            modifiers |= MOD_CONTROL;
-        }
-        if spec.modifiers.alt {
-            modifiers |= MOD_ALT;
-        }
-        if spec.modifiers.shift {
-            modifiers |= MOD_SHIFT;
-        }
-        if spec.modifiers.windows {
-            modifiers |= MOD_WIN;
-        }
+        let modifiers = win32_hotkey_modifiers(spec) | MOD_NOREPEAT;
         if unsafe {
             RegisterHotKey(
                 std::ptr::null_mut(),
@@ -575,11 +581,19 @@ impl RegisteredHotkeys {
     }
 
     #[must_use]
-    pub fn action_for_id(&self, id: i32) -> Option<HotkeyAction> {
+    pub fn action_for_message(
+        &self,
+        id: i32,
+        combination: LPARAM,
+    ) -> Option<(HotkeyAction, HotkeySpec)> {
+        let combination = combination as u32 & !MOD_NOREPEAT;
         self.registrations
             .iter()
             .find_map(|(action, registered_id, spec)| {
-                (*registered_id == id && !uses_side_aware_hook(*spec)).then_some(*action)
+                (*registered_id == id
+                    && !uses_side_aware_hook(*spec)
+                    && registered_hotkey_combination(*spec) == combination)
+                    .then_some((*action, *spec))
             })
     }
 
@@ -652,6 +666,28 @@ const fn hotkey_id(action: HotkeyAction, alternate: bool) -> i32 {
     }
 }
 
+fn registered_hotkey_combination(spec: HotkeySpec) -> u32 {
+    // WM_HOTKEY packs the modifiers in the low word and the virtual key in the high word.
+    (u32::from(spec.virtual_key) << 16) | win32_hotkey_modifiers(spec)
+}
+
+const fn win32_hotkey_modifiers(spec: HotkeySpec) -> u32 {
+    let mut modifiers = 0;
+    if spec.modifiers.control {
+        modifiers |= MOD_CONTROL;
+    }
+    if spec.modifiers.alt {
+        modifiers |= MOD_ALT;
+    }
+    if spec.modifiers.shift {
+        modifiers |= MOD_SHIFT;
+    }
+    if spec.modifiers.windows {
+        modifiers |= MOD_WIN;
+    }
+    modifiers
+}
+
 const fn uses_side_aware_hook(spec: HotkeySpec) -> bool {
     spec.modifiers.control && spec.modifiers.alt
 }
@@ -684,10 +720,17 @@ fn registration_error(action: HotkeyAction, code: u32) -> HotkeyApplyError {
     }
 }
 
-pub fn dispatch_registered_action(action: HotkeyAction) -> bool {
-    let hook_action = hook_action_for(action);
+pub fn dispatch_registered_action(action: HotkeyAction, shortcut: HotkeySpec) -> bool {
+    let hook_action = hook_action_for(action, shortcut);
     if hook_action != HookAction::PauseToggled && INPUT_PAUSED.load(Ordering::Acquire) {
         return true;
+    }
+    if matches!(hook_action, HookAction::SelectionRequested { .. })
+        && let Some(trigger_edge) = KEY_EDGES.get(usize::from(shortcut.virtual_key))
+    {
+        // WM_HOTKEY may arrive after release or without a matching hook event.
+        let physical = sample_selection_input(shortcut, trigger_edge, &mut false);
+        reconcile_physical_mask(selection_modifier_mask(shortcut), physical);
     }
     dispatch_hook_action(hook_action)
 }
@@ -733,14 +776,16 @@ fn set_hook_bindings(bindings: HotkeyBindings) -> Result<(), HotkeyApplyError> {
     Ok(())
 }
 
-const fn hook_action_for(action: HotkeyAction) -> HookAction {
+const fn hook_action_for(action: HotkeyAction, shortcut: HotkeySpec) -> HookAction {
     match action {
         HotkeyAction::CorrectLayout => HookAction::SelectionRequested {
             intent: TextActionIntent::CorrectLayout,
+            shortcut,
         },
         HotkeyAction::InsertLast => HookAction::InsertLastRequested,
         HotkeyAction::Translate => HookAction::SelectionRequested {
             intent: TextActionIntent::Translate,
+            shortcut,
         },
         HotkeyAction::ScreenTranslate => HookAction::ScreenCaptureRequested,
         HotkeyAction::PauseResume => HookAction::PauseToggled,
@@ -752,7 +797,7 @@ const fn hook_action_for(action: HotkeyAction) -> HookAction {
 fn registered_hotkey_action(id: i32) -> Option<HookAction> {
     registered_actions().into_iter().find_map(|action| {
         (id == hotkey_id(action, false) || id == hotkey_id(action, true))
-            .then_some(hook_action_for(action))
+            .then(|| hook_action_for(action, HotkeyBindings::default().binding(action).spec))
     })
 }
 
@@ -880,7 +925,7 @@ fn dispatch_actions(actions: mpsc::Receiver<QueuedHookAction>, events: Sender<In
                     break;
                 }
             }
-            HookAction::SelectionRequested { intent } => {
+            HookAction::SelectionRequested { intent, shortcut } => {
                 let target = match queued.text_target() {
                     Ok(target) => target,
                     Err(error) => {
@@ -900,7 +945,9 @@ fn dispatch_actions(actions: mpsc::Receiver<QueuedHookAction>, events: Sender<In
                     "hotkey action=selection intent={intent:?} target_pid={} target_hwnd={}",
                     target.process_id, target.window_handle
                 ));
-                if let Err(error) = begin_selection_capture(intent, target, events.clone()) {
+                if let Err(error) =
+                    begin_selection_capture(intent, shortcut, target, events.clone())
+                {
                     SELECTION_BUSY.store(false, Ordering::Release);
                     crate::diagnostic_line(&format!(
                         "selection_capture result=thread_start_failed error={error}"
@@ -935,6 +982,7 @@ fn dispatch_actions(actions: mpsc::Receiver<QueuedHookAction>, events: Sender<In
 
 fn begin_selection_capture(
     intent: TextActionIntent,
+    shortcut: HotkeySpec,
     target: TargetSnapshot,
     events: Sender<InputHostEvent>,
 ) -> io::Result<()> {
@@ -959,7 +1007,6 @@ fn begin_selection_capture(
             // and every later insertion remain behind the explicit release gate.
             let pending_uia = selection_capture::begin_uia_capture(target);
             let release_started = Instant::now();
-            let chord_mask = selection_chord_mask(intent);
             let uia_capture = selection_capture::await_uia_capture(target, pending_uia);
 
             let uia_ms = match uia_capture {
@@ -968,6 +1015,7 @@ fn begin_selection_capture(
                         &events,
                         request_id,
                         intent,
+                        shortcut,
                         target,
                         captured,
                         &capture_started,
@@ -997,11 +1045,7 @@ elapsed_ms={}",
                 }
             };
 
-            if !wait_for_mask_clear(
-                chord_mask,
-                COMMAND_RELEASE_TIMEOUT,
-                INPUT_RELEASE_STABILITY,
-            ) {
+            if !wait_for_selection_release(shortcut, COMMAND_RELEASE_TIMEOUT) {
                 crate::diagnostic_line(&format!(
                     "selection_capture request={} pid={} stage=hotkey_release result=timeout \
 physical_mask={:#x}",
@@ -1083,10 +1127,12 @@ result=success chars={} release_wait_ms=Some({}) uia_ms={:?} clipboard_ms={:?} t
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_early_uia_selection(
     events: &Sender<InputHostEvent>,
     request_id: RequestId,
     intent: TextActionIntent,
+    shortcut: HotkeySpec,
     target: TargetSnapshot,
     captured: selection_capture::CapturedSelection,
     capture_started: &Instant,
@@ -1106,9 +1152,7 @@ fn dispatch_early_uia_selection(
         return;
     }
 
-    let chord_mask = selection_chord_mask(intent);
-    let released_at_capture =
-        wait_for_mask_clear(chord_mask, Duration::ZERO, INPUT_RELEASE_STABILITY);
+    let released_at_capture = wait_for_selection_release(shortcut, Duration::ZERO);
     let capture_ready_ms = capture_started
         .elapsed()
         .as_millis()
@@ -1156,7 +1200,7 @@ release_wait_ms={:?} uia_ms={:?} clipboard_ms=None total_ms={}",
         return;
     }
 
-    if wait_for_mask_clear(chord_mask, COMMAND_RELEASE_TIMEOUT, INPUT_RELEASE_STABILITY) {
+    if wait_for_selection_release(shortcut, COMMAND_RELEASE_TIMEOUT) {
         let release_wait_ms = release_started
             .elapsed()
             .as_millis()
@@ -1264,13 +1308,90 @@ fn reconcile_physical_mask(mask: u32, sampled: u32) {
     }
 }
 
-const fn selection_chord_mask(intent: TextActionIntent) -> u32 {
-    INPUT_CONTROL
-        | INPUT_ALT
-        | match intent {
-            TextActionIntent::CorrectLayout => INPUT_K,
-            TextActionIntent::Adaptive | TextActionIntent::Translate => INPUT_F,
-        }
+fn wait_for_selection_release(shortcut: HotkeySpec, timeout: Duration) -> bool {
+    let modifiers = selection_modifier_mask(shortcut);
+    let Some(trigger_edge) = KEY_EDGES.get(usize::from(shortcut.virtual_key)) else {
+        return false;
+    };
+    let mut saw_async_press = false;
+    wait_for_mask_clear_using(
+        modifiers | INPUT_SELECTION_TRIGGER,
+        timeout,
+        INPUT_RELEASE_STABILITY,
+        || {
+            selection_input_mask(
+                PHYSICAL_INPUT.load(Ordering::Acquire),
+                trigger_edge.load(Ordering::Acquire) & KEY_DOWN_BIT != 0,
+            )
+        },
+        || {
+            LAST_PHYSICAL_CHANGE_US
+                .load(Ordering::Acquire)
+                .max(trigger_edge.load(Ordering::Acquire) >> 1)
+        },
+        || sample_selection_input(shortcut, trigger_edge, &mut saw_async_press),
+        |sampled| reconcile_physical_mask(modifiers, sampled),
+    )
+}
+
+fn sample_selection_input(
+    shortcut: HotkeySpec,
+    trigger_edge: &AtomicU64,
+    saw_async_press: &mut bool,
+) -> u32 {
+    let observed = trigger_edge.load(Ordering::Acquire);
+    let keys =
+        PhysicalKeys::from_async_except(u16::MAX, &PhysicalKeys::default(), [shortcut.virtual_key]);
+    let trigger_down = keys.is_down(shortcut.virtual_key);
+    if selection_trigger_may_reconcile(
+        uses_side_aware_hook(shortcut),
+        trigger_down,
+        saw_async_press,
+    ) && (observed == 0 || trigger_down != (observed & KEY_DOWN_BIT != 0))
+    {
+        // With no matching hook event, stability starts at this observation.
+        let sampled = (monotonic_us() << 1) | u64::from(trigger_down);
+        // Keep a key event that arrived during the asynchronous sample.
+        let _ =
+            trigger_edge.compare_exchange(observed, sampled, Ordering::AcqRel, Ordering::Acquire);
+    }
+    keys.input_mask()
+}
+
+fn selection_trigger_may_reconcile(
+    suppressed_by_hook: bool,
+    asynchronously_down: bool,
+    saw_async_press: &mut bool,
+) -> bool {
+    *saw_async_press |= asynchronously_down;
+    // A suppressed key need not appear down in GetAsyncKeyState. Do not
+    // treat a negative sample alone as evidence that the user released it.
+    !suppressed_by_hook || *saw_async_press
+}
+
+const fn selection_input_mask(physical_mask: u32, trigger_down: bool) -> u32 {
+    if trigger_down {
+        physical_mask | INPUT_SELECTION_TRIGGER
+    } else {
+        physical_mask
+    }
+}
+
+const fn selection_modifier_mask(shortcut: HotkeySpec) -> u32 {
+    let mut mask = 0;
+    if shortcut.modifiers.control {
+        mask |= INPUT_CONTROL;
+    }
+    if shortcut.modifiers.alt {
+        mask |= INPUT_ALT;
+    }
+    if shortcut.modifiers.shift {
+        mask |= INPUT_SHIFT;
+    }
+    if shortcut.modifiers.windows {
+        mask |= INPUT_WINDOWS;
+    }
+    mask
 }
 
 fn monotonic_us() -> u64 {
@@ -1417,7 +1538,7 @@ impl HotkeyState {
                     && binding.spec.virtual_key == virtual_key
                     && (!paused || command == HotkeyAction::PauseResume)
                     && self.keys.dictation_chord_held(binding.spec))
-                .then(|| hook_action_for(command))
+                .then(|| hook_action_for(command, binding.spec))
             });
             if action.is_some() {
                 self.consumed_command_keys.set(virtual_key, true, false);
@@ -1777,7 +1898,7 @@ mod tests {
         EndReason, EventOrigin, GestureState, HOTKEY_ID_CORRECT_LAYOUT, HOTKEY_ID_INSERT_LAST,
         HOTKEY_ID_TRANSLATE, HookAction, HotkeyState, INPUT_ALT, INPUT_CONTROL, INPUT_F, INPUT_K,
         PhysicalKeys, RegisteredHotkeys, RegistrationBackend, classify_event, monotonic_us,
-        registered_hotkey_action, screen_capture_key_event, selection_chord_mask,
+        registered_hotkey_action, screen_capture_key_event, selection_modifier_mask,
         set_screen_capture_mode, wait_for_mask_clear_using,
     };
 
@@ -1817,6 +1938,7 @@ mod tests {
         for action in [
             HookAction::SelectionRequested {
                 intent: TextActionIntent::Translate,
+                shortcut: HotkeySpec::control_alt(VK_F),
             },
             HookAction::DictationStarted { gesture_id: 1 },
             HookAction::InsertLastRequested,
@@ -1850,7 +1972,10 @@ mod tests {
         assert!(observer.active.borrow().is_empty());
         assert!(outcome.bindings.pause_resume.enabled);
         assert_eq!(
-            registered.action_for_id(super::HOTKEY_ID_PAUSE_RESUME),
+            registered.action_for_message(
+                super::HOTKEY_ID_PAUSE_RESUME,
+                super::registered_hotkey_combination(outcome.bindings.pause_resume.spec) as isize,
+            ),
             None
         );
     }
@@ -1915,7 +2040,10 @@ mod tests {
     #[test]
     fn screen_translation_hotkey_has_a_typed_action() {
         assert_eq!(
-            super::hook_action_for(HotkeyAction::ScreenTranslate),
+            super::hook_action_for(
+                HotkeyAction::ScreenTranslate,
+                HotkeyBindings::default().screen_translate.spec,
+            ),
             HookAction::ScreenCaptureRequested
         );
     }
@@ -2170,12 +2298,14 @@ mod tests {
                 VK_F,
                 HookAction::SelectionRequested {
                     intent: TextActionIntent::Translate,
+                    shortcut: HotkeySpec::control_alt(VK_F),
                 },
             ),
             (
                 VK_K,
                 HookAction::SelectionRequested {
                     intent: TextActionIntent::CorrectLayout,
+                    shortcut: HotkeySpec::control_alt(VK_K),
                 },
             ),
         ];
@@ -2251,6 +2381,7 @@ mod tests {
             registered_hotkey_action(HOTKEY_ID_CORRECT_LAYOUT),
             Some(HookAction::SelectionRequested {
                 intent: TextActionIntent::CorrectLayout,
+                shortcut: HotkeySpec::control_alt(VK_K),
             })
         );
         assert_eq!(
@@ -2261,6 +2392,7 @@ mod tests {
             registered_hotkey_action(HOTKEY_ID_TRANSLATE),
             Some(HookAction::SelectionRequested {
                 intent: TextActionIntent::Translate,
+                shortcut: HotkeySpec::control_alt(VK_F),
             })
         );
         assert_eq!(
@@ -2346,19 +2478,141 @@ mod tests {
     }
 
     #[test]
-    fn selection_capture_waits_for_the_actual_trigger_key() {
+    fn selection_release_checks_the_configured_trigger_and_modifiers() {
+        let shortcut = HotkeySpec {
+            modifiers: rust_protocol::HotkeyModifiers {
+                control: true,
+                alt: false,
+                shift: true,
+                windows: false,
+            },
+            virtual_key: u16::from(b'X'),
+        };
+        let mask = selection_modifier_mask(shortcut) | super::INPUT_SELECTION_TRIGGER;
+        assert_ne!(super::selection_input_mask(INPUT_K, true) & mask, 0);
+        assert_ne!(
+            super::selection_input_mask(super::INPUT_SHIFT, false) & mask,
+            0
+        );
+        assert_eq!(super::selection_input_mask(INPUT_K, false) & mask, 0);
+        assert_eq!(super::selection_input_mask(INPUT_ALT, false) & mask, 0);
+    }
+
+    #[test]
+    fn os_registered_selection_queues_its_exact_shortcut() {
+        let backend = FakeRegistrationBackend::default();
+        let mut registered = RegisteredHotkeys::dormant_with_backend(Box::new(backend)).unwrap();
+        let mut bindings = HotkeyBindings::default();
+        let shortcut = HotkeySpec {
+            modifiers: rust_protocol::HotkeyModifiers {
+                control: true,
+                alt: false,
+                shift: true,
+                windows: false,
+            },
+            virtual_key: u16::from(b'X'),
+        };
+        bindings.translate.spec = shortcut;
+        bindings.translate.enabled = true;
+        registered.apply(bindings).unwrap();
+
+        let (_, id, _) = registered
+            .registrations
+            .iter()
+            .find(|(action, _, _)| *action == HotkeyAction::Translate)
+            .copied()
+            .unwrap();
         assert_eq!(
-            selection_chord_mask(TextActionIntent::CorrectLayout),
-            INPUT_CONTROL | INPUT_ALT | INPUT_K
+            registered
+                .action_for_message(id, super::registered_hotkey_combination(shortcut) as isize,),
+            Some((HotkeyAction::Translate, shortcut))
         );
         assert_eq!(
-            selection_chord_mask(TextActionIntent::Adaptive),
-            INPUT_CONTROL | INPUT_ALT | INPUT_F
+            super::hook_action_for(HotkeyAction::Translate, shortcut),
+            HookAction::SelectionRequested {
+                intent: TextActionIntent::Translate,
+                shortcut,
+            }
+        );
+    }
+
+    #[test]
+    fn an_old_registered_message_cannot_activate_a_reused_id() {
+        let backend = FakeRegistrationBackend::default();
+        let mut registered = RegisteredHotkeys::dormant_with_backend(Box::new(backend)).unwrap();
+        let mut bindings = HotkeyBindings::default();
+        bindings.translate.enabled = true;
+        bindings.translate.spec.modifiers.alt = false;
+        bindings.translate.spec.modifiers.shift = true;
+        bindings.translate.spec.virtual_key = u16::from(b'X');
+        let old_shortcut = bindings.translate.spec;
+        registered.apply(bindings.clone()).unwrap();
+        let original_id = registered
+            .registrations
+            .iter()
+            .find(|(action, _, _)| *action == HotkeyAction::Translate)
+            .unwrap()
+            .1;
+
+        for key in [b'Y', b'Z'] {
+            bindings.translate.spec.virtual_key = u16::from(key);
+            registered.apply(bindings.clone()).unwrap();
+        }
+
+        let old_combination = super::registered_hotkey_combination(old_shortcut) as isize;
+        let new_combination =
+            super::registered_hotkey_combination(bindings.translate.spec) as isize;
+        assert_eq!(
+            registered.action_for_message(original_id, old_combination),
+            None
         );
         assert_eq!(
-            selection_chord_mask(TextActionIntent::Translate),
-            INPUT_CONTROL | INPUT_ALT | INPUT_F
+            registered.action_for_message(original_id, new_combination),
+            Some((HotkeyAction::Translate, bindings.translate.spec))
         );
+    }
+
+    #[test]
+    fn hook_selection_queues_its_exact_rebound_trigger() {
+        let mut state = HotkeyState::default();
+        let shortcut = HotkeySpec::control_alt(u16::from(b'X'));
+        state.bindings.translate.spec = shortcut;
+        state.bindings.translate.enabled = true;
+        event(&mut state, VK_LCONTROL, true);
+        event(&mut state, VK_LMENU, true);
+
+        let decision = event(&mut state, shortcut.virtual_key, true);
+        assert!(decision.suppress);
+        assert_eq!(
+            decision.action,
+            Some(HookAction::SelectionRequested {
+                intent: TextActionIntent::Translate,
+                shortcut,
+            })
+        );
+    }
+
+    #[test]
+    fn a_suppressed_trigger_requires_release_evidence() {
+        let mut saw_async_press = false;
+        assert!(!super::selection_trigger_may_reconcile(
+            true,
+            false,
+            &mut saw_async_press
+        ));
+        assert!(super::selection_trigger_may_reconcile(
+            true,
+            true,
+            &mut saw_async_press
+        ));
+        assert!(super::selection_trigger_may_reconcile(
+            true,
+            false,
+            &mut saw_async_press
+        ));
+        assert!(super::selection_trigger_may_reconcile(
+            false, false, &mut false
+        ));
     }
 
     #[test]

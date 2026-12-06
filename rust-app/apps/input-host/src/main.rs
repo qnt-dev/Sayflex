@@ -193,9 +193,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         if message.message == WM_HOTKEY
-            && let Some(action) = registered_hotkeys.action_for_id(message.wParam as i32)
+            && let Some((action, shortcut)) =
+                registered_hotkeys.action_for_message(message.wParam as i32, message.lParam)
         {
-            let _ = hotkeys::dispatch_registered_action(action);
+            let _ = hotkeys::dispatch_registered_action(action, shortcut);
             continue;
         }
         if message.message == WM_APPLY_HOTKEYS {
