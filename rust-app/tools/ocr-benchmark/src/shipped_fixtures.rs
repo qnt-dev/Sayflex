@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::metrics::{normalized_cer, word_counts};
+use super::metrics::{character_edits, normalized_cer, word_counts};
 use super::{Args, Fixture, WorkerSession, application_text, sha256_file, worker_lines};
 
 #[derive(Deserialize)]
@@ -128,6 +128,7 @@ pub(super) fn measure(
             "normalized_char_distance": normalized_cer(&fixture.expected, &actual),
             "reference_words": reference_words, "recognized_words": recognized_words,
             "matched_words": matched_words, "word_recall": recall, "word_precision": precision,
+            "raw_worker_accuracy": raw_worker_accuracy(&fixture.expected, &lines),
             "elapsed_ms": elapsed_ms
         });
         serde_json::to_writer(&mut *output, &record)?;
@@ -135,6 +136,34 @@ pub(super) fn measure(
     }
     output.flush()?;
     Ok(())
+}
+
+fn raw_worker_accuracy(expected: &str, lines: &[OcrLine]) -> Value {
+    let actual = lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let raw = character_edits(expected, &actual);
+    let fold_whitespace = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let folded = character_edits(&fold_whitespace(expected), &fold_whitespace(&actual));
+    let (reference_tokens, recognized_tokens, matched_tokens) = word_counts(expected, &actual);
+    let recall = (reference_tokens != 0).then(|| matched_tokens as f64 / reference_tokens as f64);
+    let precision =
+        (recognized_tokens != 0).then(|| matched_tokens as f64 / recognized_tokens as f64);
+    json!({
+        "raw_character_edits": raw.edits,
+        "reference_characters": raw.reference_characters,
+        "raw_character_error_rate": raw.error_rate(),
+        "whitespace_folded_character_edits": folded.edits,
+        "whitespace_folded_reference_characters": folded.reference_characters,
+        "whitespace_folded_raw_character_error_rate": folded.error_rate(),
+        "reference_tokens": reference_tokens,
+        "recognized_tokens": recognized_tokens,
+        "matched_tokens": matched_tokens,
+        "token_recall": recall,
+        "token_precision": precision,
+    })
 }
 
 pub(super) fn run(
@@ -408,6 +437,36 @@ mod tests {
             confidence_milli: 980,
             ocr_readings_disagree: false,
         }
+    }
+
+    #[test]
+    fn raw_quality_uses_worker_order_and_preserves_whitespace() {
+        let expected = "Élan!\nBas?";
+        let lines = [
+            detection("Bas?  ", [10, 100, 54, 120]),
+            detection("Élan!", [10, 10, 65, 30]),
+        ];
+        assert_eq!(application_text(&lines), expected);
+        let scores = raw_worker_accuracy(expected, &lines);
+        assert_eq!(scores["raw_character_edits"], json!(10));
+        assert_eq!(scores["reference_characters"], json!(10));
+        assert_eq!(scores["raw_character_error_rate"], json!(1.0));
+        assert_eq!(scores["whitespace_folded_character_edits"], json!(8));
+        assert_eq!(
+            scores["whitespace_folded_raw_character_error_rate"],
+            json!(0.8)
+        );
+        assert_eq!(scores["token_recall"], json!(1.0));
+        assert_eq!(scores["token_precision"], json!(1.0));
+    }
+
+    #[test]
+    fn raw_quality_keeps_case_punctuation_and_unicode_characters() {
+        let scores = raw_worker_accuracy("É!", &[detection("é?  ", [10, 10, 65, 30])]);
+        assert_eq!(scores["reference_characters"], json!(2));
+        assert_eq!(scores["raw_character_edits"], json!(4));
+        assert_eq!(scores["whitespace_folded_character_edits"], json!(2));
+        assert_eq!(scores["matched_tokens"], json!(0));
     }
 
     #[test]

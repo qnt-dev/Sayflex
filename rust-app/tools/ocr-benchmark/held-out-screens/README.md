@@ -43,6 +43,6 @@ Get-Content -Encoding UTF8 $output | ForEach-Object { $_ | ConvertFrom-Json } |
     Format-Table fixture, normalized_char_distance, word_recall, word_precision
 ```
 
-Use all five rows and keep the JSONL with the candidate revision, benchmark and manifest SHA-256, and bundle identity. The tool records the worker and image hashes and measures reconstructed text. CER counts case, punctuation, and line-break differences. Word recall and precision count exact whitespace-delimited tokens, so use CER for the Japanese case. A different reading order on grid content can raise CER while token recall stays high. The tool omits reference and recognized strings from the JSONL.
+Use all five rows and keep the JSONL with the candidate revision, benchmark and manifest SHA-256, and bundle identity. The tool records the worker and image hashes. The top-level `normalized_char_distance`, `word_recall` and `word_precision` measure reconstructed text. A different reading order on grid content can raise CER while token recall stays high. Use CER for the Japanese case, where whitespace is less informative. The JSONL contains metrics without reference or recognized strings.
 
-No OCR scores have been recorded for this corpus.
+Use `raw_worker_accuracy` for comparisons with the archival raw OCR measurement. `raw_character_error_rate` compares the reference with the worker's emitted lines joined by LF in their original order. It counts Unicode character edits, including case, punctuation and whitespace. `whitespace_folded_raw_character_error_rate` collapses whitespace runs in both strings to single spaces and trims surrounding whitespace. `token_recall` and `token_precision` count exact whitespace-delimited tokens and preserve repeated occurrences.

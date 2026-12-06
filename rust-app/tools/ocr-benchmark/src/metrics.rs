@@ -14,14 +14,30 @@ pub fn paragraph_normalize(text: &str) -> String {
 pub fn normalized_cer(expected: &str, actual: &str) -> f64 {
     let expected = paragraph_normalize(expected);
     let actual = paragraph_normalize(actual);
+    character_edits(&expected, &actual).error_rate()
+}
+
+pub(super) struct CharacterEdits {
+    pub edits: usize,
+    pub reference_characters: usize,
+}
+
+impl CharacterEdits {
+    pub fn error_rate(&self) -> f64 {
+        if self.reference_characters == 0 {
+            return if self.edits == 0 { 0.0 } else { 1.0 };
+        }
+        self.edits as f64 / self.reference_characters as f64
+    }
+}
+
+pub(super) fn character_edits(expected: &str, actual: &str) -> CharacterEdits {
     let reference = expected.chars().collect::<Vec<_>>();
     let hypothesis = actual.chars().collect::<Vec<_>>();
-
-    if reference.is_empty() {
-        return if hypothesis.is_empty() { 0.0 } else { 1.0 };
+    CharacterEdits {
+        edits: levenshtein_distance(&reference, &hypothesis),
+        reference_characters: reference.len(),
     }
-
-    levenshtein_distance(&reference, &hypothesis) as f64 / reference.len() as f64
 }
 
 fn levenshtein_distance(reference: &[char], hypothesis: &[char]) -> usize {
