@@ -41,7 +41,8 @@ if ($PublicRelease) {
 $publishMutex = Enter-SayFlexPublishLock
 try {
     $compiler = Resolve-ReleaseInnoCompiler
-    $compilerToolchain = Get-ReleaseInnoToolchain $compiler
+    $installerScript = Join-Path $rustRoot 'installer\SayFlex.iss'
+    $compilerToolchain = Get-ReleaseInnoToolchain $compiler $installerScript
     $installerPins = @{}
     foreach ($key in $toolchainPins.Keys) {
         if ($key -like 'inno_setup*') { $installerPins[$key] = $toolchainPins[$key] }
@@ -57,6 +58,7 @@ try {
             -InstallerCompilerVersion $compilerToolchain.inno_setup `
             -InstallerCompilerSha256 $compilerToolchain.inno_setup_sha256 `
             -InstallerCompilerEngineSha256 $compilerToolchain.inno_setup_engine_sha256 `
+            -InstallerCompilerInputsSha256 $compilerToolchain.inno_setup_inputs_sha256 `
             -KeepBuildArtifacts:$KeepBuildArtifacts `
             -TestNvidia:$TestNvidia `
             -PublicRelease:$PublicRelease
@@ -96,13 +98,13 @@ try {
         $compilerArguments += @('/DSayFlexSign', "/SSayFlexSigning=$signCommand")
     }
     if ($TestNvidia) { $compilerArguments += '/DTestNvidia' }
-    $compilerArguments += (Join-Path $rustRoot 'installer\SayFlex.iss')
-    Assert-ReleaseToolchainPins $compilerToolchain (Get-ReleaseInnoToolchain $compiler)
+    $compilerArguments += $installerScript
+    Assert-ReleaseToolchainPins $compilerToolchain (Get-ReleaseInnoToolchain $compiler $installerScript)
     & $compiler @compilerArguments
     if ($LASTEXITCODE -ne 0) {
         throw 'Inno Setup compilation failed.'
     }
-    Assert-ReleaseToolchainPins $compilerToolchain (Get-ReleaseInnoToolchain $compiler)
+    Assert-ReleaseToolchainPins $compilerToolchain (Get-ReleaseInnoToolchain $compiler $installerScript)
 
     $installerRelative = if ($TestNvidia) {
         "dist\test-nvidia\SayFlex-$Version-nvidia-test-win-x64-setup.exe"

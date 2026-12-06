@@ -33,7 +33,8 @@ function ConvertFrom-ReleaseToolchainPins([string]$Json) {
     }
     $knownKeys = @(
         'rustc', 'cargo', 'msvc', 'msvc_compiler', 'windows_sdk', 'vc_redist', 'cuda', 'cuda_compiler',
-        'vulkan_shader_tools', 'cmake', 'llvm', 'ninja', 'inno_setup', 'inno_setup_sha256', 'inno_setup_engine_sha256'
+        'vulkan_shader_tools', 'cmake', 'llvm', 'ninja', 'inno_setup', 'inno_setup_sha256',
+        'inno_setup_engine_sha256', 'inno_setup_inputs_sha256'
     )
     foreach ($property in $parsed.PSObject.Properties) {
         if ($property.Name -cnotin $knownKeys) { throw "Unknown toolchain key '$($property.Name)'." }
@@ -127,7 +128,7 @@ function Resolve-ReleaseInnoCompiler {
     )
 }
 
-function Get-ReleaseInnoToolchain([string]$Path) {
+function Get-ReleaseInnoToolchain([string]$Path, [string]$InstallerScript) {
     $compiler = Get-Item -LiteralPath $Path
     $toolchain = @{ inno_setup_sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
     $version = $compiler.VersionInfo.ProductVersion
@@ -136,7 +137,55 @@ function Get-ReleaseInnoToolchain([string]$Path) {
     if (Test-Path -LiteralPath $engine -PathType Leaf) {
         $toolchain.inno_setup_engine_sha256 = (Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash.ToLowerInvariant()
     }
+    if ($InstallerScript) {
+        $toolchain.inno_setup_inputs_sha256 = Get-ReleaseInnoInputHash $compiler.DirectoryName $InstallerScript
+    }
     return $toolchain
+}
+
+function Get-ReleaseInnoInputHash([string]$CompilerDirectory, [string]$InstallerScript) {
+    $scriptText = Get-Content -LiteralPath $InstallerScript -Raw
+    $root = [IO.Path]::GetFullPath($CompilerDirectory).TrimEnd('\', '/') + '\'
+    $inputs = @('ISPP.dll', 'ISPPBuiltins.iss', 'isscint.dll', 'islzma.dll', 'islzma32.exe', 'islzma64.exe')
+    foreach ($bits in 32, 64) {
+        $inputs += "Setup.e$bits", "SetupLdr.e$bits", "SetupCustomStyle.e$bits"
+    }
+    $inputs = @($inputs | Where-Object { Test-Path -LiteralPath (Join-Path $root $_) -PathType Leaf })
+
+    # MessagesFile can specify multiple overlays. Only compiler-relative
+    # resources belong here. The installer source itself is tracked by Git.
+    foreach ($match in [regex]::Matches($scriptText, '(?mi)^[ \t]*Name:[^\r\n]*\bMessagesFile:[ \t]*"([^"\r\n]+)"')) {
+        foreach ($entry in $match.Groups[1].Value.Split(',')) {
+            $entry = $entry.Trim()
+            if (-not $entry.StartsWith('compiler:', [StringComparison]::OrdinalIgnoreCase)) { continue }
+            $path = [IO.Path]::GetFullPath((Join-Path $root $entry.Substring('compiler:'.Length)))
+            if (-not $path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
+                throw 'An Inno message file points outside the selected compiler directory.'
+            }
+            $inputs += $path.Substring($root.Length)
+        }
+    }
+
+    $records = @(foreach ($name in $inputs | Sort-Object -Unique) {
+        $path = Join-Path $root $name
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            throw "Missing Inno Setup input '$name'."
+        }
+        $inputHash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        $normalizedName = $name.Replace('\', '/').ToLowerInvariant()
+        "$normalizedName=$inputHash"
+        if (Test-Path -LiteralPath "$path.issig" -PathType Leaf) {
+            $signatureHash = (Get-FileHash -LiteralPath "$path.issig" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$normalizedName.issig=$signatureHash"
+        }
+    })
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes(($records -join "`n"))
+        return [BitConverter]::ToString($algorithm.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $algorithm.Dispose()
+    }
 }
 
 Export-ModuleMember -Function Resolve-ReleaseToolPath, ConvertFrom-ReleaseToolchainPins, Assert-ReleaseToolchainPins,

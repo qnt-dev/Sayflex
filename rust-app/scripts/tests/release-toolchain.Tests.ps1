@@ -43,6 +43,36 @@ Describe 'Release toolchain selection' {
         $pins = ConvertFrom-ReleaseToolchainPins ('{"inno_setup_engine_sha256":"' + $actual.inno_setup_engine_sha256 + '"}')
         Assert-ReleaseToolchainPins $pins $actual
     }
+
+    It 'detects Inno language or setup input drift when the compiler and engine are unchanged' {
+        $inno = Join-Path $TestDrive 'compiler-inputs'
+        New-Item -ItemType Directory -Force -Path (Join-Path $inno 'Languages') | Out-Null
+        $compiler = Join-Path $inno 'ISCC.exe'
+        $source = Join-Path $TestDrive 'fixture.iss'
+        foreach ($name in @('ISCC.exe', 'ISCmplr.dll', 'ISPP.dll', 'SetupLdr.e64', 'Default.isl', 'Languages\Russian.isl')) {
+            Set-Content -LiteralPath (Join-Path $inno $name) -Value $name -Encoding ascii
+        }
+        @(
+            '  ; Name: "ignored"; MessagesFile: "compiler:ignored.isl"'
+            'Name: "russian"; MessagesFile: "compiler:Default.isl,compiler:Languages\Russian.isl"'
+        ) | Set-Content -LiteralPath $source -Encoding ascii
+
+        $baseline = Get-ReleaseInnoToolchain $compiler $source
+        $baseline.inno_setup_inputs_sha256 | Should Match '^[0-9a-f]{64}$'
+        foreach ($name in @('Languages\Russian.isl', 'SetupLdr.e64')) {
+            $path = Join-Path $inno $name
+            Set-Content -LiteralPath $path -Value 'changed' -Encoding ascii
+            $changed = Get-ReleaseInnoToolchain $compiler $source
+            $changed.inno_setup_sha256 | Should Be $baseline.inno_setup_sha256
+            $changed.inno_setup_engine_sha256 | Should Be $baseline.inno_setup_engine_sha256
+            { Assert-ReleaseToolchainPins $baseline $changed } | Should Throw 'inno_setup_inputs_sha256'
+            Set-Content -LiteralPath $path -Value $name -Encoding ascii
+        }
+        $restored = Get-ReleaseInnoToolchain $compiler $source
+        Assert-ReleaseToolchainPins $baseline $restored
+        $pin = ConvertFrom-ReleaseToolchainPins ('{"inno_setup_inputs_sha256":"' + $restored.inno_setup_inputs_sha256 + '"}')
+        Assert-ReleaseToolchainPins $pin $restored
+    }
 }
 
 Describe 'Release Rust compiler identity' {

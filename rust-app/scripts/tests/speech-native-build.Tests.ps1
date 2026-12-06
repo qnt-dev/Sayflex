@@ -53,7 +53,19 @@ function New-SpeechBuildFixture {
     $avx = if ($Backend -eq 'cpu-compat') { 'OFF' } else { 'ON' }
     $cuda = if ($Backend -eq 'cuda') { 'ON' } else { 'OFF' }
     $vulkan = if ($Backend -eq 'vulkan') { 'ON' } else { 'OFF' }
+    $msvcCompiler = 'C:\Build Tools\VC\bin\Hostx64\x64\cl.exe'
+    $cudaCompiler = 'C:\CUDA Toolkit\bin\nvcc.exe'
+    $compilerDirectory = (New-Item -ItemType Directory -Force -Path (Join-Path $build.FullName 'CMakeFiles\4.4.2')).FullName
+    foreach ($language in @('C', 'CXX', 'CUDA')) {
+        if ($language -eq 'CUDA' -and $Backend -ne 'cuda') { continue }
+        $compiler = if ($language -eq 'CUDA') { $cudaCompiler } else { $msvcCompiler }
+        $compilerRecord = 'set(CMAKE_{0}_COMPILER "{1}")' -f $language, $compiler.Replace('\', '/')
+        Set-Content -LiteralPath (Join-Path $compilerDirectory "CMake${language}Compiler.cmake") -Value $compilerRecord
+    }
     @(
+        'CMAKE_CACHE_MAJOR_VERSION:INTERNAL=4'
+        'CMAKE_CACHE_MINOR_VERSION:INTERNAL=4'
+        'CMAKE_CACHE_PATCH_VERSION:INTERNAL=2'
         'CMAKE_C_FLAGS_RELEASE:STRING=/MD /O2 /Ob2 /DNDEBUG /guard:cf'
         'CMAKE_CXX_FLAGS_RELEASE:STRING=/MD /O2 /Ob2 /DNDEBUG /guard:cf'
         'GGML_NATIVE:BOOL=OFF'
@@ -92,7 +104,15 @@ function New-SpeechBuildFixture {
     }
     $messages = Join-Path $Directory 'cargo.jsonl'
     $record | ConvertTo-Json -Compress | Set-Content -LiteralPath $messages
-    [pscustomobject]@{ Messages = $messages; Record = $record; Cache = $cache; Log = $log }
+    $parameters = @{ CargoMessagesPath = $messages; Backend = $Backend; MsvcCompiler = $msvcCompiler }
+    if ($Backend -eq 'cuda') {
+        $parameters.CudaArchitectures = '75;86;120'
+        $parameters.CudaCompiler = $cudaCompiler
+    }
+    [pscustomobject]@{
+        Messages = $messages; Record = $record; Cache = $cache; Log = $log
+        CompilerDirectory = $compilerDirectory; Parameters = $parameters
+    }
 }
 
 Describe 'Speech native build evidence for the active Cargo package' {
@@ -104,8 +124,7 @@ Describe 'Speech native build evidence for the active Cargo package' {
     ) {
         param($Backend)
         $fixture = New-SpeechBuildFixture (Join-Path $TestDrive "valid-$Backend") $Backend
-        $params = @{ CargoMessagesPath = $fixture.Messages; Backend = $Backend }
-        if ($Backend -eq 'cuda') { $params.CudaArchitectures = '75;86;120' }
+        $params = $fixture.Parameters
         Assert-SpeechNativeBuild @params
     }
 
@@ -124,22 +143,45 @@ Describe 'Speech native build evidence for the active Cargo package' {
         $fixture = New-SpeechBuildFixture (Join-Path $TestDrive $Issue) $Backend
         $cache = Get-Content -LiteralPath $fixture.Cache -Raw
         Set-Content -LiteralPath $fixture.Cache -Value ($cache.Replace($From, $To))
-        $params = @{ CargoMessagesPath = $fixture.Messages; Backend = $Backend }
-        if ($Backend -eq 'cuda') { $params.CudaArchitectures = '75;86;120' }
+        $params = $fixture.Parameters
         { Assert-SpeechNativeBuild @params } | Should Throw 'CMake cache has'
     }
 
     It 'rejects a compatibility build whose compiler actually selected AVX2' {
         $fixture = New-SpeechBuildFixture (Join-Path $TestDrive 'wrong-isa') 'cpu-compat'
         Set-Content -LiteralPath $fixture.Log -Value '-- Adding CPU backend variant ggml-cpu: /arch:AVX2 GGML_AVX2;GGML_FMA;GGML_F16C;__BMI2__;GGML_BMI2'
-        { Assert-SpeechNativeBuild -CargoMessagesPath $fixture.Messages -Backend cpu-compat } | Should Throw 'Unexpected effective CPU variant'
+        $params = $fixture.Parameters
+        { Assert-SpeechNativeBuild @params } | Should Throw 'Unexpected effective CPU variant'
     }
 
     It 'rejects effective CUDA architectures that disagree with the expected list despite a correct cache' {
         $fixture = New-SpeechBuildFixture (Join-Path $TestDrive 'effective-cuda') 'cuda'
         $log = Get-Content -LiteralPath $fixture.Log -Raw
         Set-Content -LiteralPath $fixture.Log -Value ($log.Replace('=75;86;120 ', '=86 '))
-        { Assert-SpeechNativeBuild -CargoMessagesPath $fixture.Messages -Backend cuda -CudaArchitectures '75;86;120' } | Should Throw 'Unexpected effective CUDA architectures'
+        $params = $fixture.Parameters
+        { Assert-SpeechNativeBuild @params } | Should Throw 'Unexpected effective CUDA architectures'
+    }
+
+    It 'rejects the <Language> compiler from a different installation even with a matching cache hint' -TestCases @(
+        @{ Language = 'C'; Backend = 'cpu'; ExpectedKey = 'MsvcCompiler'; Executable = 'cl.exe' }
+        @{ Language = 'CXX'; Backend = 'vulkan'; ExpectedKey = 'MsvcCompiler'; Executable = 'cl.exe' }
+        @{ Language = 'CUDA'; Backend = 'cuda'; ExpectedKey = 'CudaCompiler'; Executable = 'nvcc.exe' }
+    ) {
+        param($Language, $Backend, $ExpectedKey, $Executable)
+        $fixture = New-SpeechBuildFixture (Join-Path $TestDrive "wrong-compiler-$Language") $Backend
+        $params = $fixture.Parameters
+        $key = "CMAKE_${Language}_COMPILER"
+        Add-Content -LiteralPath $fixture.Cache -Value ('{0}:FILEPATH={1}' -f $key, $params[$ExpectedKey])
+        $file = Join-Path $fixture.CompilerDirectory "CMake${Language}Compiler.cmake"
+        Set-Content -LiteralPath $file -Value ('set({0} "D:/other compiler/bin/{1}")' -f $key, $Executable)
+        { Assert-SpeechNativeBuild @params } | Should Throw "$key actually selected"
+    }
+
+    It 'rejects missing compiler evidence even with a complete record from a different CMake version' {
+        $fixture = New-SpeechBuildFixture (Join-Path $TestDrive 'missing-compiler') 'cpu'
+        $params = $fixture.Parameters
+        Rename-Item -LiteralPath $fixture.CompilerDirectory -NewName '4.4.1'
+        { Assert-SpeechNativeBuild @params } | Should Throw 'Expected one generated compiler record directory for CMake 4.4.2'
     }
 
     It 'does not use a valid cache belonging to another Cargo package' {
@@ -147,21 +189,25 @@ Describe 'Speech native build evidence for the active Cargo package' {
         $unrelated = New-SpeechBuildFixture (Join-Path $TestDrive 'unrelated') 'cpu'
         $unrelated.Record.package_id = 'registry+https://github.com/rust-lang/crates.io-index#other-whisper-rs-sys@0.15.0'
         $unrelated.Record | ConvertTo-Json -Compress | Add-Content -LiteralPath $fixture.Messages
-        { Assert-SpeechNativeBuild -CargoMessagesPath $fixture.Messages -Backend cpu } | Should Throw 'CMake cache has'
+        $params = $fixture.Parameters
+        $params.Backend = 'cpu'
+        { Assert-SpeechNativeBuild @params } | Should Throw 'CMake cache has'
     }
 
     It 'rejects two different active output directories for the same package' {
         $fixture = New-SpeechBuildFixture (Join-Path $TestDrive 'first') 'cpu'
         $other = New-SpeechBuildFixture (Join-Path $TestDrive 'second') 'cpu'
         $other.Record | ConvertTo-Json -Compress | Add-Content -LiteralPath $fixture.Messages
-        { Assert-SpeechNativeBuild -CargoMessagesPath $fixture.Messages -Backend cpu } | Should Throw 'found 2'
+        $params = $fixture.Parameters
+        { Assert-SpeechNativeBuild @params } | Should Throw 'found 2'
     }
 
     It 'rejects Cargo output with no build-script-executed record for the package' {
         $fixture = New-SpeechBuildFixture (Join-Path $TestDrive 'missing-record') 'cpu'
         $fixture.Record.reason = 'compiler-artifact'
         $fixture.Record | ConvertTo-Json -Compress | Set-Content -LiteralPath $fixture.Messages
-        { Assert-SpeechNativeBuild -CargoMessagesPath $fixture.Messages -Backend cpu } | Should Throw 'found 0'
+        $params = $fixture.Parameters
+        { Assert-SpeechNativeBuild @params } | Should Throw 'found 0'
     }
 }
 
@@ -183,7 +229,11 @@ Describe 'Speech validation in the publish script' {
         })
         $gate.Count | Should Be 1
         $gate[0].Extent.Text | Should Match '-CargoMessagesPath \$cargoMessagesPath'
-        if ($Backend -eq 'cuda') { $gate[0].Extent.Text | Should Match '-CudaArchitectures \$cudaArchitectures' }
+        $gate[0].Extent.Text | Should Match '-MsvcCompiler \$msvcCompiler\.FullName'
+        if ($Backend -eq 'cuda') {
+            $gate[0].Extent.Text | Should Match '-CudaArchitectures \$cudaArchitectures'
+            $gate[0].Extent.Text | Should Match '-CudaCompiler \$nvcc'
+        }
 
         $statement = $gate[0].Parent
         $statements = @($statement.Parent.Statements)

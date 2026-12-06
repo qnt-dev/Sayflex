@@ -12,6 +12,7 @@ param(
     [switch]$TestNvidia,
     [string]$InstallerCompilerSha256,
     [string]$InstallerCompilerEngineSha256,
+    [string]$InstallerCompilerInputsSha256,
     [switch]$PublicRelease
 )
 
@@ -189,6 +190,7 @@ try {
 if ($InstallerCompilerVersion) { $toolchain.inno_setup = $InstallerCompilerVersion }
 if ($InstallerCompilerSha256) { $toolchain.inno_setup_sha256 = $InstallerCompilerSha256 }
 if ($InstallerCompilerEngineSha256) { $toolchain.inno_setup_engine_sha256 = $InstallerCompilerEngineSha256 }
+if ($InstallerCompilerInputsSha256) { $toolchain.inno_setup_inputs_sha256 = $InstallerCompilerInputsSha256 }
 Assert-ReleaseToolchainPins $toolchainPins $toolchain
 if (-not $TestNvidia) {
     $previousPolicyRustc = $env:RUSTC
@@ -334,7 +336,8 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
     try {
         & $cargoPath build --locked --target-dir $cpuTarget --profile $cargoProfile --workspace --exclude sayflex-desktop $cargoJson > $cargoMessagesPath
         if ($LASTEXITCODE -ne 0) { throw 'The Rust workspace build failed.' }
-        Assert-SpeechNativeBuild -CargoMessagesPath $cargoMessagesPath -Backend cpu
+        Assert-SpeechNativeBuild -CargoMessagesPath $cargoMessagesPath -Backend cpu `
+            -MsvcCompiler $msvcCompiler.FullName
 
         # The workspace enables PP-OCR for the OCR worker. Cargo unifies that
         # dependency feature into desktop too, unnecessarily linking ONNX and
@@ -572,7 +575,8 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
         & $cargoPath build --locked --target-dir $cudaTarget --profile $cargoProfile `
             --jobs $cudaJobs -p sayflex-speech-worker --features cuda $cargoJson > $cargoMessagesPath
         if ($LASTEXITCODE -ne 0) { throw 'The CUDA speech worker build failed.' }
-        Assert-SpeechNativeBuild -CargoMessagesPath $cargoMessagesPath -Backend cuda -CudaArchitectures $cudaArchitectures
+        Assert-SpeechNativeBuild -CargoMessagesPath $cargoMessagesPath -Backend cuda `
+            -MsvcCompiler $msvcCompiler.FullName -CudaArchitectures $cudaArchitectures -CudaCompiler $nvcc
         $env:CMAKE_CUDA_RUNTIME_LIBRARY = $previousCudaRuntimeLibrary
         Copy-Item -LiteralPath (Join-Path $cudaTarget "$artifactProfileDirectory\sayflex-speech-worker.exe") `
             -Destination (Join-Path $output 'SayFlex.Speech.Cuda.exe')
@@ -587,7 +591,8 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
         ) -join ' && '
         & $env:ComSpec /d /s /c $vulkanBuildCommand > $cargoMessagesPath
         if ($LASTEXITCODE -ne 0) { throw 'The Vulkan speech worker build failed.' }
-        Assert-SpeechNativeBuild -CargoMessagesPath $cargoMessagesPath -Backend vulkan
+        Assert-SpeechNativeBuild -CargoMessagesPath $cargoMessagesPath -Backend vulkan `
+            -MsvcCompiler $msvcCompiler.FullName
         Copy-Item -LiteralPath (Join-Path $vulkanTarget "$artifactProfileDirectory\sayflex-speech-worker.exe") `
             -Destination (Join-Path $output 'SayFlex.Speech.Vulkan.exe')
 
@@ -600,7 +605,8 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
         & $cargoPath build --locked --target-dir $compatTarget --profile $cargoProfile `
             -p sayflex-speech-worker --features cpu-compat $cargoJson > $cargoMessagesPath
         if ($LASTEXITCODE -ne 0) { throw 'The compatibility CPU speech worker build failed.' }
-        Assert-SpeechNativeBuild -CargoMessagesPath $cargoMessagesPath -Backend cpu-compat
+        Assert-SpeechNativeBuild -CargoMessagesPath $cargoMessagesPath -Backend cpu-compat `
+            -MsvcCompiler $msvcCompiler.FullName
         foreach ($name in $ggmlLevel.Keys) {
             [Environment]::SetEnvironmentVariable($name, $ggmlLevel[$name])
         }

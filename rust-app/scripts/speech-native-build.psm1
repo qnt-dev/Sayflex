@@ -32,12 +32,36 @@ function Get-SortedCudaArchitectures([string]$Architectures) {
     ($Architectures -split ';' | Sort-Object) -join ';'
 }
 
+function Assert-SpeechNativeCompiler {
+    param([string]$Directory, [string]$Language, [string]$Expected, [string]$Origin, [string]$Retry)
+
+    $fileName = "CMake${Language}Compiler.cmake"
+    $file = Join-Path $Directory $fileName
+    if (-not [IO.File]::Exists($file)) { throw "$Origin. Missing generated compiler record '$fileName'. $Retry" }
+
+    $key = "CMAKE_${Language}_COMPILER"
+    $declaration = '^\s*set\(' + $key + '\s+"([^"\r\n]+)"\s*\)\s*$'
+    $paths = @(foreach ($line in [IO.File]::ReadLines($file)) {
+        if ($line -cmatch $declaration) { $Matches[1] }
+    })
+    if ($paths.Count -ne 1 -or $paths[0] -notmatch '^(?:[A-Za-z]:[\\/]|[\\/]{2})') {
+        throw "$Origin. '$fileName' does not identify one absolute $key path. $Retry"
+    }
+    $resolved = [IO.Path]::GetFullPath($paths[0])
+    $expectedPath = [IO.Path]::GetFullPath($Expected)
+    if (-not $resolved.Equals($expectedPath, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "$Origin. $key actually selected '$resolved', expected '$expectedPath'. $Retry"
+    }
+}
+
 function Assert-SpeechNativeBuild {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$CargoMessagesPath,
         [Parameter(Mandatory)][ValidateSet('cpu', 'cpu-compat', 'cuda', 'vulkan')][string]$Backend,
-        [string]$CudaArchitectures
+        [Parameter(Mandatory)][string]$MsvcCompiler,
+        [string]$CudaArchitectures,
+        [string]$CudaCompiler
     )
 
     $outDir = Get-WhisperBuildOutput $CargoMessagesPath
@@ -60,6 +84,7 @@ function Assert-SpeechNativeBuild {
     }
     if ($Backend -eq 'cuda') {
         if ([string]::IsNullOrWhiteSpace($CudaArchitectures)) { throw "$origin. Missing expected CUDA architectures." }
+        if ([string]::IsNullOrWhiteSpace($CudaCompiler)) { throw "$origin. Missing expected CUDA compiler." }
         $expected.GGML_CUDA = 'ON'
         $expected.GGML_STATIC = 'OFF'
         $expected.CMAKE_CUDA_RUNTIME_LIBRARY = 'Shared'
@@ -80,6 +105,28 @@ function Assert-SpeechNativeBuild {
         if ($actual[$key] -cne $expected[$key]) {
             throw "$origin. CMake cache has $key='$($actual[$key])', expected '$($expected[$key])'. $retry"
         }
+    }
+
+    # Visual Studio can omit compiler paths from CMakeCache.txt. The generated
+    # files record the compiler CMake identified for each language.
+    $cmakeVersion = @('MAJOR', 'MINOR', 'PATCH' | ForEach-Object {
+        [string]$actual["CMAKE_CACHE_${_}_VERSION"]
+    }) -join '.'
+    if ($cmakeVersion -notmatch '^\d+\.\d+\.\d+$') {
+        throw "$origin. CMake cache does not identify the compiler record version. $retry"
+    }
+    $metadataRoot = Join-Path ([IO.Path]::GetDirectoryName($cachePath)) 'CMakeFiles'
+    $versionPattern = '^' + [regex]::Escape($cmakeVersion) + '(?:-[A-Za-z0-9._-]+)?$'
+    $compilerDirectories = @(Get-ChildItem -LiteralPath $metadataRoot -Directory -ErrorAction SilentlyContinue |
+        Where-Object Name -Match $versionPattern)
+    if ($compilerDirectories.Count -ne 1) {
+        throw "$origin. Expected one generated compiler record directory for CMake $cmakeVersion. $retry"
+    }
+    $compilerDirectory = $compilerDirectories[0].FullName
+    Assert-SpeechNativeCompiler $compilerDirectory C $MsvcCompiler $origin $retry
+    Assert-SpeechNativeCompiler $compilerDirectory CXX $MsvcCompiler $origin $retry
+    if ($Backend -eq 'cuda') {
+        Assert-SpeechNativeCompiler $compilerDirectory CUDA $CudaCompiler $origin $retry
     }
 
     # The pinned GGML CMake project prints the effective MSVC flags and definitions,
