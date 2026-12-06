@@ -1664,6 +1664,9 @@ msgstr "ВИХІДНА ФРАЗА"
 msgid "Screen capture history"
 msgstr "Історія знімків екрана"
 
+msgid "Screen capture storage is unavailable. New captures will not be saved."
+msgstr "Сховище знімків екрана недоступне. Нові знімки не зберігаються."
+
 msgid "Search"
 msgstr "Пошук"
 

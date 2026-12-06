@@ -1664,6 +1664,9 @@ msgstr "AUSGANGSPHRASE"
 msgid "Screen capture history"
 msgstr "Verlauf der Bildschirmaufnahmen"
 
+msgid "Screen capture storage is unavailable. New captures will not be saved."
+msgstr "Der Speicher für Bildschirmaufnahmen ist nicht verfügbar. Neue Aufnahmen werden nicht gespeichert."
+
 msgid "Search"
 msgstr "Suchen"
 

@@ -1664,6 +1664,9 @@ msgstr "FRASE ORIGINALE"
 msgid "Screen capture history"
 msgstr "Cronologia delle acquisizioni dello schermo"
 
+msgid "Screen capture storage is unavailable. New captures will not be saved."
+msgstr "Lo spazio di archiviazione delle acquisizioni dello schermo non è disponibile. Le nuove acquisizioni non verranno salvate."
+
 msgid "Search"
 msgstr "Cerca"
 

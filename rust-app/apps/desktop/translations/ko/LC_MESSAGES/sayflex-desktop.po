@@ -1664,6 +1664,9 @@ msgstr "원문 구문"
 msgid "Screen capture history"
 msgstr "화면 캡처 기록"
 
+msgid "Screen capture storage is unavailable. New captures will not be saved."
+msgstr "화면 캡처 저장소를 사용할 수 없습니다. 새 캡처는 저장되지 않습니다."
+
 msgid "Search"
 msgstr "검색"
 

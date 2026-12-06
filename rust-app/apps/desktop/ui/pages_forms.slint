@@ -31,6 +31,7 @@ export component TranslationPage inherits VerticalLayout {
     in property <string> note-action;
     in property <bool> note-signal: false;
     in property <bool> screenshot-retention-enabled: false;
+    in property <bool> screenshot-retention-available: true;
     in property <string> screenshot-retention-summary;
 
     callback set-enabled(bool);
@@ -242,6 +243,7 @@ export component TranslationPage inherits VerticalLayout {
         hint: root.screenshot-retention-summary;
         Toggle {
             checked: root.screenshot-retention-enabled;
+            enabled: root.screenshot-retention-available || root.screenshot-retention-enabled;
             on-label: @tr("Keep temporarily");
             off-label: @tr("Do not keep");
             toggled(next) => { root.set-screenshot-retention-enabled(next); }

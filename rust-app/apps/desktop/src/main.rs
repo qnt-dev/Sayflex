@@ -2449,6 +2449,10 @@ fn dispatch_runtime_event(event: RuntimeEvent) {
 
 fn install_runtime_handler(runtime: RuntimeUi) {
     #[cfg(feature = "screen-translation")]
+    if let Some(settings) = runtime.settings.upgrade() {
+        settings.set_screenshot_retention_available(runtime.screenshot_store.is_some());
+    }
+    #[cfg(feature = "screen-translation")]
     if let Some(store) = runtime.screenshot_store.clone() {
         let io = Rc::downgrade(&runtime.screen_snapshot_io);
         runtime
@@ -3224,6 +3228,9 @@ fn dispatch_glossary_action(
 
 #[cfg(feature = "screen-translation")]
 fn update_screenshot_retention(enabled: bool, runtime: &RuntimeUi) {
+    if enabled && runtime.screenshot_store.is_none() {
+        return;
+    }
     let apply_retention = || {
         let retention = {
             let mut state = runtime.state.borrow_mut();
