@@ -8,7 +8,7 @@ use std::{
 
 use rust_platform_windows::{
     region_selection::{MonitorRegion, PointerEvent, RegionSelectionMonitor},
-    screen_capture::{CaptureError, DesktopCapture},
+    screen_capture::{CaptureBackendKind, CaptureError, DesktopCapture},
 };
 use rust_protocol::{InputHostCommand, PhysicalRect, RequestId};
 #[cfg(feature = "screen-translation")]
@@ -49,6 +49,7 @@ const SELECTION_MAX_SECONDS: u64 = 120;
 const SELECTION_REARM_INTERVAL: Duration = Duration::from_secs(1);
 const SURFACE_READY_DEADLINE: Duration = Duration::from_millis(2_500);
 const SURFACE_READY_RETRY: Duration = Duration::from_millis(16);
+const SELECTION_LAYOUT_CHANGED: &str = "the desktop layout changed during selection";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(feature = "screen-translation"), allow(dead_code))]
@@ -1477,7 +1478,7 @@ impl<E: SelectionEnvironment> ScreenSelectionCoordinator<E> {
     pub(crate) fn desktop_disconnected(&mut self) -> Option<SelectionTerminal> {
         self.active.as_ref()?;
         self.terminate(SelectionOutcome::Failed(SelectionFailure::Runtime(
-            "the desktop layout changed during selection".into(),
+            SELECTION_LAYOUT_CHANGED.into(),
         )))
     }
 
@@ -1614,6 +1615,14 @@ impl SelectionEnvironment for DesktopSelectionEnvironment {
 
     fn show_surfaces(&mut self, capture: &DesktopCapture) -> Result<SurfacePresentation, String> {
         let current_regions = rust_platform_windows::region_selection::attached_monitor_regions()?;
+        if !capture_matches_selection_regions(
+            capture.backend(),
+            capture.bounds(),
+            capture.output_bounds(),
+            &current_regions,
+        ) {
+            return Err(SELECTION_LAYOUT_CHANGED.into());
+        }
         let needs_rebuild = self
             .surfaces
             .as_ref()
@@ -1806,6 +1815,33 @@ fn surface_regions_need_rebuild(prepared: &[MonitorRegion], current: &[MonitorRe
     prepared != current
 }
 
+fn capture_matches_selection_regions(
+    backend: CaptureBackendKind,
+    bounds: PhysicalRect,
+    output_bounds: impl Iterator<Item = PhysicalRect>,
+    current: &[MonitorRegion],
+) -> bool {
+    if current.is_empty() {
+        return false;
+    }
+    if backend != CaptureBackendKind::Primary {
+        // GDI captures a single virtual rectangle, so the preview for each
+        // monitor must fit entirely inside that rectangle.
+        return current
+            .iter()
+            .all(|region| intersect(region.bounds, bounds) == Some(region.bounds));
+    }
+    let frozen_outputs: Vec<_> = output_bounds.collect();
+    // DXGI stores an output per physical monitor rectangle. Compare geometry
+    // without depending on enumeration order or duplicate mirrored regions.
+    current
+        .iter()
+        .all(|region| frozen_outputs.contains(&region.bounds))
+        && frozen_outputs
+            .iter()
+            .all(|bounds| current.iter().any(|region| region.bounds == *bounds))
+}
+
 impl ScreenSelectionSurface {
     fn present(&self, capture: &DesktopCapture) -> Result<(), String> {
         let ticket = self.presenter.begin_prepare()?;
@@ -1813,6 +1849,9 @@ impl ScreenSelectionSurface {
             let frame = capture
                 .crop_for_selection_preview(self.region.bounds)
                 .map_err(|error| error.to_string())?;
+            if frame.rect != self.region.bounds {
+                return Err(SELECTION_LAYOUT_CHANGED.into());
+            }
             if frame.stride != frame.rect.width * 4 {
                 return Err("screen-selection crop is not tightly packed RGBA".into());
             }
@@ -1926,7 +1965,7 @@ mod tests {
     #[cfg(feature = "screen-translation")]
     use rust_platform_windows::screen_capture::RgbaFrame;
     use rust_platform_windows::screen_capture::{
-        CaptureError, CapturedOutput, DesktopCapture, Rotation,
+        CaptureBackendKind, CaptureError, CapturedOutput, DesktopCapture, Rotation,
     };
     #[cfg(feature = "screen-translation")]
     use rust_protocol::{
@@ -2064,6 +2103,90 @@ mod tests {
             dpi_scale_milli: 1_250,
         }];
         assert!(surface_regions_need_rebuild(&prepared, &scaled));
+    }
+
+    #[test]
+    fn dxgi_requires_the_same_physical_outputs_even_inside_the_old_desktop() {
+        let frozen = capture();
+        let left = MonitorRegion {
+            bounds: rect(-1_920, 0, 1_920, 1_080),
+            dpi_scale_milli: 1_000,
+        };
+        let right = MonitorRegion {
+            bounds: rect(0, 0, 1_920, 1_080),
+            dpi_scale_milli: 1_500,
+        };
+        let matches = |regions: &[MonitorRegion]| {
+            super::capture_matches_selection_regions(
+                CaptureBackendKind::Primary,
+                frozen.bounds(),
+                frozen.output_bounds(),
+                regions,
+            )
+        };
+        assert!(matches(&[right, left]));
+        assert!(matches(&[left, right, right]));
+        assert!(!matches(&[left]));
+        assert!(!matches(&[
+            left,
+            MonitorRegion {
+                bounds: rect(0, 0, 2_560, 1_440),
+                ..right
+            },
+        ]));
+        assert!(!matches(&[
+            left,
+            MonitorRegion {
+                bounds: rect(0, 0, 1_600, 900),
+                ..right
+            },
+        ]));
+        assert!(!matches(&[
+            MonitorRegion {
+                bounds: rect(-1_920, 0, 1_600, 1_080),
+                ..left
+            },
+            MonitorRegion {
+                bounds: rect(-320, 0, 2_240, 1_080),
+                ..right
+            },
+        ]));
+
+        let span = frozen
+            .crop_for_selection_preview(rect(-5, 12, 10, 4))
+            .unwrap();
+        assert_eq!(span.rect, rect(-5, 12, 10, 4));
+        assert_eq!(span.pixel(4, 0), Some([1, 2, 3, 255]));
+        assert_eq!(span.pixel(5, 0), Some([4, 5, 6, 255]));
+    }
+
+    #[test]
+    fn combined_fallback_allows_matching_rectangles_and_rejects_clipped_previews() {
+        let captured = rect(-1_920, 0, 3_840, 1_080);
+        let left = MonitorRegion {
+            bounds: rect(-1_920, 0, 1_920, 1_080),
+            dpi_scale_milli: 1_000,
+        };
+        let right = MonitorRegion {
+            bounds: rect(0, 0, 1_920, 1_080),
+            dpi_scale_milli: 1_500,
+        };
+        let matches = |regions: &[MonitorRegion]| {
+            super::capture_matches_selection_regions(
+                CaptureBackendKind::Fallback,
+                captured,
+                [captured].into_iter(),
+                regions,
+            )
+        };
+        assert!(matches(&[left, right]));
+        assert!(!matches(&[
+            left,
+            MonitorRegion {
+                bounds: rect(0, 0, 2_560, 1_440),
+                ..right
+            },
+        ]));
     }
 
     #[test]
