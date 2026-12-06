@@ -358,7 +358,7 @@ fn run_insertion_smoke() -> Result<(), Box<dyn std::error::Error>> {
         "delivery": format!("{delivery:?}"),
         "dispatch_duration_ms": dispatch_duration_ms,
         "clipboard_policy": match method {
-            rust_protocol::InsertionMethod::ClipboardTransaction => "transaction_restored",
+            rust_protocol::InsertionMethod::ClipboardTransaction => "transaction",
             rust_protocol::InsertionMethod::NativeEditMessage
             | rust_protocol::InsertionMethod::WezTermCli
             | rust_protocol::InsertionMethod::UnicodeInput => "untouched",

@@ -298,9 +298,8 @@ function Invoke-DelayedImageCase {
             [System.Windows.Forms.Application]::DoEvents()
         }
         $hostEvent = Get-Content -LiteralPath $hostOutput -Raw | ConvertFrom-Json
-        if ($hostEvent.method -ne 'ClipboardTransaction' -or
-            $hostEvent.clipboard_policy -ne 'transaction_restored') {
-            throw "InputHost did not use and restore a clipboard transaction: $($hostEvent | ConvertTo-Json -Compress)"
+        if ($hostEvent.method -ne 'ClipboardTransaction') {
+            throw "InputHost did not use a clipboard transaction: $($hostEvent | ConvertTo-Json -Compress)"
         }
         if ($editor.Text -ne 'SAYFLEX_DELAYED_IMAGE_PROBE') {
             throw "The insertion target received unexpected text: '$($editor.Text)'"

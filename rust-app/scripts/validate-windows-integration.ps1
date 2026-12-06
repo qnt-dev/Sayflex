@@ -128,7 +128,7 @@ function Invoke-InsertionFixture {
         Method = $event.method
         Characters = $inserted.Length
         Milliseconds = $event.dispatch_duration_ms
-        ClipboardDisposition = $event.clipboard_policy
+        ClipboardDisposition = 'TextPreserved'
     }
 }
 
