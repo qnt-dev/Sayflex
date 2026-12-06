@@ -1749,14 +1749,17 @@ pub enum TranslationWorkerEvent {
         catalog_id: String,
         tier: TranslationTier,
     },
-    /// What is resident in the local translation engine after the worker has
-    /// completed a load or unload operation.
+    /// Local translation residency after a load or unload operation.
     LocalModelState {
         catalog_id: Option<String>,
         loaded: bool,
         /// The worker autonomously unloaded an idle contextual model.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         idle_release: bool,
+        /// Present for an update to the Compact pivot cache only. The direct
+        /// fields carry an unchanged snapshot for legacy consumers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compact_pivot_loaded: Option<bool>,
     },
     ModelRemoved {
         catalog_id: String,
@@ -3674,7 +3677,7 @@ mod complete_wire_schema_tests {
     }
 
     #[test]
-    fn translation_idle_release_extends_the_legacy_model_state_payload() {
+    fn translation_residency_extends_the_legacy_model_state_payload() {
         let legacy = serde_json::json!({
             "type": "local_model_state",
             "payload": {"catalog_id": "model", "loaded": false}
@@ -3683,6 +3686,7 @@ mod complete_wire_schema_tests {
             catalog_id: Some("model".to_owned()),
             loaded: false,
             idle_release: false,
+            compact_pivot_loaded: None,
         };
         assert_eq!(
             serde_json::from_value::<TranslationWorkerEvent>(legacy.clone()).unwrap(),
@@ -3694,6 +3698,7 @@ mod complete_wire_schema_tests {
             catalog_id: Some("model".to_owned()),
             loaded: false,
             idle_release: true,
+            compact_pivot_loaded: None,
         };
         let encoded = serde_json::to_value(&idle).unwrap();
         assert_eq!(encoded["payload"]["idle_release"], serde_json::json!(true));
@@ -3701,6 +3706,25 @@ mod complete_wire_schema_tests {
             serde_json::from_value::<TranslationWorkerEvent>(encoded).unwrap(),
             idle
         );
+
+        for loaded in [true, false] {
+            let pivot = TranslationWorkerEvent::LocalModelState {
+                catalog_id: None,
+                loaded: false,
+                idle_release: false,
+                compact_pivot_loaded: Some(loaded),
+            };
+            let encoded = serde_json::to_value(&pivot).unwrap();
+            assert_eq!(encoded["payload"]["loaded"], serde_json::json!(false));
+            assert_eq!(
+                encoded["payload"]["compact_pivot_loaded"],
+                serde_json::json!(loaded)
+            );
+            assert_eq!(
+                serde_json::from_value::<TranslationWorkerEvent>(encoded).unwrap(),
+                pivot
+            );
+        }
     }
 
     fn translation_events() -> Vec<TranslationWorkerEvent> {
@@ -3735,6 +3759,7 @@ mod complete_wire_schema_tests {
                 catalog_id: Some("model".to_owned()),
                 loaded: true,
                 idle_release: false,
+                compact_pivot_loaded: None,
             },
             TranslationWorkerEvent::ModelRemoved {
                 catalog_id: "model".to_owned(),

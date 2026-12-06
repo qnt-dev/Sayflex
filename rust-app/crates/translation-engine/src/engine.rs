@@ -160,6 +160,11 @@ impl TranslationEngine {
         &self.pack.id
     }
 
+    #[must_use]
+    pub const fn has_resident_runtime(&self) -> bool {
+        self.runtime.is_some()
+    }
+
     pub fn warm(&mut self) -> Result<()> {
         match self.ensure_runtime()? {
             ResidentRuntime::Firefox(runtime) => runtime.warm(),

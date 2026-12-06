@@ -12,7 +12,7 @@ use rust_translation_engine::{
 
 use super::block_translation::BlockContentError;
 
-/// These engines belong to this request. A screen request reuses each engine across its rows.
+/// The two Compact engines on one route via English. Each leg loads on demand.
 pub(super) struct CompactPivot {
     first: TranslationEngine,
     second: TranslationEngine,
@@ -56,6 +56,14 @@ impl CompactPivot {
             && self.target == target
             && self.first.catalog_id() == first_id
             && self.second.catalog_id() == second_id
+    }
+
+    pub(super) fn uses_pack(&self, catalog_id: &str) -> bool {
+        self.first.catalog_id() == catalog_id || self.second.catalog_id() == catalog_id
+    }
+
+    pub(super) fn has_resident_runtime(&self) -> bool {
+        self.first.has_resident_runtime() || self.second.has_resident_runtime()
     }
 
     pub(super) fn translate(
@@ -126,14 +134,11 @@ pub(super) fn check_active(deadline: Instant, is_current: &impl Fn() -> bool) ->
     Ok(())
 }
 
-fn validate_leg(input: &str, output: &TranslationOutput) -> Result<()> {
+fn leg_changed_protected_values(input: &str, output: &TranslationOutput) -> Result<bool> {
     if output.text.trim().is_empty() {
         return Err(BlockContentError::Empty.into());
     }
-    if output.protected_values_changed || !protected_values_match(input, &output.text) {
-        return Err(BlockContentError::ProtectedValuesChanged.into());
-    }
-    Ok(())
+    Ok(output.protected_values_changed || !protected_values_match(input, &output.text))
 }
 
 fn translate_via_english(
@@ -160,13 +165,16 @@ fn translate_via_english(
     // Distinguish a superseded request from an expired deadline before exposing the result.
     check_active(deadline, is_current)?;
     let first = first?;
-    validate_leg(input, &first)?;
+    if leg_changed_protected_values(input, &first)? {
+        return Err(BlockContentError::ProtectedValuesChanged.into());
+    }
     check_active(deadline, is_current)?;
     let second = translate_leg(&first.text, english, target, deadline);
     check_active(deadline, is_current)?;
     let mut second = second?;
-    validate_leg(&first.text, &second)?;
-    if !protected_values_match(input, &second.text) {
+    second.protected_values_changed = leg_changed_protected_values(&first.text, &second)?
+        || !protected_values_match(input, &second.text);
+    if second.protected_values_changed && matches!(content, PivotInput::ScreenBlock(_)) {
         return Err(BlockContentError::ProtectedValuesChanged.into());
     }
     check_active(deadline, is_current)?;
@@ -312,6 +320,7 @@ mod tests {
             (Spanish, Russian)
         );
         assert_eq!(result.text, "Урон 15%");
+        assert!(!result.protected_values_changed);
         assert_eq!(result.chunk_count, 2);
         assert_eq!(result.backend_request_count, 2);
         assert_eq!(result.tokenize_duration_ms, 4);
@@ -354,12 +363,11 @@ mod tests {
     }
 
     #[test]
-    fn each_leg_rejects_changed_numbers_and_paths_before_their_output_can_escape() {
-        for (intermediate, final_text, calls_expected) in [
-            (r"Damage 16% in \Release", r"Урон 15% в \Release", 1),
-            (r"Damage 15% in \release", r"Урон 15% в \Release", 1),
-            (r"Damage 15% in \Release", r"Урон 16% в \Release", 2),
-            (r"Damage 15% in \Release", r"Урон 15% в \release", 2),
+    fn the_first_leg_rejects_changed_values_before_starting_the_second_leg() {
+        for (intermediate, backend_warning) in [
+            (r"Damage 16% in \Release", false),
+            (r"Damage 15% in \release", false),
+            (r"Damage 15% in \Release", true),
         ] {
             let mut calls = 0;
             let result = translate_via_english(
@@ -370,40 +378,120 @@ mod tests {
                 &|| true,
                 |_, src, dst, _| {
                     calls += 1;
-                    Ok(output(
-                        if src == Spanish {
-                            intermediate
-                        } else {
-                            final_text
-                        },
-                        src,
-                        dst,
-                    ))
+                    assert_eq!((src, dst), (Spanish, English));
+                    let mut leg = output(intermediate, src, dst);
+                    leg.protected_values_changed = backend_warning;
+                    Ok(leg)
                 },
             );
             assert!(matches!(
                 result.err().unwrap().downcast_ref::<BlockContentError>(),
                 Some(BlockContentError::ProtectedValuesChanged)
             ));
-            assert_eq!(calls, calls_expected);
+            assert_eq!(calls, 1);
+        }
+    }
+
+    #[test]
+    fn a_final_leg_value_mismatch_requires_text_review_and_rejects_screen_rows() {
+        let original = r"Daño 15% en \Release";
+        for (final_text, backend_warning) in [
+            (r"Урон 16% в \Release", false),
+            (r"Урон 15% в \release", false),
+            (r"Урон 15% в \Release", true),
+        ] {
+            for input in [
+                PivotInput::Text(original),
+                PivotInput::ScreenBlock(original),
+            ] {
+                let result = translate_via_english(
+                    input,
+                    Spanish,
+                    Russian,
+                    deadline(),
+                    &|| true,
+                    |_, src, dst, _| {
+                        if src == Spanish {
+                            Ok(output(r"Damage 15% in \Release", src, dst))
+                        } else {
+                            let mut leg = output(final_text, src, dst);
+                            leg.protected_values_changed = backend_warning;
+                            Ok(leg)
+                        }
+                    },
+                );
+                match input {
+                    PivotInput::Text(_) => {
+                        let result = result.unwrap();
+                        assert_eq!(result.text, final_text);
+                        assert_eq!(
+                            (result.source_language, result.target_language),
+                            (Spanish, Russian)
+                        );
+                        assert!(result.protected_values_changed);
+                    }
+                    PivotInput::ScreenBlock(_) => assert!(matches!(
+                        result.err().unwrap().downcast_ref::<BlockContentError>(),
+                        Some(BlockContentError::ProtectedValuesChanged)
+                    )),
+                }
+            }
         }
     }
 
     #[test]
     fn checks_original_again_when_intermediate_terms_do_not_bind_percentages_to_roles() {
+        let original = "15% Damage, 10% Speed";
+        let intermediate = "15% A, 10% B";
+        let final_text = "10% урона, 15% скорости";
+        assert!(protected_values_match(original, intermediate));
+        assert!(protected_values_match(intermediate, final_text));
+        assert!(!protected_values_match(original, final_text));
+
+        for input in [
+            PivotInput::Text(original),
+            PivotInput::ScreenBlock(original),
+        ] {
+            let result = translate_via_english(
+                input,
+                Spanish,
+                Russian,
+                deadline(),
+                &|| true,
+                |_, src, dst, _| {
+                    let text = if src == Spanish {
+                        intermediate
+                    } else {
+                        final_text
+                    };
+                    Ok(output(text, src, dst))
+                },
+            );
+            match input {
+                PivotInput::Text(_) => {
+                    let result = result.unwrap();
+                    assert_eq!(result.text, final_text);
+                    assert!(result.protected_values_changed);
+                }
+                PivotInput::ScreenBlock(_) => assert!(matches!(
+                    result.err().unwrap().downcast_ref::<BlockContentError>(),
+                    Some(BlockContentError::ProtectedValuesChanged)
+                )),
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_final_leg_is_rejected_for_text() {
         let result = translate_via_english(
-            PivotInput::Text("15% Damage, 10% Speed"),
+            PivotInput::Text("Daño 15%"),
             Spanish,
             Russian,
             deadline(),
             &|| true,
             |_, src, dst, _| {
                 Ok(output(
-                    if src == Spanish {
-                        "15% A, 10% B"
-                    } else {
-                        "10% урона, 15% скорости"
-                    },
+                    if src == Spanish { "Damage 15%" } else { " " },
                     src,
                     dst,
                 ))
@@ -411,7 +499,7 @@ mod tests {
         );
         assert!(matches!(
             result.err().unwrap().downcast_ref::<BlockContentError>(),
-            Some(BlockContentError::ProtectedValuesChanged)
+            Some(BlockContentError::Empty)
         ));
     }
 
@@ -516,7 +604,8 @@ mod tests {
                     end,
                     &|| true,
                     |text, src, dst, _| match text {
-                        "Daño 7%" => Ok(output("Damage 8%", src, dst)),
+                        "Daño 7%" => Ok(output("Damage 7%", src, dst)),
+                        "Damage 7%" => Ok(output("Урон 8%", src, dst)),
                         "Largo" => Err(TranslationIncomplete.into()),
                         "Ampliado" => Ok(output("Expanded", src, dst)),
                         "Expanded" => Err(TranslationInputTooLong.into()),

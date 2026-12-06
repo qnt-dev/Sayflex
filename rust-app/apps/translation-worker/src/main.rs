@@ -16,6 +16,7 @@ mod screen_diagnostics;
 use std::{
     collections::{HashMap, HashSet},
     io::{self, BufRead, BufReader, BufWriter, Write},
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -278,7 +279,7 @@ struct WorkerState {
     keep_warm: bool,
     local_model_enabled: bool,
     engine: Option<TranslationEngine>,
-    /// Keep only the most recent Compact pair, under the same unload rules as the selected engine.
+    /// The last Compact route via English, cached independently of the direct engine.
     compact_pivot: Option<compact_pivot::CompactPivot>,
     /// When the resident engine finished loading or last finished a request.
     engine_last_used: Option<Instant>,
@@ -304,6 +305,7 @@ impl WorkerState {
                 .is_some_and(|pack| pack.backend.requires_llama_runtime())
         });
         if idle && contextual {
+            self.clear_compact_pivot(writer)?;
             self.engine_last_used = None;
             release_engine(&mut self.engine, writer, true)?;
         }
@@ -542,6 +544,33 @@ impl WorkerState {
         })
     }
 
+    fn compact_pivot_loaded(&self) -> bool {
+        self.compact_pivot
+            .as_ref()
+            .is_some_and(compact_pivot::CompactPivot::has_resident_runtime)
+    }
+
+    fn report_compact_pivot(&self, writer: &EventWriter, loaded: bool) -> Result<()> {
+        writer.send(&TranslationWorkerEvent::LocalModelState {
+            catalog_id: self
+                .engine
+                .as_ref()
+                .map(|engine| engine.catalog_id().to_owned()),
+            loaded: self.engine.is_some(),
+            idle_release: false,
+            compact_pivot_loaded: Some(loaded),
+        })
+    }
+
+    fn clear_compact_pivot(&mut self, writer: &EventWriter) -> Result<()> {
+        let was_loaded = self.compact_pivot_loaded();
+        self.compact_pivot = None;
+        if was_loaded {
+            self.report_compact_pivot(writer, false)?;
+        }
+        Ok(())
+    }
+
     fn pack(&self, catalog_id: &str) -> Result<&TranslationPackDescriptor> {
         self.catalog
             .by_id(catalog_id)
@@ -623,7 +652,6 @@ impl WorkerState {
             return Err(anyhow!("llama.cpp translation runtime is not installed"));
         }
         let runtime_path = self.runtime.runtime_path();
-        self.compact_pivot = None;
         let released_catalog_id = self
             .engine
             .as_ref()
@@ -635,6 +663,7 @@ impl WorkerState {
                     catalog_id: released_catalog_id,
                     loaded: false,
                     idle_release: false,
+                    compact_pivot_loaded: None,
                 })
             },
             || {
@@ -720,7 +749,17 @@ impl WorkerState {
                 is_current() && Instant::now() < deadline && self.model_installed(id)
             });
             compact_pivot::check_active(deadline, is_current)?;
-            installation?;
+            if let Err(error) = installation {
+                if let LocalPackSelectionError::Missing { catalog_id } = &error
+                    && self
+                        .compact_pivot
+                        .as_ref()
+                        .is_some_and(|pivot| pivot.uses_pack(catalog_id))
+                {
+                    self.compact_pivot = None;
+                }
+                return Err(error.into());
+            }
             if self
                 .compact_pivot
                 .as_ref()
@@ -808,6 +847,7 @@ impl WorkerState {
                 catalog_id: Some(catalog_id),
                 loaded: true,
                 idle_release: false,
+                compact_pivot_loaded: None,
             })?;
         }
         Ok(tier)
@@ -1179,7 +1219,7 @@ fn run_install(
         } => {
             let mut state = recover_lock(state);
             state.keep_warm = keep_warm;
-            state.compact_pivot = None;
+            state.clear_compact_pivot(writer)?;
             state.local_model_enabled = prepare_local_model;
             let selection = state.initial_selection(selected_catalog_id.as_deref(), selected_tier);
             state.selected_catalog_id = selection.as_ref().map(|(id, _)| id.clone());
@@ -1209,22 +1249,22 @@ fn run_install(
                     catalog_id: Some(catalog_id),
                     loaded: true,
                     idle_release: false,
+                    compact_pivot_loaded: None,
                 })?;
             } else {
                 writer.send(&TranslationWorkerEvent::LocalModelState {
                     catalog_id: None,
                     loaded: false,
                     idle_release: false,
+                    compact_pivot_loaded: None,
                 })?;
             }
         }
         InstallCommand::EnsureModel { catalog_id } => {
             let mut state = recover_lock(state);
-            // Bundle repair can replace a file already mapped by a pivot leg.
-            if !state.model_installed(&catalog_id) {
-                state.compact_pivot = None;
-            }
             let pack = state.pack(&catalog_id)?.clone();
+            // The install may repair a mapped leg and selects a model on success.
+            state.clear_compact_pivot(writer)?;
             let tier = pack.tier;
             let bundle = pack.as_bundle();
             let runtime_download =
@@ -1277,6 +1317,7 @@ fn run_install(
                     catalog_id: Some(catalog_id),
                     loaded: true,
                     idle_release: false,
+                    compact_pivot_loaded: None,
                 })?;
             }
         }
@@ -1298,13 +1339,14 @@ fn run_install(
                         catalog_id: Some(pack.id.clone()),
                         loaded: false,
                         idle_release: false,
+                        compact_pivot_loaded: None,
                     })?;
                 }
                 state.selected_catalog_id = None;
                 state.selected_tier = None;
             }
             // A cached mapped model must close before Windows can remove its files.
-            state.compact_pivot = None;
+            state.clear_compact_pivot(writer)?;
             let mut removed = state.installer.remove_complete(&pack.as_bundle())?;
             let last_llama_pack_removed = !state
                 .catalog
@@ -1336,6 +1378,7 @@ fn run_install(
             let pack = state.pack(&catalog_id)?.clone();
             let tier = pack.tier;
             state.keep_warm = keep_warm;
+            state.clear_compact_pivot(writer)?;
             state.selected_catalog_id = Some(pack.id.clone());
             state.selected_tier = Some(tier);
             writer.send(&TranslationWorkerEvent::ModelSelected {
@@ -1357,6 +1400,7 @@ fn run_install(
                     catalog_id: Some(catalog_id),
                     loaded: true,
                     idle_release: false,
+                    compact_pivot_loaded: None,
                 })?;
             }
         }
@@ -1371,12 +1415,13 @@ fn run_install(
                     },
                     loaded: state.engine.is_some(),
                     idle_release: false,
+                    compact_pivot_loaded: None,
                 })?;
                 return Ok(());
             }
             state.local_model_enabled = enabled;
             if !enabled {
-                state.compact_pivot = None;
+                state.clear_compact_pivot(writer)?;
                 let had_engine = state.engine.take().is_some();
                 let unloaded = if had_engine {
                     state.selected_catalog_id.clone()
@@ -1387,6 +1432,7 @@ fn run_install(
                     catalog_id: unloaded,
                     loaded: false,
                     idle_release: false,
+                    compact_pivot_loaded: None,
                 })?;
             } else if let Some(catalog_id) = state.selected_catalog_id.clone() {
                 let tier = state.pack(&catalog_id)?.tier;
@@ -1405,12 +1451,14 @@ fn run_install(
                     catalog_id: Some(catalog_id),
                     loaded: true,
                     idle_release: false,
+                    compact_pivot_loaded: None,
                 })?;
             }
         }
         InstallCommand::UnloadResident => {
             let mut state = recover_lock(state);
-            state.compact_pivot = None;
+            state.clear_compact_pivot(writer)?;
+            state.engine_last_used = None;
             let catalog_id = state
                 .engine
                 .as_ref()
@@ -1420,6 +1468,7 @@ fn run_install(
                 catalog_id,
                 loaded: false,
                 idle_release: false,
+                compact_pivot_loaded: None,
             })?;
         }
         InstallCommand::Shutdown => {}
@@ -2638,17 +2687,32 @@ fn with_request_engine<T>(
     operation: impl FnOnce(&mut WorkerState) -> Result<T>,
 ) -> Result<T> {
     let mut state = recover_lock(state);
-    let result = operation(&mut state);
+    let pivot_was_loaded = state.compact_pivot_loaded();
+    let result = match catch_unwind(AssertUnwindSafe(|| operation(&mut state))) {
+        Ok(result) => result,
+        Err(panic) => {
+            // The request thread unwinds while the process still owns this cache.
+            state.compact_pivot = None;
+            if pivot_was_loaded {
+                let _ = state.report_compact_pivot(writer, false);
+            }
+            resume_unwind(panic);
+        }
+    };
     state.engine_last_used = Some(Instant::now());
     let keep_warm = state.keep_warm;
-    if !keep_warm || state.engine.is_none() {
+    if !keep_warm {
         state.compact_pivot = None;
     }
-    // Keep ownership until the request's resident allocation has been released.
-    // An installer or a subsequent request must not replace it between the
-    // operation and cleanup. Preserve the original failure if output is closed.
+    // Hold the worker lock through cleanup and the corresponding residency report.
     let cleanup = release_engine_unless_warm(keep_warm, &mut state.engine, writer);
-    result.and_then(|value| cleanup.map(|()| value))
+    let pivot_loaded = state.compact_pivot_loaded();
+    let pivot_report = if pivot_loaded == pivot_was_loaded {
+        Ok(())
+    } else {
+        state.report_compact_pivot(writer, pivot_loaded)
+    };
+    result.and_then(|value| cleanup.and(pivot_report).map(|()| value))
 }
 
 fn publish_approved_provider_blocks(
@@ -3044,30 +3108,67 @@ mod screen_progress_tests {
 
             write_stub_compact_pack(&mut worker, id);
         }
-        let RequestEngine::ViaEnglish(pivot) = worker
-            .request_engine(&writer, spanish, russian, deadline, &|| true)
-            .unwrap()
-        else {
-            panic!("the Spanish and Russian packages must supply two legs")
+        let worker = Arc::new(Mutex::new(worker));
+        let translate = |state: &mut WorkerState| {
+            let RequestEngine::ViaEnglish(pivot) =
+                state.request_engine(&writer, spanish, russian, deadline, &|| true)?
+            else {
+                panic!("the Spanish and Russian packages must supply two legs")
+            };
+            // Acronyms exercise the real engine entry points without valid model weights.
+            pivot.translate("USB", deadline, &|| true)
         };
-        // Acronyms exercise the real engine entry points without requiring valid model weights.
-        let result = pivot.translate("USB", deadline, &|| true).unwrap();
+        let result = with_request_engine(&worker, &writer, translate).unwrap();
         assert_eq!(result.text, "USB");
         assert_eq!(
             (result.source_language, result.target_language),
             (spanish, russian)
         );
-        assert_eq!(
-            worker.selected_catalog_id.as_deref(),
-            Some("firefox-de-en-v3")
+        {
+            let state = recover_lock(&worker);
+            assert_eq!(
+                state.selected_catalog_id.as_deref(),
+                Some("firefox-de-en-v3")
+            );
+            assert_eq!(state.selected_tier, Some(TranslationTier::Compact));
+            assert!(state.engine.is_none());
+            assert!(
+                state.compact_pivot.is_some(),
+                "a warm pivot must survive without a direct model"
+            );
+        }
+        assert!(
+            received.try_iter().next().is_none(),
+            "the acronym required no model load"
         );
-        assert_eq!(worker.selected_tier, Some(TranslationTier::Compact));
-        assert!(worker.engine.is_none());
-        let worker = Mutex::new(worker);
-        assert!(recover_lock(&worker).compact_pivot.is_some());
-        with_request_engine(&worker, &writer, |_| Ok(())).unwrap();
+
+        let missing = run_install(
+            InstallCommand::SelectModel {
+                catalog_id: "uninstalled-test-model".into(),
+                keep_warm: false,
+            },
+            &worker,
+            &writer,
+        );
+        assert!(missing.is_err());
+        {
+            let state = recover_lock(&worker);
+            assert!(state.keep_warm);
+            assert!(state.compact_pivot.is_some());
+        }
+
+        run_install(InstallCommand::UnloadResident, &worker, &writer).unwrap();
+        {
+            let mut state = recover_lock(&worker);
+            assert!(state.compact_pivot.is_none());
+            assert_eq!(
+                state.selected_catalog_id.as_deref(),
+                Some("firefox-de-en-v3")
+            );
+            state.keep_warm = false;
+        }
+        with_request_engine(&worker, &writer, translate).unwrap();
         assert!(recover_lock(&worker).compact_pivot.is_none());
-        assert!(received.try_iter().next().is_none());
         history.shutdown();
         history_thread.join().unwrap();
     }
@@ -4750,6 +4851,7 @@ fn release_engine(
         catalog_id: Some(catalog_id),
         loaded: false,
         idle_release,
+        compact_pivot_loaded: None,
     })
 }
 
@@ -5665,6 +5767,7 @@ mod keep_warm_release_tests {
                 catalog_id: released,
                 loaded,
                 idle_release,
+                ..
             } => {
                 assert_eq!(released.as_deref(), Some(catalog_id.as_str()));
                 assert!(!loaded);
@@ -5767,6 +5870,42 @@ mod keep_warm_release_tests {
                 assert_eq!(received.try_iter().count(), usize::from(!warm));
             }
         }
+        history.shutdown();
+        history_thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_request_panic_drops_the_pivot_before_unwinding_the_actor() {
+        let root = tempfile::tempdir().unwrap();
+        let (history, history_thread) =
+            super::TranslationHistoryActor::start(root.path().join("history.json")).unwrap();
+        let mut state = super::WorkerState::new(history.clone()).unwrap();
+        state.engine = Some(engine());
+        let state = std::sync::Mutex::new(state);
+        let (events, received) = mpsc::channel();
+        let writer = EventWriter { events };
+
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::with_request_engine::<()>(&state, &writer, |state| {
+                state.compact_pivot = Some(super::compact_pivot::CompactPivot::new(
+                    engine_for(false),
+                    engine_for(false),
+                    rust_protocol::TranslationLanguage::Spanish,
+                    rust_protocol::TranslationLanguage::Russian,
+                ));
+                panic!("fixture request panic");
+            })
+        }));
+        assert_eq!(
+            panic.unwrap_err().downcast_ref::<&str>(),
+            Some(&"fixture request panic")
+        );
+        {
+            let state = super::recover_lock(&state);
+            assert!(state.compact_pivot.is_none());
+            assert!(state.engine.is_some());
+        }
+        assert!(received.try_recv().is_err());
         history.shutdown();
         history_thread.join().unwrap();
     }

@@ -286,6 +286,7 @@ enum RuntimeEvent {
         window_handle: u64,
         pinned: bool,
     },
+    TranslationPreviewCopyRequested(RequestId),
     ScrollTranslationPreview {
         window_handle: u64,
         delta: i32,
@@ -645,6 +646,16 @@ enum TranslationDelivery {
     Preview,
     Replace,
     Copy,
+}
+
+impl TranslationDelivery {
+    fn after_value_check(self, protected_values_changed: bool) -> Self {
+        if protected_values_changed {
+            Self::Preview
+        } else {
+            self
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1018,6 +1029,7 @@ struct AppState {
     selected_translation_tier: Option<TranslationTier>,
     selected_translation_model_id: Option<String>,
     translation_loaded_model_id: Option<String>,
+    translation_compact_pivot_loaded: bool,
     /// The translation process has completed its protocol handshake. Cloud
     /// text providers depend on this, not on whether a local model is warm.
     translation_worker_ready: bool,
@@ -1157,6 +1169,7 @@ impl AppState {
             selected_translation_tier: saved_settings.selected_translation_tier,
             selected_translation_model_id: saved_settings.selected_translation_model_id.clone(),
             translation_loaded_model_id: None,
+            translation_compact_pivot_loaded: false,
             translation_worker_ready: false,
             translation_ready: false,
             translation_reload_on_next_use: false,
@@ -1297,6 +1310,10 @@ impl AppState {
             Some(_) => self.translation_worker_ready,
             None => self.translation_providers.is_empty() && self.translation_ready,
         }
+    }
+
+    fn translation_resources_loaded(&self) -> bool {
+        self.translation_loaded_model_id.is_some() || self.translation_compact_pivot_loaded
     }
 
     fn translation_path_can_start(&self) -> bool {
@@ -1773,7 +1790,7 @@ fn run_desktop() -> Result<(), Box<dyn Error>> {
     let translation_previews = Rc::new(RefCell::new(TranslationPreviewRegistry {
         current: translation_preview_slot.clone(),
         current_request: None,
-        pinned: Vec::new(),
+        detached: Vec::new(),
         blur_radius: saved_settings.translation_blur_radius,
     }));
     #[cfg(feature = "screen-translation")]
@@ -3289,6 +3306,23 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
                 let current_request = is_current
                     .then(|| runtime.translation_previews.borrow().current_request)
                     .flatten();
+                if let Some(displayed) = RequestId::parse(slot.preview.get_request_id().as_str()) {
+                    let mut app = runtime.state.borrow_mut();
+                    if matches!(
+                        app.pending_translations
+                            .get(&displayed)
+                            .map(|pending| pending.origin),
+                        Some(TranslationOrigin::Selection {
+                            delivery: TranslationDelivery::Preview,
+                            ..
+                        })
+                    ) {
+                        // A dismissed card must not return as a detached review.
+                        // The worker still records the result if history is enabled.
+                        app.pending_translations.remove(&displayed);
+                        app.selection_release_gates.remove(&displayed);
+                    }
+                }
                 let request_id = current_request;
                 retire_runtime_translation_preview(&slot, "click_away", runtime);
                 if let Some(request_id) = request_id {
@@ -3321,7 +3355,7 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
                     runtime
                         .translation_previews
                         .borrow_mut()
-                        .pinned
+                        .detached
                         .retain(|candidate| {
                             slint_window_handle(candidate.preview.window()) != Some(window_handle)
                         });
@@ -3394,13 +3428,13 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
                                         replacement.clone(),
                                     );
                                     previews.current_request = None;
-                                    previews.pinned.push(old);
+                                    previews.detached.push(old);
                                 }
                                 precreate_translation_preview(&replacement);
                                 rust_app_core::diagnostics::log_line(&format!(
-                                    "translation_preview pin=detached hwnd={} pinned_count={}",
+                                    "translation_preview pin=detached hwnd={} detached_count={}",
                                     window_handle,
-                                    runtime.translation_previews.borrow().pinned.len()
+                                    runtime.translation_previews.borrow().detached.len()
                                 ));
                             }
                         }
@@ -3419,6 +3453,34 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
             rust_app_core::diagnostics::log_line(&format!(
                 "translation_preview pin=changed hwnd={window_handle} pinned={pinned}"
             ));
+        }
+        RuntimeEvent::TranslationPreviewCopyRequested(request_id) => {
+            let slot = runtime
+                .translation_previews
+                .borrow()
+                .slot_for_request(request_id);
+            if let Some(slot) = slot
+                && slot.preview.get_request_id().as_str() == request_id.to_string()
+                && slot.preview.get_prepared()
+                && !slot.preview.get_processing()
+                && slot.preview.get_values_review()
+            {
+                let text = slot.preview.get_translated_text();
+                if !text.is_empty()
+                    && let Err(error) = runtime.workers.input.send(&InputHostCommand::CopyText {
+                        request_id: RequestId::new(),
+                        text: text.to_string(),
+                    })
+                {
+                    rust_app_core::diagnostics::log_line(&format!(
+                        "translation_preview copy=failed request={request_id} error={error}"
+                    ));
+                    set_status_problem(
+                        &runtime.settings,
+                        state_text(&runtime.state, UiText::WorkerUnavailable),
+                    );
+                }
+            }
         }
         RuntimeEvent::ScrollTranslationPreview {
             window_handle,
@@ -4885,6 +4947,22 @@ fn apply_local_translation_model_state(
     }
 }
 
+fn apply_translation_residency(
+    app: &mut AppState,
+    catalog_id: Option<String>,
+    loaded: bool,
+    idle_release: bool,
+    compact_pivot_loaded: Option<bool>,
+) {
+    if let Some(pivot_loaded) = compact_pivot_loaded {
+        app.translation_compact_pivot_loaded = pivot_loaded;
+    } else if idle_release && !loaded {
+        apply_idle_translation_release(app, catalog_id);
+    } else {
+        apply_local_translation_model_state(app, catalog_id, loaded);
+    }
+}
+
 /// An idle release for an old model can arrive during a selection change.
 fn apply_idle_translation_release(app: &mut AppState, catalog_id: Option<String>) {
     if catalog_id.is_none() || catalog_id != app.translation_loaded_model_id {
@@ -5218,6 +5296,10 @@ fn handle_worker_exit(
             WorkerKind::Translation => {
                 state.translation_worker_ready = false;
                 state.translation_ready = false;
+                state.translation_loaded_model_id = None;
+                state.translation_compact_pivot_loaded = false;
+                state.translation_reload_on_next_use = false;
+                state.translation_unloading = false;
                 orphaned = state.pending_translations.drain().collect::<Vec<_>>();
             }
             #[cfg(feature = "screen-translation")]
@@ -5983,6 +6065,7 @@ fn show_screen_translation_outcome(
         anchor.map(TranslationPreviewAnchor::ScreenRegion),
         "",
         message,
+        None,
         &runtime.translation_previews,
         true,
     );
@@ -7449,6 +7532,7 @@ fn show_selection_translation_preview(
         Some(TranslationPreviewAnchor::Target(target)),
         source_text,
         translated_text,
+        None,
         translation_previews,
         final_update,
     );
@@ -7467,6 +7551,7 @@ fn show_screen_translation_preview(
         Some(TranslationPreviewAnchor::ScreenRegion(anchor)),
         source_text,
         translated_text,
+        None,
         translation_previews,
         final_update,
     );
@@ -8022,14 +8107,35 @@ fn show_translation_preview_at(
     anchor: Option<TranslationPreviewAnchor>,
     source_text: &str,
     translated_text: &str,
+    values_warning: Option<&str>,
     translation_previews: &Rc<RefCell<TranslationPreviewRegistry>>,
     final_update: bool,
 ) {
-    let Some(slot) = translation_previews.borrow().slot_for_request(request_id) else {
-        rust_app_core::diagnostics::log_line(&format!(
-            "translation_preview request={request_id} update=ignored reason=superseded"
-        ));
-        return;
+    let existing = translation_previews.borrow().slot_for_request(request_id);
+    let (slot, anchor, detached) = match existing {
+        Some(slot) => (slot, anchor, false),
+        None if values_warning.is_some()
+            && matches!(anchor, Some(TranslationPreviewAnchor::Target(_))) =>
+        {
+            // Auto-delivery had no reservation, or a later selection or
+            // screen capture owns the shared slot. Keep this review separate.
+            let blur_radius = translation_previews.borrow().blur_radius;
+            match create_translation_preview_slot(blur_radius) {
+                Ok(slot) => (slot, None, true),
+                Err(error) => {
+                    rust_app_core::diagnostics::log_line(&format!(
+                        "translation_preview request={request_id} review=create_failed error={error}"
+                    ));
+                    return;
+                }
+            }
+        }
+        None => {
+            rust_app_core::diagnostics::log_line(&format!(
+                "translation_preview request={request_id} update=ignored reason=superseded"
+            ));
+            return;
+        }
     };
     let preview = &slot.preview;
     let translation_preview_presenter = &slot.presenter;
@@ -8047,7 +8153,8 @@ fn show_translation_preview_at(
     }
     preview.set_model_offer_visible(false);
     preview.set_model_offer_action("".into());
-    preview.set_notice("".into());
+    preview.set_values_review(values_warning.is_some());
+    preview.set_notice(values_warning.unwrap_or_default().into());
     preview.set_pin_enabled(final_update);
     preview.set_processing(!final_update);
     if first_show {
@@ -8089,6 +8196,14 @@ fn show_translation_preview_at(
         source_text,
         translated_text,
     );
+    if detached {
+        translation_previews
+            .borrow_mut()
+            .detached
+            .push(slot.clone());
+        precreate_translation_preview(&slot);
+        return;
+    }
     if first_show {
         preview.set_prepared(false);
         preview.invoke_reset_scroll();
@@ -9157,12 +9272,15 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
             catalog_id,
             loaded,
             idle_release,
+            compact_pivot_loaded,
         } => {
-            if idle_release && !loaded {
-                apply_idle_translation_release(&mut state.borrow_mut(), catalog_id);
-            } else {
-                apply_local_translation_model_state(&mut state.borrow_mut(), catalog_id, loaded);
-            }
+            apply_translation_residency(
+                &mut state.borrow_mut(),
+                catalog_id,
+                loaded,
+                idle_release,
+                compact_pivot_loaded,
+            );
             sync_translation_models(settings, state);
             sync_action_settings(settings, state);
         }
@@ -10338,20 +10456,15 @@ fn route_translation_result(
     let locale = active_locale(state.borrow().ui_locale);
     let fallback_notice = translator_status::completion_notice(locale, &result);
     let values_notice = translator_status::protected_values_notice(locale, &result);
+    let values_warning = result
+        .protected_values_changed
+        .then_some(values_notice.as_str());
     if result.protected_values_changed {
         rust_app_core::diagnostics::log_line(&format!(
             "translation_pipeline request={} stage=completed protected_values_changed=true",
             result.request_id
         ));
     }
-    let show_values_notice = |request_id: RequestId| {
-        if values_notice.is_empty() {
-            return;
-        }
-        if let Some(slot) = translation_previews.borrow().slot_for_request(request_id) {
-            slot.preview.set_notice(values_notice.as_str().into());
-        }
-    };
     let origin =
         settings_projection::translation_origin_localized(result.provider.as_deref(), locale);
     let completed = settings_projection::translation_completed_sentence_localized(
@@ -10403,21 +10516,23 @@ fn route_translation_result(
                 .as_ref()
                 .map_or(completed, translator_status::TranslatorNotice::message)
         }
-        TranslationOrigin::Selection { target, delivery } => match delivery {
+        TranslationOrigin::Selection { target, delivery } => match delivery
+            .after_value_check(result.protected_values_changed)
+        {
             TranslationDelivery::Preview => {
                 state
                     .borrow_mut()
                     .selection_release_gates
                     .remove(&result.request_id);
-                show_selection_translation_preview(
+                show_translation_preview_at(
                     result.request_id,
-                    target,
+                    Some(TranslationPreviewAnchor::Target(target)),
                     &result.source_text,
                     &result.translated_text,
+                    values_warning,
                     translation_previews,
                     true,
                 );
-                show_values_notice(result.request_id);
                 completed
             }
             TranslationDelivery::Replace => {
@@ -10451,20 +10566,19 @@ fn route_translation_result(
         },
         TranslationOrigin::ScreenRegion { anchor } => {
             screen_translation.borrow_mut().complete(result.request_id);
-            show_screen_translation_preview(
+            show_translation_preview_at(
                 result.request_id,
-                anchor,
+                Some(TranslationPreviewAnchor::ScreenRegion(anchor)),
                 &result.source_text,
                 &result.translated_text,
+                values_warning,
                 translation_previews,
                 true,
             );
-            show_values_notice(result.request_id);
             completed
         }
     };
-    // Replace and Copy deliver the text without a card; the status line is
-    // the only place left to warn.
+    // Keep the warning in the status even if the preview was superseded.
     let completion_status =
         if values_notice.is_empty() || completion_status.contains(&values_notice) {
             completion_status
@@ -10943,9 +11057,25 @@ mod selection_release_gate_tests {
     use rust_protocol::TargetSnapshot;
 
     use super::{
-        ReplacementDispatch, SelectionReleaseGate, release_gate_after_input_release,
-        release_gate_after_input_release_failure, release_gate_for_replacement,
+        ReplacementDispatch, SelectionReleaseGate, TranslationDelivery,
+        release_gate_after_input_release, release_gate_after_input_release_failure,
+        release_gate_for_replacement,
     };
+
+    #[test]
+    fn a_changed_value_requires_review_before_automatic_delivery() {
+        for delivery in [TranslationDelivery::Replace, TranslationDelivery::Copy] {
+            assert_eq!(
+                delivery.after_value_check(true),
+                TranslationDelivery::Preview
+            );
+            assert_eq!(delivery.after_value_check(false), delivery);
+        }
+        assert_eq!(
+            TranslationDelivery::Preview.after_value_check(true),
+            TranslationDelivery::Preview
+        );
+    }
 
     #[test]
     fn replacement_is_deferred_until_the_physical_chord_is_released() {
@@ -12710,7 +12840,7 @@ mod translation_failure_transition_tests {
         let previews = Rc::new(RefCell::new(TranslationPreviewRegistry {
             current: current.clone(),
             current_request: Some(ordinary_a),
-            pinned: Vec::new(),
+            detached: Vec::new(),
             blur_radius: 0,
         }));
 
@@ -12812,7 +12942,7 @@ mod translation_failure_transition_tests {
         let registry = Rc::new(RefCell::new(TranslationPreviewRegistry {
             current: current.clone(),
             current_request: Some(stale),
-            pinned: vec![pinned.clone()],
+            detached: vec![pinned.clone()],
             blur_radius: 0,
         }));
 
@@ -12824,12 +12954,12 @@ mod translation_failure_transition_tests {
                 .expect("terminal unpinned preview must be retired even with empty request id");
         retire_translation_preview(&retired, "test_result_ready");
         assert!(!current.presenter.has_active_presentation());
-        assert_eq!(registry.borrow().pinned.len(), 1);
+        assert_eq!(registry.borrow().detached.len(), 1);
         assert!(pinned.preview.get_pinned());
 
         registry.borrow_mut().reserve_current(next);
         prepare_without_native(&current.presenter);
-        show_translation_preview_at(next, None, "", "retry result", &registry, true);
+        show_translation_preview_at(next, None, "", "retry result", None, &registry, true);
         assert_eq!(current.preview.get_request_id().as_str(), next.to_string());
         assert!(!current.presenter.has_active_presentation());
         prepare_without_native(&current.presenter);
@@ -12850,7 +12980,7 @@ mod translation_failure_transition_tests {
         let previews = Rc::new(RefCell::new(TranslationPreviewRegistry {
             current: current.clone(),
             current_request: Some(failed),
-            pinned: Vec::new(),
+            detached: Vec::new(),
             blur_radius: 0,
         }));
         let next = RequestId::new();
@@ -13249,6 +13379,28 @@ mod local_translation_model_state_tests {
 
         assert_eq!(app.translation_loaded_model_id, None);
         assert!(!app.translation_ready);
+    }
+
+    #[test]
+    fn a_pivot_only_update_changes_residency_without_acknowledging_direct_unload() {
+        let mut app = state(true);
+        app.translation_reload_on_next_use = true;
+        app.translation_unloading = true;
+
+        super::apply_translation_residency(&mut app, None, false, false, Some(true));
+
+        assert!(app.translation_resources_loaded());
+        assert!(app.translation_unloading);
+        assert!(!app.translation_ready);
+        assert!(app.translation_reload_on_next_use);
+
+        super::apply_translation_residency(&mut app, None, false, false, Some(false));
+        assert!(!app.translation_resources_loaded());
+        assert!(app.translation_unloading);
+
+        super::apply_translation_residency(&mut app, None, false, false, None);
+        assert!(!app.translation_unloading);
+        assert!(app.translation_path_can_start());
     }
 
     #[test]

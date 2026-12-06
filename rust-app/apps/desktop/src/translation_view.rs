@@ -53,7 +53,7 @@ pub(crate) struct TranslationPreviewSlot {
 pub(crate) struct TranslationPreviewRegistry {
     pub(crate) current: TranslationPreviewSlot,
     pub(crate) current_request: Option<RequestId>,
-    pub(crate) pinned: Vec<TranslationPreviewSlot>,
+    pub(crate) detached: Vec<TranslationPreviewSlot>,
     pub(crate) blur_radius: u32,
 }
 
@@ -64,14 +64,14 @@ impl TranslationPreviewRegistry {
 
     pub(crate) fn slot_by_handle(&self, window_handle: u64) -> Option<TranslationPreviewSlot> {
         std::iter::once(&self.current)
-            .chain(self.pinned.iter())
+            .chain(self.detached.iter())
             .find(|slot| slint_window_handle(slot.preview.window()) == Some(window_handle))
             .cloned()
     }
 
     pub(crate) fn slot_for_request(&self, request_id: RequestId) -> Option<TranslationPreviewSlot> {
         let request_id = request_id.to_string();
-        self.pinned
+        self.detached
             .iter()
             .find(|slot| slot.preview.get_request_id().as_str() == request_id)
             .cloned()
@@ -94,7 +94,7 @@ impl TranslationPreviewRegistry {
 
     pub(crate) fn set_blur_radius(&mut self, radius: u32) {
         self.blur_radius = radius;
-        for slot in std::iter::once(&self.current).chain(self.pinned.iter()) {
+        for slot in std::iter::once(&self.current).chain(self.detached.iter()) {
             slot.preview.set_blur_radius(radius as i32);
             if slot.preview.get_prepared()
                 && !slot.preview.get_live_glass()
@@ -109,7 +109,7 @@ impl TranslationPreviewRegistry {
         &self,
     ) -> Result<Vec<CaptureExcludedOverlay>, String> {
         let mut excluded = Vec::new();
-        for slot in std::iter::once(&self.current).chain(self.pinned.iter()) {
+        for slot in std::iter::once(&self.current).chain(self.detached.iter()) {
             match slot.presenter.cloak_for_capture() {
                 Ok(Some(surface)) => excluded.push(surface),
                 Ok(None) => {}
@@ -262,6 +262,16 @@ pub(crate) fn wire_translation_preview(preview: &TranslationPreview, presenter: 
     preview.on_download_model(|| {
         dispatch_runtime_event(RuntimeEvent::ConfirmQueuedModelInstall);
     });
+    {
+        let preview_weak = preview.as_weak();
+        preview.on_copy_result(move || {
+            if let Some(preview) = preview_weak.upgrade()
+                && let Some(request_id) = RequestId::parse(preview.get_request_id().as_str())
+            {
+                dispatch_runtime_event(RuntimeEvent::TranslationPreviewCopyRequested(request_id));
+            }
+        });
+    }
     {
         let preview_weak = preview.as_weak();
         preview.on_pin_state_changed(move |pinned| {
@@ -452,6 +462,8 @@ fn clear_translation_preview_content(preview: &TranslationPreview) {
     preview.set_processing(false);
     preview.set_model_offer_visible(false);
     preview.set_model_offer_action("".into());
+    preview.set_notice("".into());
+    preview.set_values_review(false);
     preview.set_latest_paragraph_opacity(1.0);
     preview.set_visible_main_card_height(96.0);
     preview.set_dual_pairs(slint::ModelRc::new(slint::VecModel::from(Vec::<
@@ -1161,6 +1173,8 @@ mod adaptive_popup_tests {
         let canary = "SECRET_SCREEN_OCR_CANARY";
         preview.set_source_text(canary.into());
         preview.set_translated_text("секрет".into());
+        preview.set_notice("Check values".into());
+        preview.set_values_review(true);
         preview.set_screen_anchor_active(true);
         preview.set_screen_anchor_x(-900);
         preview.set_screen_anchor_y(200);
@@ -1170,6 +1184,8 @@ mod adaptive_popup_tests {
 
         assert!(preview.get_source_text().is_empty());
         assert!(preview.get_translated_text().is_empty());
+        assert!(preview.get_notice().is_empty());
+        assert!(!preview.get_values_review());
         assert_eq!(preview.get_dual_pairs().row_count(), 0);
         assert!(!preview.get_screen_anchor_active());
         assert_eq!(preview.get_screen_anchor_x(), 0);

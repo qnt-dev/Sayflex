@@ -662,6 +662,7 @@ export component TranslationPreview inherits Window {
     in-out property <string> model-offer-action;
     /// A warning under the result, such as "check the numbers". Empty: none.
     in-out property <string> notice;
+    in-out property <bool> values-review: false;
     in-out property <float> latest-paragraph-opacity: 1;
     in-out property <float> visible-main-card-height: 96;
     property <float> shimmer-phase: 0;
@@ -710,9 +711,12 @@ export component TranslationPreview inherits Window {
         root.result-content-height * 1px > result-scroll.height + 0.5px;
     out property <float> result-scroll-offset: -result-scroll.viewport-y / 1px;
     out property <float> result-viewport-height: result-scroll.height / 1px;
+    property <length> review-action-height:
+        root.values-review && !root.processing && root.translated-text != "" ? 34px : 0px;
     out property <float> main-card-height:
         max(96, 50 + root.result-panel-height + (root.processing ? 24 : 0)
-            + (root.model-offer-visible ? 40 : 0) + (root.notice != "" ? 30 : 0));
+            + (root.model-offer-visible ? 40 : 0) + (root.notice != "" ? 30 : 0)
+            + root.review-action-height / 1px);
     callback begin-drag();
     callback begin-resize(int);
     callback pin-state-changed(bool);
@@ -720,6 +724,7 @@ export component TranslationPreview inherits Window {
     callback reset-scroll();
     callback scroll-by(float);
     callback download-model();
+    callback copy-result();
     reset-scroll => {
         result-scroll.viewport-y = 0px;
     }
@@ -991,7 +996,7 @@ export component TranslationPreview inherits Window {
             height: parent.height - self.y
                 - (root.processing ? 32px : 12px)
                 - (root.model-offer-visible ? 40px : 0px)
-                - (root.notice != "" ? 30px : 0px);
+                - (root.notice != "" ? 30px : 0px) - root.review-action-height;
             viewport-width: self.width;
             viewport-height: root.result-content-height * 1px;
 
@@ -1161,7 +1166,8 @@ export component TranslationPreview inherits Window {
 
         if root.notice != "": Text {
             x: 14px;
-            y: parent.height - 38px - (root.model-offer-visible ? 40px : 0px);
+            y: parent.height - 38px - (root.model-offer-visible ? 40px : 0px)
+                - root.review-action-height;
             width: parent.width - 28px;
             height: 30px;
             text: root.notice;
@@ -1172,6 +1178,15 @@ export component TranslationPreview inherits Window {
             overflow: elide;
             vertical-alignment: center;
             accessible-role: text;
+        }
+
+        if root.review-action-height > 0px: ActionButton {
+            x: parent.width - self.width - 14px;
+            y: parent.height - 34px - (root.model-offer-visible ? 40px : 0px);
+            width: min(self.natural-width, parent.width - 28px);
+            height: 26px;
+            label: @tr("Copy result");
+            clicked => { root.copy-result(); }
         }
 
         if root.model-offer-visible: model-offer-button := Rectangle {

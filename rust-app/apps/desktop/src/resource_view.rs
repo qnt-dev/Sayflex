@@ -372,7 +372,7 @@ fn resource_residencies(
         (
             ResourceFeature::Translation,
             ResourceResidency {
-                loaded: state.translation_loaded_model_id.is_some(),
+                loaded: state.translation_resources_loaded(),
                 busy: translation_busy,
                 releasing: state.translation_unloading,
                 protected: state.translation_keep_warm,
