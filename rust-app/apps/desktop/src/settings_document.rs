@@ -104,6 +104,16 @@ impl SettingsStorage {
         let previous = self.previous();
         let temporary = self.temporary();
         let installer_temporary = self.installer_language_temporary();
+        let diagnostic_directory = self
+            .primary
+            .parent()
+            .filter(|path| is_plain_settings_directory(path));
+        if let Some(directory) = diagnostic_directory {
+            Self::scrub_quarantined_companion_settings(
+                directory,
+                [&self.primary, &previous, &temporary],
+            );
+        }
         let mut candidates = [&self.primary, &previous, &temporary, &installer_temporary]
             .into_iter()
             .filter_map(|path| {
@@ -123,12 +133,15 @@ impl SettingsStorage {
             let (settings, migrated) = match parse_settings_checked(&bytes) {
                 Ok((settings, migrated)) => (Some(settings), migrated),
                 Err(error) if participates_in_recovery => {
+                    if diagnostic_directory.is_some() && (error.is_eof() || bytes.ends_with(b"-")) {
+                        Self::scrub_companion_from_diagnostic(&path);
+                    }
                     invalid.push((path, error));
                     continue;
                 }
                 Err(error) if error.is_eof() || bytes.ends_with(b"-") => (
                     None,
-                    scrub_incomplete_installer_language_diagnostic(&bytes, error.is_eof()),
+                    scrub_companion_settings_diagnostic(&bytes, error.is_eof()),
                 ),
                 Err(_) => continue,
             };
@@ -255,6 +268,70 @@ impl SettingsStorage {
         self.replace_bytes_using_temporary(bytes, &self.temporary())
     }
 
+    fn scrub_quarantined_companion_settings(directory: &Path, sources: [&Path; 3]) {
+        let Ok(entries) = fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some((source, stamp)) =
+                name.to_str().and_then(|name| name.rsplit_once(".corrupt-"))
+            else {
+                continue;
+            };
+            if !stamp.is_empty()
+                && stamp.bytes().all(|byte| byte.is_ascii_digit())
+                && sources
+                    .iter()
+                    .any(|path| path.file_name() == Some(std::ffi::OsStr::new(source)))
+            {
+                Self::scrub_companion_from_diagnostic(&entry.path());
+            }
+        }
+    }
+
+    fn scrub_companion_from_diagnostic(path: &Path) {
+        let result = (|| -> io::Result<()> {
+            let metadata = fs::symlink_metadata(path)?;
+            if !metadata.is_file() || is_settings_reparse_point(&metadata) {
+                return Ok(());
+            }
+            let mut options = File::options();
+            options.read(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+                options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+            let mut file = options.open(path)?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || is_settings_reparse_point(&metadata) {
+                return Ok(());
+            }
+
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            drop(file);
+            let known_boundary = match serde_json::from_slice::<Map<String, Value>>(&bytes) {
+                Ok(_) => true,
+                Err(error) if error.is_eof() => true,
+                Err(_) if bytes.ends_with(b"-") => false,
+                Err(_) => return Ok(()),
+            };
+            if let Some(migrated) = scrub_companion_settings_diagnostic(&bytes, known_boundary) {
+                Self::replace_migrated_candidate(path, &migrated, metadata.modified()?)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            rust_app_core::diagnostics::log_line(&format!(
+                "settings migration=visualizer source={} retry=pending error={error}",
+                path.display()
+            ));
+        }
+    }
+
     /// Update each candidate in place, preserving its priority on the next
     /// startup. A normal settings save would rotate the primary over a backup.
     fn replace_migrated_candidate(
@@ -262,13 +339,36 @@ impl SettingsStorage {
         bytes: &[u8],
         modified: SystemTime,
     ) -> io::Result<()> {
-        let replacement = path.with_extension("visualizer-migration.tmp");
-        let mut file = File::create(&replacement)?;
-        file.write_all(bytes)?;
-        file.set_modified(modified)?;
-        file.sync_all()?;
+        if !path.parent().is_some_and(is_plain_settings_directory) {
+            return Err(io::Error::other(
+                "settings migration directory contains a reparse point",
+            ));
+        }
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.is_file() || is_settings_reparse_point(&metadata) {
+            return Err(io::Error::other(
+                "settings migration target is not a regular file",
+            ));
+        }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let replacement = path.with_extension(format!(
+            "visualizer-migration-{}-{stamp}.tmp",
+            std::process::id()
+        ));
+        let mut file = File::create_new(&replacement)?;
+        let written = file
+            .write_all(bytes)
+            .and_then(|()| file.set_modified(modified))
+            .and_then(|()| file.sync_all());
         drop(file);
-        fs::rename(replacement, path)
+        let result = written.and_then(|()| fs::rename(&replacement, path));
+        if result.is_err() {
+            let _ = fs::remove_file(replacement);
+        }
+        result
     }
 
     fn replace_installer_language_atomically(&self, settings: &SavedSettings) -> io::Result<()> {
@@ -700,12 +800,32 @@ fn parse_settings_checked(
     Ok((SavedSettings::from_document(document).sanitized(), migrated))
 }
 
-// The installer writer can leave a JSON prefix if its write is interrupted.
+fn is_plain_settings_directory(directory: &Path) -> bool {
+    let components = directory.ancestors().collect::<Vec<_>>();
+    components
+        .iter()
+        .rev()
+        .filter(|path| !path.as_os_str().is_empty())
+        .all(|path| {
+            fs::symlink_metadata(path)
+                .is_ok_and(|metadata| metadata.is_dir() && !is_settings_reparse_point(&metadata))
+        })
+}
+
+fn is_settings_reparse_point(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    metadata.file_type().is_symlink()
+}
+
+// A settings writer can leave a JSON prefix if its write is interrupted.
 // Follow proven top-level fields and keep the rest of the diagnostic as written.
-fn scrub_incomplete_installer_language_diagnostic(
-    bytes: &[u8],
-    mut ended_at_eof: bool,
-) -> Option<Vec<u8>> {
+fn scrub_companion_settings_diagnostic(bytes: &[u8], mut ended_at_eof: bool) -> Option<Vec<u8>> {
     let skip_whitespace = |offset: usize| {
         offset
             + bytes[offset..]
@@ -1463,6 +1583,60 @@ mod settings_document_tests {
             assert_eq!(storage.load_recovering_with_origin(), loaded);
             assert_eq!(fs::read(&diagnostic).unwrap(), original);
             assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+        }
+    }
+
+    #[test]
+    fn companion_cleanup_scrubs_only_its_fields_in_quarantined_settings() {
+        let directory = tempdir().unwrap();
+        let primary = directory.path().join("settings.json");
+        let storage = SettingsStorage::new(primary.clone());
+        let interrupted = storage.temporary();
+        let archived = directory.path().join("settings.json.corrupt-1700000000000");
+        let unrelated = directory.path().join("settings.tmp.corrupt-manual");
+        let original = br#"{
+  "note": "leave companion_orb alone here",
+  "visualizer_style": "companion_orb",
+  "companion_home_position": [3, 5],
+  "unfinished": ["#;
+        let expected = br#"{
+  "note": "leave companion_orb alone here",
+  "visualizer_style": "flow_sphere",
+  "unfinished": ["#;
+        let active = br#"{"history_enabled":false}"#;
+        fs::write(&primary, active).unwrap();
+        let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for path in [&interrupted, &archived, &unrelated] {
+            fs::write(path, original).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        }
+
+        for _ in 0..2 {
+            let loaded = storage.load_recovering_with_origin();
+            assert!(!loaded.settings.history_enabled);
+            assert_eq!(fs::read(&primary).unwrap(), active);
+            assert_eq!(fs::read(&unrelated).unwrap(), original);
+            assert!(!interrupted.exists());
+            let quarantined = fs::read_dir(directory.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                        return false;
+                    };
+                    name.strip_prefix("settings.tmp.corrupt-")
+                        .is_some_and(|stamp| stamp.bytes().all(|byte| byte.is_ascii_digit()))
+                })
+                .unwrap();
+            for path in [&archived, &quarantined] {
+                assert_eq!(fs::read(path).unwrap(), expected);
+                assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), modified);
+            }
         }
     }
 
