@@ -404,10 +404,57 @@ impl PpOcrAdapter {
             }
             readings.push((family, reading));
         }
-        let (recovered, _) = best_reading_per_line(&readings, indices.len());
+        let (mut recovered, _) = best_reading_per_line(&readings, indices.len());
+        if preferred
+            .iter()
+            .any(|(_, family)| *family == ModelFamily::English)
+            && !preferred
+                .iter()
+                .any(|(_, family)| *family == ModelFamily::Latin)
+        {
+            self.recover_unread_latin_lines(
+                &missing_crops,
+                &mut recovered,
+                image_size,
+                cancellation,
+            )?;
+        }
         for (index, result) in indices.into_iter().zip(recovered) {
             if result.is_some() {
                 lines[index] = result;
+            }
+        }
+        Ok(())
+    }
+
+    fn recover_unread_latin_lines(
+        &self,
+        crops: &[CroppedLine],
+        recovered: &mut [Option<(ModelFamily, OcrLine)>],
+        (width, height): (u32, u32),
+        cancellation: &CancellationToken,
+    ) -> Result<(), OcrError> {
+        // The narrow English alphabet can miss a line entirely. Try the Latin
+        // model on at most one batch still unread after specific script recovery.
+        let (crops, slots): (Vec<_>, Vec<_>) = crops
+            .iter()
+            .zip(recovered)
+            .filter(|(_, result)| result.is_none())
+            .take(MAX_LINES_PER_BATCH)
+            .map(|(crop, result)| (crop.clone(), result))
+            .unzip();
+        if crops.is_empty() {
+            return Ok(());
+        }
+        let reading =
+            match self.recognize_family(ModelFamily::Latin, &crops, width, height, cancellation) {
+                Ok(reading) => reading,
+                Err(OcrError::Cancelled) => return Err(OcrError::Cancelled),
+                Err(_) => return Ok(()),
+            };
+        for (slot, line) in slots.into_iter().zip(reading.lines) {
+            if let Some(line) = line.filter(is_recovered_latin_line) {
+                *slot = Some((ModelFamily::Latin, line));
             }
         }
         Ok(())
@@ -1149,6 +1196,25 @@ fn resolve_word_reread(
 
 fn is_latin_family(family: ModelFamily) -> bool {
     matches!(family, ModelFamily::English | ModelFamily::Latin)
+}
+
+fn is_recovered_latin_line(line: &OcrLine) -> bool {
+    if line.confidence_milli < 950 || line.ocr_readings_disagree {
+        return false;
+    }
+    let mut letters = 0;
+    let mut extended_latin = false;
+    for letter in line.text.chars().filter(|letter| letter.is_alphabetic()) {
+        letters += 1;
+        if letter.is_ascii_alphabetic() {
+            continue;
+        }
+        if !matches!(letter as u32, 0x00c0..=0x024f | 0x1e00..=0x1eff) {
+            return false;
+        }
+        extended_latin = true;
+    }
+    letters >= 2 && extended_latin
 }
 
 fn is_recovered_script_line(family: ModelFamily, line: &OcrLine) -> bool {
@@ -2151,6 +2217,20 @@ mod tests {
             ModelFamily::Arabic,
             &line("翻译", 999).unwrap()
         ));
+    }
+
+    #[test]
+    fn unread_latin_recovery_requires_an_agreed_reading_with_extended_letters() {
+        for text in ["Příliš", "Łódź 12", "Türkçe", "Sí", "điện thoại"] {
+            assert!(super::is_recovered_latin_line(&line(text, 950).unwrap()));
+            assert!(!super::is_recovered_latin_line(&line(text, 949).unwrap()));
+            let mut disputed = line(text, 999).unwrap();
+            disputed.ocr_readings_disagree = true;
+            assert!(!super::is_recovered_latin_line(&disputed));
+        }
+        for text in ["Open", "12%", "é", "Café экран", "Příliš 中国"] {
+            assert!(!super::is_recovered_latin_line(&line(text, 999).unwrap()));
+        }
     }
 
     #[test]
