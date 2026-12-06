@@ -2,9 +2,10 @@
   #define AppVersion "0.8.13"
 #endif
 
+#define TestAppDirectoryName "SayFlex-Test-Nvidia"
 #ifdef TestNvidia
   #define AppName "SayFlex Test"
-  #define AppDirectoryName "SayFlex-Test-Nvidia"
+  #define AppDirectoryName TestAppDirectoryName
   #define AppIdentity "SayFlex.TestNvidia.Desktop"
   #define InstallerAppId "{{62070119-61B5-41BE-A387-381D775B526B}"
   #define InstallerOutput "..\dist\test-nvidia"
@@ -19,6 +20,9 @@
   #define AppName "SayFlex"
   #define AppDirectoryName "SayFlex"
   #define AppIdentity "SayFlex.Desktop"
+  #define ProductionMutexName "Local\SayFlex.Desktop"
+  #define StyleFlexMutexName "Local\StyleFlex.Desktop"
+  #define RustVoiceMutexName "Local\RustVoice.Desktop"
   #define InstallerAppId "{{BE541A7B-AF41-4F29-8D3F-D9F75AB68F66}"
   #define InstallerOutput "..\dist"
   #define InstallerName "SayFlex-" + AppVersion + "-win-x64-setup"
@@ -72,8 +76,6 @@ CloseApplications=yes
 RestartApplications=no
 #ifdef TestNvidia
 AppMutex=Local\SayFlex.TestNvidia.Desktop
-#else
-AppMutex=Local\SayFlex.Desktop,Local\StyleFlex.Desktop,Local\RustVoice.Desktop
 #endif
 UninstallDisplayIcon={app}\{#AppExeName}
 SetupLogging=yes
@@ -91,6 +93,15 @@ Name: "italian"; MessagesFile: "compiler:Languages\Italian.isl"
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
 
 [CustomMessages]
+CloseRunningAppToInstall=Quit SayFlex and any running StyleFlex or Rust Voice from the notification area, then run Setup again.
+russian.CloseRunningAppToInstall=Выйдите из SayFlex, StyleFlex или Rust Voice через значок в области уведомлений, затем повторите установку.
+ukrainian.CloseRunningAppToInstall=Закрийте SayFlex, StyleFlex або Rust Voice через піктограму в області сповіщень, а потім повторіть установлення.
+spanish.CloseRunningAppToInstall=Salga de SayFlex, StyleFlex o Rust Voice desde el área de notificación y vuelva a ejecutar el instalador.
+brazilianportuguese.CloseRunningAppToInstall=Encerre o SayFlex, StyleFlex ou Rust Voice pela área de notificação e execute o instalador novamente.
+german.CloseRunningAppToInstall=Beenden Sie SayFlex, StyleFlex oder Rust Voice über den Infobereich und starten Sie das Setup erneut.
+french.CloseRunningAppToInstall=Quittez SayFlex, StyleFlex ou Rust Voice depuis la zone de notification, puis relancez l’installation.
+italian.CloseRunningAppToInstall=Esci da SayFlex, StyleFlex o Rust Voice dall’area di notifica, quindi riesegui il programma di installazione.
+korean.CloseRunningAppToInstall=알림 영역에서 SayFlex, StyleFlex 또는 Rust Voice를 종료한 다음 설치 프로그램을 다시 실행하세요.
 RetiredFileInUse=Setup could not remove the following old SayFlex file or folder. Close applications using it and run Setup again.
 russian.RetiredFileInUse=Не удалось удалить старый файл или папку SayFlex. Закройте приложения, которые их используют, и повторите установку.
 ukrainian.RetiredFileInUse=Не вдалося видалити старий файл або папку SayFlex. Закрийте програми, які їх використовують, і повторіть установлення.
@@ -185,7 +196,12 @@ Name: "desktopicon"; Description: "{cm:DesktopIconTask}"; Flags: unchecked
 
 [InstallDelete]
 ; Remove retired companion files only from this channel's installation.
+#ifdef TestNvidia
 Type: files; Name: "{app}\SayFlex.Companion.exe"
+#else
+; Inno closes applications before this unconditional first delete entry.
+Type: files; Name: "{app}\SayFlex.Companion.exe"; BeforeInstall: ReserveInstallMutexes
+#endif
 Type: files; Name: "{app}\SayFlex.Pet.exe"
 Type: files; Name: "{app}\sayflex-companion-renderer.exe"
 Type: filesandordirs; Name: "{app}\pet-assets"
@@ -436,13 +452,72 @@ begin
     Exit;
   { Also reject /DIR overrides: a marker must never enter the normal install. }
   if CompareText(CanonicalInstallPath(ExpandConstant('{app}')),
-      CanonicalInstallPath(ExpandConstant('{localappdata}\Programs\SayFlex-Test-Nvidia'))) <> 0 then
-    Result := 'SayFlex Test must be installed in its separate SayFlex-Test-Nvidia directory.';
+      CanonicalInstallPath(ExpandConstant('{localappdata}\Programs\{#TestAppDirectoryName}'))) <> 0 then
+    Result := 'SayFlex Test must be installed in its separate {#TestAppDirectoryName} directory.';
 end;
 #else
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  TargetDirectory: String;
 begin
   Result := UnsupportedProcessorMessage;
+  if Result <> '' then
+    Exit;
+  { Check before Restart Manager enumerates files, including /DIR overrides
+    and aliases of an existing test directory. }
+  TargetDirectory := CanonicalInstallPath(ExpandConstant('{app}'));
+  if (CompareText(TargetDirectory,
+      CanonicalInstallPath(ExpandConstant('{localappdata}\Programs\{#TestAppDirectoryName}'))) = 0) or
+    FileExists(AddBackslash(TargetDirectory) + 'sayflex-test-channel') then
+    Result := 'Install SayFlex in a directory separate from the NVIDIA test installation.';
+end;
+
+{ Inno Setup 6 runs the script in a 32-bit process, also in 64-bit install mode. }
+function CreateInstallMutex(Attributes: LongWord; InitialOwner: LongBool; Name: String): LongWord;
+  external 'CreateMutexW@kernel32.dll stdcall';
+function CloseInstallMutex(Handle: LongWord): LongBool;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+const
+  INSTALL_MUTEX_ALREADY_EXISTS = 183;
+
+var
+  InstallMutexHandles: array of LongWord;
+
+procedure ReleaseInstallMutexes;
+var
+  I: Integer;
+begin
+  for I := 0 to GetArrayLength(InstallMutexHandles) - 1 do
+    if InstallMutexHandles[I] <> 0 then
+      CloseInstallMutex(InstallMutexHandles[I]);
+  SetArrayLength(InstallMutexHandles, 0);
+end;
+
+procedure ReserveInstallMutexes;
+var
+  Names: TArrayOfString;
+  I, ErrorCode: Integer;
+begin
+  { Create the same mutexes the applications use so a new launch or a second
+    setup cannot race the first file change. Existing mutexes remain blockers
+    even when Restart Manager cannot identify or close their owners. }
+  Names := ['{#ProductionMutexName}', '{#StyleFlexMutexName}', '{#RustVoiceMutexName}'];
+  SetArrayLength(InstallMutexHandles, GetArrayLength(Names));
+  for I := 0 to GetArrayLength(Names) - 1 do begin
+    InstallMutexHandles[I] := CreateInstallMutex(0, False, Names[I]);
+    ErrorCode := DLLGetLastError;
+    if (InstallMutexHandles[I] = 0) or (ErrorCode = INSTALL_MUTEX_ALREADY_EXISTS) then begin
+      Log('Could not reserve the application mutex ' + Names[I] + ': Windows error ' + IntToStr(ErrorCode));
+      ReleaseInstallMutexes;
+      RaiseException(CustomMessage('CloseRunningAppToInstall'));
+    end;
+  end;
+end;
+
+procedure DeinitializeSetup;
+begin
+  ReleaseInstallMutexes;
 end;
 
 procedure RemoveLegacyApplicationFiles;
@@ -521,6 +596,16 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: String;
 begin
+#ifndef TestNvidia
+  { Production setup lets Restart Manager run first. Its uninstaller retains
+    the previous startup check, using the same message and cancel default. }
+  if CurUninstallStep = usAppMutexCheck then begin
+    while CheckForMutexes('{#ProductionMutexName},{#StyleFlexMutexName},{#RustVoiceMutexName}') do
+      if SuppressibleMsgBox(FmtMessage(SetupMessage(msgUninstallAppRunningError), ['{#AppName}']),
+          mbError, MB_OKCANCEL, IDCANCEL) <> IDOK then
+        Abort;
+  end;
+#endif
   if CurUninstallStep <> usPostUninstall then
     Exit;
   DataDir := UserDataDirectory;
@@ -542,9 +627,16 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then begin
+#ifdef TestNvidia
     SaveInstallerLanguage;
-#ifndef TestNvidia
-    RemoveLegacyApplicationFiles;
+#else
+    try
+      SaveInstallerLanguage;
+      RemoveLegacyApplicationFiles;
+    finally
+      { Release before Inno can run the optional postinstall launch. }
+      ReleaseInstallMutexes;
+    end;
 #endif
   end;
 end;

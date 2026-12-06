@@ -94,6 +94,13 @@ function Get-ReleaseToolVersionOutput {
     return $version
 }
 
+function Resolve-ReleaseInnoCompiler {
+    Resolve-ReleaseToolPath 'Inno Setup 6' $env:SAYFLEX_ISCC @(
+        (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
+        'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+    )
+}
+
 function Get-ReleaseInnoToolchain([string]$Path) {
     $compiler = Get-Item -LiteralPath $Path
     $toolchain = @{ inno_setup_sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
@@ -107,4 +114,4 @@ function Get-ReleaseInnoToolchain([string]$Path) {
 }
 
 Export-ModuleMember -Function Resolve-ReleaseToolPath, ConvertFrom-ReleaseToolchainPins, Assert-ReleaseToolchainPins,
-    Get-ReleaseVisualStudioEnvironment, Get-ReleaseToolVersionOutput, Get-ReleaseInnoToolchain
+    Get-ReleaseVisualStudioEnvironment, Get-ReleaseToolVersionOutput, Resolve-ReleaseInnoCompiler, Get-ReleaseInnoToolchain

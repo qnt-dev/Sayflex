@@ -1,5 +1,7 @@
 ﻿$ErrorActionPreference = 'Stop'
 
+Import-Module (Join-Path $PSScriptRoot '..\release-toolchain.psm1') -Force
+
 function Test-RetiredFileCleanup([string]$Compiler, [string]$Fixture, [string]$Policy, [string[]]$RetiredNames) {
     # Run only {app} delete rules from this channel's preprocessed installer.
     $section = [regex]::Match($Policy, '(?ms)^\[InstallDelete\]\r?\n(.*?)(?=^\[|\z)').Groups[1].Value
@@ -9,6 +11,14 @@ function Test-RetiredFileCleanup([string]$Compiler, [string]$Fixture, [string]$P
     $files = [regex]::Match($Policy, '(?ms)^\[Files\]\r?\n(.*?)(?=^\[|\z)').Groups[1].Value
     $check = [regex]::Match($Policy, '(?ms)^function VerifiedInstallDirectory\b.*?^end;').Value
     $message = [regex]::Match($Policy, '(?m)^RetiredFileInUse=.*$').Value
+    $startupGuard = [regex]::Match($Policy, '(?ms)^function CreateInstallMutex\b.*?^procedure DeinitializeSetup;\r?\n.*?^end;').Value
+    if ($startupGuard) {
+        $fixtureMutex = "Local\SayFlex.UpgradeFixture.$([Guid]::NewGuid().ToString('N'))"
+        $startupGuard = $startupGuard.Replace('Local\SayFlex.Desktop', $fixtureMutex)
+        $startupGuard = $startupGuard.Replace('Local\StyleFlex.Desktop', "$fixtureMutex.StyleFlex")
+        $startupGuard = $startupGuard.Replace('Local\RustVoice.Desktop', "$fixtureMutex.RustVoice")
+        $message += "`r`n" + [regex]::Match($Policy, '(?m)^CloseRunningAppToInstall=.*$').Value
+    }
     $app = Join-Path $Fixture 'previous-install'
     New-Item -ItemType Directory -Path "$app\Assets" | Out-Null
     foreach ($name in @('SayFlex.InputHost.exe', 'DesktopPet.exe', 'Assets\StoreLogo.png')) {
@@ -50,11 +60,27 @@ $files
 $message
 [Code]
 $check
+$startupGuard
 "@ | Set-Content -LiteralPath $harness -Encoding UTF8
     $output = & $Compiler /Q $harness 2>&1
     if ($LASTEXITCODE -ne 0) { throw "Cleanup fixture failed to compile: $output" }
     $setup = Join-Path $Fixture 'cleanup-test.exe'
     $args = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
+    if ($startupGuard) {
+        # The first delete path is absent, as in an ordinary upgrade. A later
+        # path would be deleted if the callback were skipped.
+        $sentinel = Join-Path $app 'SayFlex.Pet.exe'
+        [IO.File]::WriteAllText($sentinel, 'retired file before upgrade')
+        $running = [Threading.Mutex]::new($false, $fixtureMutex)
+        try {
+            $log = Join-Path $Fixture 'running-app.log'
+            $run = Start-Process -FilePath $setup -ArgumentList "$args /LOG=`"$log`"" -WindowStyle Hidden -PassThru -Wait
+            $run.ExitCode | Should Not Be 0
+            (Get-Content -LiteralPath $log -Raw) | Should Match ([regex]::Escape($fixtureMutex))
+            [IO.File]::ReadAllText($sentinel) | Should Be 'retired file before upgrade'
+            [IO.File]::ReadAllText((Join-Path $app 'SayFlex.exe')) | Should Be 'previous version'
+        } finally { $running.Dispose() }
+    }
     $lockFiles = foreach ($name in $RetiredNames) {
         if ($name -eq 'pet-assets') { 'pet-assets\sprites\orb.png' } else { $name }
     }
@@ -94,6 +120,19 @@ function Get-RetiredFixtureNames {
     'SayFlex.Companion.exe', 'SayFlex.Pet.exe', 'sayflex-companion-renderer.exe', 'pet-assets'
 }
 
+Describe 'Installer upgrade start and mutation order' {
+    It 'lets Restart Manager run before the first production install mutation' {
+        $source = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\..\installer\SayFlex.iss') -Raw
+        $setup = [regex]::Match($source, '(?ms)^\[Setup\]\r?\n(.*?)(?=^\[)').Groups[1].Value
+        $setup | Should Not Match '(?m)^AppMutex=.*Local\\SayFlex\.Desktop'
+        $setup | Should Match '(?m)^CloseApplications=yes\r?$'
+
+        $deletes = [regex]::Match($source, '(?ms)^\[InstallDelete\]\r?\n(.*?)(?=^\[)').Groups[1].Value
+        # Production takes the else branch of the first per-channel rule.
+        $deletes | Should Match '\A(?:;[^\r\n]*\r?\n)*#ifdef TestNvidia\r?\nType: [^\r\n]+\r?\n#else\r?\n(?:;[^\r\n]*\r?\n)*Type: files; Name: "\{app\}\\SayFlex\.Companion\.exe"; BeforeInstall: ReserveInstallMutexes\r?\n'
+    }
+}
+
 Describe 'Installer retired path coverage' {
     It 'covers every forbidden staging path in upgrade cleanup and the pre-copy guard' {
         $retiredNames = Get-RetiredFixtureNames
@@ -115,7 +154,7 @@ Describe 'Installer retired path coverage' {
 Describe 'Installer maintenance decisions and language requests' {
     It 'runs the compiled maintenance helpers and upgrade cleanup in isolated install directories' {
         $retiredNames = Get-RetiredFixtureNames
-        $compiler = Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'
+        $compiler = Resolve-ReleaseInnoCompiler
         $installer = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\installer\SayFlex.iss'))
         foreach ($testChannel in @($false, $true)) {
             $fixture = Join-Path $TestDrive ([Guid]::NewGuid().ToString('N'))

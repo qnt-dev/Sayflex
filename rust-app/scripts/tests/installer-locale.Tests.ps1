@@ -1,9 +1,10 @@
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot '..\release-toolchain.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot '..\release-validation.psm1') -Force
 
 Describe 'Durable installer locale handoff' {
     It 'compiles both channels with locale persistence independent of the optional app launch' {
-        $compiler = Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'
+        $compiler = Resolve-ReleaseInnoCompiler
         $installer = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\installer\SayFlex.iss'))
         foreach ($testChannel in @($false, $true)) {
             $fixture = Join-Path $TestDrive ([Guid]::NewGuid().ToString('N'))

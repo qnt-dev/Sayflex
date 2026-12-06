@@ -91,6 +91,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: rust-app
+      - name: Test installer policy with isolated fixtures
+        env:
+          # The NVIDIA provenance suite commits only to disposable test repositories.
+          GIT_CONFIG_GLOBAL: NUL
+          GIT_CONFIG_NOSYSTEM: '1'
+        run: |
+          Import-Module Pester -RequiredVersion 3.4.0
+          Invoke-Pester -Script @(
+            './scripts/tests/installer-maintenance.Tests.ps1',
+            './scripts/tests/installer-locale.Tests.ps1',
+            './scripts/tests/test-nvidia-packaging.Tests.ps1'
+          ) -EnableExit
       - name: Install pinned cargo-deny
         run: cargo install cargo-deny --version 0.20.2 --locked
       - name: Import public signing certificate

@@ -13,6 +13,10 @@ because both builds own the same global shortcuts and tray identity.
 - Confirm the support destination is the approved HTTPS URL, or build without
   `SAYFLEX_SUPPORT_URL` so the support action stays hidden.
 - Run `cargo deny --locked check` from `rust-app`.
+- The package job runs the installer maintenance, locale, and NVIDIA test-channel
+  suites before building the candidate. Provision Windows PowerShell with Pester
+  3.4.0 and Inno Setup 6 on the release runner. The suites use temporary payloads
+  and test directories, and the candidate still needs the checks below.
 - Check that the release tag names the version in `rust-app/Cargo.toml` and
   points to the exact candidate source. Record its published commit.
 - Public Windows builds currently use the unsigned route. Enable the

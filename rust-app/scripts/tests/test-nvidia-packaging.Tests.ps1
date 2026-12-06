@@ -1,4 +1,5 @@
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot '..\release-toolchain.psm1') -Force
 $module = Join-Path $PSScriptRoot '..\test-nvidia-packaging.psm1'
 if (Test-Path -LiteralPath $module) { Import-Module $module -Force }
 
@@ -76,7 +77,7 @@ Describe 'Local NVIDIA test payload boundary' {
 
 Describe 'Compiled local test installer policy' {
     It 'compiles an isolated test package with only channel-local retired companion cleanup' {
-        $compiler = Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'
+        $compiler = Resolve-ReleaseInnoCompiler
         $installer = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\installer\SayFlex.iss'))
         $fixture = Join-Path $TestDrive 'inno-fixture'
         New-Item -ItemType Directory -Path $fixture | Out-Null
@@ -124,7 +125,7 @@ SourceDir=$(Split-Path -Parent $installer)
     }
 
     It 'preserves the normal installer upgrade identity and directory reuse by default' {
-        $compiler = Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'
+        $compiler = Resolve-ReleaseInnoCompiler
         $installer = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\installer\SayFlex.iss'))
         $fixture = Join-Path $TestDrive 'inno-normal-fixture'
         New-Item -ItemType Directory -Path $fixture | Out-Null
@@ -154,7 +155,7 @@ SourceDir=$(Split-Path -Parent $installer)
     }
 
     It 'refuses to compile the test installer without the isolation marker' {
-        $compiler = Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'
+        $compiler = Resolve-ReleaseInnoCompiler
         $installer = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\installer\SayFlex.iss'))
         $fixture = Join-Path $TestDrive 'inno-unmarked-fixture'
         New-Item -ItemType Directory -Path $fixture | Out-Null

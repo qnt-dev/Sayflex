@@ -30,10 +30,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     throw "Installer version $Version does not match workspace version $workspaceVersion."
 }
 
-$compiler = Resolve-ReleaseToolPath 'Inno Setup 6' $env:SAYFLEX_ISCC @(
-    (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
-    'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
-)
+$compiler = Resolve-ReleaseInnoCompiler
 $compilerToolchain = Get-ReleaseInnoToolchain $compiler
 $installerPins = @{}
 foreach ($key in $toolchainPins.Keys) {
