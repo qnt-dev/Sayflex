@@ -500,14 +500,11 @@ pub(crate) fn sync_action_settings(
             )
             .into(),
     );
-    // Fastest costs nothing worth having on a GPU and costs the final result
-    // its own runtime on the CPU, where there is one inference actor and every
-    // preview is time the transcript waits. The worker refuses it there, so the
-    // page must not go on offering it: a control that reports a setting the
-    // program ignores is a control that lies about the product.
-    let previews_possible =
+    // The CPU worker always uses the bounded efficient profile. Keep the saved
+    // preference so Fast response can resume when a GPU worker is active.
+    let fast_release_supported =
         state.speech_backend_active != Some(crate::speech_backend::SpeechBackend::Cpu);
-    let previews_on = state.fast_release_previews && previews_possible;
+    let fast_release_enabled = state.fast_release_previews && fast_release_supported;
     settings.set_insertion_mode(
         if state.avoid_clipboard_insertion {
             "typed"
@@ -516,11 +513,18 @@ pub(crate) fn sync_action_settings(
         }
         .into(),
     );
-    settings.set_release_mode(if previews_on { "fastest" } else { "efficient" }.into());
+    settings.set_release_mode(
+        if fast_release_enabled {
+            "fastest"
+        } else {
+            "efficient"
+        }
+        .into(),
+    );
     settings.set_release_mode_label(
         text(
             locale,
-            if previews_on {
+            if fast_release_enabled {
                 UiText::FastResponse
             } else {
                 UiText::LowerResourceUse
@@ -528,12 +532,12 @@ pub(crate) fn sync_action_settings(
         )
         .into(),
     );
-    settings.set_release_mode_locked(!previews_possible);
+    settings.set_release_mode_locked(!fast_release_supported);
     settings.set_release_mode_note(
-        if previews_possible {
+        if fast_release_supported {
             ""
         } else {
-            text(locale, UiText::CpuPreviewUnavailable)
+            text(locale, UiText::FastResponseRequiresGpu)
         }
         .into(),
     );

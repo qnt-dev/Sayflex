@@ -387,7 +387,11 @@ export component DictationPage inherits HorizontalLayout {
                     note: @tr("Prepares results during natural pauses"),
                     reason: root.release-mode-locked ? root.release-mode-note : "",
                 },
-                { value: "efficient", label: @tr("Lower resource use"), note: @tr("Less GPU and battery, slightly slower") },
+                {
+                    value: "efficient",
+                    label: @tr("Lower resource use"),
+                    note: @tr("Up to two preparation passes during pauses per recording"),
+                },
             ];
             chosen(value) => { root.set-release-mode(value); }
         }

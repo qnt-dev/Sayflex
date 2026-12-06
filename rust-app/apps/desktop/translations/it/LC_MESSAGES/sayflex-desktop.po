@@ -636,8 +636,8 @@ msgstr "Coreano"
 msgid "Latest transcript copied. Shift+Insert is ready."
 msgstr "Ultima trascrizione copiata. Maiusc+Ins è pronto."
 
-msgid "Less GPU and battery, slightly slower"
-msgstr "Meno GPU e batteria, leggermente più lento"
+msgid "Up to two preparation passes during pauses per recording"
+msgstr "Fino a due passaggi di preparazione nelle pause di ogni registrazione"
 
 msgid "Level bars beside a studio microphone"
 msgstr "Barre di livello accanto a un microfono da studio"
@@ -765,8 +765,8 @@ msgstr "Non ancora installato"
 msgid "none selected"
 msgstr "Nessuno selezionato"
 
-msgid "Not available on the CPU engine: one pass at a time, and a preview is time the transcript waits."
-msgstr "Non disponibile sul motore della CPU: un passaggio alla volta e un'anteprima è il tempo di attesa della trascrizione."
+msgid "Fast response requires GPU acceleration."
+msgstr "La risposta rapida richiede l'accelerazione GPU."
 
 msgid "Not installed"
 msgstr "Non installato"

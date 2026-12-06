@@ -302,7 +302,7 @@ ProviderKeyRequired|A key is needed. To remove the one already stored, use Remov
 ProviderFieldRequired|{field} is needed as well as the key.
 ProviderEndpointHttps|The endpoint must be HTTPS: the key and the audio both travel in this request.
 BackendVerified|{backend} verified by warm-up. The preference above is where the search starts.
-CpuPreviewUnavailable|Not available on the CPU engine: one pass at a time, and a preview is time the transcript waits.
+FastResponseRequiresGpu|Fast response requires GPU acceleration.
 VisualFlowDetail|A point cloud that accelerates on voice onset
 VisualShownWhileRecording|{visual} · shown while recording
 DictateAction|Dictate

@@ -636,8 +636,8 @@ msgstr "한국어"
 msgid "Latest transcript copied. Shift+Insert is ready."
 msgstr "최근 받아쓰기 텍스트를 복사했습니다. Shift+Insert를 사용할 수 있습니다."
 
-msgid "Less GPU and battery, slightly slower"
-msgstr "GPU 및 배터리 사용량이 적고, 속도가 약간 느림"
+msgid "Up to two preparation passes during pauses per recording"
+msgstr "녹음당 말이 멈춘 구간에서 최대 두 번 미리 처리"
 
 msgid "Level bars beside a studio microphone"
 msgstr "스튜디오 마이크 옆의 레벨 바"
@@ -765,8 +765,8 @@ msgstr "아직 설치된 항목 없음"
 msgid "none selected"
 msgstr "선택된 항목 없음"
 
-msgid "Not available on the CPU engine: one pass at a time, and a preview is time the transcript waits."
-msgstr "CPU 엔진에서는 사용할 수 없습니다. 한 번에 하나씩 전달되며 미리 보기는 기록이 기다리는 시간입니다."
+msgid "Fast response requires GPU acceleration."
+msgstr "빠른 응답에는 GPU 가속이 필요합니다."
 
 msgid "Not installed"
 msgstr "설치되지 않음"

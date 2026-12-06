@@ -636,8 +636,8 @@ msgstr "Корейська"
 msgid "Latest transcript copied. Shift+Insert is ready."
 msgstr "Останню розшифровку скопійовано. Shift+Insert готовий."
 
-msgid "Less GPU and battery, slightly slower"
-msgstr "Менше навантаження на графічний процесор та акумулятор, трохи повільніше"
+msgid "Up to two preparation passes during pauses per recording"
+msgstr "До двох проходів підготовки в паузах кожного запису"
 
 msgid "Level bars beside a studio microphone"
 msgstr "Смуги рівнів біля студійного мікрофона"
@@ -765,8 +765,8 @@ msgstr "Ще не встановлено"
 msgid "none selected"
 msgstr "Не вибрано"
 
-msgid "Not available on the CPU engine: one pass at a time, and a preview is time the transcript waits."
-msgstr "Недоступно на механізмі CPU: один проход за раз, а попередній перегляд – це час очікування стенограми."
+msgid "Fast response requires GPU acceleration."
+msgstr "Для швидкої відповіді потрібне прискорення GPU."
 
 msgid "Not installed"
 msgstr "Не встановлено"

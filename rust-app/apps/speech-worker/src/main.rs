@@ -49,11 +49,11 @@ use transcription::TranscriptionCommand;
 ///
 /// The CPU build always uses the bounded efficient profile. Accelerated
 /// builds may opt into unlimited eligible previews.
-const SPECULATION_IS_AFFORDABLE: bool = cfg!(any(feature = "cuda", feature = "vulkan"));
+const FAST_RELEASE_SUPPORTED: bool = cfg!(any(feature = "cuda", feature = "vulkan"));
 
-/// Whether the fast-release profile is available on this build.
-const fn previews_allowed(requested: bool) -> bool {
-    requested && SPECULATION_IS_AFFORDABLE
+/// Whether the user requested the fast-release profile and this build supports it.
+const fn fast_release_enabled(requested: bool) -> bool {
+    requested && FAST_RELEASE_SUPPORTED
 }
 
 /// The router owns every cloud-first request and every request for which the
@@ -246,7 +246,7 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
         inference.clone(),
     )?;
     let mut output_mode = SpeechOutputMode::OriginalLanguage;
-    let mut fast_release_previews = previews_allowed(true);
+    let mut fast_release_previews = fast_release_enabled(true);
     let mut selected_model_id = catalog.default_model.clone();
     let mut local_model_enabled = true;
     let mut capturing_session = None;
@@ -326,7 +326,7 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
                 transcription.send(TranscriptionCommand::SetLanguage(
                     requested_dictation_language,
                 ));
-                fast_release_previews = previews_allowed(requested_fast_release_previews);
+                fast_release_previews = fast_release_enabled(requested_fast_release_previews);
                 selected_model_id = if catalog.find(&requested).is_some() {
                     requested
                 } else {
@@ -543,7 +543,7 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
                 transcription.send(TranscriptionCommand::SetLanguage(language));
             }
             SpeechWorkerCommand::SetFastReleasePreviews { enabled } => {
-                fast_release_previews = previews_allowed(enabled);
+                fast_release_previews = fast_release_enabled(enabled);
             }
             SpeechWorkerCommand::GetHistory { limit } => {
                 let _ = history.send(HistoryCommand::Latest { limit });
@@ -669,25 +669,22 @@ fn elapsed_ms(started: Instant) -> u64 {
 
 #[cfg(test)]
 mod speculation_policy_tests {
-    use super::{SPECULATION_IS_AFFORDABLE, previews_allowed, use_routing_actor};
+    use super::{FAST_RELEASE_SUPPORTED, fast_release_enabled, use_routing_actor};
 
     #[test]
-    fn the_setting_can_switch_previews_off_but_never_back_on_where_they_cost_too_much() {
-        assert!(!previews_allowed(false), "off is always off");
+    fn fast_release_requires_the_preference_and_a_supported_build() {
+        assert!(!fast_release_enabled(false));
         assert_eq!(
-            previews_allowed(true),
-            SPECULATION_IS_AFFORDABLE,
-            "asking for previews only gets them on a build that can afford them"
+            fast_release_enabled(true),
+            FAST_RELEASE_SUPPORTED,
+            "only GPU worker builds can use the fast-release profile"
         );
     }
 
     #[test]
-    fn the_cpu_build_keeps_the_efficient_preview_budget() {
+    fn cpu_build_uses_the_efficient_profile_even_if_fast_release_is_requested() {
         if cfg!(not(any(feature = "cuda", feature = "vulkan"))) {
-            assert!(
-                !previews_allowed(true),
-                "one inference actor, and the final job waits behind every preview"
-            );
+            assert!(!fast_release_enabled(true));
         }
     }
 
