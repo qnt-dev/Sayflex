@@ -1853,6 +1853,15 @@ msgstr "{model} · Preparando el modelo de voz instalado."
 msgid "The selected speech model is not installed."
 msgstr "El modelo de voz seleccionado no está instalado."
 
+msgid "Checking files"
+msgstr "Comprobando archivos"
+
+msgid "Files not verified"
+msgstr "Archivos sin verificar"
+
+msgid "Cancelling installation…"
+msgstr "Cancelando la instalación…"
+
 msgid "View download"
 msgstr "Ver descarga"
 

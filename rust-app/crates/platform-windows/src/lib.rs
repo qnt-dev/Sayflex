@@ -471,6 +471,10 @@ impl SingleInstanceGuard {
     pub fn acquire(_name: &str) -> Result<Option<Self>, String> {
         Ok(Some(Self))
     }
+
+    pub fn acquire_exclusive(_name: &str) -> Result<Option<Self>, String> {
+        Ok(Some(Self))
+    }
 }
 
 /// Make a fatal desktop initialization failure visible even before a UI exists.

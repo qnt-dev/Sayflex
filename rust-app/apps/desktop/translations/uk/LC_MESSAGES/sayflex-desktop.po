@@ -1853,6 +1853,15 @@ msgstr "{model} · Готуємо встановлену мовленнєву м
 msgid "The selected speech model is not installed."
 msgstr "Вибрану мовленнєву модель не встановлено."
 
+msgid "Checking files"
+msgstr "Перевірка файлів"
+
+msgid "Files not verified"
+msgstr "Файли не перевірено"
+
+msgid "Cancelling installation…"
+msgstr "Скасовуємо встановлення…"
+
 msgid "View download"
 msgstr "Переглянути завантаження"
 

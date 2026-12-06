@@ -11,8 +11,8 @@ use thiserror::Error;
 use crate::{
     ModelDescriptor,
     artifact_verification::{
-        FileStamp, changed_during_verification, tolerate_read_only_receipt_cache, verify_file,
-        write_receipt,
+        FileStamp, changed_during_verification, tolerate_read_only_receipt_cache,
+        verify_file_with_activity, write_receipt,
     },
 };
 
@@ -77,6 +77,15 @@ impl ModelInstaller {
     }
 
     pub fn is_installed(&self, model: &ModelDescriptor) -> Result<bool, ModelInstallError> {
+        self.is_installed_with_activity(model, || {})
+    }
+
+    /// Like [`Self::is_installed`], with an activity signal after each chunk hashed.
+    pub fn is_installed_with_activity(
+        &self,
+        model: &ModelDescriptor,
+        activity: impl FnMut(),
+    ) -> Result<bool, ModelInstallError> {
         let path = self.model_path(model);
         let mut file = match File::open(&path) {
             Ok(file) => file,
@@ -87,7 +96,12 @@ impl ModelInstaller {
         if stamp.is_some_and(|stamp| verification_receipt_matches(&path, model, stamp)) {
             return Ok(true);
         }
-        match verify_file(&mut file, model.artifact.bytes, &model.artifact.sha256) {
+        match verify_file_with_activity(
+            &mut file,
+            model.artifact.bytes,
+            &model.artifact.sha256,
+            activity,
+        ) {
             Ok(stamp) => {
                 if let Some(stamp) = stamp {
                     if FileStamp::for_path(&path) != Some(stamp) {
@@ -113,10 +127,24 @@ impl ModelInstaller {
         &self,
         model: &ModelDescriptor,
         fetcher: &dyn ArtifactFetcher,
+        progress: impl FnMut(DownloadProgress),
+    ) -> Result<PathBuf, ModelInstallError> {
+        self.ensure_installed_with_activity(model, fetcher, progress, || {})
+    }
+
+    /// Like [`Self::ensure_installed`], with separate activity during file verification.
+    /// Download progress still represents received bytes and installation phases.
+    pub fn ensure_installed_with_activity(
+        &self,
+        model: &ModelDescriptor,
+        fetcher: &dyn ArtifactFetcher,
         mut progress: impl FnMut(DownloadProgress),
+        mut activity: impl FnMut(),
     ) -> Result<PathBuf, ModelInstallError> {
         let final_path = self.model_path(model);
-        if self.is_installed(model)? || restore_previous_model(&final_path, model)? {
+        if self.is_installed_with_activity(model, &mut activity)?
+            || restore_previous_model(&final_path, model, &mut activity)?
+        {
             progress(DownloadProgress {
                 phase: InstallPhase::Ready,
                 bytes_received: model.artifact.bytes,
@@ -147,7 +175,12 @@ impl ModelInstaller {
                 total_bytes: model.artifact.bytes,
             });
             let mut file = open_for_verification(&temporary_path, true)?;
-            let mut stamp = verify_file(&mut file, model.artifact.bytes, &model.artifact.sha256)?;
+            let mut stamp = verify_file_with_activity(
+                &mut file,
+                model.artifact.bytes,
+                &model.artifact.sha256,
+                &mut activity,
+            )?;
             progress(DownloadProgress {
                 phase: InstallPhase::Installing,
                 bytes_received: model.artifact.bytes,
@@ -158,7 +191,12 @@ impl ModelInstaller {
                 // the staging path across the progress callback.
                 drop(file);
                 file = open_for_verification(&temporary_path, true)?;
-                stamp = verify_file(&mut file, model.artifact.bytes, &model.artifact.sha256)?;
+                stamp = verify_file_with_activity(
+                    &mut file,
+                    model.artifact.bytes,
+                    &model.artifact.sha256,
+                    &mut activity,
+                )?;
             }
             // Flush the same handle that supplied the verified bytes.
             file.sync_all()?;
@@ -167,7 +205,7 @@ impl ModelInstaller {
             }
             let destination = &final_path;
             let published_stamp = install_verified_file(&temporary_path, destination, || {
-                confirm_published_model(destination, &file, stamp, model)
+                confirm_published_model(destination, &file, stamp, model, &mut activity)
             })?;
             if let Some(stamp) = published_stamp {
                 write_verification_receipt(&final_path, model, stamp)?;
@@ -341,6 +379,7 @@ fn confirm_published_model(
     verified_file: &File,
     stamp: Option<FileStamp>,
     model: &ModelDescriptor,
+    activity: impl FnMut(),
 ) -> Result<Option<FileStamp>, ModelInstallError> {
     let mut published = File::open(destination)?;
     let current = FileStamp::for_file(&published, &published.metadata()?);
@@ -350,19 +389,30 @@ fn confirm_published_model(
     {
         return Ok(Some(after));
     }
-    verify_file(&mut published, model.artifact.bytes, &model.artifact.sha256)
+    verify_file_with_activity(
+        &mut published,
+        model.artifact.bytes,
+        &model.artifact.sha256,
+        activity,
+    )
 }
 
 fn restore_previous_model(
     final_path: &Path,
     model: &ModelDescriptor,
+    mut activity: impl FnMut(),
 ) -> Result<bool, ModelInstallError> {
     let backup_path = final_path.with_extension("previous");
     if !regular_backup_exists(&backup_path)? {
         return Ok(false);
     }
     let mut file = open_for_verification(&backup_path, false)?;
-    let stamp = match verify_file(&mut file, model.artifact.bytes, &model.artifact.sha256) {
+    let stamp = match verify_file_with_activity(
+        &mut file,
+        model.artifact.bytes,
+        &model.artifact.sha256,
+        &mut activity,
+    ) {
         Ok(stamp) => stamp,
         Err(
             ModelInstallError::ChecksumMismatch { .. } | ModelInstallError::SizeMismatch { .. },
@@ -375,7 +425,7 @@ fn restore_previous_model(
         return Err(changed_during_verification());
     }
     fs::rename(&backup_path, final_path)?;
-    match confirm_published_model(final_path, &file, stamp, model) {
+    match confirm_published_model(final_path, &file, stamp, model, activity) {
         Ok(Some(stamp)) => {
             tolerate_read_only_receipt_cache(write_verification_receipt(final_path, model, stamp))?;
         }
@@ -466,9 +516,12 @@ mod tests {
     use std::{fs, io::Write, path::Path};
 
     use rust_speech_api::{ComputeBackend, SpeechEngineKind};
+    use sha2::{Digest, Sha256};
     use tempfile::tempdir;
 
-    use super::{ArtifactFetcher, DownloadProgress, ModelInstallError, ModelInstaller};
+    use super::{
+        ArtifactFetcher, DownloadProgress, InstallPhase, ModelInstallError, ModelInstaller,
+    };
     use crate::{ModelArtifact, ModelDescriptor, ModelTier};
 
     struct BytesFetcher(Vec<u8>);
@@ -545,14 +598,57 @@ mod tests {
         let directory = tempdir().unwrap();
         let installer = ModelInstaller::new(directory.path().to_owned());
         let model = model();
+        let mut phases = Vec::new();
+        let mut hashed_chunks = 0;
 
         let path = installer
-            .ensure_installed(&model, &BytesFetcher(b"hello".to_vec()), |_| {})
+            .ensure_installed_with_activity(
+                &model,
+                &BytesFetcher(b"hello".to_vec()),
+                |progress| phases.push(progress.phase),
+                || hashed_chunks += 1,
+            )
             .unwrap();
 
         assert_eq!(fs::read(path).unwrap(), b"hello");
         assert!(installer.is_installed(&model).unwrap());
         assert!(super::verification_receipt_path(&installer.model_path(&model)).exists());
+        assert!(hashed_chunks > 0);
+        assert_eq!(
+            phases,
+            [
+                InstallPhase::Downloading,
+                InstallPhase::Verifying,
+                InstallPhase::Installing,
+                InstallPhase::Ready,
+            ]
+        );
+    }
+
+    #[test]
+    fn verification_signals_activity_only_after_hashing_file_chunks() {
+        let directory = tempdir().unwrap();
+        let installer = ModelInstaller::new(directory.path().to_owned());
+        let payload = vec![42_u8; 1024 * 1024 + 1];
+        let mut model = model();
+        model.artifact.bytes = payload.len() as u64;
+        model.artifact.sha256 = format!("{:x}", Sha256::digest(&payload));
+        let mut hashed_chunks = 0;
+
+        assert!(
+            !installer
+                .is_installed_with_activity(&model, || hashed_chunks += 1)
+                .unwrap()
+        );
+        assert_eq!(hashed_chunks, 0);
+
+        fs::write(installer.model_path(&model), payload).unwrap();
+        assert!(
+            installer
+                .is_installed_with_activity(&model, || hashed_chunks += 1)
+                .unwrap()
+        );
+        assert!(hashed_chunks >= 2);
     }
 
     #[test]
@@ -705,13 +801,15 @@ mod tests {
             }
             fs::write(&backup, b"hello").unwrap();
             fs::write(&partial, b"hel").unwrap();
+            let mut hashed_chunks = 0;
 
             let restored = installer
-                .ensure_installed(&model, &NoDownload, |_| {})
+                .ensure_installed_with_activity(&model, &NoDownload, |_| {}, || hashed_chunks += 1)
                 .unwrap();
 
             assert_eq!(restored, final_path);
             assert!(installer.is_installed(&model).unwrap());
+            assert!(hashed_chunks > 0);
             assert!(!backup.exists());
             assert_eq!(fs::read(partial).unwrap(), b"hel");
         }

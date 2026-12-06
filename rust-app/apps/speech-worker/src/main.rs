@@ -7,13 +7,14 @@ mod history;
 mod history_actor;
 mod inference;
 mod model_actor;
+mod model_io;
 mod speculation;
 mod transcription;
 mod transcription_mailbox;
 mod vad;
 
 use std::{
-    env, fs,
+    env,
     io::{self, BufRead, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
     sync::mpsc::{self, Sender},
@@ -26,8 +27,8 @@ use audio::{AudioRecorder, RecordedAudio, RecordingStop};
 use engine::WhisperEngine;
 use history_actor::HistoryCommand;
 use inference::InferenceHandle;
-use model_actor::{ModelCommand, model_summaries};
-use rust_model_manager::{BuiltInCatalog, HttpFetcher, ModelCatalog, ModelInstaller};
+use model_actor::{EnsureMode, ModelCommand, catalog_summaries};
+use rust_model_manager::{BuiltInCatalog, ModelCatalog, ModelInstaller};
 use rust_protocol::{
     PROTOCOL_VERSION, SessionId, SpeechOutputMode, SpeechWorkerCommand, SpeechWorkerEvent,
     Transcript, TranscriptionLatency,
@@ -65,6 +66,9 @@ const fn use_routing_actor(local_model_enabled: bool, router_prefers_cloud: bool
 
 fn main() -> Result<()> {
     rust_platform_windows::configure_safe_dll_search()?;
+    if env::args().nth(1).as_deref() == Some(model_io::HELPER_ARG) {
+        return model_io::run_helper();
+    }
     // Asked by the release check, which otherwise has no way to find out what a
     // packaged worker speaks short of driving a whole handshake.
     if env::args().any(|argument| argument == "--build-id") {
@@ -206,18 +210,14 @@ pub(crate) enum WorkerInput {
 }
 
 fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
-    let data_root = application_data_root();
-    fs::create_dir_all(&data_root)?;
-    let models_root = data_root.join("models");
-    let history_path = data_root.join("history.json");
     let catalog = BuiltInCatalog::load()?;
-    let installer = ModelInstaller::new(models_root);
-    let fetcher = HttpFetcher::new("model-manager")?;
-    let history_actor = history_actor::start(history_path, events.clone())?;
-    let history = history_actor.commands();
+    let data_root = application_data_root();
     if protocol_smoke {
+        let installer = ModelInstaller::new(data_root.join("models"));
         return run_protocol_smoke(&events, &catalog, &installer);
     }
+    let history_actor = history_actor::start(data_root.join("history.json"), events.clone())?;
+    let history = history_actor.commands();
     let (worker_inputs, inputs) = mpsc::channel();
     let mut recorder = AudioRecorder::new(events.clone(), worker_inputs.clone());
     thread::Builder::new()
@@ -234,8 +234,7 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
     let inference = InferenceHandle::start(events.clone(), history.clone())?;
     let models = model_actor::start(
         catalog.clone(),
-        installer.clone(),
-        fetcher,
+        data_root.join("models"),
         events.clone(),
         inference.clone(),
     )?;
@@ -334,18 +333,25 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
                     catalog.default_model.clone()
                 };
                 local_model_enabled = prepare_local_model;
+                models.cancel();
                 let _ = events.send(SpeechWorkerEvent::Ready {
                     protocol_version: PROTOCOL_VERSION,
                     selected_model_id: selected_model_id.clone(),
-                    models: model_summaries(&catalog, &installer, &selected_model_id),
+                    models: catalog_summaries(&catalog, &selected_model_id),
+                });
+                if !local_model_enabled {
+                    models.send(ModelCommand::Deactivate);
+                }
+                models.send(ModelCommand::Inventory {
+                    selected_model_id: selected_model_id.clone(),
                 });
                 if local_model_enabled {
                     models.send(ModelCommand::Ensure {
                         catalog_id: selected_model_id.clone(),
-                        announce_selection: false,
+                        mode: EnsureMode::Prepare {
+                            announce_selection: false,
+                        },
                     });
-                } else {
-                    models.deactivate();
                 }
             }
             SpeechWorkerCommand::Begin {
@@ -444,10 +450,14 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
                 }
             }
             SpeechWorkerCommand::EnsureModel { catalog_id } => {
-                models.send(ModelCommand::Ensure {
-                    catalog_id,
-                    announce_selection: false,
-                });
+                let mode = if local_model_enabled && catalog_id == selected_model_id {
+                    EnsureMode::Prepare {
+                        announce_selection: false,
+                    }
+                } else {
+                    EnsureMode::DownloadOnly
+                };
+                models.send(ModelCommand::Ensure { catalog_id, mode });
             }
             SpeechWorkerCommand::CancelModelInstall => models.cancel(),
             SpeechWorkerCommand::SetTranscriptionProviders { providers } => {
@@ -459,7 +469,9 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
                     if enable_local {
                         models.send(ModelCommand::Ensure {
                             catalog_id: selected_model_id.clone(),
-                            announce_selection: false,
+                            mode: EnsureMode::Prepare {
+                                announce_selection: false,
+                            },
                         });
                     } else {
                         models.deactivate();
@@ -482,6 +494,15 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
                 transcription.send(TranscriptionCommand::ReportStatus);
             }
             SpeechWorkerCommand::SelectModel { catalog_id } => {
+                if catalog.find(&catalog_id).is_none() {
+                    let _ = events.send(SpeechWorkerEvent::Failed {
+                        session_id: None,
+                        code: "model_select".to_owned(),
+                        message: format!("unknown model: {catalog_id}"),
+                        retryable: false,
+                    });
+                    continue;
+                }
                 // Choosing another model abandons an installation that is
                 // still running for the previous one.
                 models.cancel();
@@ -489,7 +510,13 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
                 if local_model_enabled {
                     models.send(ModelCommand::Ensure {
                         catalog_id,
-                        announce_selection: true,
+                        mode: EnsureMode::Prepare {
+                            announce_selection: true,
+                        },
+                    });
+                } else {
+                    models.send(ModelCommand::Inventory {
+                        selected_model_id: catalog_id,
                     });
                 }
             }
@@ -503,7 +530,7 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
                         retryable: true,
                     });
                 } else {
-                    models.remove(catalog_id, selected_model_id.clone());
+                    models.remove(catalog_id);
                 }
             }
             SpeechWorkerCommand::SetOutputMode {
@@ -531,8 +558,7 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
         }
     }
 
-    models.cancel();
-    models.send(ModelCommand::Shutdown);
+    models.shutdown();
     transcription.send(TranscriptionCommand::Shutdown);
     speculation.shutdown();
     inference.shutdown();
@@ -594,10 +620,14 @@ fn run_protocol_smoke(
                 } else {
                     catalog.default_model.clone()
                 };
+                let mut models = catalog_summaries(catalog, &selected_model_id);
+                for (summary, model) in models.iter_mut().zip(&catalog.models) {
+                    summary.installed = installer.is_installed(model).unwrap_or(false);
+                }
                 let _ = events.send(SpeechWorkerEvent::Ready {
                     protocol_version: PROTOCOL_VERSION,
-                    selected_model_id: selected_model_id.clone(),
-                    models: model_summaries(catalog, installer, &selected_model_id),
+                    selected_model_id,
+                    models,
                 });
             }
             SpeechWorkerCommand::Begin { session_id, .. }

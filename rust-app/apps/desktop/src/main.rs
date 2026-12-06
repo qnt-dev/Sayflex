@@ -1010,6 +1010,37 @@ impl SpeechInstallFailure {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpeechInventoryCheck {
+    Pending,
+    Failed,
+}
+
+impl SpeechInventoryCheck {
+    fn label(self) -> UiText {
+        match self {
+            Self::Pending => UiText::CheckingSpeechModelFiles,
+            Self::Failed => UiText::SpeechModelFilesUnverified,
+        }
+    }
+}
+
+struct SpeechInstallAttempt {
+    catalog_id: String,
+    request_id: RequestId,
+    cancelling: bool,
+}
+
+impl SpeechInstallAttempt {
+    fn label(&self) -> UiText {
+        if self.cancelling {
+            UiText::CancellingSpeechModelInstall
+        } else {
+            UiText::OverviewSpeechInstalling
+        }
+    }
+}
+
 struct AppState {
     registry: SessionRegistry,
     targets: HashMap<SessionId, TargetSnapshot>,
@@ -1018,6 +1049,7 @@ struct AppState {
     history: Vec<HistoryEntry>,
     history_loaded: bool,
     models: Vec<ModelSummary>,
+    speech_inventory_check: Option<SpeechInventoryCheck>,
     selected_model_id: String,
     speech_loaded_model_id: Option<String>,
     speech_backend_preference: SpeechBackendPreference,
@@ -1050,7 +1082,7 @@ struct AppState {
     /// Whisper model that route will never reach.
     speech_worker_ready: bool,
     speech_ready: bool,
-    speech_install_attempt: Option<(String, RequestId)>,
+    speech_install_attempt: Option<SpeechInstallAttempt>,
     speech_install_failure: Option<SpeechInstallFailure>,
     /// A user-requested memory release keeps the installed selection. The
     /// next local dictation may therefore start the worker's lazy reload.
@@ -1173,6 +1205,7 @@ impl AppState {
             history: Vec::new(),
             history_loaded: false,
             models: Vec::new(),
+            speech_inventory_check: None,
             selected_model_id,
             speech_loaded_model_id: None,
             speech_backend_preference: saved_settings.speech_backend_preference,
@@ -1340,7 +1373,26 @@ impl AppState {
         if self.selected_model_id == catalog_id {
             self.speech_install_failure = None;
         }
-        self.speech_install_attempt = Some((catalog_id, request_id));
+        self.speech_install_attempt = Some(SpeechInstallAttempt {
+            catalog_id,
+            request_id,
+            cancelling: false,
+        });
+    }
+
+    fn apply_speech_inventory(&mut self, mut models: Vec<ModelSummary>) {
+        // The user can choose another model while an inventory request runs.
+        for model in &mut models {
+            model.selected = model.catalog_id == self.selected_model_id;
+        }
+        self.models = models;
+        self.speech_inventory_check = None;
+    }
+
+    fn speech_install_for(&self, catalog_id: &str) -> Option<&SpeechInstallAttempt> {
+        self.speech_install_attempt
+            .as_ref()
+            .filter(|attempt| attempt.catalog_id == catalog_id)
     }
 
     fn selected_speech_install_failure(&self) -> Option<&SpeechInstallFailure> {
@@ -6818,6 +6870,10 @@ fn handle_input_event(event: InputHostEvent, runtime: &RuntimeUi) {
                 }
                 let message = if !worker_ready {
                     UiText::SpeechServiceStarting
+                } else if waits_for_local
+                    && app.speech_inventory_check == Some(SpeechInventoryCheck::Pending)
+                {
+                    UiText::CheckingSpeechModelFiles
                 } else if waits_for_local {
                     UiText::SpeechModelPreparing
                 } else {
@@ -8621,8 +8677,8 @@ fn handle_speech_install_terminal_event(
         let mut app = state.borrow_mut();
         if app
             .speech_install_attempt
-            .take_if(|(active_model, active_request)| {
-                active_model.as_str() == catalog_id.as_str() && *active_request == *request_id
+            .take_if(|attempt| {
+                attempt.catalog_id == *catalog_id && attempt.request_id == *request_id
             })
             .is_none()
         {
@@ -8689,10 +8745,13 @@ fn handle_speech_event(
                 state.speech_install_attempt = None;
                 state.speech_install_failure = None;
                 state.selected_model_id = selected_model_id;
-                state.models = models;
+                state.apply_speech_inventory(models);
+                state.speech_inventory_check = Some(SpeechInventoryCheck::Pending);
             }
             sync_models(settings, state);
-            if state.borrow().local_speech_enabled() {
+            if state.borrow().speech_path_ready() {
+                settings_view::sync_idle_status(settings, state);
+            } else if state.borrow().local_speech_enabled() {
                 set_runtime_status(settings, state_text(state, UiText::PreparingModel));
                 set_indicator_status(settings, state_text(state, UiText::LoadingSpeechEngine));
             } else {
@@ -8707,6 +8766,19 @@ fn handle_speech_event(
                 limit: HISTORY_LIMIT,
             });
         }
+        SpeechWorkerEvent::ModelInventory { models } => {
+            state.borrow_mut().apply_speech_inventory(models);
+            sync_models(settings, state);
+            settings_view::sync_idle_status(settings, state);
+        }
+        SpeechWorkerEvent::ModelInventoryFailed { message } => {
+            rust_app_core::diagnostics::log_line(&format!(
+                "speech_model inventory=failed error={message}"
+            ));
+            state.borrow_mut().speech_inventory_check = Some(SpeechInventoryCheck::Failed);
+            sync_models(settings, state);
+            settings_view::sync_idle_status(settings, state);
+        }
         SpeechWorkerEvent::ModelInstallStarted {
             catalog_id,
             request_id,
@@ -8719,8 +8791,8 @@ fn handle_speech_event(
                 app.begin_speech_model_install(catalog_id, request_id);
                 preparing
             };
+            sync_models(settings, state);
             if preparing_selected_model {
-                sync_models(settings, state);
                 set_runtime_status(settings, state_text(state, UiText::PreparingModel));
                 set_indicator_status(
                     settings,
@@ -8736,6 +8808,13 @@ fn handle_speech_event(
             downloaded_bytes,
             total_bytes,
         } => {
+            if state
+                .borrow()
+                .speech_install_for(&catalog_id)
+                .is_some_and(|attempt| attempt.cancelling)
+            {
+                return;
+            }
             // The row this belongs to can show it, which is where a progress
             // figure is actually useful. Reporting it only as a status line
             // left the list saying "Not installed" about a file that was
@@ -8766,7 +8845,7 @@ fn handle_speech_event(
                 let mut state = state.borrow_mut();
                 state
                     .speech_install_attempt
-                    .take_if(|(active_model, _)| active_model.as_str() == catalog_id.as_str());
+                    .take_if(|attempt| attempt.catalog_id == catalog_id);
                 if let Some(model) = state
                     .models
                     .iter_mut()
@@ -8776,14 +8855,18 @@ fn handle_speech_event(
                 }
             }
             sync_models(settings, state);
+            settings_view::sync_idle_status(settings, state);
         }
         SpeechWorkerEvent::LocalModelState { catalog_id, loaded } => {
             {
                 let mut app = state.borrow_mut();
                 app.speech_loaded_model_id = loaded.then_some(catalog_id).flatten();
-                app.speech_ready = loaded && app.local_speech_enabled();
+                let selected_is_loaded = app.speech_loaded_model_id.as_deref()
+                    == Some(app.selected_model_id.as_str())
+                    && app.local_speech_enabled();
+                app.speech_ready &= selected_is_loaded;
                 app.speech_unloading = false;
-                if loaded {
+                if app.speech_ready {
                     app.speech_reload_on_next_use = false;
                 }
             }
@@ -8798,7 +8881,17 @@ fn handle_speech_event(
             {
                 let mut app = state.borrow_mut();
                 app.removing_models.remove(&catalog_id);
-                app.models = models;
+                if models.is_empty() {
+                    if let Some(model) = app
+                        .models
+                        .iter_mut()
+                        .find(|row| row.catalog_id == catalog_id)
+                    {
+                        model.installed = false;
+                    }
+                } else {
+                    app.apply_speech_inventory(models);
+                }
                 if app.speech_loaded_model_id.as_deref() == Some(catalog_id.as_str()) {
                     app.speech_loaded_model_id = None;
                     app.speech_ready = false;
@@ -8823,7 +8916,11 @@ fn handle_speech_event(
             ..
         } => {
             finish_download(state, &catalog_id);
-            if !state.borrow().local_speech_enabled() {
+            let current_local_model = {
+                let app = state.borrow();
+                app.local_speech_enabled() && app.selected_model_id == catalog_id
+            };
+            if !current_local_model {
                 {
                     let mut state = state.borrow_mut();
                     if let Some(model) = state
@@ -8833,15 +8930,9 @@ fn handle_speech_event(
                     {
                         model.installed = true;
                     }
-                    state.speech_ready = false;
                 }
                 sync_models(settings, state);
                 sync_action_settings(settings, state);
-                set_runtime_status(settings, state_text(state, UiText::CloudSpeechReady));
-                set_indicator_status(
-                    settings,
-                    state_text(state, UiText::CloudSpeechLocalDisabled),
-                );
                 rust_app_core::diagnostics::log_line(&format!(
                     "speech_model state=stale_ready_ignored model={catalog_id}"
                 ));
@@ -8898,11 +8989,9 @@ fn handle_speech_event(
                 {
                     model.installed = true;
                 }
-                if catalog_id == state.selected_model_id {
-                    state.speech_ready = true;
-                    state.speech_reload_on_next_use = false;
-                    state.speech_unloading = false;
-                }
+                state.speech_ready = true;
+                state.speech_reload_on_next_use = false;
+                state.speech_unloading = false;
             }
             sync_models(settings, state);
             sync_action_settings(settings, state);
@@ -8922,18 +9011,19 @@ fn handle_speech_event(
             ));
         }
         SpeechWorkerEvent::ModelSelected { catalog_id } => {
+            if state.borrow().selected_model_id != catalog_id {
+                return;
+            }
             finish_download(state, &catalog_id);
             {
                 let mut state = state.borrow_mut();
-                state.selected_model_id.clone_from(&catalog_id);
                 for model in &mut state.models {
                     model.selected = model.catalog_id == catalog_id;
                 }
-                state.speech_ready = state.local_speech_enabled();
             }
             let _ = save_settings(&state.borrow());
             sync_models(settings, state);
-            if state.borrow().local_speech_enabled() {
+            if state.borrow().speech_ready {
                 set_indicator_status(settings, state_text(state, UiText::SpeechModelSelected));
             }
         }

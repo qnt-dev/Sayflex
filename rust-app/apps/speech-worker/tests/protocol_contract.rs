@@ -27,17 +27,26 @@ const WORKER: &str = env!("CARGO_BIN_EXE_sayflex-speech-worker");
 struct Worker {
     child: Child,
     input: ChildStdin,
-    output: BufReader<ChildStdout>,
+    output: Option<BufReader<ChildStdout>>,
     _data_directory: tempfile::TempDir,
 }
 
 impl Worker {
     fn start() -> Self {
-        let data_directory = tempfile::tempdir().expect("isolated worker data directory");
+        Self::start_in(
+            tempfile::tempdir().expect("isolated worker data directory"),
+            true,
+        )
+    }
+
+    fn start_in(data_directory: tempfile::TempDir, smoke: bool) -> Self {
         let mut command = Command::new(WORKER);
+        if smoke {
+            command
+                .arg("--protocol-smoke")
+                .env("SAYFLEX_RUN_PROTOCOL_SMOKE", "1");
+        }
         command
-            .arg("--protocol-smoke")
-            .env("SAYFLEX_RUN_PROTOCOL_SMOKE", "1")
             .env("LOCALAPPDATA", data_directory.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -52,7 +61,7 @@ impl Worker {
         Self {
             child,
             input,
-            output,
+            output: Some(output),
             _data_directory: data_directory,
         }
     }
@@ -68,6 +77,8 @@ impl Worker {
     fn next_event(&mut self) -> serde_json::Value {
         let mut line = String::new();
         self.output
+            .as_mut()
+            .expect("the worker has an output stream")
             .read_line(&mut line)
             .expect("the worker writes one JSON document per line");
         assert!(
@@ -76,6 +87,105 @@ impl Worker {
         );
         serde_json::from_str(&line).expect("every line is a JSON document")
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn the_normal_worker_reports_ready_before_model_io_and_recovers_after_file_unlock() {
+    use std::{
+        fs::{self, OpenOptions},
+        os::windows::fs::OpenOptionsExt,
+        path::Path,
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use rust_app_core::product::{
+        DATA_DIRECTORY_NAME, TEST_CHANNEL_MARKER, TEST_DATA_DIRECTORY_NAME,
+    };
+
+    let data_directory = tempfile::tempdir().unwrap();
+    let profile = if Path::new(WORKER)
+        .with_file_name(TEST_CHANNEL_MARKER)
+        .is_file()
+    {
+        TEST_DATA_DIRECTORY_NAME
+    } else {
+        DATA_DIRECTORY_NAME
+    };
+    let models = data_directory.path().join(profile).join("models");
+    fs::create_dir_all(&models).unwrap();
+    let catalog = rust_model_manager::BuiltInCatalog::load().unwrap();
+    let selected = catalog.default_model.clone();
+    let fixture = models.join(&catalog.find(&selected).unwrap().artifact.file_name);
+    let locked_file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .share_mode(0)
+        .open(&fixture)
+        .unwrap();
+
+    let job = rust_platform_windows::WorkerJob::new().unwrap();
+    let mut worker = Worker::start_in(data_directory, false);
+    job.assign(&worker.child).unwrap();
+    let output = worker.output.take().unwrap();
+    let (events, received) = mpsc::channel();
+    thread::spawn(move || {
+        for line in output.lines() {
+            let event: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if events.send(event).is_err() {
+                break;
+            }
+        }
+    });
+    let wait_for = |expected: &str| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let event = received
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| panic!("expected {expected}: {error}"));
+            if event["type"] == expected {
+                return event;
+            }
+            assert_ne!(
+                event["type"], "model_inventory_failed",
+                "unexpected inventory failure: {event}"
+            );
+        }
+    };
+
+    worker.send(&serde_json::json!({
+        "type": "initialize",
+        "payload": {
+            "selected_model_id": selected,
+            "output_mode": "original_language",
+            "dictation_language": "auto",
+            "history_enabled": false,
+            "fast_release_previews": false,
+            "prepare_local_model": false
+        }
+    }));
+    let ready = wait_for("ready");
+    assert_eq!(
+        ready["payload"]["protocol_version"],
+        rust_protocol::PROTOCOL_VERSION
+    );
+    wait_for("model_inventory_failed");
+    drop(locked_file);
+
+    worker.send(
+        &serde_json::json!({ "type": "select_model", "payload": { "catalog_id": selected } }),
+    );
+    let inventory = wait_for("model_inventory");
+    let selected_row = inventory["payload"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["catalog_id"] == selected.as_str())
+        .expect("selected model stays in the inventory");
+    assert_eq!(selected_row["installed"], false);
+    worker.send(&serde_json::json!({ "type": "shutdown" }));
 }
 
 impl Drop for Worker {

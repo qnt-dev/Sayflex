@@ -7,6 +7,9 @@ OverviewSpeechInstallDetail|{model} · Download complete. Checking and installin
 OverviewSpeechPreparing|{model} · Preparing the installed speech model.
 OverviewSelectedSpeechMissing|The selected speech model is not installed.
 OverviewViewDownload|View download
+CheckingSpeechModelFiles|Checking files
+SpeechModelFilesUnverified|Files not verified
+CancellingSpeechModelInstall|Cancelling installation…
 OneInstalled|Installed: 1
 ManyInstalled|Installed: {count}
 NoCompatibleSpeechBackend|No compatible speech backend is active

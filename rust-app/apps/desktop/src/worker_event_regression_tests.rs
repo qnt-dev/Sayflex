@@ -257,8 +257,88 @@ fn speech_install_failure_and_cancel_replace_stale_preparing_footer() {
         .borrow_mut()
         .begin_speech_model_install("selected".into(), RequestId::new());
     super::sync_models(&settings.as_weak(), &state);
-    assert_eq!(settings.get_overview_statement(), "Starting up");
-    assert_eq!(settings.get_model_rows().row_data(0).unwrap().action, "");
+    assert_eq!(
+        settings.get_overview_statement(),
+        "Checking and installing speech model"
+    );
+    assert_eq!(
+        settings.get_model_rows().row_data(0).unwrap().action,
+        "Cancel"
+    );
+}
+
+#[test]
+fn speech_model_inventory_distinguishes_unchecked_files_and_keeps_current_selection() {
+    use std::{cell::RefCell, rc::Rc};
+
+    use rust_protocol::{ModelSummary, SpeechOutputMode, TranscriptionProviderStatus};
+    use slint::{ComponentHandle, Model};
+
+    use super::{
+        AppState, SavedSettings, SettingsWindow, SpeechBackend, SpeechInventoryCheck,
+        localization::UiLocale,
+    };
+
+    i_slint_backend_testing::init_no_event_loop();
+    let settings = SettingsWindow::new().unwrap();
+    slint::select_bundled_translation("en").unwrap();
+    let state = Rc::new(RefCell::new(AppState::new(
+        "chosen".into(),
+        SpeechOutputMode::OriginalLanguage,
+        SpeechBackend::Cpu,
+        &SavedSettings::default(),
+    )));
+    let model = |id: &str, installed: bool| ModelSummary {
+        catalog_id: id.into(),
+        display_name: id.into(),
+        description: String::new(),
+        size_bytes: 100,
+        installed,
+        selected: id == "old",
+        recommended: false,
+        supports_speech_translation: true,
+    };
+    {
+        let mut app = state.borrow_mut();
+        app.ui_locale = UiLocale::English;
+        app.input_ready = true;
+        app.speech_worker_ready = true;
+        app.models = vec![model("chosen", false), model("old", false)];
+        app.speech_inventory_check = Some(SpeechInventoryCheck::Pending);
+    }
+    super::sync_models(&settings.as_weak(), &state);
+    let row = settings.get_model_rows().row_data(0).unwrap();
+    assert_eq!(row.state, "Checking files");
+    assert!(row.action.is_empty());
+    assert_eq!(settings.get_overview_statement(), "Checking files");
+
+    {
+        let mut app = state.borrow_mut();
+        app.speech_inventory_check = Some(SpeechInventoryCheck::Failed);
+        app.transcription_providers
+            .push(TranscriptionProviderStatus {
+                id: "groq".into(),
+                position: 0,
+                enabled: true,
+                available: true,
+                has_credential: true,
+                detail: String::new(),
+                credential_hint: None,
+            });
+        assert!(app.speech_path_ready());
+    }
+    super::sync_models(&settings.as_weak(), &state);
+    let row = settings.get_model_rows().row_data(0).unwrap();
+    assert_eq!(row.state, "Files not verified");
+    assert_eq!(row.action, "Use");
+    assert_eq!(settings.get_overview_statement(), "Ready");
+
+    state
+        .borrow_mut()
+        .apply_speech_inventory(vec![model("chosen", true), model("old", false)]);
+    assert!(state.borrow().models[0].selected);
+    assert!(!state.borrow().models[1].selected);
+    assert!(state.borrow().speech_inventory_check.is_none());
 }
 
 #[test]

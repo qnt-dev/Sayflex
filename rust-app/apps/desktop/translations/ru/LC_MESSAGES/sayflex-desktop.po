@@ -1853,6 +1853,15 @@ msgstr "{model} · Подготавливаем установленную ре�
 msgid "The selected speech model is not installed."
 msgstr "Выбранная речевая модель не установлена."
 
+msgid "Checking files"
+msgstr "Проверка файлов"
+
+msgid "Files not verified"
+msgstr "Файлы не проверены"
+
+msgid "Cancelling installation…"
+msgstr "Отменяем установку…"
+
 msgid "View download"
 msgstr "Открыть загрузку"
 

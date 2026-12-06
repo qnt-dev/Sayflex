@@ -1853,6 +1853,15 @@ msgstr "{model} · 설치된 음성 모델을 준비하는 중입니다."
 msgid "The selected speech model is not installed."
 msgstr "선택한 음성 모델이 설치되지 않았습니다."
 
+msgid "Checking files"
+msgstr "파일 확인 중"
+
+msgid "Files not verified"
+msgstr "확인되지 않은 파일"
+
+msgid "Cancelling installation…"
+msgstr "설치 취소 중…"
+
 msgid "View download"
 msgstr "다운로드 보기"
 

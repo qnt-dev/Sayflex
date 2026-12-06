@@ -19,9 +19,22 @@ impl SingleInstanceGuard {
     /// instance is asked to show its window before this one exits: a click on
     /// the shortcut used to do nothing visible while SayFlex sat in the tray.
     pub fn acquire(name: &str) -> Result<Option<Self>, String> {
+        Self::acquire_named(name, true)
+    }
+
+    /// Takes an exclusive process guard without creating an activation event.
+    pub fn acquire_exclusive(name: &str) -> Result<Option<Self>, String> {
+        Self::acquire_named(name, false)
+    }
+
+    fn acquire_named(name: &str, activate: bool) -> Result<Option<Self>, String> {
         // Keep the auto-reset event alive before publishing the mutex so a
         // second launch can signal while the first is still preparing its UI.
-        let activation = create_activation_event(name);
+        let activation = if activate {
+            create_activation_event(name)
+        } else {
+            ptr::null_mut()
+        };
         let wide = wide(name);
         let mutex = unsafe { CreateMutexW(ptr::null(), 0, wide.as_ptr()) };
         let guard = Self { mutex, activation };
@@ -29,7 +42,9 @@ impl SingleInstanceGuard {
             return Err("Windows could not create the single-instance mutex".to_owned());
         }
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            signal_running_instance(name);
+            if activate {
+                signal_running_instance(name);
+            }
             return Ok(None);
         }
         Ok(Some(guard))

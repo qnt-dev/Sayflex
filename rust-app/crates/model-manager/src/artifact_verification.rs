@@ -52,6 +52,15 @@ pub(crate) fn verify_file(
     expected_bytes: u64,
     expected_sha256: &str,
 ) -> Result<Option<FileStamp>, ModelInstallError> {
+    verify_file_with_activity(file, expected_bytes, expected_sha256, || {})
+}
+
+pub(crate) fn verify_file_with_activity(
+    file: &mut File,
+    expected_bytes: u64,
+    expected_sha256: &str,
+    mut activity: impl FnMut(),
+) -> Result<Option<FileStamp>, ModelInstallError> {
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(
@@ -74,6 +83,7 @@ pub(crate) fn verify_file(
             break;
         }
         hasher.update(&buffer[..read]);
+        activity();
     }
 
     let actual = format!("{:x}", hasher.finalize());

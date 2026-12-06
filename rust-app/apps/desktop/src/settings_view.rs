@@ -37,10 +37,11 @@ use crate::{
     ActionPalette, AppState, AppTray, Fact, HISTORY_LIMIT, HistoryRow, HotkeyRow,
     MAX_TRANSLATION_BLUR_RADIUS, ModelRow, PendingCredential, PendingSelection, PendingTranslation,
     QueuedModelMatch, QueuedModelTranslation, RecordingOverlays, RuntimeEvent, SelectionChooser,
-    SelectionTranslationRequest, SettingsWindow, TRANSLATION_DEADLINE, TextActionMode,
-    TranslationDelivery, TranslationOrigin, TranslatorWindow, begin_selection_translation,
-    configure_standard_app_window, discard_matching_queued_model_translation,
-    dispatch_or_defer_selection_replacement, dispatch_runtime_event, flow_sphere,
+    SelectionTranslationRequest, SettingsWindow, SpeechInventoryCheck, TRANSLATION_DEADLINE,
+    TextActionMode, TranslationDelivery, TranslationOrigin, TranslatorWindow,
+    begin_selection_translation, configure_standard_app_window,
+    discard_matching_queued_model_translation, dispatch_or_defer_selection_replacement,
+    dispatch_runtime_event, flow_sphere,
     localization::{UiLocale, UiText, active_locale, render, text},
     native_window_handle,
     overlay_presenter::OverlayPresenter,
@@ -311,22 +312,52 @@ pub(crate) fn sync_models(settings: &slint::Weak<SettingsWindow>, state: &Rc<Ref
         .models
         .iter()
         .map(|model| {
+            let download = state.downloads.get(&model.catalog_id).copied();
             let mut row = speech_model_row_localized(
                 model,
-                state.downloads.get(&model.catalog_id).copied(),
+                download,
                 state.speech_loaded_model_id.as_deref() == Some(model.catalog_id.as_str()),
                 state.removing_models.contains(&model.catalog_id),
                 locale,
             );
-            if !row.removing
-                && state
+            if !row.removing {
+                if let Some(attempt) = state.speech_install_for(&model.catalog_id) {
+                    row.tone = tone::WORKING.into();
+                    row.removable = false;
+                    if attempt.cancelling {
+                        row.state = text(locale, UiText::CancellingSpeechModelInstall).into();
+                        row.action = "".into();
+                        row.action_key = "".into();
+                        row.progress = 0.0;
+                    } else {
+                        if download.is_none() || model.installed {
+                            row.state = text(locale, UiText::CheckingSpeechModelFiles).into();
+                        }
+                        row.action = text(locale, UiText::Cancel).into();
+                        row.action_key = "cancel".into();
+                    }
+                } else if state
                     .selected_speech_install_failure()
                     .is_some_and(|failure| failure.catalog_id == model.catalog_id)
-            {
-                row.state = text(locale, UiText::NotReady).into();
-                row.tone = tone::REFUSED.into();
-                row.action = text(locale, UiText::Retry).into();
-                row.action_key = "retry".into();
+                {
+                    row.state = text(locale, UiText::NotReady).into();
+                    row.tone = tone::REFUSED.into();
+                    row.action = text(locale, UiText::Retry).into();
+                    row.action_key = "retry".into();
+                } else if !model.installed
+                    && let Some(check) = state.speech_inventory_check
+                {
+                    let (tone, action, key) = match check {
+                        SpeechInventoryCheck::Pending => (tone::WORKING, "", ""),
+                        SpeechInventoryCheck::Failed => {
+                            (tone::REFUSED, text(locale, UiText::Use), "use")
+                        }
+                    };
+                    row.state = text(locale, check.label()).into();
+                    row.tone = tone.into();
+                    row.action = action.into();
+                    row.action_key = key.into();
+                }
             }
             row
         })
@@ -404,6 +435,10 @@ pub(crate) fn sync_translation_models(
 /// while you are looking at it.
 fn set_models_summary(settings: &SettingsWindow, state: &AppState) {
     let locale = active_locale(state.ui_locale);
+    if let Some(check) = state.speech_inventory_check {
+        settings.set_models_summary(text(locale, check.label()).into());
+        return;
+    }
     let installed = state.models.iter().filter(|model| model.installed).count()
         + state
             .translation_models
@@ -1112,10 +1147,17 @@ fn sync_overview(settings: &SettingsWindow, state: &AppState) {
     let model_name = selected_model.map_or(state.selected_model_id.as_str(), |model| {
         model.display_name.as_str()
     });
+    let selected_install = state.speech_install_for(&state.selected_model_id);
+    let selected_model_missing =
+        !installed_speech && selected_install.is_none() && state.speech_inventory_check.is_none();
     let selected_download = speech_download_overview_localized(
         model_name,
         installed_speech,
-        state.downloads.get(&state.selected_model_id).copied(),
+        state
+            .downloads
+            .get(&state.selected_model_id)
+            .copied()
+            .filter(|_| selected_install.is_none_or(|attempt| !attempt.cancelling)),
         locale,
     );
     let speech_path_ready = state.speech_path_ready();
@@ -1132,7 +1174,20 @@ fn sync_overview(settings: &SettingsWindow, state: &AppState) {
             text(locale, UiText::NotReady).to_owned(),
             failure.status(locale),
         )
-    } else if speech_waits_for_local && !installed_speech {
+    } else if speech_waits_for_local && let Some(attempt) = selected_install {
+        (
+            text(locale, attempt.label()).to_owned(),
+            model_name.to_owned(),
+        )
+    } else if speech_waits_for_local
+        && !installed_speech
+        && let Some(check) = state.speech_inventory_check
+    {
+        (
+            text(locale, check.label()).to_owned(),
+            model_name.to_owned(),
+        )
+    } else if speech_waits_for_local && selected_model_missing {
         (
             text(locale, UiText::OverviewSelectedSpeechMissing).to_owned(),
             model_name.to_owned(),
@@ -1177,7 +1232,7 @@ fn sync_overview(settings: &SettingsWindow, state: &AppState) {
         settings.set_overview_note(note.into());
         settings.set_overview_note_action(text(locale, UiText::OverviewViewDownload).into());
         settings.set_overview_note_signal(false);
-    } else if speech_waits_for_local && !installed_speech {
+    } else if speech_waits_for_local && selected_model_missing {
         settings.set_overview_note(text(locale, UiText::OverviewSelectedSpeechMissing).into());
         settings.set_overview_note_action(text(locale, UiText::Install).into());
         settings.set_overview_note_signal(true);
@@ -1502,15 +1557,33 @@ pub(crate) fn sync_idle_status(
             failure.status(locale),
         )
     } else if state.speech_waits_for_local()
+        && let Some(attempt) = state.speech_install_for(&state.selected_model_id)
+    {
+        (
+            text(locale, UiText::PreparingModel).to_owned(),
+            Severity::Progress,
+            text(locale, attempt.label()).to_owned(),
+        )
+    } else if state.speech_waits_for_local()
         && state
             .models
             .iter()
             .any(|model| model.catalog_id == state.selected_model_id && !model.installed)
     {
+        let (runtime, severity) =
+            if state.speech_inventory_check == Some(SpeechInventoryCheck::Pending) {
+                (UiText::PreparingModel, Severity::Progress)
+            } else {
+                (UiText::NotReady, Severity::Trouble)
+            };
+        let indicator = state.speech_inventory_check.map_or(
+            UiText::OverviewSelectedSpeechMissing,
+            SpeechInventoryCheck::label,
+        );
         (
-            text(locale, UiText::NotReady).to_owned(),
-            Severity::Trouble,
-            text(locale, UiText::OverviewSelectedSpeechMissing).to_owned(),
+            text(locale, runtime).to_owned(),
+            severity,
+            text(locale, indicator).to_owned(),
         )
     } else if state.speech_waits_for_local() {
         (
@@ -2414,6 +2487,14 @@ pub(crate) fn wire_settings(
                 .models
                 .iter()
                 .any(|model| model.catalog_id == catalog_id);
+            if is_speech
+                && state
+                    .borrow()
+                    .speech_install_for(&catalog_id)
+                    .is_none_or(|attempt| attempt.cancelling)
+            {
+                return;
+            }
             let sent = if is_speech {
                 workers
                     .speech
@@ -2423,14 +2504,27 @@ pub(crate) fn wire_settings(
                     .translation
                     .send(&TranslationWorkerCommand::CancelModelInstall)
             };
-            state.borrow_mut().downloads.remove(&catalog_id);
+            if sent.is_ok() {
+                let mut app = state.borrow_mut();
+                if is_speech {
+                    if let Some(attempt) = app.speech_install_attempt.as_mut() {
+                        attempt.cancelling = true;
+                    }
+                } else {
+                    app.downloads.remove(&catalog_id);
+                }
+            }
             sync_models(&settings_weak, &state);
             set_indicator_status(
                 &settings_weak,
                 &match sent {
                     Ok(()) => text(
                         active_locale(state.borrow().ui_locale),
-                        UiText::InstallCancelled,
+                        if is_speech {
+                            UiText::CancellingSpeechModelInstall
+                        } else {
+                            UiText::InstallCancelled
+                        },
                     )
                     .to_owned(),
                     Err(error) => render(

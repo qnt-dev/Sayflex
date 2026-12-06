@@ -13,6 +13,7 @@ use uuid::Uuid;
 // Version 36 carries OCR reading disagreements from recognized lines to screen blocks.
 // Version 38 announces the start of native speech model preparation.
 // Version 39 identifies speech model installation attempts and their failures.
+// Version 40 separates the speech worker handshake from model file inventory.
 // All packaged processes must agree on this schema before exchanging commands.
 /// The shape of every message in this file, as one number.
 ///
@@ -23,7 +24,7 @@ use uuid::Uuid;
 /// happily. A desktop and a worker from those two builds would have agreed they
 /// understood each other and then quietly disagreed about where a translation
 /// came from.
-pub const PROTOCOL_VERSION: u32 = 39;
+pub const PROTOCOL_VERSION: u32 = 40;
 /// Source identity injected by the release builder. Development builds say so
 /// explicitly instead of pretending to belong to an arbitrary checkout.
 pub const BUILD_COMMIT: &str = match option_env!("SAYFLEX_BUILD_COMMIT") {
@@ -1948,7 +1949,14 @@ pub enum SpeechWorkerEvent {
     Ready {
         protocol_version: u32,
         selected_model_id: String,
+        /// Catalog entries are announced before their files are checked.
         models: Vec<ModelSummary>,
+    },
+    ModelInventory {
+        models: Vec<ModelSummary>,
+    },
+    ModelInventoryFailed {
+        message: String,
     },
     ModelDownloadProgress {
         catalog_id: String,
@@ -1996,6 +2004,7 @@ pub enum SpeechWorkerEvent {
         /// Logical bytes of files removed from SayFlex-owned paths. This is not
         /// a claim about physical allocation reclaimed by the filesystem.
         removed_bytes: u64,
+        /// Empty when no fresh inventory was requested after removal.
         models: Vec<ModelSummary>,
     },
     Listening {
@@ -2761,6 +2770,8 @@ pub fn speech_event_name(event: &SpeechWorkerEvent) -> &'static str {
         SpeechWorkerEvent::ModelInstalled { .. } => "model_installed",
         SpeechWorkerEvent::ModelInstallStarted { .. } => "model_install_started",
         SpeechWorkerEvent::ModelInstallFailed { .. } => "model_install_failed",
+        SpeechWorkerEvent::ModelInventory { .. } => "model_inventory",
+        SpeechWorkerEvent::ModelInventoryFailed { .. } => "model_inventory_failed",
         SpeechWorkerEvent::ModelPrepareStarted { .. } => "model_prepare_started",
         SpeechWorkerEvent::ModelReady { .. } => "model_ready",
         SpeechWorkerEvent::ModelSelected { .. } => "model_selected",
@@ -2912,8 +2923,8 @@ mod wire_schema_tests {
     #[test]
     fn the_wire_shape_belongs_to_this_version() {
         assert_eq!(
-            PROTOCOL_VERSION, 39,
-            "the wire schema below belongs to protocol 39: if a shape \
+            PROTOCOL_VERSION, 40,
+            "the wire schema below belongs to protocol 40: if a shape \
              changes, this number changes with it"
         );
     }
@@ -3965,6 +3976,12 @@ mod complete_wire_schema_tests {
                 cancelled: false,
                 message: "failed".to_owned(),
             },
+            SpeechWorkerEvent::ModelInventory {
+                models: vec![speech_model()],
+            },
+            SpeechWorkerEvent::ModelInventoryFailed {
+                message: "checking files timed out".to_owned(),
+            },
             SpeechWorkerEvent::ModelPrepareStarted {
                 catalog_id: "model".to_owned(),
             },
@@ -4117,7 +4134,8 @@ mod complete_wire_schema_tests {
         SpeechWorkerEvent::RecordingLimitReached { .. } => 18,
         SpeechWorkerEvent::RecordingInterrupted { .. } => 19,
         SpeechWorkerEvent::ModelPrepareStarted { .. } => 20,
-        SpeechWorkerEvent::ModelInstallStarted { .. } => 21, SpeechWorkerEvent::ModelInstallFailed { .. } => 22
+        SpeechWorkerEvent::ModelInstallStarted { .. } => 21, SpeechWorkerEvent::ModelInstallFailed { .. } => 22,
+        SpeechWorkerEvent::ModelInventory { .. } => 23, SpeechWorkerEvent::ModelInventoryFailed { .. } => 24
     );
 
     fn assert_complete<T>(values: &[T], index: fn(&T) -> usize, count: usize) {
@@ -4207,7 +4225,7 @@ mod complete_wire_schema_tests {
         assert_complete(&translation_commands, translation_command_index, 20);
         assert_complete(&translation_events, translation_event_index, 22);
         assert_complete(&speech_commands, speech_command_index, 19);
-        assert_complete(&speech_events, speech_event_index, 23);
+        assert_complete(&speech_events, speech_event_index, 25);
 
         let mut schema = Vec::new();
         append("input.event", &input_events, &mut schema);
@@ -4220,9 +4238,17 @@ mod complete_wire_schema_tests {
         append("speech.event", &speech_events, &mut schema);
         schema.sort();
 
-        // Verify the additions in protocols 37 through 39 and retain the protocol
+        // Verify the additions in protocols 37 through 40 and retain the protocol
         // 36 fingerprint for the rest of the contract.
         for (prefix, expected) in [
+            (
+                "speech.event.model_inventory(",
+                "speech.event.model_inventory(models[].catalog_id:string,models[].description:string,models[].display_name:string,models[].installed:bool,models[].recommended:bool,models[].selected:bool,models[].size_bytes:number,models[].supports_speech_translation:bool)",
+            ),
+            (
+                "speech.event.model_inventory_failed(",
+                "speech.event.model_inventory_failed(message:string)",
+            ),
             (
                 "speech.event.model_install_started(",
                 "speech.event.model_install_started(catalog_id:string,request_id:string)",
