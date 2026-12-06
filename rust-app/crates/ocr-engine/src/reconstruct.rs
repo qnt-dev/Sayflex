@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rust_protocol::{OcrFailureKind, OcrLine, PhysicalPoint, PhysicalQuad, PhysicalRect};
 
@@ -74,7 +74,13 @@ fn group_visual_rows(elements: &[ReconstructedElement]) -> Vec<VisualRowBuilder<
 pub fn reconstruct_visual_paragraphs(
     rows: &[ReconstructedVisualRow],
 ) -> Vec<ReconstructedVisualRow> {
-    let spellings = written_spellings(rows.iter().map(|row| row.text.as_str()));
+    let mut spellings: HashMap<&str, Vec<PhysicalQuad>> = HashMap::new();
+    for row in rows {
+        let quad = row.quad.filter(|quad| quad.is_within(row.bounds));
+        for word in written_words(&row.text) {
+            spellings.entry(word).or_default().extend(quad);
+        }
+    }
     let mut paragraphs: Vec<ReconstructedVisualRow> = Vec::new();
     let mut previous: Option<&ReconstructedVisualRow> = None;
     let mut line_count = 0_u64;
@@ -107,7 +113,17 @@ pub fn reconstruct_visual_paragraphs(
             let confidence = u64::from(paragraph.confidence_milli) * old_count
                 + u64::from(row.confidence_milli) * next_count;
             let previous = previous.expect("previous visual row");
-            match hyphen_at_break(&previous.text, &row.text, &spellings) {
+            let previous_quad = previous.quad.expect("validated previous visual row");
+            match hyphen_at_break(
+                &previous.text,
+                &row.text,
+                |word| {
+                    spellings
+                        .get(word)
+                        .is_some_and(|quads| visual_spelling_in_column(previous_quad, quads))
+                },
+                |word| spellings.contains_key(word),
+            ) {
                 Some(hyphen) => {
                     hyphen.apply(&mut paragraph.text);
                     paragraph.text.push_str(row.text.trim());
@@ -136,6 +152,17 @@ pub fn reconstruct_visual_paragraphs(
     paragraphs
 }
 
+fn visual_spelling_in_column(previous: PhysicalQuad, witnesses: &[PhysicalQuad]) -> bool {
+    let frame = QuadFrame::new(previous);
+    let (left, top, _, bottom) = frame.extent(previous);
+    witnesses.iter().copied().any(|witness| {
+        let (witness_left, witness_top, _, witness_bottom) = frame.extent(witness);
+        let height = (bottom - top).max(witness_bottom - witness_top).max(1.0);
+        frame.follows_paragraph_direction(QuadFrame::new(witness))
+            && (witness_left - left).abs() <= height
+    })
+}
+
 fn paragraph_continues(previous: &ReconstructedVisualRow, next: &ReconstructedVisualRow) -> bool {
     let (Some(previous_quad), Some(next_quad)) = (previous.quad, next.quad) else {
         return false;
@@ -156,7 +183,7 @@ fn paragraph_continues(previous: &ReconstructedVisualRow, next: &ReconstructedVi
     }
     let frame = QuadFrame::new(previous_quad);
     let other = QuadFrame::new(next_quad);
-    if frame.x * other.x + frame.y * other.y < 3_f64.to_radians().cos() {
+    if !frame.follows_paragraph_direction(other) {
         return false;
     }
     let a = frame.extent(previous_quad);
@@ -417,6 +444,10 @@ impl QuadFrame {
             x: x / length,
             y: y / length,
         }
+    }
+
+    fn follows_paragraph_direction(self, other: Self) -> bool {
+        self.x * other.x + self.y * other.y >= 3_f64.to_radians().cos()
     }
 
     fn extent(self, quad: PhysicalQuad) -> (f64, f64, f64, f64) {
@@ -767,7 +798,10 @@ fn reconstruct_lines(
     columns.sort_by_key(Column::anchor_x);
 
     let paragraph_gap = i64::from(median_height) * 7 / 5;
-    let spellings = written_spellings(accepted.iter().map(|line| line.text));
+    let spellings = accepted
+        .iter()
+        .flat_map(|line| written_words(line.text))
+        .collect::<HashSet<_>>();
     let mut blocks = Vec::new();
     let mut elements = Vec::with_capacity(accepted.len());
     for column in &mut columns {
@@ -818,6 +852,10 @@ fn reconstruct_column(
     paragraph_gap: i64,
     spellings: &HashSet<&str>,
 ) -> Vec<ReconstructedBlock> {
+    let column_spellings = lines
+        .iter()
+        .flat_map(|line| written_words(line.text))
+        .collect::<HashSet<_>>();
     let mut blocks = Vec::new();
     let mut current: Option<ReconstructedBlockBuilder> = None;
     let mut previous: Option<AcceptedLine<'_>> = None;
@@ -846,7 +884,12 @@ fn reconstruct_column(
         let block = current.get_or_insert_with(|| ReconstructedBlockBuilder::new(*line));
         if !new_block {
             let previous = previous.expect("previous line in a continuing column");
-            match hyphen_at_break(previous.text, line.text, spellings) {
+            match hyphen_at_break(
+                previous.text,
+                line.text,
+                |word| column_spellings.contains(word),
+                |word| spellings.contains(word),
+            ) {
                 Some(hyphen) => hyphen.apply(&mut block.text),
                 None => block.text.push('\n'),
             }
@@ -973,15 +1016,11 @@ impl HyphenAtBreak {
     }
 }
 
-fn written_spellings<'a>(lines: impl Iterator<Item = &'a str>) -> HashSet<&'a str> {
-    lines
-        .flat_map(|line| {
-            line.split(|character: char| {
-                !character.is_alphabetic() && !matches!(character, '-' | '\u{2010}')
-            })
-        })
-        .filter(|word| !word.is_empty())
-        .collect()
+fn written_words(line: &str) -> impl Iterator<Item = &str> {
+    line.split(|character: char| {
+        !character.is_alphabetic() && !matches!(character, '-' | '\u{2010}')
+    })
+    .filter(|word| !word.is_empty())
 }
 
 fn hyphenated_word<'a>(previous: &'a str, next: &'a str) -> Option<(&'a str, char, &'a str)> {
@@ -1005,13 +1044,18 @@ fn hyphenated_word<'a>(previous: &'a str, next: &'a str) -> Option<(&'a str, cha
     .then_some((left, hyphen, right))
 }
 
-fn hyphen_at_break(previous: &str, next: &str, spellings: &HashSet<&str>) -> Option<HyphenAtBreak> {
+fn hyphen_at_break(
+    previous: &str,
+    next: &str,
+    written_in_column: impl FnOnce(&str) -> bool,
+    written_with_hyphen: impl FnOnce(&str) -> bool,
+) -> Option<HyphenAtBreak> {
     let (left, mark, right) = hyphenated_word(previous, next)?;
-    // OCR can report a visible discretionary hyphen as an ordinary hyphen.
-    // Remove it only when this document also supplies the unbroken spelling.
+    // A visible mark needs an unbroken example from the same column. A
+    // written example with the hyphen still makes that replacement ambiguous.
     if mark == '\u{00AD}'
-        || (spellings.contains(format!("{left}{right}").as_str())
-            && !spellings.contains(format!("{left}{mark}{right}").as_str()))
+        || (written_in_column(&format!("{left}{right}"))
+            && !written_with_hyphen(&format!("{left}{mark}{right}")))
     {
         return Some(HyphenAtBreak::Discretionary);
     }

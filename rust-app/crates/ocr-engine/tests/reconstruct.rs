@@ -563,6 +563,40 @@ fn a_visible_discretionary_hyphen_is_removed_when_the_document_confirms_the_spel
     );
 }
 
+#[test]
+fn a_wrapped_spelling_ignores_evidence_from_another_column() {
+    for degrees in [0.0, 12.0] {
+        for (x, y, expected) in [
+            (420.0, 10.0, "Please re-create the map."),
+            (10.0, 100.0, "Please recreate the map."),
+        ] {
+            let witness = "Pupils recreate at lunch.";
+            let lines = [
+                tilted_element("Please re-", 10.0, 10.0, 110.0, degrees),
+                tilted_element("create the map.", 10.0, 30.0, 160.0, degrees),
+                tilted_element(witness, x, y, 190.0, degrees),
+            ]
+            .map(|element| OcrLine {
+                text: element.text,
+                bounds: element.bounds,
+                quad: element.quad,
+                confidence_milli: element.confidence_milli,
+                ocr_readings_disagree: element.ocr_readings_disagree,
+            });
+            let rebuilt = reconstruct_text(&lines, 650).unwrap();
+            assert_eq!(rebuilt.text, format!("{expected}\n\n{witness}"));
+            assert_eq!(rebuilt.blocks.len(), 2);
+            assert_eq!(rebuilt.blocks[0].text, expected);
+            let paragraphs =
+                reconstruct_visual_paragraphs(&reconstruct_visual_rows(&rebuilt.elements));
+            assert_eq!(paragraphs.len(), 2);
+            assert_eq!(paragraphs[0].text, expected);
+            assert_eq!(paragraphs[0].fragments, [lines[0].bounds, lines[1].bounds]);
+            assert_eq!(paragraphs[1].text, witness);
+        }
+    }
+}
+
 fn assert_wrapped_word(lines: [(&str, f64); 2], expected: &str) {
     let [(first, first_width), (second, second_width)] = lines;
     let lines = [
