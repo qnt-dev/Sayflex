@@ -341,7 +341,9 @@ function Get-DelayedClipboardImageReceiptFailures {
     }
 
     $competitive = $Receipt.competitive_copy
-    if ($null -ne $competitive) {
+    if ($null -eq $competitive) {
+        $failures.Add('delayed-image receipt is missing competitive Copy evidence')
+    } else {
         if ($competitive.materialized_by_non_target -ne $true) {
             $failures.Add('competitive Copy did not materialize the SayFlex payload from a non-target process')
         }

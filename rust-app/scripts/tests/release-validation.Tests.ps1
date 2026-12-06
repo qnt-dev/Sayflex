@@ -776,6 +776,19 @@ Describe 'SayFlex delayed clipboard image evidence validation' {
         ($failures -join "`n") | Should Match 'consumer probe exit code'
     }
 
+    It 'rejects null competitive Copy evidence even when all delayed cases passed' {
+        $script:receipt.competitive_copy = $null
+        $persisted = $script:receipt | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+
+        $failures = @(Get-DelayedClipboardImageReceiptFailures `
+            -Receipt $persisted `
+            -ExpectedDelays @(0, 1, 10, 60) `
+            -ExpectedConsumers @('FixtureConsumer'))
+
+        $failures.Count | Should Be 1
+        $failures[0] | Should Be 'delayed-image receipt is missing competitive Copy evidence'
+    }
+
     It 'rejects a competitive Copy that was overwritten or accepted as delivered' {
         $script:receipt.competitive_copy.received_text = 'OLDER_CLIPBOARD'
         $script:receipt.competitive_copy.received_sha256 = ('c' * 64)
