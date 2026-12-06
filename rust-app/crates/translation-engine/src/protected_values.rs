@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::compact_screen_lexicon::PercentageRole;
+use rust_app_core::text_values::decimal_digit;
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -274,17 +275,6 @@ fn canonical_digits(text: &str) -> Option<String> {
         return None;
     }
     text.chars().map(decimal_digit).collect()
-}
-
-fn decimal_digit(character: char) -> Option<char> {
-    let zero = match character {
-        '0'..='9' => return Some(character),
-        '٠'..='٩' => '٠',
-        '۰'..='۹' => '۰',
-        '०'..='९' => '०',
-        _ => return None,
-    };
-    char::from_u32(u32::from('0') + u32::from(character) - u32::from(zero))
 }
 
 fn is_numeric_space(character: char) -> bool {

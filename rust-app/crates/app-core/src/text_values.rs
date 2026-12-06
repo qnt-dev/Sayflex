@@ -1,5 +1,18 @@
 //! Shared rules for recognizing protected text values.
 
+/// Map a decimal digit from a supported writing system to its ASCII value.
+#[must_use]
+pub fn decimal_digit(character: char) -> Option<char> {
+    let zero = match character {
+        '0'..='9' => return Some(character),
+        '٠'..='٩' => '٠',
+        '۰'..='۹' => '۰',
+        '०'..='९' => '०',
+        _ => return None,
+    };
+    char::from_u32(u32::from('0') + u32::from(character) - u32::from(zero))
+}
+
 /// A bounded screen block containing a number but no word needs no language
 /// translation. Keep the original bytes, including signs, spacing and IDs.
 #[must_use]
@@ -12,7 +25,7 @@ pub fn is_numeric_only_text(text: &str) -> bool {
         if character.is_alphabetic() {
             return false;
         }
-        has_digit |= character.is_ascii_digit();
+        has_digit |= decimal_digit(character).is_some();
     }
     has_digit
 }
@@ -633,7 +646,16 @@ mod tests {
     #[test]
     fn numeric_passthrough_requires_bounded_digits_without_any_language_words() {
         for text in [
-            "198-5130", "002-03", "35%", "+25", "−25", "1.234,56", " 30 30 ",
+            "198-5130",
+            "002-03",
+            "35%",
+            "+25",
+            "−25",
+            "1.234,56",
+            " 30 30 ",
+            "١٢٫٣٤",
+            "۴۲٪",
+            "१२/३०",
         ] {
             assert!(super::is_numeric_only_text(text), "{text}");
         }
@@ -644,6 +666,8 @@ mod tests {
             "Call 198-5130",
             "Урон 25",
             "伤害25",
+            "المجموع ١٢",
+            "कुल १२",
             "id002-03",
             "25s",
         ] {
