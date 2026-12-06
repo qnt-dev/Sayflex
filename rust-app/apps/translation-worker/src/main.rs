@@ -750,6 +750,8 @@ impl WorkerState {
                 let mut engine = TranslationEngine::new(pack.clone(), root, runtime_path);
                 if warm {
                     engine.warm()?;
+                    // The initial clock already records warmup below.
+                    engine.take_runtime_accessed();
                 }
                 Ok::<_, anyhow::Error>(engine)
             },
@@ -2847,7 +2849,15 @@ fn with_request_engine<T>(
 ) -> Result<T> {
     let mut state = recover_lock(state);
     let pivot_was_loaded = state.compact_pivot_loaded();
-    let result = match catch_unwind(AssertUnwindSafe(|| operation(&mut state))) {
+    let attempt = catch_unwind(AssertUnwindSafe(|| operation(&mut state)));
+    if state
+        .engine
+        .as_mut()
+        .is_some_and(TranslationEngine::take_runtime_accessed)
+    {
+        state.engine_last_used = Some(Instant::now());
+    }
+    let result = match attempt {
         Ok(result) => result,
         Err(panic) => {
             // The request thread unwinds while the process still owns this cache.
@@ -2858,7 +2868,6 @@ fn with_request_engine<T>(
             resume_unwind(panic);
         }
     };
-    state.engine_last_used = Some(Instant::now());
     let keep_warm = state.keep_warm;
     if !keep_warm {
         state.compact_pivot = None;
@@ -6053,7 +6062,7 @@ mod local_model_policy_tests {
 mod keep_warm_release_tests {
     use std::{sync::mpsc, time::Duration};
 
-    use rust_protocol::TranslationWorkerEvent;
+    use rust_protocol::{TranslationLanguage, TranslationWorkerEvent};
     use rust_translation_engine::{TranslationCatalog, TranslationEngine};
 
     use super::{EventWriter, release_engine_unless_warm};
@@ -6123,6 +6132,54 @@ mod keep_warm_release_tests {
                 ..
             }
         )));
+        history.shutdown();
+        history_thread.join().unwrap();
+    }
+
+    #[test]
+    fn requests_without_runtime_work_do_not_keep_a_contextual_model_warm() {
+        let root = tempfile::tempdir().unwrap();
+        let (history, history_thread) =
+            super::TranslationHistoryActor::start(root.path().join("history.json")).unwrap();
+        let mut state = super::WorkerState::new(history.clone()).unwrap();
+        let loaded_at = std::time::Instant::now();
+        state.engine = Some(engine_for(true));
+        state.engine_last_used = Some(loaded_at);
+        let state = super::Mutex::new(state);
+        let (events, received) = mpsc::channel();
+        let writer = EventWriter { events };
+
+        super::with_request_engine(&state, &writer, |_| Ok(())).unwrap();
+        assert_eq!(state.lock().unwrap().engine_last_used, Some(loaded_at));
+        let translate = |text| {
+            super::with_request_engine(&state, &writer, |state| {
+                state.engine.as_mut().unwrap().translate_streaming_until(
+                    text,
+                    Some(TranslationLanguage::English),
+                    Some(TranslationLanguage::Russian),
+                    loaded_at + super::CONTEXTUAL_MODEL_IDLE_RELEASE,
+                    || true,
+                    |_, _| true,
+                )
+            })
+        };
+        assert!(translate("").is_err());
+        let passthrough = translate("CPU").unwrap();
+        assert_eq!(passthrough.text, "CPU");
+        assert_eq!(passthrough.backend_request_count, 0);
+        assert_eq!(state.lock().unwrap().engine_last_used, Some(loaded_at));
+
+        let release_at = loaded_at + super::CONTEXTUAL_MODEL_IDLE_RELEASE;
+        assert!(super::poll_idle_release(&state, &writer, release_at));
+        assert!(state.lock().unwrap().engine.is_none());
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TranslationWorkerEvent::LocalModelState {
+                loaded: false,
+                idle_release: true,
+                ..
+            })
+        ));
         history.shutdown();
         history_thread.join().unwrap();
     }

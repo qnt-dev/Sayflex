@@ -55,6 +55,7 @@ pub struct TranslationEngine {
     model_root: PathBuf,
     runtime_root: PathBuf,
     runtime: Option<ResidentRuntime>,
+    runtime_accessed: bool,
 }
 
 enum ResidentRuntime {
@@ -148,6 +149,7 @@ impl TranslationEngine {
             model_root,
             runtime_root,
             runtime: None,
+            runtime_accessed: false,
         }
     }
 
@@ -164,6 +166,12 @@ impl TranslationEngine {
     #[must_use]
     pub const fn has_resident_runtime(&self) -> bool {
         self.runtime.is_some()
+    }
+
+    /// Reports whether work reached the backend since the previous call.
+    /// Keep this separate from output metrics so cancellation and errors count.
+    pub fn take_runtime_accessed(&mut self) -> bool {
+        std::mem::take(&mut self.runtime_accessed)
     }
 
     pub fn warm(&mut self) -> Result<()> {
@@ -791,6 +799,7 @@ impl TranslationEngine {
     ) -> Result<&mut ResidentRuntime> {
         check_operation(deadline, should_continue)?;
         if self.runtime.as_mut().is_some_and(ResidentRuntime::is_ready) {
+            self.runtime_accessed = true;
             return self
                 .runtime
                 .as_mut()
@@ -807,6 +816,7 @@ impl TranslationEngine {
                 if !model_path.is_file() {
                     bail!("translation model is missing: {}", model_path.display());
                 }
+                self.runtime_accessed = true;
                 ResidentRuntime::Llama(LlamaRuntime::start_bounded(
                     &self.runtime_root,
                     &model_path,
@@ -816,9 +826,13 @@ impl TranslationEngine {
                     should_continue,
                 )?)
             }
-            TranslationBackendDescriptor::Firefox { .. } => ResidentRuntime::Firefox(
-                FirefoxRuntime::load(&self.pack.backend, &self.model_root)?,
-            ),
+            TranslationBackendDescriptor::Firefox { .. } => {
+                self.runtime_accessed = true;
+                ResidentRuntime::Firefox(FirefoxRuntime::load(
+                    &self.pack.backend,
+                    &self.model_root,
+                )?)
+            }
         };
         check_operation(deadline, should_continue)?;
         self.runtime = Some(runtime);
