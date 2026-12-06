@@ -1398,7 +1398,7 @@ pub fn latin_function_word_language(text: &str) -> Option<TranslationLanguage> {
     // Count distinct words so repeated labels cannot manufacture evidence.
     // Require two independent words and a clear lead. Shared auxiliary forms
     // belong to both vocabularies, so they cannot manufacture that lead.
-    const FUNCTION_WORDS: [(TranslationLanguage, &str); 6] = [
+    const FUNCTION_WORDS: [(TranslationLanguage, &str); 9] = [
         (
             TranslationLanguage::English,
             "and are as at be been but by for from had has have he her his if in into is it its my not of on or our she that the their them they this to up us was we were what when where which who will with you your",
@@ -1422,6 +1422,18 @@ pub fn latin_function_word_language(text: &str) -> Option<TranslationLanguage> {
         (
             TranslationLanguage::Italian,
             "al alla alle allo anche che chi ci come con da dal dalla dei del della delle dello di dove ed era gli ha il in io la le li lo lui ma mi nel nella non noi per quale quando questo se sei si siamo sono su sul sulla tra tu un una uno vi voi",
+        ),
+        (
+            TranslationLanguage::Polish,
+            "aby ale albo ani bez będzie będą bo by być co czy czego dla do dopóki gdy gdyby gdzie ich jego jej jeśli jeżeli kiedy kto który która które lub ma mają mam między może musi na nad nam nas nie nim oraz po pod ponieważ przed przez przy się są tak tam ten tego tej też tylko was więc za ze że żeby",
+        ),
+        (
+            TranslationLanguage::Czech,
+            "aby až ale ani ano bez bude budou by bych bychom byste co což do ho je jeho jejich jen ještě jsem jsi jsme jste jsou kde kdy když kdo který která které má mám máte může musí na nad nebo než ne není nejsou nesmí od po pod pro protože před přes při se si tak také tam ten to tu vás ve však za zda že",
+        ),
+        (
+            TranslationLanguage::Turkish,
+            "ama ancak artık belki ben beri bile bir bize biz bu buna bunlar bunu burada çok da daha de değil diye eğer en fakat hem için ile ise kadar ki kim mı mi mu mü nasıl ne neden nerede nereye olsa onun orada öyle pek sonra şu ve veya ya yani yine yok zaten",
         ),
     ];
     let prose = unquoted_language_evidence(text).to_lowercase();
@@ -6464,6 +6476,37 @@ mod tests {
                     .unwrap();
             assert_eq!(message["target_language"], name);
             assert!(super::validate_target_script("Save", "Sаve", language, &[]).is_err());
+        }
+    }
+
+    #[test]
+    fn short_latin_prose_keeps_its_language_despite_shared_function_words() {
+        use TranslationLanguage::{Czech, English, French, Polish, PortugueseBrazil, Turkish};
+
+        for (text, expected) in [
+            ("Nie idź do domu na obiad, jeśli pada.", Polish),
+            ("Ne, to se nesmí.", Czech),
+            ("Ne de olsa bu iş için geldik.", Turkish),
+            ("Eu não moro na casa do João.", PortugueseBrazil),
+            ("Ne touchez pas à la porte.", French),
+            ("For you to keep it.", English),
+        ] {
+            assert_eq!(
+                super::latin_function_word_language(text),
+                Some(expected),
+                "{text}"
+            );
+            assert_eq!(
+                super::reliable_latin_language(text),
+                Some(expected),
+                "{text}"
+            );
+            assert_eq!(detect_language(text), expected, "{text}");
+            assert_eq!(
+                super::detect_screen_prose_language(text, Default::default()),
+                expected,
+                "{text}"
+            );
         }
     }
 

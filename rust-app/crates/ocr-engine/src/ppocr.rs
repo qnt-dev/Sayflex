@@ -98,8 +98,7 @@ impl ModelFamily {
     ];
 
     fn for_language(language: &str) -> Option<Self> {
-        let primary = language.split(['-', '_']).next()?;
-        match primary.to_ascii_lowercase().as_str() {
+        match language_base(language).to_ascii_lowercase().as_str() {
             "en" => Some(Self::English),
             "es" | "pt" | "de" | "fr" | "it" | "cs" | "pl" | "tr" | "sk" | "sl" | "nl" | "da"
             | "no" | "nb" | "nn" | "sv" | "fi" | "hu" | "ro" | "vi" | "hr" | "id" | "et" | "lt"
@@ -1027,6 +1026,31 @@ fn most_read_family(
         .map(|(family, _, _)| family)
 }
 
+fn preferred_language_hint(
+    languages: &[String],
+    order: &[ModelFamily],
+    lines: &[Option<(ModelFamily, OcrLine)>],
+) -> Option<String> {
+    let family = most_read_family(lines, order).or_else(|| {
+        // Text supplied by an unpreferred fallback has no preferred language.
+        // For a blank result, only the first preferred family can supply a hint.
+        order
+            .first()
+            .copied()
+            .filter(|_| lines.iter().all(|line| printed_line(line).is_none()))
+    })?;
+    let mut matching = languages
+        .iter()
+        .filter(|language| ModelFamily::for_language(language) == Some(family));
+    let first = matching.next()?;
+    let base = language_base(first);
+    // Recognition selects a family. Only keep a language hint when every
+    // preference for that family agrees on the base language.
+    matching
+        .all(|language| language_base(language).eq_ignore_ascii_case(base))
+        .then(|| first.clone())
+}
+
 struct WordDispute {
     line_index: usize,
     range: Range<usize>,
@@ -1498,22 +1522,7 @@ impl PpOcrAdapter {
                     &mut lines,
                     cancellation,
                 )?;
-                let language = most_read_family(&lines, &primary)
-                    .and_then(|winner| {
-                        families
-                            .iter()
-                            .find(|(_, family)| *family == winner)
-                            .map(|(language, _)| language.clone())
-                    })
-                    .or_else(|| {
-                        // A fallback family may represent several languages.
-                        // Keep the hint empty unless the result is still blank.
-                        lines
-                            .iter()
-                            .all(|line| printed_line(line).is_none())
-                            .then(|| families.first().map(|(language, _)| language.clone()))
-                            .flatten()
-                    });
+                let language = preferred_language_hint(languages, &primary, &lines);
                 (language, lines, first_disputed_byte)
             }
             OcrLanguagePolicy::Auto => {
@@ -1805,6 +1814,10 @@ fn split_reading_quad(quad: PhysicalQuad, split: u32, width: u32) -> Option<[Phy
         points: [top, tr, br, bottom],
     };
     (body.is_valid() && label.is_valid()).then_some([body, label])
+}
+
+fn language_base(language: &str) -> &str {
+    language.split(['-', '_']).next().unwrap_or(language)
 }
 
 fn preferred_model_families(languages: &[String]) -> Vec<(String, ModelFamily)> {
@@ -2744,6 +2757,58 @@ mod tests {
             preferred_model_families(&["pl".into(), "cs".into(), "tr".into()]),
             [("pl".into(), ModelFamily::Latin)]
         );
+    }
+
+    #[test]
+    fn preferred_languages_sharing_one_family_do_not_label_ambiguous_text() {
+        for (languages, family, text) in [
+            (
+                &["pl", "cs", "tr"][..],
+                ModelFamily::Latin,
+                "Otevřete nastavení a uložte změny.",
+            ),
+            (
+                &["zh-Hans", "ja"][..],
+                ModelFamily::ChineseGeneral,
+                "選択した画面領域を翻訳",
+            ),
+        ] {
+            let languages = languages
+                .iter()
+                .map(|language| (*language).to_owned())
+                .collect::<Vec<_>>();
+            let lines = [line(text, 950).map(|line| (family, line))];
+            assert_eq!(
+                super::preferred_language_hint(&languages, &[family], &lines),
+                None
+            );
+            assert_eq!(
+                super::preferred_language_hint(&languages, &[family], &[]),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn preferred_language_hint_keeps_the_first_variant_and_ignores_unpreferred_readings() {
+        let family = ModelFamily::Latin;
+        let lines = [line("Abra as configurações.", 950).map(|line| (family, line))];
+        let fallback = [line("保存", 950).map(|line| (ModelFamily::ChineseGeneral, line))];
+        for (first, variant) in [("pt-BR", "pt-PT"), ("pt-PT", "PT_br")] {
+            let languages = [first.to_owned(), variant.to_owned()];
+            assert_eq!(
+                super::preferred_language_hint(&languages, &[family], &lines).as_deref(),
+                Some(first)
+            );
+            assert_eq!(
+                super::preferred_language_hint(&languages, &[family], &[]).as_deref(),
+                Some(first)
+            );
+            assert_eq!(
+                super::preferred_language_hint(&languages, &[family], &fallback),
+                None
+            );
+        }
     }
 
     #[test]
