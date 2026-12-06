@@ -148,6 +148,7 @@ export component ProvidersPage inherits VerticalLayout {
     in-out property <string> problem;
     in-out property <string> draft-secret;
     in-out property <string> draft-extra;
+    in property <bool> draft-busy: false;
     callback toggle-provider(int);
     callback move-provider(int, int);
     callback use-provider-only(int);
@@ -275,6 +276,7 @@ export component ProvidersPage inherits VerticalLayout {
                             width: 340px;
                             placeholder: @tr("Paste the key");
                             masked: true;
+                            read-only: root.draft-busy;
                             value <=> root.draft-secret;
                             edited(value) => {
                                 root.update-provider-draft(row.id, value, root.draft-extra);
@@ -295,6 +297,7 @@ export component ProvidersPage inherits VerticalLayout {
                             placeholder: row.id == "speech:custom"
                                 ? "https://speech.example.com/v1"
                                 : "";
+                            read-only: root.draft-busy;
                             value <=> root.draft-extra;
                             edited(value) => {
                                 root.update-provider-draft(row.id, root.draft-secret, value);
@@ -317,13 +320,10 @@ export component ProvidersPage inherits VerticalLayout {
                             alignment: start;
                             RowAction {
                                 label: @tr("Save");
+                                enabled: !root.draft-busy;
                                 clicked => {
-                                    // One call. Every rule — a key that is only
-                                    // spaces, a missing region, an endpoint that is
-                                    // not HTTPS — is decided by the one owner in
-                                    // Rust, which either stores both fields together
-                                    // or stores neither and says why. The form stays
-                                    // open until it hears that it succeeded.
+                                    // Rust validates both fields. The worker stores the
+                                    // key, then the desktop saves the other settings.
                                     root.save-provider(row.id, root.draft-secret, root.draft-extra);
                                 }
                             }
@@ -339,8 +339,10 @@ export component ProvidersPage inherits VerticalLayout {
                                 label: @tr("Remove key");
                                 question: @tr("Remove the stored key?");
                                 confirmed => {
-                                    root.forget-provider-key(row.id);
-                                    root.editing = "";
+                                    if (!root.draft-busy) {
+                                        root.forget-provider-key(row.id);
+                                        root.editing = "";
+                                    }
                                 }
                             }
                         }

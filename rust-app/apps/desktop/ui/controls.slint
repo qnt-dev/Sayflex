@@ -346,6 +346,7 @@ export component Field inherits Rectangle {
     in property <string> placeholder;
     in property <bool> masked: false;
     in property <bool> invalid: false;
+    in property <bool> read-only: false;
     in-out property <string> value;
     callback accepted(string);
     callback edited(string);
@@ -372,6 +373,7 @@ export component Field inherits Rectangle {
             single-line: true;
             accessible-label: root.placeholder;
             input-type: root.masked ? InputType.password : InputType.text;
+            read-only: root.read-only;
             text <=> root.value;
             color: Sheet.ink;
             font-size: Sheet.detail-size;

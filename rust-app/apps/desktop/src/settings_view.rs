@@ -47,8 +47,10 @@ use crate::{
     providers_view::{
         Kind, SaveRefused, apply_provider_chain, apply_translation_chain,
         begin_provider_draft_save, cancel_provider_draft_save, check_provider_configuration,
-        check_translation_provider_configuration, discard_provider_draft, edit_provider_draft,
-        locate, row_display_name_localized, split_row_id, sync_providers, update_provider_draft,
+        check_provider_extra, check_translation_provider_configuration, discard_provider_draft,
+        edit_provider_draft, locate, provider_credential_pending, provider_extra_retry_allowed,
+        row_display_name_localized, save_provider_configuration, split_row_id,
+        sync_provider_draft_busy, sync_providers, update_provider_draft,
     },
     pulse_matrix::PulseMatrixPalette,
     settings_document::save_settings,
@@ -2464,13 +2466,11 @@ pub(crate) fn wire_settings(
         let settings_weak = settings.as_weak();
         let state = Rc::clone(state);
         let workers = Rc::clone(workers);
-        // One owner for the whole of a provider's configuration. Every rule is
-        // decided before anything is written, and on a refusal nothing is: the
-        // previous version called two callbacks in a row, so an endpoint that
-        // was rejected still had its key stored and the form closed as though
-        // it had worked.
         settings.on_save_provider(move |row_id, secret, extra| {
             let row_id = row_id.to_string();
+            if provider_credential_pending(&state.borrow(), &row_id) {
+                return;
+            }
             update_provider_draft(&state, &row_id, &secret, &extra);
             // Which list this row is in, and which service inside it. The two
             // lists both have an `azure` and a `local`, so a bare id would let
@@ -2479,11 +2479,18 @@ pub(crate) fn wire_settings(
                 return;
             };
             let provider_id = provider_id.to_owned();
-            let checked = match kind {
-                Kind::Speech => check_provider_configuration(&provider_id, &secret, &extra),
-                Kind::Text => {
-                    check_translation_provider_configuration(&provider_id, &secret, &extra)
+            let retry = secret.trim().is_empty()
+                && provider_extra_retry_allowed(&state.borrow(), kind, &provider_id);
+            let checked = if retry {
+                check_provider_extra(kind, &provider_id, &extra).map(|extra| (None, extra))
+            } else {
+                match kind {
+                    Kind::Speech => check_provider_configuration(&provider_id, &secret, &extra),
+                    Kind::Text => {
+                        check_translation_provider_configuration(&provider_id, &secret, &extra)
+                    }
                 }
+                .map(|(secret, extra)| (Some(secret), extra))
             };
             let (secret, extra) = match checked {
                 Ok(values) => values,
@@ -2514,31 +2521,31 @@ pub(crate) fn wire_settings(
                 }
             };
 
-            // Nothing is written and nothing closes until the worker says the
-            // key is in the store. A successful `send` only means the pipe took
-            // the bytes; the store is DPAPI, on another process, and it can
-            // refuse — a profile copied from another Windows account cannot be
-            // decrypted. This used to treat the pipe as the store: it saved the
-            // second field, closed the form, and discarded what the user had
-            // typed, and if the write then failed the row was left configured
-            // for a service it had no key for.
+            let Some(secret) = secret else {
+                save_provider_configuration(&settings_weak, &state, &workers, &row_id, extra);
+                return;
+            };
+
+            // The key stays in the draft until the worker confirms its write.
             let operation_id = RequestId::new();
             begin_provider_draft_save(&state, &row_id, operation_id);
+            let display_name = row_display_name_localized(
+                kind,
+                &provider_id,
+                active_locale(state.borrow().ui_locale),
+            );
             state.borrow_mut().pending_credentials.insert(
                 operation_id,
                 PendingCredential {
                     operation_id,
                     row_id: row_id.clone(),
                     extra: extra.clone(),
-                    display_name: row_display_name_localized(
-                        kind,
-                        &provider_id,
-                        active_locale(state.borrow().ui_locale),
-                    ),
+                    display_name,
                     forget: false,
                     sent: Instant::now(),
                 },
             );
+            sync_provider_draft_busy(&settings_weak, &state);
 
             let sent = match kind {
                 Kind::Speech => workers
@@ -2559,6 +2566,7 @@ pub(crate) fn wire_settings(
             if let Err(error) = sent {
                 state.borrow_mut().pending_credentials.remove(&operation_id);
                 cancel_provider_draft_save(&state, &row_id, operation_id);
+                sync_provider_draft_busy(&settings_weak, &state);
                 if let Some(settings) = settings_weak.upgrade() {
                     settings.set_provider_problem(
                         render(
@@ -2601,6 +2609,9 @@ pub(crate) fn wire_settings(
         // rather than quietly treated as a deletion.
         settings.on_forget_provider_key(move |row_id| {
             let row_id = row_id.to_string();
+            if provider_credential_pending(&state.borrow(), &row_id) {
+                return;
+            }
             let Some((kind, provider_id)) = split_row_id(&row_id) else {
                 return;
             };
@@ -2608,21 +2619,23 @@ pub(crate) fn wire_settings(
             // A removal is a store operation too, and answered the same way,
             // so the row's key hint only disappears once it has actually gone.
             let operation_id = RequestId::new();
+            let display_name = row_display_name_localized(
+                kind,
+                &provider_id,
+                active_locale(state.borrow().ui_locale),
+            );
             state.borrow_mut().pending_credentials.insert(
                 operation_id,
                 PendingCredential {
                     operation_id,
                     row_id: row_id.clone(),
                     extra: None,
-                    display_name: row_display_name_localized(
-                        kind,
-                        &provider_id,
-                        active_locale(state.borrow().ui_locale),
-                    ),
+                    display_name,
                     forget: true,
                     sent: Instant::now(),
                 },
             );
+            sync_provider_draft_busy(&settings_weak, &state);
             let sent = match kind {
                 Kind::Speech => workers
                     .speech
@@ -2641,6 +2654,7 @@ pub(crate) fn wire_settings(
             };
             if sent.is_err() {
                 state.borrow_mut().pending_credentials.remove(&operation_id);
+                sync_provider_draft_busy(&settings_weak, &state);
             }
             match sent {
                 Ok(()) => set_indicator_status(

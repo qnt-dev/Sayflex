@@ -16,7 +16,7 @@ use slint::{Model, ModelRc, VecModel};
 
 use crate::{
     AppState, PendingCredential, ProviderRow, SettingsWindow,
-    localization::{UiText, active_locale, render, text},
+    localization::{UiLocale, UiText, active_locale, render, text},
     set_indicator_status,
     settings_document::save_settings,
     settings_projection::{
@@ -91,7 +91,6 @@ pub(crate) fn check_provider_configuration(
     extra: &str,
 ) -> Result<(String, Option<String>), SaveRefused> {
     let secret = secret.trim();
-    let extra = extra.trim();
 
     // A key of nothing but spaces used to pass the form's own emptiness check,
     // reach here, and delete a stored key without being asked — beside a Remove
@@ -100,6 +99,21 @@ pub(crate) fn check_provider_configuration(
         return Err(SaveRefused::KeyRequired);
     }
 
+    Ok((
+        secret.to_owned(),
+        check_provider_extra(Kind::Speech, provider_id, extra)?,
+    ))
+}
+
+pub(crate) fn check_provider_extra(
+    kind: Kind,
+    provider_id: &str,
+    extra: &str,
+) -> Result<Option<String>, SaveRefused> {
+    let extra = extra.trim();
+    if kind == Kind::Text {
+        return Ok((!extra.is_empty()).then(|| extra.to_owned()));
+    }
     let label = provider_field_label(provider_id);
     if !label.is_empty() && extra.is_empty() {
         return Err(SaveRefused::FieldRequired(label.to_owned()));
@@ -110,10 +124,7 @@ pub(crate) fn check_provider_configuration(
         return Err(SaveRefused::InsecureEndpoint);
     }
 
-    Ok((
-        secret.to_owned(),
-        (!extra.is_empty()).then(|| extra.to_owned()),
-    ))
+    Ok((!extra.is_empty()).then(|| extra.to_owned()))
 }
 
 /// Checks one translation provider's configuration before any of it is stored.
@@ -128,12 +139,11 @@ pub(crate) fn check_provider_configuration(
 /// something this window can see, so refusing an empty region locked out every
 /// person holding a global key.
 pub(crate) fn check_translation_provider_configuration(
-    _provider_id: &str,
+    provider_id: &str,
     secret: &str,
     extra: &str,
 ) -> Result<(String, Option<String>), SaveRefused> {
     let secret = secret.trim();
-    let extra = extra.trim();
 
     if secret.is_empty() {
         return Err(SaveRefused::KeyRequired);
@@ -141,7 +151,7 @@ pub(crate) fn check_translation_provider_configuration(
 
     Ok((
         secret.to_owned(),
-        (!extra.is_empty()).then(|| extra.to_owned()),
+        check_provider_extra(Kind::Text, provider_id, extra)?,
     ))
 }
 
@@ -185,6 +195,7 @@ pub(crate) fn expire_pending_credentials(
         // timeout left the stored state unknown.
         return;
     }
+    sync_provider_draft_busy(settings, state);
     for pending in expired {
         if let Some((kind, provider_id)) = split_row_id(&pending.row_id) {
             state
@@ -196,7 +207,9 @@ pub(crate) fn expire_pending_credentials(
             "credential_store operation=unknown provider={} reason={reason}",
             pending.display_name
         ));
-        if let Some(settings) = settings.upgrade() {
+        if let Some(settings) = settings.upgrade()
+            && settings.get_provider_editing().as_str() == pending.row_id.as_str()
+        {
             // Deliberately not "the key was not stored". Silence does not say
             // that: the worker may have written it and then died, or simply be
             // late. The row reports what is actually in the store as soon as the
@@ -209,9 +222,6 @@ pub(crate) fn expire_pending_credentials(
                 .into(),
             );
             settings.set_provider_problem_for(pending.row_id.clone().into());
-            // The form stays open holding what was typed, so it can be sent
-            // again without retyping the key.
-            settings.set_provider_editing(pending.row_id.into());
         }
         set_status_problem(
             settings,
@@ -260,6 +270,9 @@ pub(crate) fn abandon_pending_credentials(
             .filter_map(|id| app.pending_credentials.remove(&id))
             .collect()
     };
+    if !abandoned.is_empty() {
+        sync_provider_draft_busy(settings, state);
+    }
     for pending in abandoned {
         if let Some((kind, provider_id)) = split_row_id(&pending.row_id) {
             state
@@ -271,7 +284,9 @@ pub(crate) fn abandon_pending_credentials(
             "credential_store operation=abandoned provider={} reason={reason}",
             pending.display_name
         ));
-        if let Some(settings) = settings.upgrade() {
+        if let Some(settings) = settings.upgrade()
+            && settings.get_provider_editing().as_str() == pending.row_id.as_str()
+        {
             // Not "the key was not stored": the worker may have written it and
             // then died. The row reports what is really in the store once it is
             // back, and that is what to point at.
@@ -282,19 +297,12 @@ pub(crate) fn abandon_pending_credentials(
                 )
                 .into(),
             );
-            settings.set_provider_problem_for(pending.row_id.clone().into());
-            settings.set_provider_editing(pending.row_id.into());
+            settings.set_provider_problem_for(pending.row_id.into());
         }
     }
 }
 
-/// Acts on a worker's answer to one key save.
-///
-/// This is where the form finally closes, the second field is written, and the
-/// user is told. All three used to happen the moment the command reached the
-/// pipe — so a store that then refused the key left the row configured for a
-/// service it had no key for, the form shut over the value the user had typed,
-/// and a generic failure on the status line that named no operation.
+/// Settles the worker's credential write before saving the provider's other settings.
 pub(crate) fn settle_credential(
     settings: &slint::Weak<SettingsWindow>,
     state: &Rc<RefCell<AppState>>,
@@ -303,14 +311,25 @@ pub(crate) fn settle_credential(
     provider_id: &str,
     error: &str,
 ) {
-    let Some(pending) = state.borrow_mut().pending_credentials.remove(&operation_id) else {
-        // Not ours, or already settled. Saying nothing is right: another window
-        // or an earlier attempt owns it.
-        return;
+    let (pending, kind) = {
+        let mut app = state.borrow_mut();
+        let Some((kind, expected_provider)) = app
+            .pending_credentials
+            .get(&operation_id)
+            .and_then(|pending| split_row_id(&pending.row_id))
+        else {
+            return;
+        };
+        if provider_id != expected_provider {
+            return;
+        }
+        let pending = app
+            .pending_credentials
+            .remove(&operation_id)
+            .expect("the matching operation was just checked");
+        (pending, kind)
     };
-    let Some((kind, _)) = split_row_id(&pending.row_id) else {
-        return;
-    };
+    sync_provider_draft_busy(settings, state);
     let key = draft_key(kind, provider_id);
 
     if !error.is_empty() {
@@ -320,13 +339,14 @@ pub(crate) fn settle_credential(
             .acknowledge(&key, operation_id, false);
         // The form stays open, holding what was typed, with the store's own
         // words under it.
-        if let Some(settings) = settings.upgrade() {
+        if let Some(settings) = settings.upgrade()
+            && settings.get_provider_editing().as_str() == pending.row_id.as_str()
+        {
             let locale = active_locale(state.borrow().ui_locale);
             settings.set_provider_problem(
                 render(locale, UiText::KeyNotStored, &[("error", error)]).into(),
             );
-            settings.set_provider_problem_for(pending.row_id.clone().into());
-            settings.set_provider_editing(pending.row_id.into());
+            settings.set_provider_problem_for(pending.row_id.into());
         }
         set_status_problem(
             settings,
@@ -339,25 +359,9 @@ pub(crate) fn settle_credential(
         return;
     }
 
-    state
-        .borrow_mut()
-        .provider_drafts
-        .acknowledge(&key, operation_id, true);
-
-    // Stored. Only now is the second field written, and only now does the form
-    // close.
-    //
-    // A removal carries no second field and must not clear the one on the row:
-    // an Azure region or a custom endpoint is a setting the user typed and did
-    // not ask to lose. `Forget key` forgets the key.
     if pending.forget {
-        if let Some(settings) = settings.upgrade() {
-            settings.set_provider_draft_secret("".into());
-            settings.set_provider_draft_extra("".into());
-            settings.set_provider_problem("".into());
-            settings.set_provider_problem_for("".into());
-            settings.set_provider_editing("".into());
-        }
+        state.borrow_mut().provider_drafts.discard(&key);
+        clear_provider_form(settings, &pending.row_id);
         set_indicator_status(
             settings,
             &render(
@@ -372,6 +376,60 @@ pub(crate) fn settle_credential(
         }
         return;
     }
+
+    state
+        .borrow_mut()
+        .provider_drafts
+        .retain_extra_after_key_save(&key, operation_id);
+    if let Some(settings) = settings.upgrade()
+        && settings.get_provider_editing().as_str() == pending.row_id.as_str()
+    {
+        settings.set_provider_draft_secret("".into());
+    }
+    save_provider_configuration(settings, state, workers, &pending.row_id, pending.extra);
+}
+
+pub(crate) fn provider_credential_pending(state: &AppState, row_id: &str) -> bool {
+    state
+        .pending_credentials
+        .values()
+        .any(|pending| pending.row_id == row_id)
+}
+
+pub(crate) fn sync_provider_draft_busy(
+    settings: &slint::Weak<SettingsWindow>,
+    state: &Rc<RefCell<AppState>>,
+) {
+    if let Some(settings) = settings.upgrade() {
+        let row_id = settings.get_provider_editing();
+        settings.set_provider_draft_busy(provider_credential_pending(
+            &state.borrow(),
+            row_id.as_str(),
+        ));
+    }
+}
+
+pub(crate) fn provider_extra_retry_allowed(
+    state: &AppState,
+    kind: Kind,
+    provider_id: &str,
+) -> bool {
+    state
+        .provider_drafts
+        .get(&draft_key(kind, provider_id))
+        .is_some_and(|draft| draft.key_stored && draft.pending_operation.is_none())
+}
+
+pub(crate) fn save_provider_configuration(
+    settings: &slint::Weak<SettingsWindow>,
+    state: &Rc<RefCell<AppState>>,
+    workers: &Workers,
+    row_id: &str,
+    extra: Option<String>,
+) {
+    let Some((kind, provider_id)) = split_row_id(row_id) else {
+        return;
+    };
     {
         let mut app = state.borrow_mut();
         match kind {
@@ -381,7 +439,7 @@ pub(crate) fn settle_credential(
                     .iter_mut()
                     .find(|entry| entry.id == provider_id)
                 {
-                    set_provider_field_value(entry, pending.extra.clone().unwrap_or_default());
+                    set_provider_field_value(entry, extra.unwrap_or_default());
                 }
             }
             Kind::Text => {
@@ -390,31 +448,68 @@ pub(crate) fn settle_credential(
                     .iter_mut()
                     .find(|entry| entry.id == provider_id)
                 {
-                    entry.region = pending.extra.clone().filter(|value| !value.is_empty());
+                    entry.region = extra;
                 }
             }
         }
     }
-    let _ = save_settings(&state.borrow());
+    let applied = match kind {
+        Kind::Speech => send_provider_chain(settings, state, workers),
+        Kind::Text => send_translation_chain(settings, state, workers),
+    };
+    let saved = save_settings(&state.borrow()).is_ok();
+    if applied {
+        sync_providers(settings, state);
+    }
 
-    if let Some(settings) = settings.upgrade() {
+    let locale = active_locale(state.borrow().ui_locale);
+    let status = provider_key_stored(locale, kind, provider_id);
+    if saved {
+        state
+            .borrow_mut()
+            .provider_drafts
+            .discard(&draft_key(kind, provider_id));
+        clear_provider_form(settings, row_id);
+        if applied {
+            set_indicator_status(settings, &status);
+        }
+    } else {
+        let message = provider_settings_unsaved(locale, &status);
+        if let Some(settings) = settings.upgrade()
+            && settings.get_provider_editing().as_str() == row_id
+        {
+            settings.set_provider_problem(message.clone().into());
+            settings.set_provider_problem_for(row_id.into());
+        }
+        set_status_problem(settings, &message);
+    }
+}
+
+fn provider_key_stored(locale: UiLocale, kind: Kind, provider_id: &str) -> String {
+    render(
+        locale,
+        UiText::ProviderKeyStored,
+        &[(
+            "provider",
+            &row_display_name_localized(kind, provider_id, locale),
+        )],
+    )
+}
+
+fn provider_settings_unsaved(locale: UiLocale, key_status: &str) -> String {
+    format!("{key_status} {}", text(locale, UiText::SettingsSaveFailed))
+}
+
+fn clear_provider_form(settings: &slint::Weak<SettingsWindow>, row_id: &str) {
+    if let Some(settings) = settings.upgrade()
+        && (settings.get_provider_editing().is_empty()
+            || settings.get_provider_editing().as_str() == row_id)
+    {
         settings.set_provider_draft_secret("".into());
         settings.set_provider_draft_extra("".into());
         settings.set_provider_problem("".into());
         settings.set_provider_problem_for("".into());
         settings.set_provider_editing("".into());
-    }
-    set_indicator_status(
-        settings,
-        &render(
-            active_locale(state.borrow().ui_locale),
-            UiText::ProviderKeyStored,
-            &[("provider", &pending.display_name)],
-        ),
-    );
-    match kind {
-        Kind::Speech => apply_provider_chain(settings, state, workers),
-        Kind::Text => apply_translation_chain(settings, state, workers),
     }
 }
 
@@ -465,20 +560,50 @@ pub(crate) fn edit_provider_draft(
                 .unwrap_or_default(),
         }
     };
-    let (secret, extra) = {
+    let (secret, extra, key_stored, locale) = {
         let mut app = state.borrow_mut();
-        app.provider_drafts.ensure(key.clone(), extra);
+        // A form reopened while the save is pending must still receive
+        // that save's acknowledgement, even if its first draft was closed.
+        let pending_save = app
+            .pending_credentials
+            .values()
+            .find(|pending| pending.row_id == row_id && !pending.forget)
+            .map(|pending| {
+                (
+                    pending.operation_id,
+                    pending.extra.clone().unwrap_or_default(),
+                )
+            });
+        if let Some((operation_id, pending_extra)) = pending_save {
+            app.provider_drafts.ensure(key.clone(), pending_extra);
+            app.provider_drafts.begin_save(key.clone(), operation_id);
+        } else {
+            app.provider_drafts.ensure(key.clone(), extra);
+        }
         let draft = app
             .provider_drafts
             .get(&key)
             .expect("the draft was just ensured");
-        (draft.secret.clone(), draft.extra.clone())
+        (
+            draft.secret.clone(),
+            draft.extra.clone(),
+            draft.key_stored,
+            active_locale(app.ui_locale),
+        )
     };
     if let Some(settings) = settings.upgrade() {
         settings.set_provider_draft_secret(secret.into());
         settings.set_provider_draft_extra(extra.into());
-        settings.set_provider_problem("".into());
-        settings.set_provider_problem_for("".into());
+        if key_stored {
+            let status = provider_key_stored(locale, kind, provider_id);
+            let message = provider_settings_unsaved(locale, &status);
+            settings.set_provider_problem(message.into());
+            settings.set_provider_problem_for(row_id.into());
+        } else {
+            settings.set_provider_problem("".into());
+            settings.set_provider_problem_for("".into());
+        }
+        settings.set_provider_draft_busy(provider_credential_pending(&state.borrow(), row_id));
         settings.set_provider_editing(row_id.into());
     }
 }
@@ -542,6 +667,7 @@ pub(crate) fn discard_provider_draft(
     if let Some(settings) = settings.upgrade() {
         settings.set_provider_draft_secret("".into());
         settings.set_provider_draft_extra("".into());
+        settings.set_provider_draft_busy(false);
         settings.set_provider_editing("".into());
     }
 }
@@ -737,6 +863,17 @@ pub(crate) fn apply_provider_chain(
     state: &Rc<RefCell<AppState>>,
     workers: &Workers,
 ) {
+    if send_provider_chain(settings, state, workers) {
+        let _ = save_settings(&state.borrow());
+        sync_providers(settings, state);
+    }
+}
+
+fn send_provider_chain(
+    settings: &slint::Weak<SettingsWindow>,
+    state: &Rc<RefCell<AppState>>,
+    workers: &Workers,
+) -> bool {
     let providers = state.borrow().transcription_chain.clone();
     let local_enabled = providers
         .iter()
@@ -769,7 +906,7 @@ pub(crate) fn apply_provider_chain(
                 &[("error", &error.to_string())],
             ),
         );
-        return;
+        return false;
     }
     if reset_output_mode {
         let _ = workers.speech.send(&SpeechWorkerCommand::SetOutputMode {
@@ -784,8 +921,7 @@ pub(crate) fn apply_provider_chain(
             ),
         );
     }
-    let _ = save_settings(&state.borrow());
-    sync_providers(settings, state);
+    true
 }
 
 /// Sends the arranged translation list to the worker and writes it to settings.
@@ -794,6 +930,17 @@ pub(crate) fn apply_translation_chain(
     state: &Rc<RefCell<AppState>>,
     workers: &Workers,
 ) {
+    if send_translation_chain(settings, state, workers) {
+        let _ = save_settings(&state.borrow());
+        sync_providers(settings, state);
+    }
+}
+
+fn send_translation_chain(
+    settings: &slint::Weak<SettingsWindow>,
+    state: &Rc<RefCell<AppState>>,
+    workers: &Workers,
+) -> bool {
     let providers = state.borrow().translation_chain.clone();
     let local_enabled = providers
         .iter()
@@ -813,10 +960,9 @@ pub(crate) fn apply_translation_chain(
                 &[("error", &error.to_string())],
             ),
         );
-        return;
+        return false;
     }
-    let _ = save_settings(&state.borrow());
-    sync_providers(settings, state);
+    true
 }
 
 #[cfg(test)]

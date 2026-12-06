@@ -352,6 +352,7 @@ export component SettingsWindow inherits Window {
     in-out property <string> provider-problem-for;
     in-out property <string> provider-draft-secret;
     in-out property <string> provider-draft-extra;
+    in property <bool> provider-draft-busy: false;
 
     VerticalLayout {
         spacing: 0px;
@@ -578,6 +579,7 @@ export component SettingsWindow inherits Window {
                     problem-for <=> root.provider-problem-for;
                     draft-secret <=> root.provider-draft-secret;
                     draft-extra <=> root.provider-draft-extra;
+                    draft-busy: root.provider-draft-busy;
                     save-provider(id, secret, extra) => {
                         root.save-provider(id, secret, extra);
                     }
@@ -778,6 +780,7 @@ export component SettingsWindow inherits Window {
                             problem-for <=> root.provider-problem-for;
                             draft-secret <=> root.provider-draft-secret;
                             draft-extra <=> root.provider-draft-extra;
+                            draft-busy: root.provider-draft-busy;
                             save-provider(id, secret, extra) => {
                                 root.save-provider(id, secret, extra);
                             }

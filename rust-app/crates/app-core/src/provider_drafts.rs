@@ -29,6 +29,7 @@ pub struct ProviderDraft {
     pub secret: String,
     pub extra: String,
     pub pending_operation: Option<RequestId>,
+    pub key_stored: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +109,16 @@ impl ProviderDraftStore {
         }
     }
 
+    pub fn retain_extra_after_key_save(&mut self, key: &ProviderDraftKey, operation_id: RequestId) {
+        if let Some(draft) = self.drafts.get_mut(key)
+            && draft.pending_operation == Some(operation_id)
+        {
+            draft.secret = String::new();
+            draft.pending_operation = None;
+            draft.key_stored = true;
+        }
+    }
+
     pub fn discard(&mut self, key: &ProviderDraftKey) {
         self.drafts.remove(key);
     }
@@ -133,6 +144,26 @@ mod tests {
         // Reading after either projection operation returns the same owner.
         assert_eq!(drafts.get(&groq).unwrap().secret, "secret-in-progress");
         assert_eq!(drafts.get(&groq).unwrap().extra, "account-in-progress");
+    }
+
+    #[test]
+    fn a_stored_key_leaves_only_the_extra_field_available_for_retry() {
+        let mut drafts = ProviderDraftStore::default();
+        let azure = key("azure");
+        let operation = RequestId::new();
+        drafts.edit(azure.clone(), "unsaved-key", "example-region");
+        drafts.begin_save(azure.clone(), operation);
+
+        drafts.retain_extra_after_key_save(&azure, RequestId::new());
+        assert_eq!(drafts.get(&azure).unwrap().secret, "unsaved-key");
+        assert!(!drafts.get(&azure).unwrap().key_stored);
+
+        drafts.retain_extra_after_key_save(&azure, operation);
+        let draft = drafts.get(&azure).unwrap();
+        assert!(draft.secret.is_empty());
+        assert_eq!(draft.extra, "example-region");
+        assert_eq!(draft.pending_operation, None);
+        assert!(draft.key_stored);
     }
 
     #[test]
