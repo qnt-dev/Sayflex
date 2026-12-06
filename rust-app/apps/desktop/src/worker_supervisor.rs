@@ -75,11 +75,72 @@ pub(crate) const WORKER_RESTART_WINDOW: Duration = Duration::from_secs(60);
 
 pub(crate) const WORKER_STARTUP_STABILITY: Duration = Duration::from_secs(2);
 
+// The Ready reply includes a disk inventory that can rehash several gigabytes
+// when verification receipts are missing or stale.
+const WORKER_STARTUP_DEADLINE: Duration = Duration::from_secs(300);
+
 pub(crate) static NEXT_WORKER_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct WorkerProcess {
     pub(crate) child: Child,
     pub(crate) instance_id: u64,
+    startup: Option<WorkerStartup>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum StartupState {
+    #[default]
+    Unarmed,
+    Waiting(Instant),
+    Ready,
+    Closed {
+        replied: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WorkerStartup {
+    state: StartupState,
+    is_retry: bool,
+}
+
+impl WorkerStartup {
+    fn begin(&mut self, now: Instant) {
+        if self.state == StartupState::Unarmed {
+            self.state = StartupState::Waiting(now + WORKER_STARTUP_DEADLINE);
+        }
+    }
+
+    fn is_expired(&self, now: Instant) -> bool {
+        matches!(self.state, StartupState::Waiting(deadline) if now >= deadline)
+    }
+
+    fn admit_event(&mut self, compatible_ready: bool, now: Instant) -> bool {
+        if matches!(self.state, StartupState::Closed { .. }) || self.is_expired(now) {
+            return false;
+        }
+        if compatible_ready {
+            self.state = StartupState::Ready;
+        }
+        true
+    }
+
+    fn close(&mut self) {
+        self.state = StartupState::Closed {
+            replied: self.has_replied(),
+        };
+    }
+
+    fn has_replied(&self) -> bool {
+        matches!(
+            self.state,
+            StartupState::Ready | StartupState::Closed { replied: true }
+        )
+    }
+
+    fn inherit_retry(&mut self, previous: Option<Self>) {
+        self.is_retry = previous.is_some_and(|startup| !startup.has_replied());
+    }
 }
 
 pub(crate) struct InitialWorkers {
@@ -316,6 +377,7 @@ pub(crate) enum RestartPolicyDecision {
     Stop,
     Stale,
     RejectRepeatedStartupFailure,
+    RejectRepeatedHandshakeFailure,
     RejectRateLimit,
 }
 
@@ -340,27 +402,75 @@ pub(crate) struct Workers {
 }
 
 impl Workers {
-    pub(crate) fn terminate_stalled_process(&self, kind: WorkerKind) -> Result<(), String> {
+    fn startup_worker_process(&self, kind: WorkerKind) -> Option<&RefCell<WorkerProcess>> {
+        match kind {
+            WorkerKind::Speech => Some(&self.speech_child),
+            WorkerKind::Translation => Some(&self.translation_child),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn begin_worker_startup(&self, kind: WorkerKind) {
+        if let Some(slot) = self.startup_worker_process(kind)
+            && let Some(startup) = slot.borrow_mut().startup.as_mut()
+        {
+            startup.begin(Instant::now());
+        }
+    }
+
+    pub(crate) fn admit_worker_startup_event(
+        &self,
+        kind: WorkerKind,
+        instance_id: u64,
+        compatible_ready: bool,
+    ) -> bool {
+        let Some(slot) = self.startup_worker_process(kind) else {
+            return true;
+        };
+        let mut process = slot.borrow_mut();
+        process.instance_id == instance_id
+            && process
+                .startup
+                .as_mut()
+                .is_none_or(|startup| startup.admit_event(compatible_ready, Instant::now()))
+    }
+
+    pub(crate) fn terminate_stalled_process(
+        &self,
+        kind: WorkerKind,
+        now: Instant,
+        request_stalled: bool,
+    ) -> Result<(), String> {
         if self.lifecycle.get() != WorkerLifecycle::Running
             || rust_platform_windows::session_is_ending()
         {
             return Ok(());
         }
-        let slot = match kind {
-            WorkerKind::Speech => &self.speech_child,
-            WorkerKind::Translation => &self.translation_child,
-            _ => return Ok(()),
+        let Some(slot) = self.startup_worker_process(kind) else {
+            return Ok(());
         };
         let mut process = slot.borrow_mut();
-        if process
-            .child
-            .try_wait()
-            .map_err(|error| error.to_string())?
-            .is_none()
+        let startup_stalled = process
+            .startup
+            .is_some_and(|startup| startup.is_expired(now));
+        if (startup_stalled || request_stalled)
+            && process
+                .child
+                .try_wait()
+                .map_err(|error| error.to_string())?
+                .is_none()
         {
             process.child.kill().map_err(|error| error.to_string())?;
+            if let Some(startup) = process.startup.as_mut() {
+                startup.close();
+            }
+            let stage = if startup_stalled {
+                "startup"
+            } else {
+                "request"
+            };
             rust_app_core::diagnostics::log_line(&format!(
-                "worker kind={kind:?} instance={} watchdog=expired",
+                "worker kind={kind:?} instance={} watchdog=expired stage={stage}",
                 process.instance_id,
             ));
         }
@@ -712,6 +822,15 @@ impl Workers {
         instance_id: u64,
         exit: rust_platform_windows::ProcessExit,
     ) -> Result<WorkerRecovery, String> {
+        let startup = self.startup_worker_process(kind).and_then(|slot| {
+            let mut process = slot.borrow_mut();
+            if process.instance_id != instance_id {
+                return None;
+            }
+            let startup = process.startup.as_mut()?;
+            startup.close();
+            Some(*startup)
+        });
         if kind == WorkerKind::Speech {
             let lifecycle = if rust_platform_windows::session_is_ending()
                 && self.lifecycle.get() == WorkerLifecycle::Running
@@ -743,13 +862,17 @@ impl Workers {
                 lifecycle,
                 true,
                 exit,
+                startup,
                 self.restart_attempts.borrow_mut().entry(kind).or_default(),
                 Instant::now(),
             );
             let backend = self.active_speech_backend();
             if decision == RestartPolicyDecision::Restart {
                 match spawn_speech_worker(&self._job, backend) {
-                    Ok((child, writer)) => {
+                    Ok((mut child, writer)) => {
+                        if let Some(replacement_startup) = child.startup.as_mut() {
+                            replacement_startup.inherit_retry(startup);
+                        }
                         self.speech.replace_with(writer);
                         replace_process(&self.speech_child, child);
                         return Ok(WorkerRecovery::Restarted);
@@ -760,7 +883,12 @@ impl Workers {
                     )),
                 }
             }
-            self.fallback_speech_backend("worker_restart_exhausted")?;
+            let reason = if decision == RestartPolicyDecision::RejectRepeatedHandshakeFailure {
+                "worker_startup_exhausted"
+            } else {
+                "worker_restart_exhausted"
+            };
+            self.fallback_speech_backend(reason)?;
             return Ok(WorkerRecovery::Restarted);
         }
         let lifecycle = if rust_platform_windows::session_is_ending()
@@ -779,6 +907,7 @@ impl Workers {
                 lifecycle,
                 self.is_current_instance(kind, instance_id),
                 exit,
+                startup,
                 attempts,
                 now,
             )
@@ -800,6 +929,11 @@ impl Workers {
             RestartPolicyDecision::RejectRepeatedStartupFailure => {
                 return Err(format!(
                     "{kind:?} worker failed during startup twice within one minute"
+                ));
+            }
+            RestartPolicyDecision::RejectRepeatedHandshakeFailure => {
+                return Err(format!(
+                    "{kind:?} worker failed to become ready after restart"
                 ));
             }
             RestartPolicyDecision::RejectRateLimit => {
@@ -824,13 +958,16 @@ impl Workers {
             }
             WorkerKind::Speech => unreachable!("speech recovery is handled before generic policy"),
             WorkerKind::Translation => {
-                let (child, writer) = spawn_worker(
+                let (mut child, writer) = spawn_worker(
                     &self._job,
                     WorkerKind::Translation,
                     TRANSLATION_WORKER_EXE,
                     RuntimeEvent::translation,
                 )
                 .map_err(|error| error.to_string())?;
+                if let Some(replacement_startup) = child.startup.as_mut() {
+                    replacement_startup.inherit_retry(startup);
+                }
                 self.translation.replace_with(writer);
                 replace_process(&self.translation_child, child);
             }
@@ -857,10 +994,11 @@ fn ocr_watchdog_is_current(
     active_request == Some(watchdog_request) && current_instance == watchdog_instance
 }
 
-pub(crate) fn decide_worker_restart(
+fn decide_worker_restart(
     lifecycle: WorkerLifecycle,
     current_instance: bool,
     exit: rust_platform_windows::ProcessExit,
+    startup: Option<WorkerStartup>,
     attempts: &mut Vec<RestartAttempt>,
     now: Instant,
 ) -> RestartPolicyDecision {
@@ -874,6 +1012,10 @@ pub(crate) fn decide_worker_restart(
     }
 
     attempts.retain(|attempt| now.duration_since(attempt.at) < WORKER_RESTART_WINDOW);
+    // A worker can wait for Ready longer than the rolling restart window.
+    if startup.is_some_and(|startup| startup.is_retry && !startup.has_replied()) {
+        return RestartPolicyDecision::RejectRepeatedHandshakeFailure;
+    }
     let startup_failure = exit.uptime < WORKER_STARTUP_STABILITY;
     if startup_failure && attempts.iter().any(|attempt| attempt.startup_failure) {
         return RestartPolicyDecision::RejectRepeatedStartupFailure;
@@ -1278,7 +1420,12 @@ where
         })?;
 
     Ok((
-        WorkerProcess { child, instance_id },
+        WorkerProcess {
+            child,
+            instance_id,
+            startup: matches!(kind, WorkerKind::Speech | WorkerKind::Translation)
+                .then(WorkerStartup::default),
+        },
         JsonWriter::start(stdin, executable)?,
     ))
 }
@@ -1660,7 +1807,10 @@ mod worker_lifecycle_tests {
 
     use rust_platform_windows::ProcessExit;
 
-    use super::{RestartAttempt, RestartPolicyDecision, WorkerLifecycle, decide_worker_restart};
+    use super::{
+        RestartAttempt, RestartPolicyDecision, WORKER_STARTUP_DEADLINE, WorkerLifecycle,
+        WorkerStartup, decide_worker_restart,
+    };
 
     fn worker_exit(uptime: Duration) -> ProcessExit {
         ProcessExit {
@@ -1676,6 +1826,7 @@ mod worker_lifecycle_tests {
             WorkerLifecycle::SessionEnding,
             true,
             worker_exit(Duration::from_millis(20)),
+            None,
             &mut attempts,
             Instant::now(),
         );
@@ -1691,6 +1842,7 @@ mod worker_lifecycle_tests {
             WorkerLifecycle::Stopping,
             true,
             worker_exit(Duration::from_secs(30)),
+            None,
             &mut attempts,
             Instant::now(),
         );
@@ -1708,6 +1860,7 @@ mod worker_lifecycle_tests {
                 WorkerLifecycle::Running,
                 true,
                 worker_exit(Duration::from_millis(25)),
+                None,
                 &mut attempts,
                 now,
             ),
@@ -1718,12 +1871,115 @@ mod worker_lifecycle_tests {
                 WorkerLifecycle::Running,
                 true,
                 worker_exit(Duration::from_millis(30)),
+                None,
                 &mut attempts,
                 now + Duration::from_secs(1),
             ),
             RestartPolicyDecision::RejectRepeatedStartupFailure
         );
         assert_eq!(attempts.len(), 1);
+    }
+
+    #[test]
+    fn starting_again_does_not_extend_the_handshake_deadline() {
+        let now = Instant::now();
+        let mut startup = WorkerStartup::default();
+        startup.begin(now);
+        startup.begin(now + Duration::from_secs(1));
+
+        assert!(startup.admit_event(false, now + Duration::from_secs(2)));
+        assert!(!startup.is_expired(now + WORKER_STARTUP_DEADLINE - Duration::from_millis(1)));
+        assert!(startup.is_expired(now + WORKER_STARTUP_DEADLINE));
+        assert!(!startup.admit_event(true, now + WORKER_STARTUP_DEADLINE));
+    }
+
+    #[test]
+    fn accepted_ready_disarms_the_deadline_permanently() {
+        let now = Instant::now();
+        let mut startup = WorkerStartup::default();
+        startup.begin(now);
+
+        assert!(startup.admit_event(false, now));
+        assert!(startup.admit_event(true, now + Duration::from_secs(1)));
+
+        startup.begin(now + Duration::from_secs(2));
+        let later = now + WORKER_STARTUP_DEADLINE * 2;
+        assert!(!startup.is_expired(later));
+        assert!(startup.admit_event(false, later));
+    }
+
+    #[test]
+    fn a_closed_instance_cannot_resume_sending_events() {
+        let now = Instant::now();
+        let mut startup = WorkerStartup::default();
+        startup.begin(now);
+        startup.close();
+
+        assert!(!startup.admit_event(true, now));
+        assert!(!startup.admit_event(false, now));
+        assert!(!startup.is_expired(now + WORKER_STARTUP_DEADLINE));
+    }
+
+    #[test]
+    fn repeated_unready_exit_exhausts_retry_even_outside_the_rolling_window() {
+        let now = Instant::now();
+        let mut attempts = Vec::new();
+        let mut startup = WorkerStartup::default();
+        startup.begin(now);
+        startup.close();
+        let uptime = WORKER_STARTUP_DEADLINE;
+        assert_eq!(
+            decide_worker_restart(
+                WorkerLifecycle::Running,
+                true,
+                worker_exit(uptime),
+                Some(startup),
+                &mut attempts,
+                now + uptime,
+            ),
+            RestartPolicyDecision::Restart
+        );
+
+        let mut retry = WorkerStartup::default();
+        retry.inherit_retry(Some(startup));
+        retry.begin(now + uptime);
+        retry.close();
+        assert_eq!(
+            decide_worker_restart(
+                WorkerLifecycle::Running,
+                true,
+                worker_exit(uptime),
+                Some(retry),
+                &mut attempts,
+                now + uptime * 2,
+            ),
+            RestartPolicyDecision::RejectRepeatedHandshakeFailure
+        );
+    }
+
+    #[test]
+    fn a_successful_retry_can_restart_after_a_later_unrelated_exit() {
+        let now = Instant::now();
+        let mut attempts = Vec::new();
+        let mut startup = WorkerStartup::default();
+        startup.begin(now);
+
+        let mut retry = WorkerStartup::default();
+        retry.inherit_retry(Some(startup));
+        retry.begin(now + WORKER_STARTUP_DEADLINE);
+        assert!(retry.admit_event(true, now + WORKER_STARTUP_DEADLINE + Duration::from_secs(1)));
+        retry.close();
+        assert_eq!(
+            decide_worker_restart(
+                WorkerLifecycle::Running,
+                true,
+                worker_exit(WORKER_STARTUP_DEADLINE),
+                Some(retry),
+                &mut attempts,
+                now + WORKER_STARTUP_DEADLINE * 2,
+            ),
+            RestartPolicyDecision::Restart
+        );
     }
 
     #[test]
@@ -1736,6 +1992,7 @@ mod worker_lifecycle_tests {
             WorkerLifecycle::Running,
             false,
             worker_exit(Duration::from_secs(30)),
+            None,
             &mut attempts,
             Instant::now(),
         );

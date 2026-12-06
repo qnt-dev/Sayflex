@@ -2013,6 +2013,7 @@ fn run_desktop() -> Result<(), Box<dyn Error>> {
             std::time::Duration::from_secs(5),
             move || {
                 const SPEECH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
+                let now = Instant::now();
                 let (stall_speech, stall_text, model_wait_timed_out) = {
                     let state = state.borrow();
                     let speech = state.registry.active_session().is_none()
@@ -2025,7 +2026,7 @@ fn run_desktop() -> Result<(), Box<dyn Error>> {
                         .pending_translations
                         .values()
                         .any(|pending| pending.started.elapsed() >= TRANSLATION_DEADLINE);
-                    (speech, text, state.model_wait_has_timed_out(Instant::now()))
+                    (speech, text, state.model_wait_has_timed_out(now))
                 };
                 if model_wait_timed_out {
                     dispatch_runtime_event(RuntimeEvent::TranslationModelWaitWatchdog);
@@ -2037,7 +2038,7 @@ fn run_desktop() -> Result<(), Box<dyn Error>> {
                     (WorkerKind::Speech, stall_speech),
                     (WorkerKind::Translation, stall_text || stall_screen),
                 ] {
-                    if stalled && let Err(error) = workers.terminate_stalled_process(kind) {
+                    if let Err(error) = workers.terminate_stalled_process(kind, now, stalled) {
                         rust_app_core::diagnostics::log_line(&format!(
                             "worker kind={kind:?} watchdog=termination_failed error={error}"
                         ));
@@ -3235,7 +3236,16 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
                 });
             }
         },
-        RuntimeEvent::Speech { event, .. } => {
+        RuntimeEvent::Speech { instance_id, event } => {
+            let compatible_ready = matches!(&event, SpeechWorkerEvent::Ready { protocol_version, .. }
+                if *protocol_version == PROTOCOL_VERSION);
+            if !runtime.workers.admit_worker_startup_event(
+                WorkerKind::Speech,
+                instance_id,
+                compatible_ready,
+            ) {
+                return;
+            }
             handle_speech_event(
                 event,
                 &runtime.settings,
@@ -3264,8 +3274,16 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
                 &runtime.indicator_animation,
             );
         }
-        RuntimeEvent::Translation { event, .. } => {
-            handle_translation_event(event, runtime);
+        RuntimeEvent::Translation { instance_id, event } => {
+            let compatible_ready = matches!(&event, TranslationWorkerEvent::Ready { protocol_version, .. }
+                if *protocol_version == PROTOCOL_VERSION);
+            if runtime.workers.admit_worker_startup_event(
+                WorkerKind::Translation,
+                instance_id,
+                compatible_ready,
+            ) {
+                handle_translation_event(event, runtime);
+            }
         }
         #[cfg(feature = "screen-translation")]
         RuntimeEvent::Ocr { instance_id, event } => {
@@ -8323,6 +8341,7 @@ fn initialize_speech_worker(
     workers: &Workers,
     state: &AppState,
 ) -> Result<(), rust_app_core::worker_stream::SendError> {
+    workers.begin_worker_startup(WorkerKind::Speech);
     workers.speech.send(&SpeechWorkerCommand::Initialize {
         selected_model_id: state.selected_model_id.clone(),
         output_mode: state.output_mode,
@@ -8347,6 +8366,7 @@ fn initialize_translation_worker(
     workers: &Workers,
     state: &AppState,
 ) -> Result<(), rust_app_core::worker_stream::SendError> {
+    workers.begin_worker_startup(WorkerKind::Translation);
     workers
         .translation
         .send(&TranslationWorkerCommand::Initialize {
