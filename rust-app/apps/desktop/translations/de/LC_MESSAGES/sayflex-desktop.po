@@ -1549,6 +1549,9 @@ msgstr "Die Bildschirmaufnahme ist fehlgeschlagen. Windows hat möglicherweise g
 msgid "Select an area that contains text."
 msgstr "Wählen Sie einen Bereich aus, der Text enthält."
 
+msgid "The selected area is too large. Select a smaller area."
+msgstr "Der ausgewählte Bereich ist zu groß. Wählen Sie einen kleineren Bereich aus."
+
 msgid "No readable text. Zoom in on the original text and select the area again."
 msgstr "Kein lesbarer Text. Vergrößern Sie den Text in der ursprünglichen App und wählen Sie den Bereich erneut aus."
 

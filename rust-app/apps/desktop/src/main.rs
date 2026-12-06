@@ -408,7 +408,7 @@ enum RuntimeEvent {
     ScreenOcrPrepared {
         request_id: RequestId,
         rect: PhysicalRect,
-        result: Result<PreparedScreenOcr, rust_platform_windows::screen_capture::CaptureError>,
+        result: Result<PreparedScreenOcr, ScreenTranslationOutcome>,
     },
     #[cfg(feature = "screen-translation")]
     OcrWatchdog {
@@ -5908,12 +5908,11 @@ fn dispatch_screen_capture_to_ocr(
                 .saturating_mul(4);
             let limit = rust_ocr_engine::MAX_OCR_IMAGE_BYTES;
             let crop = if pixel_bytes > limit as u64 {
-                Err(rust_platform_windows::screen_capture::CaptureError::AllocationTooLarge {
-                    requested: pixel_bytes,
-                    limit,
-                })
+                Err(ScreenTranslationOutcome::OcrSelectionTooLarge)
             } else {
-                capture.crop(rect)
+                capture
+                    .crop(rect)
+                    .map_err(|error| screen_outcome_for_capture_error(&error))
             };
             let result = crop.map(|frame| PreparedScreenOcr {
                 language_policy,
@@ -5948,7 +5947,7 @@ fn dispatch_screen_capture_to_ocr(
 fn handle_prepared_screen_ocr(
     request_id: RequestId,
     rect: PhysicalRect,
-    result: Result<PreparedScreenOcr, rust_platform_windows::screen_capture::CaptureError>,
+    result: Result<PreparedScreenOcr, ScreenTranslationOutcome>,
     runtime: &RuntimeUi,
 ) {
     if !runtime
@@ -5963,9 +5962,8 @@ fn handle_prepared_screen_ocr(
     }
     let prepared = match result {
         Ok(prepared) => prepared,
-        Err(error) => {
+        Err(outcome) => {
             runtime.screen_translation.borrow_mut().complete(request_id);
-            let outcome = screen_outcome_for_capture_error(&error);
             show_screen_translation_outcome(request_id, Some(rect), outcome, runtime);
             return;
         }
@@ -13580,6 +13578,14 @@ mod screen_translation_outcome_tests {
         );
         assert_eq!(
             screen_outcome_for_capture_error(&CaptureError::NoOutputs),
+            ScreenTranslationOutcome::CaptureUnavailable
+        );
+        let capture_limit = rust_platform_windows::screen_capture::MAX_CAPTURE_BYTES;
+        assert_eq!(
+            screen_outcome_for_capture_error(&CaptureError::AllocationTooLarge {
+                requested: capture_limit as u64 + 1,
+                limit: capture_limit,
+            }),
             ScreenTranslationOutcome::CaptureUnavailable
         );
     }

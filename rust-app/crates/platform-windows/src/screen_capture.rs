@@ -352,12 +352,19 @@ pub fn capture_with_fallback(
     fallback: &dyn DesktopCaptureBackend,
 ) -> Result<DesktopCapture, CaptureError> {
     match primary.capture() {
-        // Some display-driver paths return S_OK from Desktop Duplication but
-        // expose a zero-filled texture. Treat that as an unavailable primary
-        // rather than presenting a black selection overlay.
-        Ok(capture) if !capture.has_visible_rgb() => fallback
-            .capture()
-            .map(|capture| capture.with_backend(CaptureBackendKind::Fallback)),
+        // Some display drivers return an empty DXGI frame without reporting a
+        // failure. Keep any reported protection for the per-monitor crop.
+        Ok(capture)
+            if !capture
+                .outputs
+                .iter()
+                .any(|output| output.protected_content_masked)
+                && !capture.has_visible_rgb() =>
+        {
+            fallback
+                .capture()
+                .map(|capture| capture.with_backend(CaptureBackendKind::Fallback))
+        }
         Ok(capture) => Ok(capture.with_backend(CaptureBackendKind::Primary)),
         Err(CaptureError::TemporaryUnavailable(_)) => fallback
             .capture()

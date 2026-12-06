@@ -288,6 +288,48 @@ fn fallback_runs_when_dxgi_reports_success_with_an_all_black_frame() {
 }
 
 #[test]
+fn all_black_primary_keeps_the_protection_flag_of_the_reporting_monitor() {
+    let masked = rect(0, 0, 1, 1);
+    let unmasked = rect(1, 0, 1, 1);
+    let capture = DesktopCapture::try_new(
+        1,
+        vec![
+            CapturedOutput::try_new_with_protection(
+                masked,
+                Rotation::Identity,
+                1_000,
+                4,
+                vec![0, 0, 0, 255],
+                true,
+            )
+            .unwrap(),
+            solid_output(unmasked, Rotation::Identity, 1_500, [0, 0, 0, 255]),
+        ],
+    )
+    .unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let primary = FakeBackend {
+        name: "dxgi",
+        calls: Arc::clone(&calls),
+        result: Ok(capture),
+    };
+    let fallback = FakeBackend {
+        name: "gdi",
+        calls: Arc::clone(&calls),
+        result: Ok(one_pixel_capture()),
+    };
+
+    let capture = capture_with_fallback(&primary, &fallback).unwrap();
+
+    assert_eq!(*calls.lock().unwrap(), vec!["dxgi"]);
+    assert_eq!(capture.backend(), CaptureBackendKind::Primary);
+    assert_eq!(capture.crop(masked), Err(CaptureError::ProtectedContent));
+    let dark = capture.crop(unmasked).unwrap();
+    assert_eq!(dark.pixel(0, 0), Some([0, 0, 0, 255]));
+    assert!(!dark.display_reported_protected_content());
+}
+
+#[test]
 fn fallback_does_not_hide_access_lost_or_protected_content() {
     for error in [CaptureError::AccessLost, CaptureError::ProtectedContent] {
         let calls = Arc::new(Mutex::new(Vec::new()));

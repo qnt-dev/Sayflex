@@ -1549,6 +1549,9 @@ msgstr "La capture d’écran a échoué. Windows a peut-être masqué du conten
 msgid "Select an area that contains text."
 msgstr "Sélectionnez une zone contenant du texte."
 
+msgid "The selected area is too large. Select a smaller area."
+msgstr "La zone sélectionnée est trop grande. Sélectionnez une zone plus petite."
+
 msgid "No readable text. Zoom in on the original text and select the area again."
 msgstr "Aucun texte lisible. Agrandissez le texte dans l’application d’origine, puis sélectionnez à nouveau la zone."
 

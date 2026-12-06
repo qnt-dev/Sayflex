@@ -340,6 +340,7 @@ TranslateCtrlEnter|Translate (Ctrl+Enter)
 ScreenCaptureUnavailable|Screen capture is unavailable. Try again.
 ScreenCaptureProtected|Screen capture failed. Windows may have hidden protected content.
 ScreenSelectionEmpty|Select an area that contains text.
+ScreenOcrSelectionTooLarge|The selected area is too large. Select a smaller area.
 ScreenOcrNoText|No readable text. Zoom in on the original text and select the area again.
 ScreenOcrModelUnavailable|The local screen-reading model is not installed. Install it in Models.
 ScreenOcrLanguageUnavailable|This language isn’t available for screen reading. Select the text’s language in Settings → Translation.

@@ -1549,6 +1549,9 @@ msgstr "Не вдалося отримати знімок. Можливо, Windo
 msgid "Select an area that contains text."
 msgstr "Виділіть область, що містить текст."
 
+msgid "The selected area is too large. Select a smaller area."
+msgstr "Вибрана область завелика. Виділіть меншу область."
+
 msgid "No readable text. Zoom in on the original text and select the area again."
 msgstr "Текст не розпізнано. Збільште його у вихідній програмі й знову виділіть ділянку."
 

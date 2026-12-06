@@ -1549,6 +1549,9 @@ msgstr "Не удалось получить снимок. Windows могла с
 msgid "Select an area that contains text."
 msgstr "Выделите область, в которой есть текст."
 
+msgid "The selected area is too large. Select a smaller area."
+msgstr "Выбранная область слишком большая. Выделите область поменьше."
+
 msgid "No readable text. Zoom in on the original text and select the area again."
 msgstr "Текст не распознан. Увеличьте его в исходном приложении и выделите область заново."
 

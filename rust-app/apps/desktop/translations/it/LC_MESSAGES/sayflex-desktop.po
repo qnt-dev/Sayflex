@@ -1549,6 +1549,9 @@ msgstr "Non è stato possibile acquisire lo schermo. Windows potrebbe aver nasco
 msgid "Select an area that contains text."
 msgstr "Seleziona un'area che contenga del testo."
 
+msgid "The selected area is too large. Select a smaller area."
+msgstr "L'area selezionata è troppo grande. Seleziona un'area più piccola."
+
 msgid "No readable text. Zoom in on the original text and select the area again."
 msgstr "Testo illeggibile. Ingrandisci il testo nell’app originale e seleziona di nuovo l’area."
 

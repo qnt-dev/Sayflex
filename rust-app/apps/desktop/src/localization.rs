@@ -113,6 +113,7 @@ pub(crate) enum ScreenTranslationOutcome {
     CaptureUnavailable,
     ProtectedContent,
     EmptySelection,
+    OcrSelectionTooLarge,
     NoText,
     ModelUnavailable,
     LanguageUnavailable,
@@ -129,6 +130,7 @@ pub(crate) fn screen_translation_outcome_text(
         ScreenTranslationOutcome::CaptureUnavailable => UiText::ScreenCaptureUnavailable,
         ScreenTranslationOutcome::ProtectedContent => UiText::ScreenCaptureProtected,
         ScreenTranslationOutcome::EmptySelection => UiText::ScreenSelectionEmpty,
+        ScreenTranslationOutcome::OcrSelectionTooLarge => UiText::ScreenOcrSelectionTooLarge,
         ScreenTranslationOutcome::NoText => UiText::ScreenOcrNoText,
         ScreenTranslationOutcome::ModelUnavailable => UiText::ScreenOcrModelUnavailable,
         ScreenTranslationOutcome::LanguageUnavailable => UiText::ScreenOcrLanguageUnavailable,
@@ -914,6 +916,7 @@ mod tests {
             "Screen capture is unavailable. Try again.",
             "Screen capture failed. Windows may have hidden protected content.",
             "Select an area that contains text.",
+            "The selected area is too large. Select a smaller area.",
             "No readable text. Zoom in on the original text and select the area again.",
             "The local screen-reading model is not installed. Install it in Models.",
             "This language isn’t available for screen reading. Select the text’s language in Settings → Translation.",
@@ -1027,6 +1030,13 @@ mod tests {
                 ScreenTranslationOutcome::ProtectedContent,
             ),
             "Не удалось получить снимок. Windows могла скрыть защищённое содержимое."
+        );
+        assert_eq!(
+            screen_translation_outcome_text(
+                UiLocale::Russian,
+                ScreenTranslationOutcome::OcrSelectionTooLarge,
+            ),
+            "Выбранная область слишком большая. Выделите область поменьше."
         );
         assert_eq!(
             screen_translation_outcome_text(UiLocale::Korean, ScreenTranslationOutcome::NoText),

@@ -1549,6 +1549,9 @@ msgstr "화면을 캡처하지 못했습니다. Windows가 보호된 콘텐츠�
 msgid "Select an area that contains text."
 msgstr "텍스트가 있는 영역을 선택하세요."
 
+msgid "The selected area is too large. Select a smaller area."
+msgstr "선택한 영역이 너무 큽니다. 더 작은 영역을 선택하세요."
+
 msgid "No readable text. Zoom in on the original text and select the area again."
 msgstr "텍스트를 읽을 수 없습니다. 원래 앱에서 글자를 확대하고 영역을 다시 선택하세요."
 
