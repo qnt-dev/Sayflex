@@ -13,9 +13,6 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-#[cfg(feature = "screen-translation")]
-use base64::Engine as _;
-
 use preview_modes::{
     indicator_presentation_probe_cycles, indicator_preview_slate_surface, indicator_preview_style,
     run_action_palette_preview, run_indicator_presentation_probe, run_indicator_preview,
@@ -49,8 +46,8 @@ use rust_protocol::{
 };
 #[cfg(feature = "screen-translation")]
 use rust_protocol::{
-    GlossaryEntryDraft, GlossaryOrigin, OcrFailureKind, OcrLanguagePolicy, OcrPixelFormat,
-    OcrWorkerCommand, OcrWorkerEvent, SourceContext,
+    GlossaryEntryDraft, GlossaryOrigin, OcrFailureKind, OcrLanguagePolicy, OcrWorkerEvent,
+    SourceContext,
 };
 #[cfg(all(feature = "inspect", feature = "screen-translation"))]
 use screen_replay::{ReplayPhase, ReplayStep, ScreenReplayProbe};
@@ -131,6 +128,8 @@ mod glossary_view;
 mod insertion_notice;
 mod installer_locale;
 mod localization;
+#[cfg(feature = "screen-translation")]
+mod ocr_wire;
 mod overlay_presenter;
 mod preview_modes;
 mod providers_view;
@@ -430,7 +429,7 @@ enum RuntimeEvent {
 
 #[cfg(feature = "screen-translation")]
 struct PreparedScreenOcr {
-    command: OcrWorkerCommand,
+    language_policy: OcrLanguagePolicy,
     crop: Arc<rust_platform_windows::screen_capture::RgbaFrame>,
 }
 
@@ -5252,9 +5251,7 @@ fn apply_screen_translation_cancellation(
                     .screen_translation
                     .borrow_mut()
                     .discard_pending(request_id);
-                let _ = runtime
-                    .workers
-                    .send_ocr(&OcrWorkerCommand::Cancel { request_id });
+                let _ = runtime.workers.cancel_ocr(request_id);
             }
             #[cfg(not(feature = "screen-translation"))]
             let _ = request_id;
@@ -5428,20 +5425,9 @@ fn dispatch_screen_capture_to_ocr(
             } else {
                 capture.crop(rect)
             };
-            let result = crop.map(|frame| {
-                let command = OcrWorkerCommand::Recognize {
-                    request_id,
-                    width: frame.rect.width,
-                    height: frame.rect.height,
-                    stride: frame.stride,
-                    pixel_format: OcrPixelFormat::Rgba8,
-                    language_policy,
-                    rgba_base64: base64::engine::general_purpose::STANDARD.encode(&frame.pixels),
-                };
-                PreparedScreenOcr {
-                    command,
-                    crop: Arc::new(frame),
-                }
+            let result = crop.map(|frame| PreparedScreenOcr {
+                language_policy,
+                crop: Arc::new(frame),
             });
             rust_app_core::diagnostics::log_line(&format!(
                 "screen_translation request={request_id} stage=ocr_prepare duration_ms={} result={}",
@@ -5494,7 +5480,15 @@ fn handle_prepared_screen_ocr(
             return;
         }
     };
-    if runtime.workers.send_ocr(&prepared.command).is_err() {
+    if runtime
+        .workers
+        .send_ocr_capture(
+            request_id,
+            prepared.language_policy,
+            Arc::clone(&prepared.crop),
+        )
+        .is_err()
+    {
         runtime
             .screen_translation
             .borrow_mut()
@@ -12841,8 +12835,7 @@ mod screen_translation_privacy_tests {
             .expect("input handler follows screen translation dispatcher")
             .0;
 
-        assert!(dispatch.contains("encode(&frame.pixels)"));
-        assert_eq!(dispatch.matches("send_ocr(&prepared.command)").count(), 1);
+        assert_eq!(dispatch.matches(".send_ocr_capture(").count(), 1);
         assert_eq!(translation.matches("translation.send(&command)").count(), 1);
         for forbidden in ["CopyText", "std::fs", "tempfile", "File::create"] {
             assert!(

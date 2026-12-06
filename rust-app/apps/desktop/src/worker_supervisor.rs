@@ -26,13 +26,17 @@ use std::{
 };
 
 use rust_app_core::worker_stream::JsonWriter;
+#[cfg(feature = "screen-translation")]
+use rust_platform_windows::screen_capture::RgbaFrame;
 use rust_protocol::{
     InputHostCommand, SpeechWorkerCommand, SpeechWorkerEvent, TranslationWorkerCommand,
 };
 #[cfg(feature = "screen-translation")]
-use rust_protocol::{OcrWorkerCommand, OcrWorkerEvent};
+use rust_protocol::{OcrLanguagePolicy, OcrWorkerCommand, OcrWorkerEvent, RequestId};
 use serde::de::DeserializeOwned;
 
+#[cfg(feature = "screen-translation")]
+use crate::ocr_wire::OcrCaptureCommand;
 use crate::{
     AudioLevelFrame, RuntimeEvent, WorkerKind, dispatch_runtime_event, record_audio_level,
     speech_backend::{SpeechBackend, SpeechBackendPlan, SpeechBackendPreference},
@@ -606,40 +610,37 @@ impl Workers {
     }
 
     #[cfg(feature = "screen-translation")]
-    #[allow(dead_code)]
-    pub(crate) fn send_ocr(&self, command: &OcrWorkerCommand) -> Result<(), String> {
-        if ocr_command_requires_worker(command) {
-            self.ensure_ocr()?;
-        } else if self.ocr.borrow().is_none() {
-            return Ok(());
-        }
-        let recognition = match command {
-            OcrWorkerCommand::Recognize { request_id, .. } => {
-                let instance_id = self
-                    .current_ocr_instance_id()
-                    .ok_or_else(|| "OCR worker process is unavailable".to_owned())?;
-                self.ocr_request
-                    .borrow_mut()
-                    .start(*request_id, instance_id);
-                Some((*request_id, instance_id))
-            }
-            OcrWorkerCommand::Cancel { request_id } => {
-                self.ocr_request.borrow_mut().request_cancel(*request_id);
-                None
-            }
-            OcrWorkerCommand::Shutdown => None,
-        };
-        let send_result = self
-            .ocr
-            .borrow()
+    pub(crate) fn send_ocr_capture(
+        &self,
+        request_id: RequestId,
+        language_policy: OcrLanguagePolicy,
+        frame: Arc<RgbaFrame>,
+    ) -> Result<(), String> {
+        self.ensure_ocr()?;
+        let instance_id = self
+            .current_ocr_instance_id()
+            .ok_or_else(|| "OCR worker process is unavailable".to_owned())?;
+        let writer = self.ocr.borrow();
+        let writer = writer
             .as_ref()
-            .ok_or_else(|| "OCR worker is unavailable".to_owned())?
-            .send(command);
+            .ok_or_else(|| "OCR worker is unavailable".to_owned())?;
+        self.ocr_request.borrow_mut().start(request_id, instance_id);
+        let send_result =
+            writer.send_streamed(OcrCaptureCommand::new(request_id, language_policy, frame));
         if let Err(error) = send_result {
-            if let Some((request_id, instance_id)) = recognition {
-                self.complete_ocr_request(request_id, instance_id);
-            }
+            self.complete_ocr_request(request_id, instance_id);
             return Err(error.to_string());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "screen-translation")]
+    pub(crate) fn cancel_ocr(&self, request_id: RequestId) -> Result<(), String> {
+        if let Some(writer) = self.ocr.borrow().as_ref() {
+            self.ocr_request.borrow_mut().request_cancel(request_id);
+            writer
+                .send(&OcrWorkerCommand::Cancel { request_id })
+                .map_err(|error| error.to_string())?;
         }
         Ok(())
     }
@@ -926,11 +927,6 @@ fn replace_optional_process(slot: &RefCell<Option<WorkerProcess>>, replacement: 
         }
         let _ = previous.child.wait();
     }
-}
-
-#[cfg(feature = "screen-translation")]
-fn ocr_command_requires_worker(command: &OcrWorkerCommand) -> bool {
-    matches!(command, OcrWorkerCommand::Recognize { .. })
 }
 
 impl Drop for Workers {
@@ -1754,12 +1750,11 @@ mod worker_lifecycle_tests {
 mod ocr_supervision_tests {
     use std::{process::Command, time::Duration};
 
-    use rust_protocol::{OcrLanguagePolicy, OcrPixelFormat, OcrWorkerCommand, RequestId};
+    use rust_protocol::RequestId;
 
     use super::{
         DEV_OCR_WORKER_EXE, OCR_WORKER_EXE, OcrRequestOwner, OcrRequestState,
-        development_worker_name, ocr_command_requires_worker, ocr_watchdog_is_current,
-        terminate_child_bounded,
+        development_worker_name, ocr_watchdog_is_current, terminate_child_bounded,
     };
 
     #[test]
@@ -1796,26 +1791,6 @@ mod ocr_supervision_tests {
         assert!(owner.terminate(request_id, 7));
         assert_eq!(owner.state(), OcrRequestState::Terminated);
         assert!(!owner.watchdog_is_current(request_id, 7));
-    }
-
-    #[test]
-    fn only_recognition_starts_the_lazy_ocr_worker() {
-        let request_id = RequestId::new();
-        let recognize = OcrWorkerCommand::Recognize {
-            request_id,
-            width: 1,
-            height: 1,
-            stride: 4,
-            pixel_format: OcrPixelFormat::Rgba8,
-            language_policy: OcrLanguagePolicy::Auto,
-            rgba_base64: "AAAAAA==".to_owned(),
-        };
-
-        assert!(ocr_command_requires_worker(&recognize));
-        assert!(!ocr_command_requires_worker(&OcrWorkerCommand::Cancel {
-            request_id,
-        }));
-        assert!(!ocr_command_requires_worker(&OcrWorkerCommand::Shutdown));
     }
 
     #[test]

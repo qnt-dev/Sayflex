@@ -52,8 +52,15 @@ impl std::fmt::Display for SendError {
 
 impl std::error::Error for SendError {}
 
+type JsonStream = Box<dyn FnOnce(&mut dyn Write) -> io::Result<()> + Send>;
+
+enum QueuedCommand {
+    Line(String),
+    Stream(JsonStream),
+}
+
 pub struct JsonWriter {
-    commands: RefCell<SyncSender<String>>,
+    commands: RefCell<SyncSender<QueuedCommand>>,
 }
 
 impl JsonWriter {
@@ -64,20 +71,27 @@ impl JsonWriter {
     where
         W: Write + Send + 'static,
     {
-        let (commands, lines) = mpsc::sync_channel::<String>(WORKER_COMMAND_QUEUE);
+        let (commands, pending) = mpsc::sync_channel::<QueuedCommand>(WORKER_COMMAND_QUEUE);
         let diagnostics_name = name.to_owned();
         thread::Builder::new()
             .name(format!("{name}-commands"))
             .spawn(move || {
                 let mut writer = BufWriter::new(sink);
-                for line in lines {
-                    if writer.write_all(line.as_bytes()).is_err()
+                for command in pending {
+                    let written = match command {
+                        QueuedCommand::Line(line) => writer.write_all(line.as_bytes()),
+                        QueuedCommand::Stream(stream) => stream(&mut writer),
+                    };
+                    if written.is_err()
                         || writer.write_all(b"\n").is_err()
                         || writer.flush().is_err()
                     {
                         crate::diagnostics::log_line(&format!(
                             "worker={diagnostics_name} command_stream=write_failed"
                         ));
+                        // Close the pipe without flushing the remaining part of
+                        // a command that could not be completed.
+                        let _ = writer.into_parts();
                         break;
                     }
                 }
@@ -90,11 +104,27 @@ impl JsonWriter {
     /// Encodes and enqueues one command. Never blocks for longer than
     /// [`WORKER_COMMAND_TIMEOUT`].
     pub fn send<T: Serialize>(&self, message: &T) -> Result<(), SendError> {
-        let mut line =
+        let line =
             serde_json::to_string(message).map_err(|error| SendError::Encode(error.to_string()))?;
+        self.enqueue(QueuedCommand::Line(line))
+    }
+
+    /// Serializes an owned command on the writer thread. Use for large payloads
+    /// that can be streamed without producing a complete JSON string. Success
+    /// means enqueued. A later serialization or I/O error closes the stream.
+    pub fn send_streamed<T: Serialize + Send + 'static>(
+        &self,
+        message: T,
+    ) -> Result<(), SendError> {
+        self.enqueue(QueuedCommand::Stream(Box::new(move |writer| {
+            serde_json::to_writer(writer, &message).map_err(io::Error::from)
+        })))
+    }
+
+    fn enqueue(&self, mut command: QueuedCommand) -> Result<(), SendError> {
         let deadline = Instant::now() + WORKER_COMMAND_TIMEOUT;
         loop {
-            let outcome = self.commands.borrow().try_send(line);
+            let outcome = self.commands.borrow().try_send(command);
             match outcome {
                 Ok(()) => return Ok(()),
                 Err(TrySendError::Disconnected(_)) => return Err(SendError::Closed),
@@ -102,7 +132,7 @@ impl JsonWriter {
                     if Instant::now() >= deadline {
                         return Err(SendError::Backlogged);
                     }
-                    line = returned;
+                    command = returned;
                 }
             }
             thread::sleep(WORKER_COMMAND_RETRY);
