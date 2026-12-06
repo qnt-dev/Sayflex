@@ -17,8 +17,8 @@ use windows::{
             CoUninitialize,
         },
         System::Ole::{
-            SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
-            SafeArrayUnaccessData,
+            SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElemsize,
+            SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
         },
         UI::Accessibility::{
             CUIAutomation8, IUIAutomation2, IUIAutomationElement, IUIAutomationTextEditPattern,
@@ -35,6 +35,7 @@ use crate::inject;
 
 const MAX_SELECTION_CHARACTERS: i32 = 1_048_576;
 const MAX_PARENT_DEPTH: usize = 12;
+const MAX_RUNTIME_ID_LENGTH: usize = 64;
 const CONNECTION_TIMEOUT_MS: u32 = 120;
 const TRANSACTION_TIMEOUT_MS: u32 = 220;
 const ACTOR_RESPONSE_TIMEOUT: Duration = Duration::from_millis(450);
@@ -52,9 +53,15 @@ pub enum SelectionOutcome {
     Protected,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct FocusedTextObservation {
+    pub runtime_id: Option<Vec<i32>>,
+    pub text: Option<String>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum FocusedTextOutcome {
-    Text(String),
+    Observed(FocusedTextObservation),
     Unavailable,
     Protected,
     TargetChanged,
@@ -404,7 +411,7 @@ impl UiAutomationClient {
 
     fn focused_text(&self, target: TargetSnapshot) -> Result<FocusedTextOutcome, SelectionError> {
         let before = unsafe { self.automation.GetFocusedElement() }.ok();
-        let observed = self.focused_text_current(target);
+        let observed = self.focused_text_current(target, before.as_ref());
         if matches!(observed, Ok(FocusedTextOutcome::Protected)) {
             return observed;
         }
@@ -412,48 +419,88 @@ impl UiAutomationClient {
         let protected = after.as_ref().is_some_and(|element| {
             unsafe { element.CurrentIsPassword() }.is_ok_and(|value| value.as_bool())
         });
-        let changed = !inject::is_foreground(target)
-            || before
-                .as_ref()
-                .zip(after.as_ref())
-                .is_some_and(|(before, after)| {
-                    unsafe { self.automation.CompareElements(before, after) }
-                        .is_ok_and(|same| !same.as_bool())
-                });
+        let same_element = before
+            .as_ref()
+            .zip(after.as_ref())
+            .and_then(|(before, after)| {
+                unsafe { self.automation.CompareElements(before, after) }.ok()
+            })
+            .map(|same| same.as_bool());
+        // Keep only an ID from an element that stayed focused for this observation.
+        // Missing identity remains compatible with clipboard and non-UIA targets.
+        let observed = observed.map(|mut outcome| {
+            if !protected
+                && same_element == Some(true)
+                && let FocusedTextOutcome::Observed(observation) = &mut outcome
+            {
+                observation.runtime_id = after.as_ref().and_then(focused_runtime_id);
+            }
+            outcome
+        });
+        let changed = !inject::is_foreground(target) || same_element == Some(false);
         reconcile_focused_observation(observed, protected, changed)
     }
 
     fn focused_text_current(
         &self,
         target: TargetSnapshot,
+        focused: Option<&IUIAutomationElement>,
     ) -> Result<FocusedTextOutcome, SelectionError> {
         if !inject::is_foreground(target) {
             return Ok(FocusedTextOutcome::Unavailable);
         }
 
-        let candidates = focused_elements(&self.automation, target);
-        for focused in &candidates {
-            if unsafe { focused.CurrentIsPassword() }.is_ok_and(|value| value.as_bool()) {
-                return Ok(FocusedTextOutcome::Protected);
-            }
+        let native_element = window_focused_element(&self.automation, target);
+        if focused
+            .into_iter()
+            .chain(native_element.as_ref())
+            .any(|element| {
+                unsafe { element.CurrentIsPassword() }.is_ok_and(|value| value.as_bool())
+            })
+        {
+            return Ok(FocusedTextOutcome::Protected);
         }
-        for focused in candidates {
-            let mut current = Some(focused);
-            for _ in 0..MAX_PARENT_DEPTH {
-                let Some(element) = current.take() else {
-                    break;
-                };
-                if let Some(text) = full_text_from_element(&element)? {
-                    return if inject::is_foreground(target) {
-                        Ok(FocusedTextOutcome::Text(text))
-                    } else {
-                        Ok(FocusedTextOutcome::Unavailable)
-                    };
-                }
-                current = unsafe { self.walker.GetParentElement(&element) }.ok();
-            }
+        // Only the captured focused element can supply text for its own RuntimeId.
+        // A provider with text only on a parent leaves delivery unverified by UIA.
+        let text = focused.map(full_text_from_element).transpose()?.flatten();
+        Ok(FocusedTextOutcome::Observed(FocusedTextObservation {
+            text,
+            ..FocusedTextObservation::default()
+        }))
+    }
+}
+
+fn focused_runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
+    // GetRuntimeId returns an owned, one-dimensional SAFEARRAY of 32-bit integers.
+    unsafe {
+        let array = element.GetRuntimeId().ok()?;
+        if array.is_null() {
+            return None;
         }
-        Ok(FocusedTextOutcome::Unavailable)
+        let result = (|| {
+            if SafeArrayGetDim(array) != 1
+                || SafeArrayGetElemsize(array) as usize != size_of::<i32>()
+            {
+                return None;
+            }
+            let lower = SafeArrayGetLBound(array, 1).ok()?;
+            let upper = SafeArrayGetUBound(array, 1).ok()?;
+            let length = usize::try_from(upper.checked_sub(lower)?.checked_add(1)?).ok()?;
+            if !(1..=MAX_RUNTIME_ID_LENGTH).contains(&length) {
+                return None;
+            }
+            let mut id = Vec::new();
+            id.try_reserve_exact(length).ok()?;
+            let mut data = std::ptr::null_mut();
+            SafeArrayAccessData(array, &mut data).ok()?;
+            if !data.is_null() {
+                id.extend_from_slice(std::slice::from_raw_parts(data.cast::<i32>(), length));
+            }
+            let _ = SafeArrayUnaccessData(array);
+            (!id.is_empty()).then_some(id)
+        })();
+        let _ = SafeArrayDestroy(array);
+        result
     }
 }
 
@@ -469,6 +516,14 @@ fn focused_elements(
         elements.push(element);
     }
 
+    elements.extend(window_focused_element(automation, target));
+    elements
+}
+
+fn window_focused_element(
+    automation: &IUIAutomation2,
+    target: TargetSnapshot,
+) -> Option<IUIAutomationElement> {
     let mut information = GUITHREADINFO {
         cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
@@ -477,11 +532,11 @@ fn focused_elements(
     // captured from the foreground target window.
     if unsafe { GetGUIThreadInfo(target.thread_id, &mut information) } != 0
         && !information.hwndFocus.is_null()
-        && let Ok(element) = unsafe { automation.ElementFromHandle(HWND(information.hwndFocus)) }
     {
-        elements.push(element);
+        unsafe { automation.ElementFromHandle(HWND(information.hwndFocus)) }.ok()
+    } else {
+        None
     }
-    elements
 }
 
 fn text_from_element(
@@ -656,12 +711,17 @@ impl Drop for ComApartment {
 
 #[cfg(test)]
 mod focus_tests {
-    use super::{FocusedTextOutcome, SelectionError, reconcile_focused_observation};
+    use super::{
+        FocusedTextObservation, FocusedTextOutcome, SelectionError, reconcile_focused_observation,
+    };
 
     #[test]
     fn a_password_focused_during_a_slow_read_blocks_delivery_even_after_provider_error() {
         for observed in [
-            Ok(FocusedTextOutcome::Text("old editor".to_owned())),
+            Ok(FocusedTextOutcome::Observed(FocusedTextObservation {
+                runtime_id: Some(vec![1]),
+                text: Some("old editor".to_owned()),
+            })),
             Err(SelectionError::Timeout),
         ] {
             assert_eq!(

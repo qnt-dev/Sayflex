@@ -69,11 +69,13 @@ pub fn deliver(
     // Only the same top-level window counts as the target coming back. A
     // different window of the same program may be a different conversation,
     // so it is never accepted here.
-    let _ = ensure_insertion_allowed_with_grace(target_snapshot).map_err(|error| {
-        let mut failure = injection_failure(InsertionMethod::NativeEditMessage, error);
-        failure.stage = "precheck";
-        failure
-    })?;
+    let initial_focus_id = ensure_insertion_allowed_with_grace(target_snapshot)
+        .map_err(|error| {
+            let mut failure = injection_failure(InsertionMethod::NativeEditMessage, error);
+            failure.stage = "precheck";
+            failure
+        })?
+        .runtime_id;
     let force_clipboard_transaction =
         std::env::var("SAYFLEX_INSERTION_SMOKE_FORCE_CLIPBOARD_TRANSACTION").as_deref() == Ok("1");
 
@@ -168,8 +170,7 @@ pub fn deliver(
             }
             let verified_text = observed_focused_text(target_snapshot)
                 .ok()
-                .flatten()
-                .is_some_and(|current| payload_was_inserted(baseline, &current, payload));
+                .is_some_and(|current| uia_verified_insertion(baseline, &current, payload));
             verified_text && inject::verify_paste_focus(target_snapshot, paste_focus).is_ok()
         },
         || {
@@ -177,16 +178,20 @@ pub fn deliver(
             // Probe the destination last, since reading UIA can itself take time.
             let baseline = ensure_insertion_allowed_with_grace(target_snapshot)
                 .map_err(clipboard_precheck_error)?;
+            validate_uia_dispatch_focus(
+                initial_focus_id.as_deref(),
+                baseline.runtime_id.as_deref(),
+            )
+            .map_err(clipboard_precheck_error)?;
             let checked_focus = inject::check_paste_target_responsive(target_snapshot)
                 .map_err(clipboard_precheck_error)?;
             if checked_focus != paste_focus {
                 return Err(clipboard::ClipboardError::TargetChanged);
             }
-            Ok(if verification_disabled_for_smoke {
-                None
-            } else {
-                baseline
-            })
+            Ok((!verification_disabled_for_smoke
+                && baseline.runtime_id.is_some()
+                && baseline.text.is_some())
+            .then_some(baseline))
         },
         || {
             inject::paste_shortcut(target_snapshot, shortcut, paste_focus).map_err(|error| {
@@ -258,20 +263,24 @@ fn clipboard_precheck_error(error: inject::InjectionError) -> clipboard::Clipboa
     }
 }
 
-fn observed_focused_text(target: TargetSnapshot) -> Result<Option<String>, inject::InjectionError> {
+fn observed_focused_text(
+    target: TargetSnapshot,
+) -> Result<uia_selection::FocusedTextObservation, inject::InjectionError> {
     observed_focused_text_result(uia_selection::focused_text(target))
 }
 
 fn observed_focused_text_result(
     observation: Result<uia_selection::FocusedTextOutcome, uia_selection::SelectionError>,
-) -> Result<Option<String>, inject::InjectionError> {
+) -> Result<uia_selection::FocusedTextObservation, inject::InjectionError> {
     match observation {
-        Ok(uia_selection::FocusedTextOutcome::Text(text)) => Ok(Some(text)),
+        Ok(uia_selection::FocusedTextOutcome::Observed(observed)) => Ok(observed),
         Ok(uia_selection::FocusedTextOutcome::Protected) => Err(inject::InjectionError::Protected),
         Ok(uia_selection::FocusedTextOutcome::TargetChanged) => {
             Err(inject::InjectionError::TargetChanged)
         }
-        Ok(uia_selection::FocusedTextOutcome::Unavailable) | Err(_) => Ok(None),
+        Ok(uia_selection::FocusedTextOutcome::Unavailable) | Err(_) => {
+            Ok(uia_selection::FocusedTextObservation::default())
+        }
     }
 }
 
@@ -280,7 +289,7 @@ fn observed_focused_text_result(
 /// even of the same program, never qualifies.
 fn ensure_insertion_allowed_with_grace(
     target: TargetSnapshot,
-) -> Result<Option<String>, inject::InjectionError> {
+) -> Result<uia_selection::FocusedTextObservation, inject::InjectionError> {
     ensure_with_grace(
         || ensure_insertion_allowed(target),
         || inject::is_foreground(target),
@@ -339,7 +348,7 @@ fn ensure_with_grace<T>(
 
 pub(crate) fn ensure_insertion_allowed(
     target: TargetSnapshot,
-) -> Result<Option<String>, inject::InjectionError> {
+) -> Result<uia_selection::FocusedTextObservation, inject::InjectionError> {
     ensure_insertion_allowed_using(
         || inject::ensure_target_not_protected(target),
         || uia_selection::focused_text(target),
@@ -349,7 +358,7 @@ pub(crate) fn ensure_insertion_allowed(
 fn ensure_insertion_allowed_using(
     mut native_focus: impl FnMut() -> Result<u64, inject::InjectionError>,
     observe: impl FnOnce() -> Result<uia_selection::FocusedTextOutcome, uia_selection::SelectionError>,
-) -> Result<Option<String>, inject::InjectionError> {
+) -> Result<uia_selection::FocusedTextObservation, inject::InjectionError> {
     let before = native_focus()?;
     let observed = observed_focused_text_result(observe())?;
     let after = native_focus()?;
@@ -375,6 +384,32 @@ fn injection_failure(method: InsertionMethod, error: inject::InjectionError) -> 
         },
         message: error.to_string(),
     }
+}
+
+fn validate_uia_dispatch_focus(
+    initial_id: Option<&[i32]>,
+    current_id: Option<&[i32]>,
+) -> Result<(), inject::InjectionError> {
+    if let (Some(initial_id), Some(current_id)) = (initial_id, current_id)
+        && initial_id != current_id
+    {
+        return Err(inject::InjectionError::TargetChanged);
+    }
+    Ok(())
+}
+
+fn uia_verified_insertion(
+    baseline: &uia_selection::FocusedTextObservation,
+    current: &uia_selection::FocusedTextObservation,
+    payload: &str,
+) -> bool {
+    baseline.runtime_id.is_some()
+        && baseline.runtime_id == current.runtime_id
+        && baseline
+            .text
+            .as_deref()
+            .zip(current.text.as_deref())
+            .is_some_and(|(before, after)| payload_was_inserted(before, after, payload))
 }
 
 fn payload_was_inserted(baseline: &str, current: &str, payload: &str) -> bool {
@@ -418,10 +453,10 @@ mod tests {
             Ok(FocusedTextOutcome::Unavailable),
             Err(SelectionError::Timeout),
         ] {
-            assert!(matches!(
-                observed_focused_text_result(observation),
-                Ok(None)
-            ));
+            assert_eq!(
+                observed_focused_text_result(observation).unwrap(),
+                crate::uia_selection::FocusedTextObservation::default()
+            );
         }
     }
 
@@ -465,9 +500,46 @@ mod tests {
                 focus += 1;
                 Ok(focus)
             },
-            || Ok(FocusedTextOutcome::Text("old editor".to_owned())),
+            || {
+                Ok(FocusedTextOutcome::Observed(
+                    crate::uia_selection::FocusedTextObservation {
+                        runtime_id: Some(vec![1]),
+                        text: Some("old editor".to_owned()),
+                    },
+                ))
+            },
         );
         assert!(matches!(result, Err(InjectionError::TargetChanged)));
+    }
+
+    #[test]
+    fn changing_uia_focus_under_the_same_native_window_cancels_dispatch() {
+        assert!(matches!(
+            super::validate_uia_dispatch_focus(Some(&[1]), Some(&[2])),
+            Err(InjectionError::TargetChanged)
+        ));
+        assert!(super::validate_uia_dispatch_focus(Some(&[1]), Some(&[1])).is_ok());
+        assert!(super::validate_uia_dispatch_focus(Some(&[1]), None).is_ok());
+        assert!(super::validate_uia_dispatch_focus(None, Some(&[2])).is_ok());
+    }
+
+    #[test]
+    fn verification_requires_the_same_known_uia_focus() {
+        let baseline = crate::uia_selection::FocusedTextObservation {
+            runtime_id: Some(vec![1]),
+            text: Some("before".to_owned()),
+        };
+        for (runtime_id, expected) in [(Some(vec![1]), true), (Some(vec![2]), false), (None, false)]
+        {
+            let current = crate::uia_selection::FocusedTextObservation {
+                runtime_id,
+                text: Some("before hello".to_owned()),
+            };
+            assert_eq!(
+                super::uia_verified_insertion(&baseline, &current, "hello"),
+                expected
+            );
+        }
     }
 
     #[test]

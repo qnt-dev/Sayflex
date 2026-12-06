@@ -578,7 +578,10 @@ fn acknowledged_read_outcome(
     target_requested: bool,
     mut target_contains_payload: impl FnMut() -> bool,
 ) -> Option<ClipboardReadOutcome> {
-    if any_rendered && target_requested {
+    if !any_rendered {
+        // The editor can already contain the same text before the payload is available.
+        None
+    } else if target_requested {
         // The identified target already requested this exact payload. An
         // optional UIA provider must not delay that independent proof.
         Some(ClipboardReadOutcome::TargetRead)
@@ -643,13 +646,9 @@ unsafe extern "system" fn clipboard_render_window_proc(
         let root = unsafe { GetAncestor(requester, GA_ROOT) };
         if root.is_null() { requester } else { root }
     };
-    let target_match = request_is_from_target(
-        requester_process_id,
-        state.target.process_id,
-        requester_root as usize as u64,
-        state.target.window_handle,
-    );
-    if requester_process_id != 0 && !target_match {
+    let requester_root = requester_root as usize as u64;
+    let request = classify_render_request(requester_process_id, requester_root, state.target);
+    if request == RenderRequest::Foreign {
         // An identifiable background reader must not materialize dictation.
         // NULL remains compatible with targets that call OpenClipboard(NULL).
         if !state.foreign_render_logged {
@@ -669,6 +668,7 @@ unsafe extern "system" fn clipboard_render_window_proc(
         ));
         return 0;
     }
+    let target_window_match = request == RenderRequest::TargetWindow;
     let rendered = if format == u32::from(CF_TEXT) {
         let code_page = unsafe { GetACP() };
         render_ansi_payload(&state, code_page).inspect(|&delivered| {
@@ -683,13 +683,14 @@ unsafe extern "system" fn clipboard_render_window_proc(
         })
     } else {
         crate::diagnostic_line(&format!(
-            "clipboard_transaction action=render requester_pid={requester_process_id} target_pid={} requester_root_hwnd={} target_hwnd={} target_match={target_match}",
-            state.target.process_id, requester_root as usize as u64, state.target.window_handle,
+            "clipboard_transaction action=render requester_pid={requester_process_id} target_pid={} requester_root_hwnd={requester_root} target_hwnd={} target_match={target_window_match}",
+            state.target.process_id, state.target.window_handle,
         ));
         render_payload(&mut state).map(|()| true)
     };
     match rendered {
-        Ok(true) => state.target_requested |= target_match,
+        // A same-process helper can render the payload without proving a read by this window.
+        Ok(true) => state.target_requested |= target_window_match,
         Ok(false) => {}
         Err(_) => state.render_failed = true,
     }
@@ -784,6 +785,27 @@ fn lossless_ansi_bytes(text: &str, code_page: u32) -> Result<Option<Vec<u8>>, Cl
     Ok(Some(bytes))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RenderRequest {
+    TargetWindow,
+    Compatible,
+    Foreign,
+}
+
+fn classify_render_request(
+    process_id: u32,
+    root_window: u64,
+    target: TargetSnapshot,
+) -> RenderRequest {
+    if request_is_from_target_window(root_window, target.window_handle) {
+        RenderRequest::TargetWindow
+    } else if process_id == 0 || process_id == target.process_id {
+        RenderRequest::Compatible
+    } else {
+        RenderRequest::Foreign
+    }
+}
+
 fn request_is_from_target(
     requester_process_id: u32,
     target_process_id: u32,
@@ -791,7 +813,11 @@ fn request_is_from_target(
     target_window: u64,
 ) -> bool {
     (requester_process_id != 0 && requester_process_id == target_process_id)
-        || (requester_root_window != 0 && requester_root_window == target_window)
+        || request_is_from_target_window(requester_root_window, target_window)
+}
+
+fn request_is_from_target_window(requester_root_window: u64, target_window: u64) -> bool {
+    requester_root_window != 0 && requester_root_window == target_window
 }
 
 impl ClipboardApartment {
@@ -1333,7 +1359,7 @@ pub enum ClipboardPasteDisposition {
     /// The target was verified; restoring the previous clipboard then failed.
     /// The text is delivered.
     VerifiedRestoreFailed,
-    /// The target process requested the exact delayed-rendered payload and the
+    /// The target window requested the exact delayed-rendered payload and the
     /// previous IDataObject was restored without overwriting a newer Copy.
     PayloadReadAndRestored,
     /// The target read the payload; restoring the previous clipboard then
@@ -1365,11 +1391,11 @@ pub struct ClipboardPasteReceipt {
 /// attempted only while this host is still the clipboard owner; a concurrent
 /// user Copy always wins.
 #[allow(clippy::too_many_arguments)]
-pub fn dispatch_paste(
+pub fn dispatch_paste<Baseline>(
     host: &mut ClipboardPasteHost,
     target_still_focused: impl Fn() -> bool,
-    mut target_contains_payload: impl FnMut(&str) -> bool,
-    validate_before_publish: impl FnOnce() -> Result<Option<String>, ClipboardError>,
+    mut target_contains_payload: impl FnMut(&Baseline) -> bool,
+    validate_before_publish: impl FnOnce() -> Result<Option<Baseline>, ClipboardError>,
     send_paste: impl FnOnce() -> Result<(), ClipboardError>,
     on_dispatched: &mut dyn FnMut(),
     target: TargetSnapshot,
@@ -1434,9 +1460,7 @@ pub fn dispatch_paste(
     on_dispatched();
 
     let outcome = host.await_target_read(target_still_focused, || {
-        baseline
-            .as_deref()
-            .is_some_and(&mut target_contains_payload)
+        baseline.as_ref().is_some_and(&mut target_contains_payload)
     });
     let ansi_renders = host.state.borrow().ansi_renders;
     let restored = host.finish_publication(snapshot, publication);
@@ -1907,6 +1931,16 @@ mod tests {
     }
 
     #[test]
+    fn ui_automation_cannot_verify_paste_before_any_payload_was_rendered() {
+        assert_eq!(
+            acknowledged_read_outcome(false, false, || {
+                panic!("no consumer could receive the clipboard text before rendering")
+            }),
+            None
+        );
+    }
+
+    #[test]
     fn anonymous_materialization_requires_either_verification_or_the_full_lease() {
         let state = ClipboardRenderState {
             rendered: true,
@@ -2205,6 +2239,32 @@ mod tests {
         assert!(request_is_from_target(42, 42, 0, 100));
         assert!(request_is_from_target(7, 42, 100, 100));
         assert!(!request_is_from_target(7, 42, 200, 100));
+    }
+
+    #[test]
+    fn only_a_reader_in_the_target_window_can_acknowledge_the_payload() {
+        use super::{RenderRequest, classify_render_request};
+        let target = rust_protocol::TargetSnapshot {
+            process_id: 42,
+            window_handle: 100,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_render_request(42, 100, target),
+            RenderRequest::TargetWindow
+        );
+        assert_eq!(
+            classify_render_request(0, 0, target),
+            RenderRequest::Compatible
+        );
+        assert_eq!(
+            classify_render_request(42, 200, target),
+            RenderRequest::Compatible
+        );
+        assert_eq!(
+            classify_render_request(7, 200, target),
+            RenderRequest::Foreign
+        );
     }
 
     #[test]
