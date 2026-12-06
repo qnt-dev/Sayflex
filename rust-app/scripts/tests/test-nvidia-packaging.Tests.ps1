@@ -75,13 +75,14 @@ Describe 'Local NVIDIA test payload boundary' {
     }
 }
 
-Describe 'Compiled local test installer policy' {
+Describe 'Compiled local test installer policy' -Tag 'InstallerCompiler' {
     It 'compiles an isolated test package with only channel-local retired companion cleanup' {
         $compiler = Resolve-ReleaseInnoCompiler
         $installer = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\installer\SayFlex.iss'))
         $fixture = Join-Path $TestDrive 'inno-fixture'
         New-Item -ItemType Directory -Path $fixture | Out-Null
         Set-Content -LiteralPath (Join-Path $fixture 'SayFlex.exe') -Value 'payload fixture'
+        Set-Content -LiteralPath (Join-Path $fixture 'LICENSE.txt') -Value 'license fixture' -Encoding ascii
         Set-Content -LiteralPath (Join-Path $fixture 'sayflex-test-channel') -Value 'test-nvidia'
         $wrapper = Join-Path $TestDrive 'compile-test.iss'
         $processed = Join-Path $TestDrive 'compiled-policy.iss'
@@ -130,6 +131,7 @@ SourceDir=$(Split-Path -Parent $installer)
         $fixture = Join-Path $TestDrive 'inno-normal-fixture'
         New-Item -ItemType Directory -Path $fixture | Out-Null
         Set-Content -LiteralPath (Join-Path $fixture 'SayFlex.exe') -Value 'payload fixture'
+        Set-Content -LiteralPath (Join-Path $fixture 'LICENSE.txt') -Value 'license fixture' -Encoding ascii
         $wrapper = Join-Path $TestDrive 'compile-normal.iss'
         $processed = Join-Path $TestDrive 'normal-policy.iss'
         @"
@@ -160,6 +162,7 @@ SourceDir=$(Split-Path -Parent $installer)
         $fixture = Join-Path $TestDrive 'inno-unmarked-fixture'
         New-Item -ItemType Directory -Path $fixture | Out-Null
         Set-Content -LiteralPath (Join-Path $fixture 'SayFlex.exe') -Value 'payload fixture'
+        Set-Content -LiteralPath (Join-Path $fixture 'LICENSE.txt') -Value 'license fixture' -Encoding ascii
         $previousPreference = $ErrorActionPreference
         try {
             # Windows PowerShell turns expected native stderr into an error
