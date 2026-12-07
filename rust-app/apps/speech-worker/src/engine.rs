@@ -29,6 +29,8 @@ compile_error!("the speech worker must be built for exactly one GPU backend");
 
 const WHISPER_SAMPLE_RATE: u32 = 16_000;
 const WARMUP_SAMPLES: usize = WHISPER_SAMPLE_RATE as usize;
+// Two complete Whisper windows. Keep the existing behavior for short recordings.
+const LONG_DICTATION_SAMPLES: usize = 60 * WHISPER_SAMPLE_RATE as usize;
 
 pub(crate) fn configure_native_logging() {
     // The callback has static lifetime, passes no user data, and ignores write failures.
@@ -85,15 +87,25 @@ struct DecodedTranscript {
 struct WhisperDecodePolicy {
     no_timestamps: bool,
     single_segment: bool,
+    independent_windows: bool,
 }
 
-const fn whisper_decode_policy(single_segment: bool) -> WhisperDecodePolicy {
+const fn whisper_decode_policy(
+    single_segment: bool,
+    sample_count: usize,
+    initial_prompt: Option<&str>,
+    output_mode: SpeechOutputMode,
+) -> WhisperDecodePolicy {
     WhisperDecodePolicy {
         // Only the warm-up probe is intentionally a timestamp-free single
         // segment. Real transcripts need segment boundaries so speculative
         // work can become a reusable stable prefix.
         no_timestamps: single_segment,
         single_segment,
+        independent_windows: !single_segment
+            && sample_count >= LONG_DICTATION_SAMPLES
+            && initial_prompt.is_none()
+            && matches!(output_mode, SpeechOutputMode::OriginalLanguage),
     }
 }
 
@@ -403,11 +415,17 @@ impl WhisperEngine {
             .as_mut()
             .context("Whisper inference state is not prepared")?;
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        let decode_policy = whisper_decode_policy(single_segment);
+        let decode_policy =
+            whisper_decode_policy(single_segment, audio.len(), initial_prompt, output_mode);
         params.set_n_threads(inference_threads());
         params.set_language(language.as_deref());
         params.set_translate(output_mode == SpeechOutputMode::TranslateToEnglish);
         params.set_no_context(true);
+        if decode_policy.independent_windows {
+            // no_context clears previous calls, but whisper.cpp still feeds its own text
+            // into later windows of this call. Repeated predictions can replace new speech.
+            params.set_n_max_text_ctx(0);
+        }
         if let Some(prompt) = initial_prompt.filter(|prompt| !prompt.is_empty()) {
             params.set_initial_prompt(prompt);
         }
@@ -644,12 +662,12 @@ fn normalize_transcript(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use rust_protocol::SessionId;
+    use rust_protocol::{SessionId, SpeechOutputMode};
 
     use super::{
-        WhisperEngine, choose_user_language, inference_threads, normalize_transcript,
-        ranked_language_candidates, source_sample_at_timestamp, supports_direct_translation,
-        whisper_decode_policy,
+        LONG_DICTATION_SAMPLES, WhisperEngine, choose_user_language, inference_threads,
+        normalize_transcript, ranked_language_candidates, source_sample_at_timestamp,
+        supports_direct_translation, whisper_decode_policy,
     };
 
     #[test]
@@ -779,10 +797,26 @@ mod tests {
 
     #[test]
     fn reusable_transcription_keeps_segment_timestamps_enabled() {
-        let policy = whisper_decode_policy(false);
+        let policy = whisper_decode_policy(false, 16_000, None, SpeechOutputMode::OriginalLanguage);
 
         assert!(!policy.no_timestamps);
         assert!(!policy.single_segment);
+    }
+
+    #[test]
+    fn long_unprompted_dictation_decodes_windows_independently() {
+        let mode = SpeechOutputMode::OriginalLanguage;
+        let samples = LONG_DICTATION_SAMPLES;
+        let policy = whisper_decode_policy(false, samples, None, mode);
+        assert!(policy.independent_windows);
+        assert!(!policy.no_timestamps);
+        assert!(!whisper_decode_policy(false, samples - 1, None, mode).independent_windows);
+        assert!(!whisper_decode_policy(false, samples, Some("prefix"), mode).independent_windows);
+        assert!(!whisper_decode_policy(true, samples, None, mode).independent_windows);
+        assert!(
+            !whisper_decode_policy(false, samples, None, SpeechOutputMode::TranslateToEnglish)
+                .independent_windows
+        );
     }
 
     #[test]
