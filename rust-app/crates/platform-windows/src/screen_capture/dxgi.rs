@@ -46,6 +46,11 @@ const FRAME_TIMEOUT_MILLIS: u32 = 250;
 const CACHED_FRAME_WAIT_MILLIS: u32 = 16;
 const BOOTSTRAP_FRAME_DEADLINE: Duration = Duration::from_millis(100);
 
+#[cfg(test)]
+thread_local! {
+    static PROBE_TEXTURE_FORMAT: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BootstrapFrameDisposition {
     Use,
@@ -497,6 +502,8 @@ fn capture_output(
     let texture: ID3D11Texture2D = desktop_resource.cast().map_err(map_dxgi_error)?;
     let mut texture_desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { texture.GetDesc(&mut texture_desc) };
+    #[cfg(test)]
+    PROBE_TEXTURE_FORMAT.set(Some(texture_desc.Format.0));
     let scrgb = match texture_desc.Format {
         DXGI_FORMAT_B8G8R8A8_UNORM => None,
         DXGI_FORMAT_R16G16B16A16_FLOAT if sdr_white.is_some() => {
@@ -855,5 +862,311 @@ mod tests {
             None
         );
         assert_eq!(expired.retained_bytes(), 0);
+    }
+}
+
+#[cfg(test)]
+mod hdr_capture_tests {
+    use std::{env, ptr::null_mut};
+
+    use windows::core::w;
+    use windows_sys::Win32::{
+        Foundation::{HINSTANCE, HWND, POINT, RECT},
+        Graphics::{
+            Dwm::DwmFlush,
+            Gdi::{
+                ClientToScreen, CreateSolidBrush, DeleteObject, FillRect, GdiFlush, GetDC,
+                ReleaseDC, UpdateWindow,
+            },
+        },
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{
+            HiDpi::{
+                DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                SetThreadDpiAwarenessContext,
+            },
+            WindowsAndMessaging::{
+                CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, RegisterClassW,
+                SW_SHOWNOACTIVATE, ShowWindow, UnregisterClassW, WNDCLASSW, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+            },
+        },
+    };
+
+    use super::*;
+
+    const SWATCH_CLASS: windows_sys::core::PCWSTR = w!("SayFlexHDRCaptureProbe").0;
+    const PATCH_WIDTH: i32 = 40;
+    const SWATCH_HEIGHT: i32 = 60;
+    const SWATCHES: [([u8; 3], [u8; 4]); 5] = [
+        ([8, 8, 8], [8, 8, 8, 255]),
+        ([32, 96, 160], [32, 96, 160, 255]),
+        ([100, 220, 40], [100, 220, 40, 255]),
+        ([128, 128, 128], [128, 128, 128, 255]),
+        // The highlight shoulder maps nominal SDR white to about sRGB 249.
+        ([255, 255, 255], [249, 249, 249, 255]),
+    ];
+
+    struct DpiGuard(DPI_AWARENESS_CONTEXT);
+
+    impl Drop for DpiGuard {
+        fn drop(&mut self) {
+            // SAFETY: restore the thread's context returned at setup.
+            unsafe { SetThreadDpiAwarenessContext(self.0) };
+        }
+    }
+
+    struct SwatchWindow {
+        hwnd: HWND,
+        instance: HINSTANCE,
+    }
+
+    impl SwatchWindow {
+        fn new(left: i32, top: i32) -> Self {
+            // SAFETY: a null module name selects this executable, owned for the test lifetime.
+            let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+            assert!(!instance.is_null(), "get the probe module");
+            // WindowFromPoint skips STATIC text controls. Use the default hit test
+            // of a top-level window registered by this test.
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: instance,
+                lpszClassName: SWATCH_CLASS,
+                ..Default::default()
+            };
+            // SAFETY: Win32 copies the class registration with a system window procedure.
+            assert_ne!(
+                unsafe { RegisterClassW(&class) },
+                0,
+                "register the probe window class"
+            );
+            let mut window = Self {
+                hwnd: null_mut(),
+                instance,
+            };
+            // SAFETY: the class is registered and the test supplies no user pointer.
+            window.hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                    SWATCH_CLASS,
+                    w!("SayFlex HDR capture test").0,
+                    WS_POPUP,
+                    left,
+                    top,
+                    PATCH_WIDTH * SWATCHES.len() as i32,
+                    SWATCH_HEIGHT,
+                    null_mut(),
+                    null_mut(),
+                    instance,
+                    std::ptr::null(),
+                )
+            };
+            assert!(!window.hwnd.is_null(), "create the probe window");
+            // SAFETY: this test owns the window and shows it without activation.
+            unsafe {
+                ShowWindow(window.hwnd, SW_SHOWNOACTIVATE);
+                UpdateWindow(window.hwnd);
+            }
+            window
+        }
+
+        fn paint(&self) {
+            // SAFETY: this DC and its brushes are owned and released within this block.
+            unsafe {
+                let dc = GetDC(self.hwnd);
+                assert!(!dc.is_null(), "get the probe window DC");
+                let painted = SWATCHES.iter().enumerate().all(|(index, ([r, g, b], _))| {
+                    let color = u32::from(*r) | (u32::from(*g) << 8) | (u32::from(*b) << 16);
+                    let brush = CreateSolidBrush(color);
+                    if brush.is_null() {
+                        return false;
+                    }
+                    let left = index as i32 * PATCH_WIDTH;
+                    let rect = RECT {
+                        left,
+                        top: 0,
+                        right: left + PATCH_WIDTH,
+                        bottom: SWATCH_HEIGHT,
+                    };
+                    let result = FillRect(dc, &rect, brush) != 0;
+                    DeleteObject(brush);
+                    result
+                });
+                let flushed = GdiFlush() != 0;
+                ReleaseDC(self.hwnd, dc);
+                assert!(painted && flushed, "paint the probe color swatch");
+                assert!(DwmFlush() >= 0, "flush the compositor");
+            }
+        }
+
+        fn crop_rect(&self) -> PhysicalRect {
+            let mut client = RECT::default();
+            let mut origin = POINT::default();
+            // SAFETY: both output pointers are writable and the window is alive.
+            unsafe {
+                assert_ne!(GetClientRect(self.hwnd, &mut client), 0);
+                assert_ne!(ClientToScreen(self.hwnd, &mut origin), 0);
+            }
+            assert_eq!(client.right, PATCH_WIDTH * SWATCHES.len() as i32);
+            assert_eq!(client.bottom, SWATCH_HEIGHT);
+            PhysicalRect {
+                x: origin.x,
+                y: origin.y,
+                width: client.right as u32,
+                height: client.bottom as u32,
+            }
+        }
+
+        fn assert_samples_unobstructed(&self, crop: PhysicalRect) {
+            for index in 0..SWATCHES.len() {
+                let point = POINT {
+                    x: crop.x + index as i32 * PATCH_WIDTH + PATCH_WIDTH / 2,
+                    y: crop.y + SWATCH_HEIGHT / 2,
+                };
+                // SAFETY: this only queries the owner at a point in the probe window.
+                assert_eq!(
+                    unsafe { WindowFromPoint(point) },
+                    self.hwnd,
+                    "probe window is occluded"
+                );
+            }
+        }
+    }
+
+    impl Drop for SwatchWindow {
+        fn drop(&mut self) {
+            // SAFETY: both resources were created by this test thread. Unregister
+            // after destroying the window, including on an assertion failure.
+            unsafe {
+                if !self.hwnd.is_null() {
+                    DestroyWindow(self.hwnd);
+                }
+                UnregisterClassW(SWATCH_CLASS, self.instance);
+            }
+        }
+    }
+
+    fn find_output(name: &str) -> (IDXGIAdapter1, IDXGIOutput6) {
+        // SAFETY: DXGI returns reference-counted interfaces.
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().expect("create DXGI factory");
+            for index in 0.. {
+                let adapter = match factory.EnumAdapters1(index) {
+                    Ok(adapter) => adapter,
+                    Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+                    Err(error) => panic!("enumerate adapters: {error}"),
+                };
+                for index in 0.. {
+                    let output = match adapter.EnumOutputs(index) {
+                        Ok(output) => output,
+                        Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+                        Err(error) => panic!("enumerate outputs: {error}"),
+                    };
+                    let desc = output.GetDesc().expect("get output identity");
+                    let end = desc
+                        .DeviceName
+                        .iter()
+                        .position(|&char| char == 0)
+                        .unwrap_or(desc.DeviceName.len());
+                    if desc.AttachedToDesktop.as_bool()
+                        && String::from_utf16_lossy(&desc.DeviceName[..end])
+                            .eq_ignore_ascii_case(name)
+                    {
+                        return (
+                            adapter,
+                            output
+                                .cast()
+                                .expect("get IDXGIOutput6 for the named output"),
+                        );
+                    }
+                }
+            }
+        }
+        panic!("no attached DXGI output named {name}");
+    }
+
+    #[test]
+    #[ignore = "opt-in real HDR capture; requires a named HDR-enabled output and an interactive desktop"]
+    fn real_hdr_capture_converts_a_private_sdr_swatch() {
+        assert_eq!(env::var("SAYFLEX_DXGI_REAL_PROBE").as_deref(), Ok("1"));
+        let name = env::var("SAYFLEX_DXGI_HDR_MONITOR").expect("name the target DXGI output");
+        // SAFETY: changes only this test thread's coordinate context and is restored by the guard.
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        assert!(!previous.is_null(), "enter physical DPI coordinates");
+        let _dpi_guard = DpiGuard(previous);
+        let (adapter, output) = find_output(&name);
+        // SAFETY: the selected output is attached and its interface is alive.
+        let desc = unsafe { output.GetDesc1() }.expect("get HDR color space");
+        assert_eq!(
+            desc.ColorSpace, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+            "enable HDR on {name} before the test"
+        );
+        let desktop = desc.DesktopCoordinates;
+        let bounds = PhysicalRect {
+            x: desktop.left,
+            y: desktop.top,
+            width: u32::try_from(desktop.right - desktop.left).unwrap(),
+            height: u32::try_from(desktop.bottom - desktop.top).unwrap(),
+        };
+        assert!(bounds.width >= 300 && bounds.height >= 160);
+        ensure_within_byte_cap(u64::from(bounds.width) * u64::from(bounds.height) * 8).unwrap();
+        let swatch = SwatchWindow::new(bounds.x + 48, bounds.y + 48);
+        swatch.paint();
+        let crop = swatch.crop_rect();
+        assert_eq!((crop.x, crop.y), (bounds.x + 48, bounds.y + 48));
+        swatch.assert_samples_unobstructed(crop);
+
+        let (device, context) =
+            create_device(&adapter).expect("create D3D11 device on the selected adapter");
+        let output: IDXGIOutput1 = output.cast().unwrap();
+        let (duplication, color) = duplicate_output(&output, &device, desc.DeviceName, true)
+            .expect("duplicate the selected output");
+        let white = color
+            .expect("capture selected the HDR duplication path")
+            .sdr_white;
+        swatch.paint();
+        PROBE_TEXTURE_FORMAT.set(None);
+        let captured = capture_output(
+            &device,
+            &context,
+            &duplication,
+            bounds,
+            dpi_scale_milli(desc.Monitor),
+            Some(white),
+            None,
+        )
+        .expect("capture the selected HDR output");
+        assert_eq!(
+            PROBE_TEXTURE_FORMAT.get(),
+            Some(DXGI_FORMAT_R16G16B16A16_FLOAT.0),
+            "the acquired frame must be FP16"
+        );
+        swatch.assert_samples_unobstructed(crop);
+        let frame = DesktopCapture::try_new(next_capture_generation(), vec![captured])
+            .expect("wrap the selected capture")
+            .crop(crop)
+            .expect("copy only our test swatch");
+        assert_eq!(frame.rect, crop);
+        assert_eq!(frame.stride, crop.width * 4);
+        for (index, (_, expected)) in SWATCHES.iter().enumerate() {
+            let x = index * PATCH_WIDTH as usize + PATCH_WIDTH as usize / 2;
+            let y = SWATCH_HEIGHT as usize / 2;
+            let offset = y * frame.stride as usize + x * 4;
+            let actual: [u8; 4] = frame.pixels[offset..offset + 4].try_into().unwrap();
+            assert_eq!(actual[3], 255, "swatch {index} alpha");
+            assert!(
+                actual[..3]
+                    .iter()
+                    .zip(expected.iter())
+                    .all(|(&a, &b)| a.abs_diff(b) <= 3),
+                "swatch {index}: {actual:?}, expected {expected:?}"
+            );
+            println!("hdr_swatch index={index} rgba={actual:?} expected={expected:?}");
+        }
+        println!(
+            "hdr_capture output={name} texture=R16G16B16A16_FLOAT sdr_white={} crop={crop:?}",
+            white.get()
+        );
     }
 }

@@ -1069,6 +1069,9 @@ fn wire_screen_result_window(window: &ScreenTranslationWindow) {
     }
 }
 
+#[cfg(all(test, windows))]
+mod native_dpi_tests;
+
 #[cfg(test)]
 mod screen_result_window_tests {
     use std::cell::{Cell, RefCell};
