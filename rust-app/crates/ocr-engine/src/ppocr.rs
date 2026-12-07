@@ -33,6 +33,7 @@ use crate::reconstruct::{is_russian_read_more_label, quad_bounds};
 use crate::{CancellationToken, InferenceAdapter, OcrDocument, OcrError};
 
 mod caption_icon;
+mod content_window;
 mod emphatic_case;
 mod hyphenated_case;
 mod isolated_row_reread;
@@ -1493,6 +1494,14 @@ impl InferenceAdapter for PpOcrAdapter {
         cancellation: &CancellationToken,
     ) -> Result<OcrDocument, OcrError> {
         let started = std::time::Instant::now();
+        let (width, height) = image.dimensions();
+        let window = content_window::select(image, cancellation)?;
+        let cropped = window.map(|rect| {
+            image::imageops::crop_imm(image, rect.x as u32, rect.y as u32, rect.width, rect.height)
+                .to_image()
+        });
+        let image = cropped.as_ref().unwrap_or(image);
+        let prepared = std::time::Instant::now();
         let rgb = Arc::new(image::buffer::ConvertBuffer::convert(image));
         let converted = std::time::Instant::now();
         let mut document = self.recognize_once(image, &rgb, language_policy, cancellation)?;
@@ -1506,15 +1515,19 @@ impl InferenceAdapter for PpOcrAdapter {
         self.reread_caption_after_icon(&rgb, &mut document.lines, cancellation)?;
         let refined = std::time::Instant::now();
         self.recover_native_tiles(image, &rgb, language_policy, &mut document, cancellation)?;
+        if let Some(window) = window {
+            content_window::restore_positions(&mut document.lines, window);
+        }
         eprintln!(
-            "ocr_stages width={} height={} rgba_to_rgb_ms={} initial_ms={} recovery_ms={} refinement_ms={} tile_recovery_ms={}",
-            image.width(),
-            image.height(),
-            (converted - started).as_millis(),
+            "ocr_stages width={width} height={height} rgba_to_rgb_ms={} initial_ms={} recovery_ms={} refinement_ms={} tile_recovery_ms={} content_width={} content_height={} crop_ms={}",
+            (converted - prepared).as_millis(),
             (recognized - converted).as_millis(),
             (recovered - recognized).as_millis(),
             (refined - recovered).as_millis(),
             refined.elapsed().as_millis(),
+            image.width(),
+            image.height(),
+            (prepared - started).as_millis(),
         );
         Ok(document)
     }
