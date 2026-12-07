@@ -153,20 +153,22 @@ pub(crate) fn deliver(
     if use_unicode {
         // Keep the first known UIA field bound to all batches. A target that
         // offered no identity at precheck still has its native focus guard.
-        let expected_uia = initial_focus
-            .uia
-            .runtime_id
-            .as_deref()
-            .map(uia_selection::focus_fingerprint);
-        return inject::type_text(target_snapshot, initial_focus.native, payload, || {
-            if let Some(expected_uia) = expected_uia {
-                let current =
-                    observed_focused_text_result(uia_selection::focused_identity(target_snapshot))?;
-                verify_recorded_uia_focus(Some(expected_uia), current.runtime_id.as_deref())?;
-                require_fallback_editable(&current)?;
-            }
-            Ok(())
-        })
+        return inject::type_text(
+            target_snapshot,
+            initial_focus.native,
+            payload,
+            initial_focus.uia.windows_terminal_input,
+            || {
+                if initial_focus.uia.runtime_id.is_some() {
+                    let current = observed_focused_text_result(uia_selection::focused_identity(
+                        target_snapshot,
+                    ))?;
+                    require_fallback_editable(&current)?;
+                    validate_uia_dispatch_focus(&initial_focus.uia, &current, true)?;
+                }
+                Ok(())
+            },
+        )
         .map(|()| {
             on_dispatched();
             DeliveryReceipt {
@@ -229,11 +231,8 @@ pub(crate) fn deliver(
             if !force_clipboard_transaction {
                 require_fallback_editable(&baseline).map_err(clipboard_precheck_error)?;
             }
-            validate_uia_dispatch_focus(
-                initial_focus.uia.runtime_id.as_deref(),
-                baseline.runtime_id.as_deref(),
-            )
-            .map_err(clipboard_precheck_error)?;
+            validate_uia_dispatch_focus(&initial_focus.uia, &baseline, false)
+                .map_err(clipboard_precheck_error)?;
             let checked_focus = inject::check_paste_target_responsive(target_snapshot, paste_focus)
                 .map_err(clipboard_precheck_error)?;
             if checked_focus != paste_focus {
@@ -487,6 +486,7 @@ fn injection_failure(method: InsertionMethod, error: inject::InjectionError) -> 
             | inject::InjectionError::ReadOnly
             | inject::InjectionError::TargetUnavailable
             | inject::InjectionError::MultilineTyping
+            | inject::InjectionError::TerminalControlCharacters
             | inject::InjectionError::ShortcutUnavailable => DeliveryFailureState::NotDelivered,
             inject::InjectionError::TargetChanged | inject::InjectionError::ClipboardSuperseded => {
                 DeliveryFailureState::Superseded
@@ -501,13 +501,21 @@ fn injection_failure(method: InsertionMethod, error: inject::InjectionError) -> 
 }
 
 fn validate_uia_dispatch_focus(
-    initial_id: Option<&[i32]>,
-    current_id: Option<&[i32]>,
+    initial: &uia_selection::FocusedTextObservation,
+    current: &uia_selection::FocusedTextObservation,
+    require_identity: bool,
 ) -> Result<(), inject::InjectionError> {
-    if let (Some(initial_id), Some(current_id)) = (initial_id, current_id)
-        && initial_id != current_id
-    {
-        return Err(inject::InjectionError::TargetChanged);
+    match (initial.runtime_id.as_deref(), current.runtime_id.as_deref()) {
+        (Some(initial_id), Some(current_id)) if initial_id != current_id => {
+            return Err(inject::InjectionError::TargetChanged);
+        }
+        (None, _) | (_, None) if require_identity || initial.windows_terminal_input => {
+            return Err(inject::InjectionError::TargetUnavailable);
+        }
+        _ => {}
+    }
+    if initial.windows_terminal_input && !current.windows_terminal_input {
+        return Err(inject::InjectionError::TargetUnavailable);
     }
     Ok(())
 }
@@ -733,13 +741,53 @@ mod tests {
 
     #[test]
     fn changing_uia_focus_under_the_same_native_window_cancels_dispatch() {
+        use crate::uia_selection::FocusedTextObservation;
+
+        let focus = |id: Option<i32>| FocusedTextObservation {
+            runtime_id: id.map(|id| vec![id]),
+            ..Default::default()
+        };
         assert!(matches!(
-            super::validate_uia_dispatch_focus(Some(&[1]), Some(&[2])),
+            super::validate_uia_dispatch_focus(&focus(Some(1)), &focus(Some(2)), false),
             Err(InjectionError::TargetChanged)
         ));
-        assert!(super::validate_uia_dispatch_focus(Some(&[1]), Some(&[1])).is_ok());
-        assert!(super::validate_uia_dispatch_focus(Some(&[1]), None).is_ok());
-        assert!(super::validate_uia_dispatch_focus(None, Some(&[2])).is_ok());
+        assert!(super::validate_uia_dispatch_focus(&focus(Some(1)), &focus(Some(1)), true).is_ok());
+        assert!(super::validate_uia_dispatch_focus(&focus(Some(1)), &focus(None), false).is_ok());
+        assert!(super::validate_uia_dispatch_focus(&focus(None), &focus(Some(2)), false).is_ok());
+        assert!(matches!(
+            super::validate_uia_dispatch_focus(&focus(Some(1)), &focus(None), true),
+            Err(InjectionError::TargetUnavailable)
+        ));
+    }
+
+    #[test]
+    fn windows_terminal_dispatch_requires_the_same_observed_terminal_surface() {
+        use crate::uia_selection::FocusedTextObservation;
+
+        let initial = FocusedTextObservation {
+            runtime_id: Some(vec![1]),
+            windows_terminal_input: true,
+            ..Default::default()
+        };
+        for require_identity in [true, false] {
+            let lost_identity = FocusedTextObservation {
+                windows_terminal_input: true,
+                ..Default::default()
+            };
+            let lost_capability = FocusedTextObservation {
+                runtime_id: Some(vec![1]),
+                ..Default::default()
+            };
+            assert!(
+                super::validate_uia_dispatch_focus(&initial, &initial, require_identity).is_ok()
+            );
+            for current in [lost_identity, lost_capability] {
+                assert!(matches!(
+                    super::validate_uia_dispatch_focus(&initial, &current, require_identity),
+                    Err(InjectionError::TargetUnavailable)
+                ));
+            }
+        }
     }
 
     #[test]

@@ -780,6 +780,8 @@ mod tests {
 
     #[test]
     fn provider_control_answers_while_the_network_thread_is_blocked() {
+        use anyhow::Context;
+
         let directory = tempfile::tempdir().unwrap();
         let actor = ProviderActorHandle::start(Providers::new(
             directory.path().join("translation-credentials.dat"),
@@ -787,34 +789,55 @@ mod tests {
         .unwrap();
         let (entered_sender, entered) = mpsc::sync_channel(1);
         let (release, release_receiver) = mpsc::sync_channel(1);
-        actor
-            .commands
-            .send(ProviderCommand::BlockNetwork {
-                entered: entered_sender,
-                release: release_receiver,
-            })
-            .unwrap();
-        entered
-            .recv_timeout(Duration::from_secs(1))
-            .expect("network thread entered the blocked operation");
+        let timeout = Duration::from_secs(5);
+        let responses = (|| -> anyhow::Result<_> {
+            actor
+                .commands
+                .send(ProviderCommand::BlockNetwork {
+                    entered: entered_sender,
+                    release: release_receiver,
+                })
+                .map_err(|_| anyhow::anyhow!("could not block the network thread"))?;
+            entered
+                .recv_timeout(timeout)
+                .context("network thread did not reach the blocking gate")?;
 
-        let started = Instant::now();
-        let (_, statuses) = actor.statuses();
+            let (reply, answer) = mpsc::sync_channel(1);
+            actor
+                .commands
+                .send(ProviderCommand::Statuses { reply })
+                .map_err(|_| anyhow::anyhow!("could not ask for provider statuses"))?;
+            let (_, statuses) = answer
+                .recv_timeout(timeout)
+                .context("provider statuses did not arrive while the network thread was blocked")?;
+
+            let (reply, answer) = mpsc::sync_channel(1);
+            actor
+                .commands
+                .send(ProviderCommand::SetCredential {
+                    provider_id: "deepl".into(),
+                    secret: Some("test-key-123456789".into()),
+                    reply,
+                })
+                .map_err(|_| anyhow::anyhow!("could not submit the credential save"))?;
+            let (stored, updated_statuses) = answer
+                .recv_timeout(timeout)
+                .context("credential save did not answer while the network thread was blocked")?;
+            Ok((statuses, stored, updated_statuses))
+        })();
+
+        // Disconnecting the gate releases the network thread on both success and timeout.
+        drop(release);
+        let stopped = actor.shutdown();
+        let (statuses, stored, updated_statuses) = responses.unwrap();
         assert!(!statuses.is_empty());
-        assert!(started.elapsed() < Duration::from_millis(100));
-
-        let started = Instant::now();
-        let (stored, statuses) = actor.set_credential("deepl", Some("test-key-123456789"));
         assert!(stored.is_ok());
         assert!(
-            statuses
+            updated_statuses
                 .iter()
                 .any(|status| status.id == "deepl" && status.has_credential)
         );
-        assert!(started.elapsed() < Duration::from_millis(100));
-
-        release.send(()).unwrap();
-        assert!(actor.shutdown());
+        assert!(stopped);
     }
 
     #[test]

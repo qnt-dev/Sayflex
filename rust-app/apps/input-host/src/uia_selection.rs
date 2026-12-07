@@ -62,6 +62,7 @@ pub struct FocusedTextObservation {
     pub runtime_id: Option<Vec<i32>>,
     pub text: Option<String>,
     pub known_non_editable: bool,
+    pub windows_terminal_input: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -321,6 +322,11 @@ fn reconcile_focused_observation(
     }
     match (observed, runtime_id) {
         (Ok(FocusedTextOutcome::Observed(mut observation)), runtime_id) => {
+            if observation.windows_terminal_input && runtime_id.is_none() {
+                observation.windows_terminal_input = false;
+                observation.known_non_editable = true;
+                observation.text = None;
+            }
             observation.runtime_id = runtime_id;
             Ok(FocusedTextOutcome::Observed(observation))
         }
@@ -615,15 +621,23 @@ impl UiAutomationClient {
         }
         // Only the captured focused element can supply text for its own RuntimeId.
         // A provider with text only on a parent leaves delivery unverified by UIA.
-        let known_non_editable = check_editability && focused.is_some_and(focus_is_non_editable);
+        let (known_non_editable, windows_terminal_input) = focused
+            .filter(|_| check_editability)
+            .map_or((false, false), |element| focus_editability(element, target));
         let text = if include_text && !known_non_editable {
-            focused.map(full_text_from_element).transpose()?.flatten()
+            match focused.map(full_text_from_element).transpose() {
+                Ok(text) => text.flatten(),
+                // A failed read of the scrollback cannot revoke the focus witness.
+                Err(_) if windows_terminal_input => None,
+                Err(error) => return Err(error),
+            }
         } else {
             None
         };
         Ok(FocusedTextOutcome::Observed(FocusedTextObservation {
             text,
             known_non_editable,
+            windows_terminal_input,
             ..FocusedTextObservation::default()
         }))
     }
@@ -815,24 +829,74 @@ fn text_range_anchor(
     }
 }
 
-fn focus_is_non_editable(element: &IUIAutomationElement) -> bool {
+fn focus_editability(element: &IUIAutomationElement, target: TargetSnapshot) -> (bool, bool) {
     let control_type = unsafe { element.CurrentControlType() }.ok();
     let value_is_read_only = unsafe { element.GetCurrentPattern(UIA_ValuePatternId) }
         .and_then(|pattern| pattern.cast::<IUIAutomationValuePattern>())
         .and_then(|pattern| unsafe { pattern.CurrentIsReadOnly() })
         .ok()
         .map(|read_only| read_only.as_bool());
-    reports_non_editable(control_type, value_is_read_only)
+    let windows_terminal_input = control_type == Some(UIA_TextControlTypeId)
+        && value_is_read_only != Some(true)
+        && is_windows_terminal_input(element, target);
+    let known_non_editable =
+        reports_non_editable(control_type, value_is_read_only, windows_terminal_input);
+    (known_non_editable, windows_terminal_input)
+}
+
+fn is_windows_terminal_input(element: &IUIAutomationElement, target: TargetSnapshot) -> bool {
+    let Ok(class_name) = (unsafe { element.CurrentClassName() }) else {
+        return false;
+    };
+    let class_name = String::from_utf16_lossy(&class_name);
+    matches_windows_terminal_input(
+        target.process_id,
+        &class_name,
+        || {
+            unsafe { element.CurrentProcessId() }
+                .ok()
+                .map(|pid| pid as u32)
+        },
+        || crate::target::process_path(target.process_id),
+        || {
+            unsafe { element.GetCurrentPattern(UIA_TextPatternId) }
+                .and_then(|pattern| pattern.cast::<IUIAutomationTextPattern>())
+                .is_ok()
+        },
+    )
+}
+
+fn matches_windows_terminal_input(
+    target_pid: u32,
+    class_name: &str,
+    focused_pid: impl FnOnce() -> Option<u32>,
+    image_path: impl FnOnce() -> Option<std::path::PathBuf>,
+    has_text_pattern: impl FnOnce() -> bool,
+) -> bool {
+    // Windows Terminal exposes its keyboard input surface as a Text control.
+    // Match that surface only, leaving other terminal controls under the normal guard.
+    class_name == "TermControl"
+        && focused_pid() == Some(target_pid)
+        && image_path().as_deref().is_some_and(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("WindowsTerminal.exe"))
+        })
+        && has_text_pattern()
 }
 
 fn reports_non_editable(
     control_type: Option<UIA_CONTROLTYPE_ID>,
     value_is_read_only: Option<bool>,
+    windows_terminal_input: bool,
 ) -> bool {
     // A provider with an incomplete or custom role can still be an editor.
     // Only use specific non-editor roles if it supplied no writable value.
     value_is_read_only.unwrap_or_else(|| {
         control_type.is_some_and(|control_type| {
+            if windows_terminal_input && control_type == UIA_TextControlTypeId {
+                return false;
+            }
             [
                 UIA_ButtonControlTypeId,
                 UIA_CheckBoxControlTypeId,
@@ -926,19 +990,23 @@ mod focus_tests {
 
         assert!(super::reports_non_editable(
             Some(UIA_ButtonControlTypeId),
-            None
+            None,
+            false,
         ));
         assert!(super::reports_non_editable(
             Some(UIA_TextControlTypeId),
-            None
+            None,
+            false,
         ));
         assert!(super::reports_non_editable(
             Some(UIA_EditControlTypeId),
-            Some(true)
+            Some(true),
+            false,
         ));
         assert!(!super::reports_non_editable(
             Some(UIA_TextControlTypeId),
-            Some(false)
+            Some(false),
+            false,
         ));
         for plausible_editor in [
             None,
@@ -947,7 +1015,74 @@ mod focus_tests {
             Some(UIA_CustomControlTypeId),
             Some(UIA_ComboBoxControlTypeId),
         ] {
-            assert!(!super::reports_non_editable(plausible_editor, None));
+            assert!(!super::reports_non_editable(plausible_editor, None, false));
+        }
+    }
+
+    #[test]
+    fn windows_terminal_text_focus_overrides_only_the_static_text_fallback() {
+        use windows::Win32::UI::Accessibility::{UIA_ButtonControlTypeId, UIA_TextControlTypeId};
+
+        assert!(!super::reports_non_editable(
+            Some(UIA_TextControlTypeId),
+            None,
+            true
+        ));
+        assert!(super::reports_non_editable(
+            Some(UIA_TextControlTypeId),
+            Some(true),
+            true
+        ));
+        assert!(super::reports_non_editable(
+            Some(UIA_ButtonControlTypeId),
+            None,
+            true
+        ));
+    }
+
+    #[test]
+    fn windows_terminal_input_requires_the_focused_surface_and_owning_process() {
+        for (pid, class, executable, has_pattern, expected) in [
+            (Some(7), "TermControl", "WindowsTerminal.exe", true, true),
+            (Some(7), "TermControl", "windowsterminal.EXE", true, true),
+            (Some(8), "TermControl", "WindowsTerminal.exe", true, false),
+            (None, "TermControl", "WindowsTerminal.exe", true, false),
+            (Some(7), "TextBlock", "WindowsTerminal.exe", true, false),
+            (Some(7), "TermControl", "WindowsTerminal.exe", false, false),
+            (Some(7), "TermControl", "WindowsTerminal.com", true, false),
+            (Some(7), "TermControl", "Terminal.exe", true, false),
+        ] {
+            assert_eq!(
+                super::matches_windows_terminal_input(
+                    7,
+                    class,
+                    || pid,
+                    || Some(std::path::PathBuf::from(executable)),
+                    || has_pattern,
+                ),
+                expected,
+                "{pid:?} {class} {executable} {has_pattern}",
+            );
+        }
+    }
+
+    #[test]
+    fn windows_terminal_input_requires_a_stable_runtime_id() {
+        for runtime_id in [Some(vec![7]), None] {
+            let stable = runtime_id.is_some();
+            let current = FocusedTextOutcome::Observed(FocusedTextObservation {
+                windows_terminal_input: true,
+                ..Default::default()
+            });
+            assert_eq!(
+                reconcile_focused_observation(Ok(current), false, false, runtime_id.clone()),
+                Ok(FocusedTextOutcome::Observed(FocusedTextObservation {
+                    known_non_editable: !stable,
+                    windows_terminal_input: stable,
+                    runtime_id,
+                    ..Default::default()
+                })),
+            );
         }
     }
 

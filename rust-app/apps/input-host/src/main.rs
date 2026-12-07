@@ -306,12 +306,15 @@ fn run_insertion_smoke() -> Result<(), Box<dyn std::error::Error>> {
             Duration::from_secs(20),
         )?;
     }
-    let (events, receiver) = mpsc::channel();
-    let insertion = insertion::InsertionService::start(events)?;
-    let session_id = SessionId::new();
-    let mode = if std::env::var("SAYFLEX_INSERTION_SMOKE_FORCE_CLIPBOARD_TRANSACTION").as_deref()
-        == Ok("1")
-    {
+    let manual = std::env::var("SAYFLEX_INSERTION_SMOKE_MANUAL").as_deref() == Ok("1");
+    let force_clipboard =
+        std::env::var("SAYFLEX_INSERTION_SMOKE_FORCE_CLIPBOARD_TRANSACTION").as_deref() == Ok("1");
+    if manual && force_clipboard {
+        return Err("manual insertion smoke cannot force the clipboard test route".into());
+    }
+    let mode = if manual {
+        insertion_adapter::DeliveryMode::Manual
+    } else if force_clipboard {
         insertion_adapter::DeliveryMode::ClipboardSmoke {
             verify_uia: std::env::var("SAYFLEX_INSERTION_SMOKE_DISABLE_UIA_VERIFY").as_deref()
                 != Ok("1"),
@@ -319,6 +322,16 @@ fn run_insertion_smoke() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         insertion_adapter::DeliveryMode::Automatic
     };
+    let target = if manual {
+        // Use the manual command's text precheck without capturing an unrelated
+        // foreground window if focus changed since the fixture started.
+        target::capture_text_target_from(target)?
+    } else {
+        target
+    };
+    let (events, receiver) = mpsc::channel();
+    let insertion = insertion::InsertionService::start(events)?;
+    let session_id = SessionId::new();
     insertion.insert(
         Transcript {
             session_id,

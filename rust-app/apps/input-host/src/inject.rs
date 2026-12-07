@@ -40,6 +40,8 @@ pub enum InjectionError {
     TargetUnavailable,
     #[error("typing mode cannot safely insert multiple lines into this field")]
     MultilineTyping,
+    #[error("typing mode cannot send terminal control characters")]
+    TerminalControlCharacters,
     #[error("the target keyboard layout could not resolve the shortcut")]
     ShortcutUnavailable,
     #[error("SendInput accepted {sent} of {expected} events (Win32 {win32})")]
@@ -352,9 +354,10 @@ pub fn type_text(
     target: TargetSnapshot,
     expected_focus: u64,
     text: &str,
+    terminal_input: bool,
     mut verify_uia_focus: impl FnMut() -> Result<(), InjectionError>,
 ) -> Result<(), InjectionError> {
-    let units = unicode_typing_units(text)?;
+    let units = unicode_typing_units(text, terminal_input)?;
     ensure_injection_safe()?;
     let focused = ensure_target_not_protected(target)?;
     verify_known_focus(expected_focus, focused)?;
@@ -407,9 +410,12 @@ fn type_unicode_units(
     Ok(())
 }
 
-fn unicode_typing_units(text: &str) -> Result<Vec<u16>, InjectionError> {
+fn unicode_typing_units(text: &str, terminal_input: bool) -> Result<Vec<u16>, InjectionError> {
     if text.contains(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}']) {
         return Err(InjectionError::MultilineTyping);
+    }
+    if terminal_input && text.chars().any(char::is_control) {
+        return Err(InjectionError::TerminalControlCharacters);
     }
     Ok(text.encode_utf16().collect())
 }
@@ -653,14 +659,40 @@ mod tests {
     fn typing_a_multiline_payload_is_rejected_before_any_key_can_be_sent() {
         for source in ["one\ntwo", "one\rtwo", "one\r\ntwo", "one\u{2028}two"] {
             assert!(matches!(
-                unicode_typing_units(source),
+                unicode_typing_units(source, false),
                 Err(InjectionError::MultilineTyping)
             ));
         }
         assert_eq!(
-            unicode_typing_units("ok 🚀").unwrap(),
+            unicode_typing_units("ok 🚀", false).unwrap(),
             "ok 🚀".encode_utf16().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn windows_terminal_unicode_typing_rejects_control_codes_before_dispatch() {
+        for source in [
+            "echo\u{3}hello",
+            "echo\u{4}hello",
+            "echo\thello",
+            "echo\u{1b}",
+            "echo\u{7f}",
+            "echo\u{9b}",
+        ] {
+            assert!(
+                matches!(
+                    unicode_typing_units(source, true),
+                    Err(InjectionError::TerminalControlCharacters)
+                ),
+                "{source:?}",
+            );
+        }
+        assert!(unicode_typing_units("echo hello \u{4e16}\u{754c} \u{1f680}", true).is_ok());
+        assert!(matches!(
+            unicode_typing_units("echo\r\nhello", true),
+            Err(InjectionError::MultilineTyping)
+        ));
+        assert!(unicode_typing_units("tab\tseparated", false).is_ok());
     }
 
     #[test]
@@ -669,7 +701,8 @@ mod tests {
 
         let checks = Cell::new(0);
         let mut batches = Vec::new();
-        let units = super::unicode_typing_units(&"a".repeat(super::TYPED_BATCH + 1)).unwrap();
+        let units =
+            super::unicode_typing_units(&"a".repeat(super::TYPED_BATCH + 1), false).unwrap();
         let result = super::type_unicode_units(
             &units,
             || {
@@ -700,9 +733,11 @@ mod tests {
     #[test]
     fn unicode_typing_keeps_a_surrogate_pair_in_one_batch() {
         let mut batches = Vec::new();
-        let units =
-            super::unicode_typing_units(&format!("{}🙂", "a".repeat(super::TYPED_BATCH - 1)))
-                .unwrap();
+        let units = super::unicode_typing_units(
+            &format!("{}🙂", "a".repeat(super::TYPED_BATCH - 1)),
+            false,
+        )
+        .unwrap();
         super::type_unicode_units(
             &units,
             || Ok(()),
