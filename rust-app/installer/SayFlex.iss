@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.8.13"
+  #define AppVersion "0.8.14"
 #endif
 
 #define TestAppDirectoryName "SayFlex-Test-Nvidia"

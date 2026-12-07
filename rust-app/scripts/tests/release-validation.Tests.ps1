@@ -146,7 +146,6 @@ Describe 'SayFlex public repository presentation' {
 
         $content | Should Match '(?m)^# SayFlex$'
         $content | Should Not Match '(?m)^# Keyboop for Windows$'
-        $content | Should Match '0\.8\.13'
         $content | Should Match 'rust-app'
     }
 
@@ -158,18 +157,21 @@ Describe 'SayFlex public repository presentation' {
         $license | Should Match '(?m)^Copyright \(c\) 2026 SayFlex contributors\r?$'
     }
 
-    It 'keeps the 0.8.13 product version aligned across source installer and public notes' {
+    It 'keeps the workspace version aligned with the installer, README and changelog' {
         $rustRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
         $repositoryReadme = Get-Content -LiteralPath (Join-Path $rustRoot '..\README.md') -Raw
         $workspace = Get-Content -LiteralPath (Join-Path $rustRoot 'Cargo.toml') -Raw
         $installer = Get-Content -LiteralPath (Join-Path $rustRoot 'installer\SayFlex.iss') -Raw
-        $releaseNotes = Join-Path $rustRoot 'RELEASE_0.8.13.md'
+        $changelog = Get-Content -LiteralPath (Join-Path $rustRoot '..\CHANGELOG.md') -Raw
 
-        $workspace | Should Match '(?m)^version = "0\.8\.13"\r?$'
-        $installer | Should Match '(?m)^\s*#define AppVersion "0\.8\.13"\r?$'
-        $repositoryReadme | Should Match 'version \*\*0\.8\.13\*\*'
-        $repositoryReadme | Should Match 'rust-app/RELEASE_0\.8\.13\.md'
-        $releaseNotes | Should Exist
+        $version = [regex]::Match($workspace, '(?m)^version = "([0-9]+\.[0-9]+\.[0-9]+)"\r?$')
+        $version.Success | Should Be $true
+        $escapedVersion = [regex]::Escape($version.Groups[1].Value)
+        $installer | Should Match ('(?m)^\s*#define AppVersion "{0}"\r?$' -f $escapedVersion)
+        $repositoryReadme | Should Match ('version \*\*{0}\*\*' -f $escapedVersion)
+        $repositoryReadme | Should Match '\]\(CHANGELOG\.md\)'
+        $firstRelease = [regex]::Match($changelog, '(?m)^## .*$').Value.TrimEnd()
+        $firstRelease | Should Match ('^## {0}(?:\s|$)' -f $escapedVersion)
     }
 
     It 'documents the screen capture glossary and local OCR privacy boundaries' {

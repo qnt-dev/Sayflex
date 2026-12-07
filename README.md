@@ -2,7 +2,7 @@
 
 SayFlex is a local-first Windows utility for voice dictation, selected-text
 translation, and RU/EN keyboard-layout correction. The current Rust/Slint
-release candidate is version **0.8.13**.
+release candidate is version **0.8.14**.
 
 Audio, local speech recognition, layout correction, and installed translation
 models run on the user's computer by default. Optional cloud providers remain
@@ -49,8 +49,8 @@ and trust-boundary description.
 
 SayFlex for Windows 10/11 (x64) is published on the
 [Releases](https://github.com/qnt-dev/Sayflex/releases) page, with the SHA-256
-of each installer. The current release notes are in
-[rust-app/RELEASE_0.8.13.md](rust-app/RELEASE_0.8.13.md).
+of each installer. See the [changelog](CHANGELOG.md) for changes in the release
+candidate and earlier versions.
 
 The installer is not code-signed yet, so Windows SmartScreen may warn about an
 unknown publisher. Do not treat files from a local `dist` directory as an
@@ -68,7 +68,7 @@ described in the [privacy policy](rust-app/PRIVACY.md).
 
 The maintained application lives in `rust-app`. The older C# implementation in
 the repository root is retained for history and is not a build dependency of
-SayFlex 0.8.13.
+SayFlex.
 
 ```powershell
 cd rust-app

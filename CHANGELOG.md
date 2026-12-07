@@ -7,6 +7,17 @@ new entries belong here.
 Format: newest first, grouped by product. Dates are the day the work landed,
 not the day it shipped.
 
+## 0.8.14
+
+- Improve screen OCR for small text and dense layouts. Keep translated blocks
+  when the translation provider fails partway through a capture.
+- Keep screen translation aligned when moving between displays with different
+  scaling. Convert HDR captures for display and text recognition.
+- Keep long local dictation running while the decoder is making progress and
+  reduce missed final speech in recordings with repeated phrases.
+- When direct dictation insertion is unavailable, type single-line text into
+  the target and keep multiline text available in the insertion card.
+
 ## 0.8.13
 
 - Improve recognition and layout in screen translation, especially for small,
