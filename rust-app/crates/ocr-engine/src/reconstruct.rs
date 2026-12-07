@@ -624,17 +624,22 @@ struct Column<'a> {
     left_sum: i64,
     min_x: i64,
     max_x: i64,
+    min_y: i64,
+    max_y: i64,
 }
 
 impl<'a> Column<'a> {
     fn new(line: AcceptedLine<'a>) -> Self {
         let left = i64::from(line.reading_bounds.x);
         let right = left.saturating_add(i64::from(line.reading_bounds.width));
+        let top = i64::from(line.reading_bounds.y);
         Self {
             lines: vec![line],
             left_sum: left,
             min_x: left,
             max_x: right,
+            min_y: top,
+            max_y: top + i64::from(line.reading_bounds.height),
         }
     }
 
@@ -655,11 +660,46 @@ impl<'a> Column<'a> {
     fn push(&mut self, line: AcceptedLine<'a>) {
         let left = i64::from(line.reading_bounds.x);
         let right = left.saturating_add(i64::from(line.reading_bounds.width));
+        let top = i64::from(line.reading_bounds.y);
         self.lines.push(line);
         self.left_sum = self.left_sum.saturating_add(left);
         self.min_x = self.min_x.min(left);
         self.max_x = self.max_x.max(right);
+        self.min_y = self.min_y.min(top);
+        self.max_y = self.max_y.max(top + i64::from(line.reading_bounds.height));
     }
+}
+
+fn order_columns(columns: &mut [Column<'_>]) {
+    // Separate columns, including sparse controls, retain left-to-right order.
+    // An offset heading can share horizontal space with the text below it.
+    columns.sort_by_key(|column| column.min_x);
+    let mut group_start = 0;
+    let mut group_right = i64::MIN;
+    for index in 0..columns.len() {
+        if columns[index].min_x >= group_right {
+            order_columns_within_shared_span(&mut columns[group_start..index]);
+            group_start = index;
+        }
+        group_right = group_right.max(columns[index].max_x);
+    }
+    order_columns_within_shared_span(&mut columns[group_start..]);
+}
+
+fn order_columns_within_shared_span(columns: &mut [Column<'_>]) {
+    // Keep side-by-side rows together. Read vertically separate groups from
+    // top to bottom so a shifted heading still precedes its subtitle.
+    columns.sort_by_key(|column| column.min_y);
+    let mut group_start = 0;
+    let mut group_bottom = i64::MIN;
+    for index in 0..columns.len() {
+        if columns[index].min_y >= group_bottom {
+            columns[group_start..index].sort_by_key(Column::anchor_x);
+            group_start = index;
+        }
+        group_bottom = group_bottom.max(columns[index].max_y);
+    }
+    columns[group_start..].sort_by_key(Column::anchor_x);
 }
 
 pub fn reconstruct_text(
@@ -795,7 +835,7 @@ fn reconstruct_lines(
             columns.push(Column::new(line));
         }
     }
-    columns.sort_by_key(Column::anchor_x);
+    order_columns(&mut columns);
 
     let paragraph_gap = i64::from(median_height) * 7 / 5;
     let spellings = accepted

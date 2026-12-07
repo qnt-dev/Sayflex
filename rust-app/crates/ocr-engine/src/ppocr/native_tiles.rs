@@ -18,6 +18,7 @@ const MAX_TILE_PIXELS: u64 = 20 * 1024 * 1024;
 const MAX_LINE_CROPS: usize = 96;
 const MAX_LINE_PIXELS: u64 = 3 * 1024 * 1024;
 const MIN_RECOVERED_CONFIDENCE: u16 = 950;
+const MIN_CLIPPED_FRAGMENT_ALPHANUMERICS: usize = 12;
 const MAX_SEAM_FRAGMENTS: usize = 96;
 const MAX_SEAM_WINDOWS: usize = 4;
 const MAX_SEAM_WINDOW_PIXELS: u64 = 512 * 1024;
@@ -172,12 +173,13 @@ struct SeamRetry {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SeamTarget {
+enum ReadingTarget {
     Append,
     Replace(usize),
+    ReplaceClipped(usize),
 }
 
-impl SeamTarget {
+impl ReadingTarget {
     fn store(self, lines: &mut Vec<OcrLine>, line: OcrLine) {
         if line.confidence_milli < MIN_RECOVERED_CONFIDENCE
             || line.ocr_readings_disagree
@@ -203,6 +205,19 @@ impl SeamTarget {
                     *old = line;
                 }
             }
+            Self::ReplaceClipped(index) => {
+                let old = lines[index]
+                    .text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let complete = line.text.split_whitespace().collect::<Vec<_>>().join(" ");
+                // A resized crop can cut into both end words. Require the
+                // recovered line to preserve a substantial, unique fragment.
+                if old.len() < complete.len() && complete.match_indices(&old).take(2).count() == 1 {
+                    lines[index] = line;
+                }
+            }
         }
     }
 }
@@ -220,7 +235,7 @@ impl SeamRetry {
             && extent.1 >= expected.1 - tolerance
     }
 
-    fn target(self, rect: PhysicalRect, lines: &[OcrLine]) -> Option<SeamTarget> {
+    fn target(self, rect: PhysicalRect, lines: &[OcrLine]) -> Option<ReadingTarget> {
         let (extent, cross) = self.axis.spans(rect);
         let mut overlaps = lines.iter().enumerate().filter_map(|(index, line)| {
             let (line_extent, line_cross) = self.axis.spans(line.bounds);
@@ -229,7 +244,7 @@ impl SeamRetry {
             .then_some((index, line.ocr_readings_disagree, line_extent, line_cross))
         });
         let Some((index, disagreement, old, old_cross)) = overlaps.next() else {
-            return Some(SeamTarget::Append);
+            return Some(ReadingTarget::Append);
         };
         // Require only one contained detection which could have come from
         // either side of the seam. A line crossing both edges is complete
@@ -243,7 +258,7 @@ impl SeamRetry {
             && aligned_cross_spans(old_cross, cross)
             && (old.0 >= self.shared_span.0 || old.1 <= self.shared_span.1)
             && (old.1 - old.0) * 4 <= (extent.1 - extent.0) * 3)
-            .then_some(SeamTarget::Replace(index))
+            .then_some(ReadingTarget::Replace(index))
     }
 }
 
@@ -330,16 +345,39 @@ fn same_source_line(a: PhysicalRect, b: PhysicalRect) -> bool {
 }
 
 fn reading_target(
-    retry: Option<(SeamRetry, SeamTarget)>,
+    retry: Option<(SeamRetry, ReadingTarget)>,
     rect: PhysicalRect,
     lines: &[OcrLine],
-) -> Option<SeamTarget> {
+) -> Option<ReadingTarget> {
     if let Some((retry, target)) = retry {
-        (retry.covers(rect) && retry.target(rect, lines) == Some(target)).then_some(target)
-    } else {
-        (!lines.iter().any(|line| same_source_line(rect, line.bounds)))
-            .then_some(SeamTarget::Append)
+        return (retry.covers(rect) && retry.target(rect, lines) == Some(target)).then_some(target);
     }
+
+    let mut overlaps = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| same_source_line(rect, line.bounds));
+    let Some((index, old)) = overlaps.next() else {
+        return Some(ReadingTarget::Append);
+    };
+    let (extent, cross) = Axis::X.spans(rect);
+    let (old_extent, old_cross) = Axis::X.spans(old.bounds);
+    let substantial_fragment = old
+        .text
+        .chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .take(MIN_CLIPPED_FRAGMENT_ALPHANUMERICS)
+        .count()
+        == MIN_CLIPPED_FRAGMENT_ALPHANUMERICS;
+    (!old.ocr_readings_disagree
+        && overlaps.next().is_none()
+        && substantial_fragment
+        && extent.1 - extent.0 >= 3 * (cross.1 - cross.0)
+        && old_extent.0 >= extent.0
+        && old_extent.1 <= extent.1
+        && aligned_cross_spans(old_cross, cross)
+        && (old_extent.1 - old_extent.0) * 4 <= (extent.1 - extent.0) * 3)
+        .then_some(ReadingTarget::ReplaceClipped(index))
 }
 
 fn global_reading(mut line: OcrLine, tile: Tile, size: (u32, u32)) -> Option<OcrLine> {
@@ -470,6 +508,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_complete_native_reading_can_restore_a_single_clipped_line() {
+        let complete = OcrLine {
+            text: "Use your smartphone or tablet without being bound by cables.".into(),
+            bounds: PhysicalRect {
+                x: 2487,
+                y: 1245,
+                width: 832,
+                height: 27,
+            },
+            quad: None,
+            confidence_milli: 982,
+            ocr_readings_disagree: false,
+        };
+        let fragment = OcrLine {
+            text: "r smartphone or tablet without being bound by cab".into(),
+            bounds: PhysicalRect {
+                x: 2902,
+                y: 1246,
+                width: 388,
+                height: 24,
+            },
+            quad: None,
+            confidence_milli: 987,
+            ocr_readings_disagree: false,
+        };
+        let mut lines = vec![fragment.clone()];
+        let target = reading_target(None, complete.bounds, &lines).expect("repair candidate");
+        let mut conflicting = complete.clone();
+        conflicting.text = conflicting.text.replace("tablet", "computer");
+        target.store(&mut lines, conflicting);
+        assert_eq!(lines.as_slice(), std::slice::from_ref(&fragment));
+
+        let mut other_fragment = fragment.clone();
+        other_fragment.bounds.x -= 400;
+        assert!(reading_target(None, complete.bounds, &[fragment, other_fragment]).is_none());
+
+        target.store(&mut lines, complete.clone());
+        assert_eq!(lines, [complete]);
+    }
+
+    #[test]
     fn clipped_fragments_nominate_one_native_window_for_a_long_row() {
         let size = (5120, 2880);
         let tiles = native_tiles(size).collect::<Vec<_>>();
@@ -557,7 +636,7 @@ mod tests {
             row("below", PhysicalRect { y: 150, ..whole }),
         ];
         let target = retry.target(whole, &lines);
-        assert!(matches!(target, Some(SeamTarget::Replace(1))));
+        assert!(matches!(target, Some(ReadingTarget::Replace(1))));
         let target = target.unwrap();
         let slightly_inset = PhysicalRect {
             x: 1504,
@@ -574,7 +653,7 @@ mod tests {
         assert!(retry.covers(slightly_inset));
         assert!(
             reading_target(
-                Some((retry, SeamTarget::Replace(0))),
+                Some((retry, ReadingTarget::Replace(0))),
                 slightly_inset,
                 &[old_at_edge]
             )
@@ -640,7 +719,7 @@ mod tests {
         };
         assert!(matches!(
             retry.target(whole, &[row("the edge", contained)]),
-            Some(SeamTarget::Replace(0))
+            Some(ReadingTarget::Replace(0))
         ));
         assert!(
             retry

@@ -554,6 +554,45 @@ fn columns_are_read_top_to_bottom_then_left_to_right() {
 }
 
 #[test]
+fn a_shifted_heading_is_read_before_the_subtitle_below_it() {
+    let mut heading = line("Product title", 337, 94, 127, 999);
+    heading.bounds.height = 47;
+    let mut subtitle = line("Descriptive subtitle", 74, 143, 273, 997);
+    subtitle.bounds.height = 32;
+
+    let document = reconstruct_text(&[subtitle, heading], 350).unwrap();
+    let rows = reconstruct_visual_rows(&document.elements);
+
+    assert_eq!(document.text, "Product title\n\nDescriptive subtitle");
+    assert_eq!(rows[0].text, "Product title");
+    assert_eq!(rows[1].text, "Descriptive subtitle");
+}
+
+#[test]
+fn staggered_columns_with_overlapping_vertical_spans_are_read_left_to_right() {
+    let mut lines = two_columns_shuffled();
+    lines[2].bounds.y = -10;
+
+    assert_eq!(
+        reconstruct_text(&lines, 650).unwrap().text,
+        "Left one\nLeft two\n\nRight one\n\nRight two"
+    );
+}
+
+#[test]
+fn sparse_nonoverlapping_columns_still_read_left_to_right() {
+    let lines = [
+        line("Right setting", 260, 30, 75, 970),
+        line("Left setting", 20, 250, 80, 980),
+    ];
+
+    assert_eq!(
+        reconstruct_text(&lines, 650).unwrap().text,
+        "Left setting\n\nRight setting"
+    );
+}
+
+#[test]
 fn a_visible_discretionary_hyphen_is_removed_when_the_document_confirms_the_spelling() {
     let mut lines = hyphenated("trans-", "lation");
     lines.push(line("translation", 10, 100, 100, 950));
