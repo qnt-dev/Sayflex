@@ -225,8 +225,8 @@ pub(crate) struct ConnectorLayout {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ScreenResultLayoutPlan {
     pub(crate) blocks: Vec<BlockLayout>,
-    pub(crate) image_width: u32,
-    pub(crate) image_height: u32,
+    pub(crate) image_width: f32,
+    pub(crate) image_height: f32,
     pub(crate) content_width: u32,
     pub(crate) content_height: u32,
     pub(crate) viewport_height: u32,
@@ -356,14 +356,15 @@ fn plan_screen_result_layout_for_display(
 ) -> ScreenResultLayoutPlan {
     let native_width = crop.width as f32 * pixel_to_logical;
     let native_height = crop.height as f32 * pixel_to_logical;
-    let fitted = fitted_viewport(crop, work_area, pixel_to_logical);
+    let fitted = fitted_image_size(crop, work_area, pixel_to_logical);
+    let fitted_viewport_height = fitted.1.ceil() as u32;
     // Keep dense text sharp when the whole capture fits across the window.
     // The viewport can scroll vertically while the image stays at its original
     // scale. Base this on OCR geometry so partial replies cannot change zoom.
     let native_scale = frame.is_some()
         && native_width <= work_area.width - 32.0
-        && native_height.round() > fitted.1 as f32
-        && native_height <= fitted.1 as f32 * 1.15
+        && native_height.round() > fitted_viewport_height as f32
+        && native_height <= fitted_viewport_height as f32 * 1.15
         && blocks.windows(12).any(|column| {
             column.windows(2).all(|pair| {
                 let [above, below] = [&pair[0], &pair[1]];
@@ -373,10 +374,7 @@ fn plan_screen_result_layout_for_display(
             })
         });
     let (image_width, image_height) = if native_scale {
-        (
-            native_width.round().max(1.0) as u32,
-            native_height.round().max(1.0) as u32,
-        )
+        (native_width, native_height)
     } else {
         fitted
     };
@@ -384,9 +382,9 @@ fn plan_screen_result_layout_for_display(
         blocks: Vec::new(),
         image_width,
         image_height,
-        content_width: image_width,
-        content_height: image_height,
-        viewport_height: fitted.1,
+        content_width: image_width.ceil() as u32,
+        content_height: image_height.ceil() as u32,
+        viewport_height: fitted_viewport_height,
         masks: Vec::new(),
         oriented_masks: Vec::new(),
         connectors: Vec::new(),
@@ -395,12 +393,12 @@ fn plan_screen_result_layout_for_display(
         mask_left_limits: Default::default(),
         plain_text_masks: Vec::new(),
     };
-    if crop.width == 0 || crop.height == 0 || image_width == 0 || image_height == 0 {
+    if crop.width == 0 || crop.height == 0 || image_width == 0.0 || image_height == 0.0 {
         return plan;
     }
-    let scale_x = image_width as f32 / crop.width as f32;
-    let scale_y = image_height as f32 / crop.height as f32;
-    let viewport = (image_width as f32, image_height as f32);
+    let scale_x = image_width / crop.width as f32;
+    let scale_y = image_height / crop.height as f32;
+    let viewport = (image_width, image_height);
     let overlay_mode = matches!(projection, ResultViewMode::OnImage | ResultViewMode::Dual);
     let leading = if projection == ResultViewMode::Dual {
         0.0
@@ -1016,12 +1014,11 @@ fn plan_screen_result_layout_for_display(
     if matches!(projection, ResultViewMode::Dual | ResultViewMode::OnImage) {
         let mut pair_height = 0.0;
         let available_width = (work_area.width - 32.0).max(1.0);
-        let beside =
-            projection == ResultViewMode::Dual && available_width >= image_width as f32 + 320.0;
+        let beside = projection == ResultViewMode::Dual && available_width >= image_width + 320.0;
         let column_width = if beside {
-            (available_width - image_width as f32).min(480.0)
+            (available_width - image_width).min(480.0)
         } else {
-            (image_width as f32).max(380.0).min(available_width)
+            image_width.max(380.0).min(available_width)
         };
         for (row, block) in plan.blocks.iter_mut().zip(blocks) {
             let short_preview =
@@ -1055,15 +1052,15 @@ fn plan_screen_result_layout_for_display(
                 .map(|row| row.block_id.clone())
                 .collect();
             let height = if beside {
-                plan.content_width = image_width + column_width.floor() as u32;
-                pair_height.max(image_height as f32)
+                plan.content_width = (image_width + column_width.floor()).ceil() as u32;
+                pair_height.max(image_height)
             } else {
-                image_height as f32 + pair_height
+                image_height + pair_height
             };
             // Opening a DUAL window can use the monitor's free area; the
             // live Slint column reflows independently if the user resizes it.
             plan.viewport_height = height
-                .min((work_area.height - 70.0).max(fitted.1 as f32))
+                .min((work_area.height - 70.0).max(fitted_viewport_height as f32))
                 .ceil() as u32;
         }
     }
@@ -1169,7 +1166,7 @@ fn reflow_plain_text_column(
     {
         return;
     }
-    let viewport = (plan.image_width as f32, plan.image_height as f32);
+    let viewport = (plan.image_width, plan.image_height);
     let other_blocks = |rect: PixelRect| {
         let layout = scale_pixel_rect(rect, scale_x, scale_y, viewport);
         plan.blocks.iter().enumerate().any(|(index, row)| {
@@ -1328,7 +1325,7 @@ fn place_review_paragraph(
         return;
     }
     let x = placement.x;
-    let right = (row.source_x + row.source_width + 2.0 * line).min(plan.image_width as f32 - 2.0);
+    let right = (row.source_x + row.source_width + 2.0 * line).min(plan.image_width - 2.0);
     let natural = placement.label_top(line).floor();
     let mut widths = std::collections::HashMap::new();
     let mut measured_width = |start: usize, end: usize| {
@@ -1344,7 +1341,7 @@ fn place_review_paragraph(
         for i in 0..=sources.len() {
             let y = first_y + i as f32 * line;
             let height = line + TEXT_VERTICAL_PADDING;
-            if y < 0.0 || y + height > plan.image_height as f32 {
+            if y < 0.0 || y + height > plan.image_height {
                 return None;
             }
             let end = obstacles
@@ -1525,8 +1522,8 @@ fn attach_preserving_caption(
     let pad = 2.0;
     let leader = 14.0;
     let area_width = width + leader + 2.0 * pad;
-    let view_width = plan.image_width as f32;
-    if top < pad || top + height + pad > plan.image_height as f32 || area_width > view_width {
+    let view_width = plan.image_width;
+    if top < pad || top + height + pad > plan.image_height || area_width > view_width {
         return;
     }
     let obstacles =
@@ -1629,7 +1626,7 @@ fn retry_between_fixed_rows(
         return;
     };
     let text = &row.display_translation;
-    let viewport = (plan.image_width as f32, plan.image_height as f32);
+    let viewport = (plan.image_width, plan.image_height);
     let to_pixels = |(x, y, w, h): LayoutRect| PixelRect {
         left: (x / scale.0).floor() as i64,
         top: (y / scale.1).floor() as i64,
@@ -1930,7 +1927,7 @@ fn retry_adjacent_rows(
             }
         }
     }
-    let viewport = (plan.image_width as f32, plan.image_height as f32);
+    let viewport = (plan.image_width, plan.image_height);
     let keeps_existing_rows_clear = |rect, gutter| {
         let overlaps_retained_source = plan
             .source_fragments
@@ -3289,6 +3286,15 @@ pub(crate) fn apply_snapshot(
     let result_display = display_region
         .and_then(measure_display)
         .unwrap_or(capture_display);
+    apply_snapshot_for_display(preview, snapshot, capture_display, result_display)
+}
+
+fn apply_snapshot_for_display(
+    preview: &ScreenTranslationWindow,
+    snapshot: &ScreenResultSnapshot,
+    capture_display: (f32, f32, f32),
+    result_display: (f32, f32, f32),
+) -> Result<Vec<BlockLayout>, String> {
     let (screen_width, screen_height, pixel_to_logical) = result_display;
     if result_display != capture_display && preview.get_screen_preserved_min_height() == 0.0 {
         let min_height =
@@ -3360,8 +3366,8 @@ pub(crate) fn apply_snapshot(
     let frame = snapshot.crop.as_deref();
     let scale = frame.map(|frame| {
         (
-            plan.image_width as f32 / frame.rect.width.max(1) as f32,
-            plan.image_height as f32 / frame.rect.height.max(1) as f32,
+            plan.image_width / frame.rect.width.max(1) as f32,
+            plan.image_height / frame.rect.height.max(1) as f32,
         )
     });
     let repaired = frame
@@ -3582,8 +3588,8 @@ pub(crate) fn apply_snapshot(
     preview.set_screen_has_overflow_pairs(rows.iter().any(|row| row.dual_pair));
     preview.set_screen_blocks(ModelRc::new(VecModel::from(rows)));
     preview.set_screen_connectors(ModelRc::new(VecModel::from(connectors)));
-    preview.set_screen_image_content_width(plan.image_width as f32);
-    preview.set_screen_image_content_height(plan.image_height as f32);
+    preview.set_screen_image_content_width(plan.image_width);
+    preview.set_screen_image_content_height(plan.image_height);
     preview.set_screen_total_content_height(plan.content_height as f32);
     // After a monitor change, reflow the canvas inside the user's current window.
     if preview.get_screen_preserved_min_height() == 0.0 {
@@ -3951,22 +3957,28 @@ pub(crate) fn editor_position(
     Some((x, y))
 }
 
-fn fitted_viewport(
+fn fitted_image_size(
     crop: CropPixelSize,
     work_area: LogicalWorkArea,
     pixel_to_logical: f32,
-) -> (u32, u32) {
+) -> (f32, f32) {
     if crop.width == 0 || crop.height == 0 {
-        return (320, 200);
+        return (320.0, 200.0);
     }
-    let scale = (MAX_IMAGE_SCALE * pixel_to_logical)
+    let native_scale = MAX_IMAGE_SCALE * pixel_to_logical;
+    let scale = native_scale
         .min((work_area.width - 32.0).max(1.0) / crop.width as f32)
         .min((work_area.height - 70.0).max(1.0) / crop.height as f32)
         .max(0.01);
-    (
-        (crop.width as f32 * scale).round().max(1.0) as u32,
-        (crop.height as f32 * scale).round().max(1.0) as u32,
-    )
+    let width = crop.width as f32 * scale;
+    let height = crop.height as f32 * scale;
+    if scale == native_scale {
+        // A whole physical pixel can cover a fraction of a logical pixel.
+        // Round the containing viewport, but keep the bitmap and overlays exact.
+        (width, height)
+    } else {
+        (width.round().max(1.0), height.round().max(1.0))
+    }
 }
 
 fn source_preview_pixels(frame: Option<&RgbaFrame>, source: PhysicalRect) -> (i32, i32, i32, i32) {
@@ -4024,10 +4036,10 @@ mod tests {
 
     use super::{
         BlockLayoutInput, CropLocalRect, CropPixelSize, LogicalTextSize, LogicalWorkArea,
-        MIN_FONT_SIZE, ResultViewMode, ScreenResultWindowMode, ScreenTextMeasurer, fitted_viewport,
-        layout_blocks, plan_screen_result_layout, plan_screen_result_layout_with_frame,
-        preserve_editor_on_snapshot_refresh, translation_needs_visual_replacement, visible_mode,
-        visible_ui_mode,
+        MIN_FONT_SIZE, ResultViewMode, ScreenResultWindowMode, ScreenTextMeasurer,
+        fitted_image_size, layout_blocks, plan_screen_result_layout,
+        plan_screen_result_layout_with_frame, preserve_editor_on_snapshot_refresh,
+        translation_needs_visual_replacement, visible_mode, visible_ui_mode,
     };
 
     #[test]
@@ -4159,7 +4171,7 @@ mod tests {
             &normal_measurer(),
             Some(&frame),
         );
-        assert_eq!(plan.image_height, 680, "keep native image scale");
+        assert_eq!(plan.image_height, 680.0, "keep native image scale");
         assert!(
             plan.blocks.iter().any(|row| row.dual_pair),
             "exercise DUAL pairs"
@@ -4860,7 +4872,7 @@ mod tests {
             &normal_measurer(),
             Some(&frame),
         );
-        assert_eq!((plan.image_width, plan.image_height), (673, 427));
+        assert_eq!((plan.image_width, plan.image_height), (673.0, 427.0));
         let (heading, body) = (&plan.blocks[0], &plan.blocks[1]);
         // 21 px capitals are a 29 px font; it may step down to fit.
         assert!(
@@ -5243,7 +5255,7 @@ mod tests {
         let row = &plan.blocks[0];
         assert!(row.placed && !row.callout);
         assert_eq!((row.x, row.y), (40.0, 40.0));
-        assert_eq!(plan.content_height, plan.image_height);
+        assert_eq!(plan.content_height as f32, plan.image_height);
         assert_eq!(plan.masks.len(), 1);
         assert_eq!(plan.masks[0].x, row.source_x);
     }
@@ -5383,9 +5395,9 @@ mod tests {
         let row = &plan.blocks[0];
         assert!(!row.callout && row.placed);
         assert_eq!((row.x, row.y), (100.0, 25.0));
-        assert!(row.y + row.height <= plan.image_height as f32);
+        assert!(row.y + row.height <= plan.image_height);
         assert!(row.x >= 90.0 || row.y >= 90.0);
-        assert_eq!(plan.content_height, plan.image_height);
+        assert_eq!(plan.content_height as f32, plan.image_height);
     }
 
     #[test]
@@ -5432,7 +5444,7 @@ mod tests {
         let row = &plan.blocks[0];
         assert!(!row.callout && row.placed);
         assert_eq!((row.x, row.y), (100.0, 25.0));
-        assert_eq!(plan.content_height, plan.image_height);
+        assert_eq!(plan.content_height as f32, plan.image_height);
         assert!(plan.viewport_height <= 250);
     }
 
@@ -5555,7 +5567,7 @@ mod tests {
             },
             &normal_measurer(),
         );
-        assert_eq!(plan.content_height, plan.image_height);
+        assert_eq!(plan.content_height as f32, plan.image_height);
         assert!(plan.connectors.is_empty());
         assert!(plan.masks.is_empty());
     }
@@ -6939,7 +6951,7 @@ mod tests {
 
     #[test]
     fn result_viewport_respects_the_monitor_work_area() {
-        let (width, height) = fitted_viewport(
+        let (width, height) = fitted_image_size(
             crop_size(305, 255),
             LogicalWorkArea {
                 width: 1280.0,
@@ -6948,9 +6960,9 @@ mod tests {
             1.0,
         );
 
-        assert!(width <= 1248);
-        assert!(height <= 650);
-        assert_eq!((width, height), (305, 255));
+        assert!(width <= 1248.0);
+        assert!(height <= 650.0);
+        assert_eq!((width, height), (305.0, 255.0));
     }
 
     #[test]
@@ -7933,17 +7945,75 @@ mod tests {
             height: 720.0,
         };
         assert_eq!(
-            fitted_viewport(crop_size(900, 600), work_area, 1.0),
-            (900, 600)
+            fitted_image_size(crop_size(900, 600), work_area, 1.0),
+            (900.0, 600.0)
         );
         assert_eq!(
-            fitted_viewport(crop_size(900, 600), work_area, 1.0 / 1.5),
-            (600, 400)
+            fitted_image_size(crop_size(900, 600), work_area, 1.0 / 1.5),
+            (600.0, 400.0)
         );
         assert_eq!(
-            fitted_viewport(crop_size(900, 600), work_area, 0.5),
-            (450, 300)
+            fitted_image_size(crop_size(900, 600), work_area, 0.5),
+            (450.0, 300.0)
         );
+    }
+
+    #[test]
+    fn odd_capture_dimensions_reach_the_slint_canvas_at_native_scale() {
+        use i_slint_backend_testing::ElementHandle;
+        use rust_protocol::{RequestId, SourceContext};
+        use slint::{ComponentHandle, LogicalSize, platform::WindowEvent};
+        use std::sync::Arc;
+
+        i_slint_backend_testing::init_no_event_loop();
+        let crop_rect = PhysicalRect {
+            x: 0,
+            y: 0,
+            width: 901,
+            height: 601,
+        };
+        let stride = crop_rect.width * 4;
+        let crop = RgbaFrame::try_new(
+            crop_rect,
+            stride,
+            vec![255; (stride * crop_rect.height) as usize],
+        )
+        .unwrap();
+        let request_id = RequestId::new();
+        let snapshot = crate::screen_result::ScreenResultSnapshot {
+            source_uncertain: false,
+            route_capabilities: None,
+            unavailable_provider: None,
+            request_id,
+            capture_id: request_id,
+            revision: 1,
+            crop: Some(Arc::new(crop)),
+            crop_rect,
+            blocks: vec![],
+            context: SourceContext::default(),
+            created_unix_ms: 1,
+            expires_unix_ms: u64::MAX,
+        };
+        let window = crate::ScreenTranslationWindow::new().unwrap();
+        window.show().unwrap();
+        for scale_factor in [1.5, 2.0] {
+            window
+                .window()
+                .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+            assert_eq!(window.window().scale_factor(), scale_factor);
+            window.window().set_size(LogicalSize::new(700.0, 500.0));
+            let display = (1280.0, 720.0, 1.0 / scale_factor);
+            super::apply_snapshot_for_display(&window, &snapshot, display, display).unwrap();
+            let canvas =
+                ElementHandle::find_by_element_id(&window, "ScreenImageResult::image-content")
+                    .next()
+                    .unwrap()
+                    .size();
+            assert!((canvas.width * scale_factor - 901.0).abs() < 0.001);
+            assert!((canvas.height * scale_factor - 601.0).abs() < 0.001);
+            assert_eq!(window.get_screen_content_width(), canvas.width.ceil());
+            assert_eq!(window.get_screen_content_height(), canvas.height.ceil());
+        }
     }
 
     #[test]
@@ -7974,11 +8044,11 @@ mod tests {
                 1.0 / device_scale,
             )
         };
-        for (device_scale, expected_width) in [(1.0, 900), (1.5, 600)] {
+        for (device_scale, expected_width) in [(1.0, 900.0), (1.5, 600.0)] {
             let plan = layout(device_scale);
             let row = &plan.blocks[0];
             assert_eq!(plan.image_width, expected_width);
-            assert!((plan.image_width as f32 * device_scale - 900.0).abs() < 0.1);
+            assert!((plan.image_width * device_scale - 900.0).abs() < 0.1);
             assert!((row.source_x * device_scale - 450.0).abs() < 0.1);
             assert!((row.source_width * device_scale - 90.0).abs() < 0.1);
         }
@@ -8018,7 +8088,7 @@ mod tests {
             (200, 94, true, false),
         ] {
             let mut plan = initial.clone();
-            plan.image_width = canvas_end;
+            plan.image_width = canvas_end as f32;
             plan.blocks[1].not_placeable = true;
             if obstructed {
                 plan.source_fragments[0].push((89.0, 52.0, 2.0, 4.0));
@@ -8377,12 +8447,12 @@ mod tests {
             &normal_measurer(),
         );
 
-        assert_eq!(plan.content_width, plan.image_width);
+        assert_eq!(plan.content_width as f32, plan.image_width);
         assert!(
             plan.blocks
                 .iter()
                 .filter(|block| block.placed)
-                .all(|block| block.x + block.width <= plan.image_width as f32)
+                .all(|block| block.x + block.width <= plan.image_width)
         );
     }
 
@@ -8731,8 +8801,8 @@ mod tests {
             .sum::<f32>();
 
         assert_eq!(plan.blocks.len(), 16);
-        assert_eq!(plan.content_width, plan.image_width);
-        assert!(masked_area < plan.image_width as f32 * plan.image_height as f32 * 0.25);
+        assert_eq!(plan.content_width as f32, plan.image_width);
+        assert!(masked_area < plan.image_width * plan.image_height * 0.25);
         for value in ["30", "45", "275"] {
             let block = plan
                 .blocks
@@ -8784,11 +8854,11 @@ mod tests {
                 .filter(|block| block.replace_source)
                 .all(|block| block.placed)
         );
-        assert_eq!(plan.content_height, plan.image_height);
+        assert_eq!(plan.content_height as f32, plan.image_height);
         assert!(plan.blocks.iter().any(|block| block.overflow));
         for (row, input) in plan.blocks.iter().zip(inputs) {
             assert_eq!(row.translation, input.translation);
-            assert!(row.y + row.height <= plan.image_height as f32 + 0.5);
+            assert!(row.y + row.height <= plan.image_height + 0.5);
         }
     }
 
@@ -8805,19 +8875,19 @@ mod tests {
             &normal_measurer(),
         );
 
-        assert_eq!(plan.content_width, plan.image_width);
+        assert_eq!(plan.content_width as f32, plan.image_width);
         assert!(
             plan.blocks
                 .iter()
                 .filter(|row| row.replace_source)
                 .all(|row| row.placed)
         );
-        assert_eq!(plan.content_height, plan.image_height);
+        assert_eq!(plan.content_height as f32, plan.image_height);
         assert!(plan.blocks.iter().all(|row| !row.callout));
         assert!(plan.blocks.iter().filter(|row| row.placed).all(|row| {
             row.x >= 0.0
                 && row.y >= 0.0
-                && row.x + row.width <= plan.image_width as f32
+                && row.x + row.width <= plan.image_width
                 && row.y + row.height <= plan.content_height as f32
         }));
     }

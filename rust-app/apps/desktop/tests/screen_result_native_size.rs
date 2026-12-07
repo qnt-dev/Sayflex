@@ -1,7 +1,7 @@
 //! Native regression for the production screenshot window's layout constraints.
 //!
 //! The testing backend accepts sizes below Slint's minimum, so it cannot catch
-//! the 230x35 crop becoming a 380x340 native window. This opt-in test uses real,
+//! the 230x35 crop becoming a full-height native window. This opt-in test uses real,
 //! off-screen Winit windows and synthetic pixels, without starting the app or
 //! opening its profile, workers, clipboard, or screenshot store.
 //! Run: cargo test -p sayflex-desktop --test screen_result_native_size -- --ignored --nocapture
@@ -35,6 +35,9 @@ slint::slint! {
     import { ScreenTranslationWindow, ScreenBlockOverlay } from "../ui/screen_translation.slint";
     export { ScreenTranslationWindow, ScreenBlockOverlay }
 }
+
+// Compact toolbar width specified by the result window component.
+const COMPACT_RESULT_WIDTH: f32 = 348.0;
 
 fn native_handle(window: &ScreenTranslationWindow) -> HWND {
     window
@@ -122,7 +125,15 @@ fn native_screen_result_fits_small_crops_and_preserves_resize_and_pin() {
     // Expected heights are hand-derived: crop viewport + 38px toolbar + the
     // optional 52px notice. DUAL and unplaceable rows must not add blank space.
     let cases = [
-        ("tiny", 230.0, 35.0, "", 3, false, (380.0, 73.0)),
+        (
+            "tiny",
+            230.0,
+            35.0,
+            "",
+            3,
+            false,
+            (COMPACT_RESULT_WIDTH, 73.0),
+        ),
         (
             "notice",
             230.0,
@@ -130,10 +141,26 @@ fn native_screen_result_fits_small_crops_and_preserves_resize_and_pin() {
             "Translation unavailable",
             3,
             false,
-            (380.0, 125.0),
+            (COMPACT_RESULT_WIDTH, 125.0),
         ),
-        ("dual", 230.0, 35.0, "", 2, false, (380.0, 73.0)),
-        ("unplaceable", 230.0, 35.0, "", 3, true, (380.0, 73.0)),
+        (
+            "dual",
+            230.0,
+            35.0,
+            "",
+            2,
+            false,
+            (COMPACT_RESULT_WIDTH, 73.0),
+        ),
+        (
+            "unplaceable",
+            230.0,
+            35.0,
+            "",
+            3,
+            true,
+            (COMPACT_RESULT_WIDTH, 73.0),
+        ),
         ("medium", 640.0, 240.0, "", 1, false, (640.0, 278.0)),
         ("large", 960.0, 576.0, "", 3, false, (960.0, 614.0)),
     ];
@@ -223,20 +250,32 @@ fn native_screen_result_fits_small_crops_and_preserves_resize_and_pin() {
                     .unwrap();
                     small.set_pinned(false);
                     check_size(&observed_errors, "small unpinned", small, (640.0, 420.0));
-                    small.window().set_size(LogicalSize::new(380.0, 73.0));
+                    small
+                        .window()
+                        .set_size(LogicalSize::new(COMPACT_RESULT_WIDTH, 73.0));
                 }
                 2 => {
-                    check_size(&observed_errors, "small restored", small, (380.0, 73.0));
+                    check_size(
+                        &observed_errors,
+                        "small restored",
+                        small,
+                        (COMPACT_RESULT_WIDTH, 73.0),
+                    );
                     small.set_screen_editor_visible(true);
                     notice.set_screen_editor_visible(true);
                 }
                 3 => {
-                    check_size(&observed_errors, "small editor open", small, (380.0, 340.0));
+                    check_size(
+                        &observed_errors,
+                        "small editor open",
+                        small,
+                        (COMPACT_RESULT_WIDTH, 340.0),
+                    );
                     check_size(
                         &observed_errors,
                         "notice editor open",
                         notice,
-                        (380.0, 392.0),
+                        (COMPACT_RESULT_WIDTH, 392.0),
                     );
                     assert_eq!(native_handle(small), original_handle.get());
                     small.set_screen_editor_visible(false);
@@ -247,13 +286,13 @@ fn native_screen_result_fits_small_crops_and_preserves_resize_and_pin() {
                         &observed_errors,
                         "small editor closed",
                         small,
-                        (380.0, 73.0),
+                        (COMPACT_RESULT_WIDTH, 73.0),
                     );
                     check_size(
                         &observed_errors,
                         "notice editor closed",
                         notice,
-                        (380.0, 125.0),
+                        (COMPACT_RESULT_WIDTH, 125.0),
                     );
                     small.window().set_size(LogicalSize::new(640.0, 420.0));
                 }
@@ -304,7 +343,7 @@ fn native_screen_result_fits_small_crops_and_preserves_resize_and_pin() {
                         &observed_errors,
                         "failed block editor open",
                         notice,
-                        (380.0, 392.0),
+                        (COMPACT_RESULT_WIDTH, 392.0),
                     );
                     check_size(
                         &observed_errors,
@@ -326,7 +365,7 @@ fn native_screen_result_fits_small_crops_and_preserves_resize_and_pin() {
                         &observed_errors,
                         "last failed block fixed",
                         notice,
-                        (380.0, 73.0),
+                        (COMPACT_RESULT_WIDTH, 73.0),
                     );
                     check_size(
                         &observed_errors,
