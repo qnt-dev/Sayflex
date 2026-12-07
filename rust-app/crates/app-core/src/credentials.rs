@@ -54,10 +54,7 @@ fn read_secrets(
     };
     let plaintext = match cipher.unprotect(&ciphertext) {
         Ok(plaintext) => plaintext,
-        Err(error) if invalid_ciphertext(&error) => {
-            return Err(ReadSecretsError::Unreadable { ciphertext, error });
-        }
-        Err(error) => return Err(ReadSecretsError::Failed(error)),
+        Err(error) => return Err(ReadSecretsError::Unreadable { ciphertext, error }),
     };
     serde_json::from_slice(&plaintext).map_err(|_| ReadSecretsError::Unreadable {
         ciphertext,
@@ -74,11 +71,22 @@ fn invalid_ciphertext(error: &io::Error) -> bool {
     if let Some(code) = error.raw_os_error() {
         use windows_sys::Win32::Foundation::{ERROR_INVALID_DATA, NTE_BAD_DATA};
 
-        // DPAPI reports invalid data as Win32 or crypto errors. Errors that
-        // could reflect account, permissions or key-service state are propagated.
+        // DPAPI reports invalid data as Win32 or crypto errors.
         return code == ERROR_INVALID_DATA as i32 || code == NTE_BAD_DATA;
     }
     false
+}
+
+fn unavailable_user_key(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        error.raw_os_error() == Some(windows_sys::Win32::Foundation::NTE_BAD_KEY_STATE)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
 }
 
 pub struct CredentialStore<C: SecretCipher> {
@@ -96,7 +104,7 @@ impl<C: SecretCipher> CredentialStore<C> {
     /// A file that cannot be decrypted is not deleted and not treated as
     /// fatal: it usually means the profile was copied to another machine or
     /// another Windows account, where by design the blob is unreadable. A
-    /// nonblank save can replace proven unreadable contents after preserving them.
+    /// nonblank save can replace unreadable contents after preserving them.
     pub fn open(path: PathBuf, cipher: C) -> Self {
         let (secrets, recovery_message) =
             match read_secrets(&path, &cipher).map_err(ReadSecretsError::into_io) {
@@ -132,10 +140,15 @@ impl<C: SecretCipher> CredentialStore<C> {
             .map_err(|_| io::Error::other("service key write lock is unavailable"))?;
         let (mut next, previous) = match read_secrets(&self.path, &self.cipher) {
             Ok(secrets) => (secrets, None),
-            Err(ReadSecretsError::Unreadable { ciphertext, .. }) => {
+            // Recover from a key-state error only if this store has no loaded
+            // keys to lose. A later transient failure must leave a loaded store intact.
+            Err(ReadSecretsError::Unreadable { ciphertext, error })
+                if invalid_ciphertext(&error)
+                    || (self.secrets.is_empty() && unavailable_user_key(&error)) =>
+            {
                 (BTreeMap::new(), Some(ciphertext))
             }
-            Err(ReadSecretsError::Failed(error)) => return Err(error),
+            Err(error) => return Err(error.into_io()),
         };
         next.insert(provider.to_owned(), secret.trim().to_owned());
         self.commit(next, previous.as_deref())
@@ -228,6 +241,14 @@ impl<C: SecretCipher> CredentialStore<C> {
         }
         let plaintext = serde_json::to_vec(secrets).map_err(io::Error::other)?;
         let ciphertext = self.cipher.protect(&plaintext)?;
+        // A key-state failure may affect more than the old blob. Verify that
+        // the repaired store will be readable before replacing the active file.
+        if unreadable_predecessor.is_some() && self.cipher.unprotect(&ciphertext)? != plaintext {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the replacement service key file could not be verified",
+            ));
+        }
         write_atomically(&self.path, &ciphertext, unreadable_predecessor)
     }
 }
@@ -509,6 +530,59 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(std::fs::read(path).unwrap(), current);
         assert_eq!(unreadable_backups(directory.path()), [previous.to_vec()]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_explicit_save_can_recover_an_unavailable_user_key_without_losing_the_old_file() {
+        use std::cell::Cell;
+
+        use windows_sys::Win32::Foundation::NTE_BAD_KEY_STATE;
+
+        struct KeyStateCipher(Cell<bool>);
+
+        impl SecretCipher for KeyStateCipher {
+            fn protect(&self, plaintext: &[u8]) -> io::Result<Vec<u8>> {
+                XorCipher.protect(plaintext)
+            }
+
+            fn unprotect(&self, ciphertext: &[u8]) -> io::Result<Vec<u8>> {
+                if self.0.get() || ciphertext == b"foreign fixture" {
+                    return Err(io::Error::from_raw_os_error(NTE_BAD_KEY_STATE));
+                }
+                XorCipher.unprotect(ciphertext)
+            }
+        }
+
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("credentials.dat");
+        let old = b"foreign fixture";
+        std::fs::write(&path, old).unwrap();
+        let mut store = CredentialStore::open(path.clone(), KeyStateCipher(Cell::new(false)));
+
+        assert!(store.take_recovery_message().is_some());
+        assert!(store.remove("provider").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+
+        // DPAPI can accept encryption while decryption is temporarily unavailable.
+        store.cipher.0.set(true);
+        assert!(store.set("provider", "replacement").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        assert!(unreadable_backups(directory.path()).is_empty());
+
+        store.cipher.0.set(false);
+        store.set("provider", "replacement").unwrap();
+        assert_eq!(store.secret("provider"), Some("replacement"));
+        assert!(store.take_recovery_message().is_some());
+        assert_eq!(unreadable_backups(directory.path()), [old.to_vec()]);
+
+        // A temporary failure after a successful load cannot reset other keys.
+        let current = std::fs::read(&path).unwrap();
+        store.cipher.0.set(true);
+        assert!(store.set("another", "new").is_err());
+        assert_eq!(store.secret("provider"), Some("replacement"));
+        assert_eq!(std::fs::read(&path).unwrap(), current);
+        assert_eq!(unreadable_backups(directory.path()), [old.to_vec()]);
     }
 
     #[cfg(windows)]

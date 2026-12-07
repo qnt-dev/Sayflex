@@ -57,7 +57,7 @@ pub enum Routed {
     Cancelled,
     /// Everyone in the list was asked and nobody answered.
     Exhausted { failure: TranslationFailureReport },
-    /// The last provider's answer changed values that the screen block must preserve.
+    /// At least one answer changed values that the screen block must preserve.
     ProtectedValuesChanged { failure: TranslationFailureReport },
 }
 
@@ -275,12 +275,15 @@ fn worker_outcome(outcome: RouteOutcome) -> Routed {
         RouteOutcome::Cancelled { .. } => Routed::Cancelled,
         RouteOutcome::Exhausted { attempts } => {
             let failure = failure_report(&attempts);
-            if matches!(
-                attempts.last().map(|attempt| &attempt.outcome),
-                Some(AttemptOutcome::Failed(
-                    rust_cloud_translation::ProviderFailure::ProtectedValuesChanged
-                ))
-            ) {
+            // A failed backup does not turn an invalid row into a screen-wide outage.
+            if attempts.iter().any(|attempt| {
+                matches!(
+                    attempt.outcome,
+                    AttemptOutcome::Failed(
+                        rust_cloud_translation::ProviderFailure::ProtectedValuesChanged
+                    )
+                )
+            }) {
                 Routed::ProtectedValuesChanged { failure }
             } else {
                 Routed::Exhausted { failure }
@@ -408,12 +411,38 @@ fn describe(unavailable: Option<&Unavailable>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe, provider_attempt_diagnostic, report_attempt};
+    use super::{Routed, describe, provider_attempt_diagnostic, report_attempt, worker_outcome};
     use rust_cloud_translation::{
-        Attempt, AttemptOutcome, ProviderFailure, ProviderId, Unavailable,
+        Attempt, AttemptOutcome, ProviderFailure, ProviderId, RouteOutcome, Unavailable,
     };
     use rust_protocol::TranslationFailureKind;
     use std::time::Duration;
+
+    #[test]
+    fn an_unavailable_backup_does_not_hide_a_rejected_screen_row() {
+        let changed_number = Attempt {
+            provider: ProviderId::new(ProviderId::DEEPL),
+            outcome: AttemptOutcome::Failed(ProviderFailure::ProtectedValuesChanged),
+        };
+        let unavailable = Attempt {
+            provider: ProviderId::new("azure"),
+            outcome: AttemptOutcome::Failed(ProviderFailure::Unavailable("HTTP 503".into())),
+        };
+        let outcome = worker_outcome(RouteOutcome::Exhausted {
+            attempts: vec![changed_number, unavailable.clone()],
+        });
+        let Routed::ProtectedValuesChanged { failure } = outcome else {
+            panic!("a rejected row must not stop subsequent screen batches");
+        };
+        assert_eq!(failure.attempts.len(), 2);
+        assert_eq!(failure.kind, TranslationFailureKind::Unavailable);
+        assert!(matches!(
+            worker_outcome(RouteOutcome::Exhausted {
+                attempts: vec![unavailable],
+            }),
+            Routed::Exhausted { .. }
+        ));
+    }
 
     #[test]
     fn provider_diagnostics_do_not_include_echoed_content() {

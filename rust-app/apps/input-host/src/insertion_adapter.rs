@@ -139,7 +139,18 @@ pub(crate) fn deliver(
         }
     }
 
-    if mode.uses_unicode_fallback(avoids_clipboard()) {
+    let use_unicode = mode.uses_unicode_fallback(avoids_clipboard());
+    if !force_clipboard_transaction {
+        let method = if use_unicode {
+            InsertionMethod::UnicodeInput
+        } else {
+            InsertionMethod::ClipboardTransaction
+        };
+        require_fallback_editable(&initial_focus.uia)
+            .map_err(|error| injection_failure(method, error))?;
+    }
+
+    if use_unicode {
         // Keep the first known UIA field bound to all batches. A target that
         // offered no identity at precheck still has its native focus guard.
         let expected_uia = initial_focus
@@ -152,6 +163,7 @@ pub(crate) fn deliver(
                 let current =
                     observed_focused_text_result(uia_selection::focused_identity(target_snapshot))?;
                 verify_recorded_uia_focus(Some(expected_uia), current.runtime_id.as_deref())?;
+                require_fallback_editable(&current)?;
             }
             Ok(())
         })
@@ -214,6 +226,9 @@ pub(crate) fn deliver(
                 return Err(clipboard::ClipboardError::TargetChanged);
             }
             let baseline = refreshed_focus.uia;
+            if !force_clipboard_transaction {
+                require_fallback_editable(&baseline).map_err(clipboard_precheck_error)?;
+            }
             validate_uia_dispatch_focus(
                 initial_focus.uia.runtime_id.as_deref(),
                 baseline.runtime_id.as_deref(),
@@ -294,6 +309,15 @@ pub(crate) fn deliver(
         recovery_code: None,
         message: error.to_string(),
     })
+}
+
+fn require_fallback_editable(
+    focus: &uia_selection::FocusedTextObservation,
+) -> Result<(), inject::InjectionError> {
+    if focus.known_non_editable {
+        return Err(inject::InjectionError::ReadOnly);
+    }
+    Ok(())
 }
 
 fn clipboard_precheck_error(error: inject::InjectionError) -> clipboard::ClipboardError {
@@ -598,6 +622,7 @@ mod tests {
                     crate::uia_selection::FocusedTextObservation {
                         runtime_id: Some(vec![1]),
                         text: Some("old editor".to_owned()),
+                        ..Default::default()
                     },
                 ))
             },
@@ -690,6 +715,23 @@ mod tests {
     }
 
     #[test]
+    fn generic_insertion_blocks_known_non_editable_focus_only() {
+        let unknown = crate::uia_selection::FocusedTextObservation::default();
+        assert!(super::require_fallback_editable(&unknown).is_ok());
+
+        let read_only = crate::uia_selection::FocusedTextObservation {
+            known_non_editable: true,
+            ..Default::default()
+        };
+        let error = super::require_fallback_editable(&read_only).unwrap_err();
+        assert!(matches!(error, InjectionError::ReadOnly));
+        assert_eq!(
+            super::injection_failure(rust_protocol::InsertionMethod::UnicodeInput, error).state,
+            super::DeliveryFailureState::NotDelivered
+        );
+    }
+
+    #[test]
     fn changing_uia_focus_under_the_same_native_window_cancels_dispatch() {
         assert!(matches!(
             super::validate_uia_dispatch_focus(Some(&[1]), Some(&[2])),
@@ -742,12 +784,14 @@ mod tests {
         let baseline = crate::uia_selection::FocusedTextObservation {
             runtime_id: Some(vec![1]),
             text: Some("before".to_owned()),
+            ..Default::default()
         };
         for (runtime_id, expected) in [(Some(vec![1]), true), (Some(vec![2]), false), (None, false)]
         {
             let current = crate::uia_selection::FocusedTextObservation {
                 runtime_id,
                 text: Some("before hello".to_owned()),
+                ..Default::default()
             };
             assert_eq!(
                 super::uia_verified_insertion(&baseline, &current, "hello"),

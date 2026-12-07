@@ -24,8 +24,10 @@ use windows::{
         UI::Accessibility::{
             CUIAutomation8, IUIAutomation2, IUIAutomationElement, IUIAutomationTextEditPattern,
             IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationTreeWalker,
-            IUIAutomationValuePattern, UIA_TextEditPatternId, UIA_TextPattern2Id,
-            UIA_TextPatternId, UIA_ValuePatternId,
+            IUIAutomationValuePattern, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID,
+            UIA_CheckBoxControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+            UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_TextControlTypeId,
+            UIA_TextEditPatternId, UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValuePatternId,
         },
     },
     core::{BSTR, Interface},
@@ -59,6 +61,7 @@ pub enum SelectionOutcome {
 pub struct FocusedTextObservation {
     pub runtime_id: Option<Vec<i32>>,
     pub text: Option<String>,
+    pub known_non_editable: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -111,6 +114,7 @@ pub(crate) fn focused_identity(
         target,
         TextRequestKind::FocusProbe {
             deadline: Instant::now() + ACTOR_RESPONSE_TIMEOUT,
+            check_editability: true,
         },
     )
 }
@@ -154,6 +158,7 @@ pub(crate) fn begin_focus_probe(target: TargetSnapshot) -> Option<PendingFocusPr
             target,
             kind: TextRequestKind::FocusProbe {
                 deadline: Instant::now() + FOCUS_PROBE_FRESHNESS,
+                check_editability: false,
             },
             response,
         })
@@ -239,12 +244,15 @@ struct TextRequest {
 #[derive(Clone, Copy)]
 enum TextRequestKind {
     FullText,
-    FocusProbe { deadline: Instant },
+    FocusProbe {
+        deadline: Instant,
+        check_editability: bool,
+    },
 }
 
 impl TextRequestKind {
     fn expired(self, now: Instant) -> bool {
-        matches!(self, Self::FocusProbe { deadline } if now >= deadline)
+        matches!(self, Self::FocusProbe { deadline, .. } if now >= deadline)
     }
 
     fn observe(
@@ -253,8 +261,10 @@ impl TextRequestKind {
         target: TargetSnapshot,
     ) -> Result<FocusedTextOutcome, SelectionError> {
         match self {
-            Self::FullText => client.focused_text(target, true),
-            Self::FocusProbe { .. } => client.focused_identity(target),
+            Self::FullText => client.focused_text(target, true, true),
+            Self::FocusProbe {
+                check_editability, ..
+            } => client.focused_identity(target, check_editability),
         }
     }
 }
@@ -319,6 +329,7 @@ fn reconcile_focused_observation(
         (Err(_), Some(runtime_id)) => Ok(FocusedTextOutcome::Observed(FocusedTextObservation {
             runtime_id: Some(runtime_id),
             text: None,
+            ..FocusedTextObservation::default()
         })),
         (observed, _) => observed,
     }
@@ -531,11 +542,12 @@ impl UiAutomationClient {
     fn focused_identity(
         &self,
         target: TargetSnapshot,
+        check_editability: bool,
     ) -> Result<FocusedTextOutcome, SelectionError> {
         if let Some(outcome) = probe_target_problem(target) {
             return Ok(outcome);
         }
-        let observed = self.focused_text(target, false);
+        let observed = self.focused_text(target, false, check_editability);
         if matches!(observed, Ok(FocusedTextOutcome::Protected)) {
             return observed;
         }
@@ -546,9 +558,11 @@ impl UiAutomationClient {
         &self,
         target: TargetSnapshot,
         include_text: bool,
+        check_editability: bool,
     ) -> Result<FocusedTextOutcome, SelectionError> {
         let before = unsafe { self.automation.GetFocusedElement() }.ok();
-        let observed = self.focused_text_current(target, before.as_ref(), include_text);
+        let mut observed =
+            self.focused_text_current(target, before.as_ref(), include_text, check_editability);
         if matches!(observed, Ok(FocusedTextOutcome::Protected)) {
             return observed;
         }
@@ -570,6 +584,11 @@ impl UiAutomationClient {
             None
         };
         let changed = !inject::is_foreground(target) || same_element == Some(false);
+        if same_element != Some(true)
+            && let Ok(FocusedTextOutcome::Observed(observation)) = &mut observed
+        {
+            observation.known_non_editable = false;
+        }
         reconcile_focused_observation(observed, protected, changed, runtime_id)
     }
 
@@ -578,6 +597,7 @@ impl UiAutomationClient {
         target: TargetSnapshot,
         focused: Option<&IUIAutomationElement>,
         include_text: bool,
+        check_editability: bool,
     ) -> Result<FocusedTextOutcome, SelectionError> {
         if !inject::is_foreground(target) {
             return Ok(FocusedTextOutcome::Unavailable);
@@ -595,13 +615,15 @@ impl UiAutomationClient {
         }
         // Only the captured focused element can supply text for its own RuntimeId.
         // A provider with text only on a parent leaves delivery unverified by UIA.
-        let text = if include_text {
+        let known_non_editable = check_editability && focused.is_some_and(focus_is_non_editable);
+        let text = if include_text && !known_non_editable {
             focused.map(full_text_from_element).transpose()?.flatten()
         } else {
             None
         };
         Ok(FocusedTextOutcome::Observed(FocusedTextObservation {
             text,
+            known_non_editable,
             ..FocusedTextObservation::default()
         }))
     }
@@ -793,6 +815,38 @@ fn text_range_anchor(
     }
 }
 
+fn focus_is_non_editable(element: &IUIAutomationElement) -> bool {
+    let control_type = unsafe { element.CurrentControlType() }.ok();
+    let value_is_read_only = unsafe { element.GetCurrentPattern(UIA_ValuePatternId) }
+        .and_then(|pattern| pattern.cast::<IUIAutomationValuePattern>())
+        .and_then(|pattern| unsafe { pattern.CurrentIsReadOnly() })
+        .ok()
+        .map(|read_only| read_only.as_bool());
+    reports_non_editable(control_type, value_is_read_only)
+}
+
+fn reports_non_editable(
+    control_type: Option<UIA_CONTROLTYPE_ID>,
+    value_is_read_only: Option<bool>,
+) -> bool {
+    // A provider with an incomplete or custom role can still be an editor.
+    // Only use specific non-editor roles if it supplied no writable value.
+    value_is_read_only.unwrap_or_else(|| {
+        control_type.is_some_and(|control_type| {
+            [
+                UIA_ButtonControlTypeId,
+                UIA_CheckBoxControlTypeId,
+                UIA_HyperlinkControlTypeId,
+                UIA_ImageControlTypeId,
+                UIA_MenuItemControlTypeId,
+                UIA_RadioButtonControlTypeId,
+                UIA_TextControlTypeId,
+            ]
+            .contains(&control_type)
+        })
+    })
+}
+
 fn full_text_from_element(
     element: &IUIAutomationElement,
 ) -> Result<Option<String>, SelectionError> {
@@ -864,6 +918,40 @@ mod focus_tests {
     use std::{sync::mpsc, time::Instant};
 
     #[test]
+    fn only_positive_evidence_marks_a_focused_control_non_editable() {
+        use windows::Win32::UI::Accessibility::{
+            UIA_ButtonControlTypeId, UIA_ComboBoxControlTypeId, UIA_CustomControlTypeId,
+            UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_TextControlTypeId,
+        };
+
+        assert!(super::reports_non_editable(
+            Some(UIA_ButtonControlTypeId),
+            None
+        ));
+        assert!(super::reports_non_editable(
+            Some(UIA_TextControlTypeId),
+            None
+        ));
+        assert!(super::reports_non_editable(
+            Some(UIA_EditControlTypeId),
+            Some(true)
+        ));
+        assert!(!super::reports_non_editable(
+            Some(UIA_TextControlTypeId),
+            Some(false)
+        ));
+        for plausible_editor in [
+            None,
+            Some(UIA_EditControlTypeId),
+            Some(UIA_DocumentControlTypeId),
+            Some(UIA_CustomControlTypeId),
+            Some(UIA_ComboBoxControlTypeId),
+        ] {
+            assert!(!super::reports_non_editable(plausible_editor, None));
+        }
+    }
+
+    #[test]
     fn focus_probe_without_a_reply_does_not_wait() {
         let (response, receiver) = mpsc::channel();
         let probe = PendingFocusProbe { response: receiver };
@@ -872,6 +960,7 @@ mod focus_tests {
             .send(Ok(FocusedTextOutcome::Observed(FocusedTextObservation {
                 runtime_id: Some(vec![1, 2]),
                 text: None,
+                ..FocusedTextObservation::default()
             })))
             .unwrap();
         assert_eq!(
@@ -879,6 +968,7 @@ mod focus_tests {
             Some(FocusedTextOutcome::Observed(FocusedTextObservation {
                 runtime_id: Some(vec![1, 2]),
                 text: None,
+                ..FocusedTextObservation::default()
             }))
         );
     }
@@ -887,7 +977,10 @@ mod focus_tests {
     fn freshness_deadline_applies_to_probes_only() {
         let started = Instant::now();
         let deadline = started + FOCUS_PROBE_FRESHNESS;
-        let probe = TextRequestKind::FocusProbe { deadline };
+        let probe = TextRequestKind::FocusProbe {
+            deadline,
+            check_editability: false,
+        };
         assert!(!probe.expired(started));
         assert!(probe.expired(deadline));
         assert!(!TextRequestKind::FullText.expired(deadline));
@@ -908,6 +1001,7 @@ mod focus_tests {
             Ok(FocusedTextOutcome::Observed(FocusedTextObservation {
                 runtime_id: Some(vec![1]),
                 text: Some("old editor".to_owned()),
+                ..FocusedTextObservation::default()
             })),
             Err(SelectionError::Timeout),
         ] {
@@ -943,6 +1037,7 @@ mod focus_tests {
             Ok(FocusedTextOutcome::Observed(FocusedTextObservation {
                 runtime_id: Some(vec![7]),
                 text: None,
+                ..FocusedTextObservation::default()
             }))
         );
         assert_eq!(

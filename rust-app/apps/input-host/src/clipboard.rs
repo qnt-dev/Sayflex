@@ -2415,6 +2415,11 @@ mod tests {
             RenderRequest::TargetWindow
         );
         assert_eq!(
+            classify_render_request(7, 100, target),
+            RenderRequest::TargetWindow,
+            "a legitimate cross-process child shares the destination's root"
+        );
+        assert_eq!(
             classify_render_request(0, 0, target),
             RenderRequest::Compatible
         );

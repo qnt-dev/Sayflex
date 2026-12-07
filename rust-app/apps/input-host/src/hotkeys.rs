@@ -747,15 +747,22 @@ pub(crate) fn has_unobserved_held_hotkey() -> bool {
             let binding = state.bindings.binding(action);
             (binding.enabled
                 && (action == HotkeyAction::Dictate || uses_side_aware_hook(binding.spec)))
-            .then_some(binding.spec)
+            .then_some((action, binding.spec))
         });
         let physical = PhysicalKeys::from_async_except(
             u16::MAX,
             &state.keys,
-            specs.clone().map(|spec| spec.virtual_key),
+            specs.clone().map(|(_, spec)| spec.virtual_key),
         );
-        specs.any(|spec| {
-            physical.dictation_chord_held(spec) && !state.keys.dictation_chord_held(spec)
+        specs.any(|(action, spec)| {
+            let held = |keys: &PhysicalKeys| {
+                if action == HotkeyAction::Dictate {
+                    keys.dictation_chord_held(spec)
+                } else {
+                    keys.command_chord_held(spec)
+                }
+            };
+            held(&physical) && !held(&state.keys)
         })
     })
 }
@@ -1537,7 +1544,7 @@ impl HotkeyState {
                     && uses_side_aware_hook(binding.spec)
                     && binding.spec.virtual_key == virtual_key
                     && (!paused || command == HotkeyAction::PauseResume)
-                    && self.keys.dictation_chord_held(binding.spec))
+                    && self.keys.command_chord_held(binding.spec))
                 .then(|| hook_action_for(command, binding.spec))
             });
             if action.is_some() {
@@ -1670,6 +1677,16 @@ impl PhysicalKeys {
             && self.is_down(spec.virtual_key)
             && (spec.modifiers.control == self.command_control())
             && (spec.modifiers.alt == self.command_alt())
+            && (spec.modifiers.shift == self.shift())
+            && (spec.modifiers.windows == self.windows())
+    }
+
+    fn command_chord_held(&self, spec: HotkeySpec) -> bool {
+        // The side-aware hook owns Ctrl+Alt commands. Either Control key
+        // works; only left Alt is eligible so AltGr can still produce text.
+        self.is_down(spec.virtual_key)
+            && self.control()
+            && self.command_alt()
             && (spec.modifiers.shift == self.shift())
             && (spec.modifiers.windows == self.windows())
     }
@@ -2277,7 +2294,7 @@ mod tests {
     }
 
     #[test]
-    fn right_alt_or_right_control_never_activates_the_command_chord() {
+    fn right_alt_or_right_control_never_activates_the_dictation_chord() {
         for (control, alt) in [(VK_LCONTROL, VK_RMENU), (VK_RCONTROL, VK_LMENU)] {
             let mut state = HotkeyState::default();
             event(&mut state, control, true);
@@ -2352,13 +2369,26 @@ mod tests {
     }
 
     #[test]
-    fn altgr_can_type_the_command_key_without_triggering_or_eating_it() {
+    fn right_control_and_left_alt_still_run_a_configured_command() {
         let mut state = HotkeyState::default();
-        event(&mut state, VK_LCONTROL, true);
-        event(&mut state, VK_RMENU, true);
-        let decision = event(&mut state, VK_V, true);
-        assert!(!decision.suppress);
-        assert!(decision.action.is_none());
+        event(&mut state, VK_RCONTROL, true);
+        event(&mut state, VK_LMENU, true);
+
+        let command = event(&mut state, VK_V, true);
+        assert!(command.suppress);
+        assert_eq!(command.action, Some(HookAction::InsertLastRequested));
+    }
+
+    #[test]
+    fn altgr_can_type_the_command_key_without_triggering_or_eating_it() {
+        for control in [VK_LCONTROL, VK_RCONTROL] {
+            let mut state = HotkeyState::default();
+            event(&mut state, control, true);
+            event(&mut state, VK_RMENU, true);
+            let decision = event(&mut state, VK_V, true);
+            assert!(!decision.suppress);
+            assert!(decision.action.is_none());
+        }
     }
 
     #[test]

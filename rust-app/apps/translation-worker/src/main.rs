@@ -2631,15 +2631,22 @@ fn has_timeless_screen_context(
                     .flat_map(str::lines),
             )
     };
-    plan.context
+    let from_game = plan
+        .context
         .executable_name
         .as_deref()
-        .is_some_and(|name| name.eq_ignore_ascii_case("dota2.exe"))
-        || (recognized_rows().any(|text| is_named_game_percentage(text, " Debuff Duration"))
-            && recognized_rows().any(|text| {
-                is_named_game_percentage(text, " Spell Amplification")
-                    || split_timeless_spell_stat(text).is_some()
-            }))
+        .is_some_and(|name| name.eq_ignore_ascii_case("dota2.exe"));
+    let has_duration =
+        recognized_rows().any(|text| is_named_game_percentage(text, " Debuff Duration"));
+    let has_amplification = recognized_rows().any(|text| {
+        is_named_game_percentage(text, " Spell Amplification")
+            || split_timeless_spell_stat(text).is_some()
+    });
+    if from_game {
+        has_duration || has_amplification
+    } else {
+        has_duration && has_amplification
+    }
 }
 
 fn split_timeless_spell_stat(text: &str) -> Option<(&str, bool)> {
@@ -4223,7 +4230,25 @@ mod screen_progress_tests {
     }
 
     #[test]
-    fn timeless_context_requires_the_game_or_both_stats() {
+    fn a_game_window_without_stats_does_not_identify_a_title() {
+        use TranslationLanguage::{English, Russian};
+
+        let mut plan = provider_plan();
+        plan.blocks.truncate(1);
+        plan.blocks[0].source_text = "Timeless".into();
+        plan.context.executable_name = Some("dota2.exe".into());
+        let direction = ScreenTranslationDirection {
+            source_language: English,
+            target_language: Russian,
+        };
+
+        assert!(!has_timeless_screen_context(direction, &plan));
+        plan.context.nearby_text = Some("+ 10% Spell Amplification".into());
+        assert!(has_timeless_screen_context(direction, &plan));
+    }
+
+    #[test]
+    fn timeless_context_accepts_both_stats_and_historical_merged_rows() {
         use TranslationLanguage::{English, Russian, Spanish};
 
         let mut plan = provider_plan();
@@ -4273,9 +4298,6 @@ mod screen_progress_tests {
 
         plan.blocks.truncate(1);
         plan.context.nearby_text = Some("+ 15% Debuff Duration\n+ 10% Spell Amplification".into());
-        assert!(has_timeless_screen_context(direction, &plan));
-        plan.context.nearby_text = None;
-        plan.context.executable_name = Some("Dota2.exe".into());
         assert!(has_timeless_screen_context(direction, &plan));
     }
 

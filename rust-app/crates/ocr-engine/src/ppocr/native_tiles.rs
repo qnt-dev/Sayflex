@@ -4,8 +4,8 @@ use image::{RgbImage, RgbaImage, imageops};
 use rust_protocol::{OcrLanguagePolicy, OcrLine, PhysicalRect};
 
 use super::{
-    CancellationToken, DETECTION_SIDE_LIMIT, OcrDocument, OcrError, PpOcrAdapter, bounds_for,
-    quad_for,
+    CancellationToken, DETECTION_SIDE_LIMIT, ModelFamily, OcrDocument, OcrError, PpOcrAdapter,
+    bounds_for, quad_for, uses_family_script,
 };
 
 const TILE_MARGIN: u32 = 128;
@@ -19,6 +19,9 @@ const MAX_LINE_CROPS: usize = 96;
 const MAX_LINE_PIXELS: u64 = 3 * 1024 * 1024;
 const MIN_RECOVERED_CONFIDENCE: u16 = 950;
 const MIN_CLIPPED_FRAGMENT_ALPHANUMERICS: usize = 12;
+const MAX_WEAK_LATIN_CONFIDENCE: u16 = 820;
+const MIN_NATIVE_CYRILLIC_CONFIDENCE: u16 = 980;
+const MIN_CYRILLIC_CONFIDENCE_GAIN: u16 = 180;
 const MAX_SEAM_FRAGMENTS: usize = 96;
 const MAX_SEAM_WINDOWS: usize = 4;
 const MAX_SEAM_WINDOW_PIXELS: u64 = 512 * 1024;
@@ -177,6 +180,7 @@ enum ReadingTarget {
     Append,
     Replace(usize),
     ReplaceClipped(usize),
+    RereadCyrillic(usize),
 }
 
 impl ReadingTarget {
@@ -203,6 +207,18 @@ impl ReadingTarget {
                         == 1
                 {
                     *old = line;
+                }
+            }
+            Self::RereadCyrillic(index) => {
+                let previous = &lines[index];
+                if line.confidence_milli >= MIN_NATIVE_CYRILLIC_CONFIDENCE
+                    && line
+                        .confidence_milli
+                        .saturating_sub(previous.confidence_milli)
+                        >= MIN_CYRILLIC_CONFIDENCE_GAIN
+                    && matches_cyrillic_prose(&previous.text, &line.text)
+                {
+                    lines[index] = line;
                 }
             }
             Self::ReplaceClipped(index) => {
@@ -348,6 +364,7 @@ fn reading_target(
     retry: Option<(SeamRetry, ReadingTarget)>,
     rect: PhysicalRect,
     lines: &[OcrLine],
+    auto_language: bool,
 ) -> Option<ReadingTarget> {
     if let Some((retry, target)) = retry {
         return (retry.covers(rect) && retry.target(rect, lines) == Some(target)).then_some(target);
@@ -360,6 +377,9 @@ fn reading_target(
     let Some((index, old)) = overlaps.next() else {
         return Some(ReadingTarget::Append);
     };
+    if old.ocr_readings_disagree || overlaps.next().is_some() {
+        return None;
+    }
     let (extent, cross) = Axis::X.spans(rect);
     let (old_extent, old_cross) = Axis::X.spans(old.bounds);
     let substantial_fragment = old
@@ -369,15 +389,71 @@ fn reading_target(
         .take(MIN_CLIPPED_FRAGMENT_ALPHANUMERICS)
         .count()
         == MIN_CLIPPED_FRAGMENT_ALPHANUMERICS;
-    (!old.ocr_readings_disagree
-        && overlaps.next().is_none()
-        && substantial_fragment
+    if substantial_fragment
         && extent.1 - extent.0 >= 3 * (cross.1 - cross.0)
         && old_extent.0 >= extent.0
         && old_extent.1 <= extent.1
         && aligned_cross_spans(old_cross, cross)
-        && (old_extent.1 - old_extent.0) * 4 <= (extent.1 - extent.0) * 3)
-        .then_some(ReadingTarget::ReplaceClipped(index))
+        && (old_extent.1 - old_extent.0) * 4 <= (extent.1 - extent.0) * 3
+    {
+        return Some(ReadingTarget::ReplaceClipped(index));
+    }
+
+    // A weak reading can occupy the correct box even when the frame-wide
+    // recognizer chose the wrong script. Recheck only plain look-alike prose.
+    (auto_language
+        && old.confidence_milli <= MAX_WEAK_LATIN_CONFIDENCE
+        && tightly_overlaps(rect, old.bounds)
+        && weak_latin_prose(&old.text))
+    .then_some(ReadingTarget::RereadCyrillic(index))
+}
+
+fn tightly_overlaps(candidate: PhysicalRect, original: PhysicalRect) -> bool {
+    let (x, y) = Axis::X.spans(candidate);
+    let (old_x, old_y) = Axis::X.spans(original);
+    let overlap = |a: Span, b: Span| (a.1.min(b.1) - a.0.max(b.0)).max(0);
+    let shared = i128::from(overlap(x, old_x)) * i128::from(overlap(y, old_y));
+    let area = |rect: PhysicalRect| i128::from(rect.width) * i128::from(rect.height);
+    3 * shared >= 2 * (area(candidate) + area(original) - shared)
+}
+
+fn weak_latin_prose(text: &str) -> bool {
+    let mut word_count = 0;
+    for word in text.split_whitespace() {
+        let letters = word.chars().count();
+        let lookalikes = word
+            .chars()
+            .filter(|&ch| crate::homoglyphs::is_lookalike(ch))
+            .count();
+        if !(5..=24).contains(&letters)
+            || 3 * lookalikes < 2 * letters
+            || !uses_family_script(ModelFamily::Latin, word)
+        {
+            return false;
+        }
+        word_count += 1;
+    }
+    word_count >= 3
+}
+
+fn matches_cyrillic_prose(original: &str, native: &str) -> bool {
+    let original = original.split_whitespace();
+    let native = native.split_whitespace();
+    original.clone().count() == native.clone().count()
+        && original.zip(native).all(|(latin, cyrillic)| {
+            if !uses_family_script(ModelFamily::EasternSlavic, cyrillic)
+                || latin.chars().count().abs_diff(cyrillic.chars().count()) > 2
+            {
+                return false;
+            }
+            let mut first = latin.chars().zip(cyrillic.chars());
+            let mut last = latin.chars().rev().zip(cyrillic.chars().rev());
+            first
+                .next()
+                .into_iter()
+                .chain(last.next())
+                .any(|(a, b)| crate::homoglyphs::latin_cyrillic_lookalikes(a, b))
+        })
 }
 
 fn global_reading(mut line: OcrLine, tile: Tile, size: (u32, u32)) -> Option<OcrLine> {
@@ -406,6 +482,7 @@ impl PpOcrAdapter {
             return Ok(());
         }
         let establish_language = document.lines.is_empty();
+        let auto_language = matches!(policy, OcrLanguagePolicy::Auto);
         let mut recovered_language = None;
         let mut tile_pixels_left = MAX_TILE_PIXELS;
         let mut line_crops_left = MAX_LINE_CROPS;
@@ -457,7 +534,7 @@ impl PpOcrAdapter {
                 if line_crops_left == 0
                     || pixels > line_pixels_left
                     || quad_for(bounds, tile.width, tile.height).is_none()
-                    || reading_target(retry, rect, &document.lines).is_none()
+                    || reading_target(retry, rect, &document.lines, auto_language).is_none()
                 {
                     return false;
                 }
@@ -484,7 +561,8 @@ impl PpOcrAdapter {
             let previous = document.lines.len();
             for line in reading.lines {
                 if let Some(line) = global_reading(line, tile, size)
-                    && let Some(target) = reading_target(retry, line.bounds, &document.lines)
+                    && let Some(target) =
+                        reading_target(retry, line.bounds, &document.lines, auto_language)
                 {
                     target.store(&mut document.lines, line);
                 }
@@ -506,6 +584,64 @@ impl PpOcrAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_tiles_can_correct_an_unambiguous_weak_cross_script_reading() {
+        let weak = OcrLine {
+            text: "CBOOAHI TeKCTOBBI nPOLeccOp".into(),
+            bounds: PhysicalRect {
+                x: 2188,
+                y: 1810,
+                width: 281,
+                height: 38,
+            },
+            quad: None,
+            confidence_milli: 756,
+            ocr_readings_disagree: false,
+        };
+        let native = OcrLine {
+            text: "Свободный текстовый процессор".into(),
+            bounds: PhysicalRect {
+                x: 2192,
+                y: 1815,
+                width: 275,
+                height: 29,
+            },
+            quad: None,
+            confidence_milli: 987,
+            ocr_readings_disagree: false,
+        };
+        let target = reading_target(None, native.bounds, std::slice::from_ref(&weak), true)
+            .expect("an Auto native tile can reread the same weak prose line");
+        let mut lines = vec![weak.clone()];
+        for (text, confidence) in [
+            ("Случайный полезный заголовок", 999),
+            ("Свободный текстовый процессор 100", 999),
+            (&native.text, 979),
+        ] {
+            let alternative = OcrLine {
+                text: text.into(),
+                confidence_milli: confidence,
+                ..native.clone()
+            };
+            target.store(&mut lines, alternative);
+            assert_eq!(lines.as_slice(), std::slice::from_ref(&weak));
+        }
+        target.store(&mut lines, native.clone());
+        assert_eq!(lines.as_slice(), std::slice::from_ref(&native));
+
+        let mut uncertain = weak.clone();
+        uncertain.ocr_readings_disagree = true;
+        let mut numbered = weak.clone();
+        numbered.text.push_str(" 100");
+        let mut high_confidence = weak.clone();
+        high_confidence.confidence_milli = 900;
+        for old in [uncertain, numbered, high_confidence] {
+            assert!(reading_target(None, native.bounds, &[old], true).is_none());
+        }
+        assert!(reading_target(None, native.bounds, std::slice::from_ref(&weak), false).is_none());
+        assert!(reading_target(None, native.bounds, &[weak.clone(), weak], true).is_none());
+    }
 
     #[test]
     fn a_complete_native_reading_can_restore_a_single_clipped_line() {
@@ -534,7 +670,8 @@ mod tests {
             ocr_readings_disagree: false,
         };
         let mut lines = vec![fragment.clone()];
-        let target = reading_target(None, complete.bounds, &lines).expect("repair candidate");
+        let target =
+            reading_target(None, complete.bounds, &lines, false).expect("repair candidate");
         let mut conflicting = complete.clone();
         conflicting.text = conflicting.text.replace("tablet", "computer");
         target.store(&mut lines, conflicting);
@@ -542,7 +679,9 @@ mod tests {
 
         let mut other_fragment = fragment.clone();
         other_fragment.bounds.x -= 400;
-        assert!(reading_target(None, complete.bounds, &[fragment, other_fragment]).is_none());
+        assert!(
+            reading_target(None, complete.bounds, &[fragment, other_fragment], false).is_none()
+        );
 
         target.store(&mut lines, complete.clone());
         assert_eq!(lines, [complete]);
@@ -655,7 +794,8 @@ mod tests {
             reading_target(
                 Some((retry, ReadingTarget::Replace(0))),
                 slightly_inset,
-                &[old_at_edge]
+                &[old_at_edge],
+                false,
             )
             .is_none()
         );

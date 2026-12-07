@@ -11,12 +11,22 @@ not the day it shipped.
 
 - Improve screen OCR for small text and dense layouts. Keep translated blocks
   when the translation provider fails partway through a capture.
+- Continue other screen blocks when a provider changes a protected value and
+  its backup cannot translate that block. New profiles start with screenshot
+  history off. Existing model files may be verified again on first use.
 - Keep screen translation aligned when moving between displays with different
   scaling. Convert HDR captures for display and text recognition.
 - Keep long local dictation running while the decoder is making progress and
   reduce missed final speech in recordings with repeated phrases.
-- When direct dictation insertion is unavailable, type single-line text into
-  the target and keep multiline text available in the insertion card.
+- In efficient dictation mode, stop an unfinished preview when the recording
+  ends and keep any segments that were already prepared.
+- When direct dictation insertion is unavailable, automatic delivery types
+  single-line text without using the clipboard. Multiline text stays in the
+  insertion card. The clipboard preference applies to manual insertion.
+- Skip automatic typing when Windows identifies a non-editable control. Allow
+  Right Ctrl with Left Alt for Ctrl+Alt commands and keep Right Alt for typing.
+- Close SayFlex, StyleFlex or Rust Voice before upgrading. Setup checks for
+  running instances before changing any files.
 
 ## 0.8.13
 

@@ -30,6 +30,7 @@ struct PreviewCandidate {
     source_sample_count: usize,
     sample_rate_hz: u32,
     generation: u64,
+    fast_release: bool,
 }
 
 struct PreviewResult {
@@ -253,10 +254,19 @@ impl InferenceHandle {
         self.cancel_preview_generation();
     }
 
-    pub fn request_preview(&self, recording: RecordedAudio, output_mode: SpeechOutputMode) -> bool {
-        if recording.segment_duration_ms() < MIN_SPECULATIVE_AUDIO_MS
-            || *recover_lock(&self.active_session) != Some(recording.session_id)
-        {
+    pub fn request_preview(
+        &self,
+        recording: RecordedAudio,
+        output_mode: SpeechOutputMode,
+        fast_release: bool,
+    ) -> bool {
+        if recording.segment_duration_ms() < MIN_SPECULATIVE_AUDIO_MS {
+            return false;
+        }
+        // Finalization closes capture ownership before inspecting the candidate
+        // and enqueuing the final decode. Publish both preview records first.
+        let active = recover_lock(&self.active_session);
+        if *active != Some(recording.session_id) {
             return false;
         }
         if self
@@ -272,6 +282,7 @@ impl InferenceHandle {
             source_sample_count: recording.source_total_samples,
             sample_rate_hz: recording.sample_rate_hz,
             generation,
+            fast_release,
         };
         match self.commands.send(InferenceCommand::Preview {
             recording,
@@ -301,7 +312,11 @@ impl InferenceHandle {
         self.finish_session(session_id);
         let candidate = *recover_lock(&self.candidate);
         let allow_preview_completion = candidate.is_some_and(|candidate| {
-            candidate.session_id == recording.session_id
+            // An unfinished efficient preview can delay final decoding and
+            // may have no stable segment to reuse. Committed prefixes survive
+            // generation cancellation.
+            candidate.fast_release
+                && candidate.session_id == recording.session_id
                 && candidate.generation == self.generation.load(Ordering::Acquire)
                 && candidate.sample_rate_hz == recording.sample_rate_hz
                 && quiet_tail_after(&recording, candidate.source_sample_count)
@@ -925,14 +940,22 @@ fn elapsed_ms(started: Instant) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::mpsc, time::Duration};
+    use std::{
+        sync::{
+            Arc, Mutex, TryLockError,
+            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+            mpsc,
+        },
+        thread,
+        time::{Duration, Instant},
+    };
 
-    use rust_protocol::{SessionId, SpeechWorkerEvent};
+    use rust_protocol::{SessionId, SpeechOutputMode, SpeechWorkerEvent};
 
     use super::{
-        InferenceHandle, advance_stable_prefix, context_prompt, finish_segmented_tail,
-        has_trailing_silence, join_transcript_text, publish_terminal_if_current, quiet_tail_after,
-        retained_reload_target,
+        InferenceCommand, InferenceHandle, advance_stable_prefix, context_prompt,
+        finish_segmented_tail, has_trailing_silence, join_transcript_text,
+        publish_terminal_if_current, quiet_tail_after, retained_reload_target,
     };
     use crate::{
         audio::RecordedAudio,
@@ -948,6 +971,88 @@ mod tests {
             source_total_samples: samples.len(),
             samples,
             sample_rate_hz: rate,
+        }
+    }
+
+    fn inference_without_actor() -> (InferenceHandle, mpsc::Receiver<InferenceCommand>) {
+        let (commands, queued) = mpsc::channel();
+        let (events, _) = mpsc::channel();
+        (
+            InferenceHandle {
+                commands,
+                events,
+                generation: Arc::new(AtomicU64::new(1)),
+                active_session: Arc::new(Mutex::new(None)),
+                candidate: Arc::new(Mutex::new(None)),
+                preview_in_flight: Arc::new(AtomicBool::new(false)),
+                stable_source_sample_count: Arc::new(AtomicUsize::new(0)),
+                cancellations: SessionCancellationSet::default(),
+                stopping: Arc::new(AtomicBool::new(false)),
+                finalizing_session: Arc::new(Mutex::new(None)),
+            },
+            queued,
+        )
+    }
+
+    #[test]
+    fn preview_submission_holds_capture_ownership_until_candidate_publication() {
+        let (inference, queued) = inference_without_actor();
+        let audio = recording(vec![0.08; 16_000], 16_000);
+        inference.begin_session(audio.session_id);
+
+        let (command, ownership_held, submitted) = thread::scope(|scope| {
+            let candidate = inference.candidate.lock().unwrap();
+            let submission = scope.spawn(|| {
+                inference.request_preview(audio, SpeechOutputMode::OriginalLanguage, true)
+            });
+            let command = queued.recv_timeout(Duration::from_secs(1));
+            let ownership_held = matches!(
+                inference.active_session.try_lock(),
+                Err(TryLockError::WouldBlock)
+            );
+            drop(candidate);
+            (command, ownership_held, submission.join().unwrap())
+        });
+
+        assert!(matches!(command, Ok(InferenceCommand::Preview { .. })));
+        assert!(submitted);
+        assert!(
+            ownership_held,
+            "finish_session must wait for preview submission"
+        );
+    }
+
+    #[test]
+    fn release_preempts_efficient_preview_but_allows_fast_preview_with_quiet_tail() {
+        for fast_release in [false, true] {
+            let (inference, queued) = inference_without_actor();
+            let mut final_audio = vec![0.08; 16_000];
+            final_audio.extend(vec![0.0; 4_000]);
+            let final_audio = recording(final_audio, 16_000);
+            let mut preview = recording(final_audio.samples[..16_000].to_vec(), 16_000);
+            preview.session_id = final_audio.session_id;
+
+            inference.begin_session(final_audio.session_id);
+            inference
+                .stable_source_sample_count
+                .store(8_000, Ordering::Release);
+            let output_mode = SpeechOutputMode::OriginalLanguage;
+            assert!(inference.request_preview(preview, output_mode, fast_release));
+            let Ok(InferenceCommand::Preview { generation, .. }) = queued.try_recv() else {
+                panic!("expected a queued preview");
+            };
+
+            inference.finalize(final_audio, output_mode, 0, Instant::now());
+
+            assert!(matches!(
+                queued.try_recv(),
+                Ok(InferenceCommand::Finalize { .. })
+            ));
+            assert_eq!(
+                inference.generation.load(Ordering::Acquire) == generation,
+                fast_release
+            );
+            assert_eq!(inference.stable_source_sample_count(), 8_000);
         }
     }
 

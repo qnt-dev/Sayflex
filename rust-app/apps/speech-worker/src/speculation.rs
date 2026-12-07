@@ -137,7 +137,11 @@ stable_source_samples={stable_source_sample_count}",
                         continue;
                     }
                     inference.cancel_stale_preview_for_new_audio();
-                    if inference.request_preview(recording, session.output_mode) {
+                    if inference.request_preview(
+                        recording,
+                        session.output_mode,
+                        session.fast_release_previews,
+                    ) {
                         session.last_preview_at = Some(Instant::now());
                         session.preview_count = session.preview_count.saturating_add(1);
                     }

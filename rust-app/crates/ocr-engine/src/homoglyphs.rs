@@ -54,6 +54,13 @@ pub(super) fn is_lookalike(character: char) -> bool {
         .any(|(latin, cyrillic)| *latin == character || *cyrillic == character)
 }
 
+#[cfg(feature = "ppocr")]
+pub(super) fn latin_cyrillic_lookalikes(latin: char, cyrillic: char) -> bool {
+    PAIRS.iter().any(|(left, right)| {
+        latin.eq_ignore_ascii_case(left) && cyrillic.to_lowercase().eq(right.to_lowercase())
+    })
+}
+
 fn to_script(character: char, target: Script) -> char {
     PAIRS
         .iter()

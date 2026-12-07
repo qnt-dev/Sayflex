@@ -118,6 +118,10 @@ fn main() {
         .include(&gemmology)
         .include(&xsimd)
         .file("src/gemmology_shim.cpp");
+    // xsimd's runtime assertions embed absolute header paths in MSVC binaries.
+    if std::env::var("PROFILE").as_deref() == Ok("release") {
+        build.define("NDEBUG", None);
+    }
     // Intra-op GEMM parallelism (feature `gemm-threads`): compile the persistent
     // pool in the shim. Off otherwise, so the shim has no threading code at all.
     if std::env::var_os("CARGO_FEATURE_GEMM_THREADS").is_some() {

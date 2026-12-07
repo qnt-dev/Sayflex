@@ -196,12 +196,7 @@ Name: "desktopicon"; Description: "{cm:DesktopIconTask}"; Flags: unchecked
 
 [InstallDelete]
 ; Remove retired companion files only from this channel's installation.
-#ifdef TestNvidia
 Type: files; Name: "{app}\SayFlex.Companion.exe"
-#else
-; Inno closes applications before this unconditional first delete entry.
-Type: files; Name: "{app}\SayFlex.Companion.exe"; BeforeInstall: ReserveInstallMutexes
-#endif
 Type: files; Name: "{app}\SayFlex.Pet.exe"
 Type: files; Name: "{app}\sayflex-companion-renderer.exe"
 Type: filesandordirs; Name: "{app}\pet-assets"
@@ -456,22 +451,6 @@ begin
     Result := 'SayFlex Test must be installed in its separate {#TestAppDirectoryName} directory.';
 end;
 #else
-function PrepareToInstall(var NeedsRestart: Boolean): String;
-var
-  TargetDirectory: String;
-begin
-  Result := UnsupportedProcessorMessage;
-  if Result <> '' then
-    Exit;
-  { Check before Restart Manager enumerates files, including /DIR overrides
-    and aliases of an existing test directory. }
-  TargetDirectory := CanonicalInstallPath(ExpandConstant('{app}'));
-  if (CompareText(TargetDirectory,
-      CanonicalInstallPath(ExpandConstant('{localappdata}\Programs\{#TestAppDirectoryName}'))) = 0) or
-    FileExists(AddBackslash(TargetDirectory) + 'sayflex-test-channel') then
-    Result := 'Install SayFlex in a directory separate from the NVIDIA test installation.';
-end;
-
 { Inno Setup 6 runs the script in a 32-bit process, also in 64-bit install mode. }
 function CreateInstallMutex(Attributes: LongWord; InitialOwner: LongBool; Name: String): LongWord;
   external 'CreateMutexW@kernel32.dll stdcall';
@@ -494,14 +473,16 @@ begin
   SetArrayLength(InstallMutexHandles, 0);
 end;
 
-procedure ReserveInstallMutexes;
+function ReserveInstallMutexes: String;
 var
   Names: TArrayOfString;
   I, ErrorCode: Integer;
 begin
-  { Create the same mutexes the applications use so a new launch or a second
-    setup cannot race the first file change. Existing mutexes remain blockers
-    even when Restart Manager cannot identify or close their owners. }
+  Result := '';
+  if GetArrayLength(InstallMutexHandles) <> 0 then
+    Exit;
+  { Hold the same mutexes the applications use so a new launch or another
+    setup cannot race the installation. }
   Names := ['{#ProductionMutexName}', '{#StyleFlexMutexName}', '{#RustVoiceMutexName}'];
   SetArrayLength(InstallMutexHandles, GetArrayLength(Names));
   for I := 0 to GetArrayLength(Names) - 1 do begin
@@ -510,7 +491,8 @@ begin
     if (InstallMutexHandles[I] = 0) or (ErrorCode = INSTALL_MUTEX_ALREADY_EXISTS) then begin
       Log('Could not reserve the application mutex ' + Names[I] + ': Windows error ' + IntToStr(ErrorCode));
       ReleaseInstallMutexes;
-      RaiseException(CustomMessage('CloseRunningAppToInstall'));
+      Result := CustomMessage('CloseRunningAppToInstall');
+      Exit;
     end;
   end;
 end;
@@ -518,6 +500,28 @@ end;
 procedure DeinitializeSetup;
 begin
   ReleaseInstallMutexes;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  TargetDirectory: String;
+begin
+  Result := UnsupportedProcessorMessage;
+  if Result <> '' then
+    Exit;
+  { Check before Restart Manager enumerates files, including /DIR overrides
+    and aliases of an existing test directory. }
+  TargetDirectory := CanonicalInstallPath(ExpandConstant('{app}'));
+  if (CompareText(TargetDirectory,
+      CanonicalInstallPath(ExpandConstant('{localappdata}\Programs\{#TestAppDirectoryName}'))) = 0) or
+    FileExists(AddBackslash(TargetDirectory) + 'sayflex-test-channel') then begin
+    Result := 'Install SayFlex in a directory separate from the NVIDIA test installation.';
+    Exit;
+  end;
+
+  { Inno runs this event before Restart Manager. Ask the user to close SayFlex
+    if it is still running, and keep the reservation across installation. }
+  Result := ReserveInstallMutexes;
 end;
 
 procedure RemoveLegacyApplicationFiles;

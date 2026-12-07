@@ -14,10 +14,31 @@ function Test-RetiredFileCleanup([string]$Compiler, [string]$Fixture, [string]$P
     $startupGuard = [regex]::Match($Policy, '(?ms)^function CreateInstallMutex\b.*?^procedure DeinitializeSetup;\r?\n.*?^end;').Value
     if ($startupGuard) {
         $fixtureMutex = "Local\SayFlex.UpgradeFixture.$([Guid]::NewGuid().ToString('N'))"
-        $startupGuard = $startupGuard.Replace('Local\SayFlex.Desktop', $fixtureMutex)
-        $startupGuard = $startupGuard.Replace('Local\StyleFlex.Desktop', "$fixtureMutex.StyleFlex")
-        $startupGuard = $startupGuard.Replace('Local\RustVoice.Desktop', "$fixtureMutex.RustVoice")
+        $fixtureMutexes = @($fixtureMutex, "$fixtureMutex.StyleFlex", "$fixtureMutex.RustVoice")
+        $processorApi = [regex]::Match($Policy, '(?ms)^function IsProcessorFeaturePresent\b.*?^  PF_SSE4_2_INSTRUCTIONS_AVAILABLE = [0-9]+;').Value
+        $processor = [regex]::Match($Policy, '(?ms)^function UnsupportedProcessorMessage\b.*?^end;').Value
+        $canonical = [regex]::Match($Policy, '(?ms)^function CanonicalInstallPath\b.*?^end;').Value
+        $prepare = [regex]::Match($Policy, '(?ms)^function PrepareToInstall\b.*?^end;').Value
+        $startupGuard = $startupGuard.Replace('Local\SayFlex.Desktop', $fixtureMutexes[0])
+        $startupGuard = $startupGuard.Replace('Local\StyleFlex.Desktop', $fixtureMutexes[1])
+        $startupGuard = $startupGuard.Replace('Local\RustVoice.Desktop', $fixtureMutexes[2])
+        $startupGuard = @"
+$processorApi
+$processor
+$canonical
+$startupGuard
+$prepare
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssInstall) and
+      (not CheckForMutexes('$($fixtureMutexes[0])') or
+       not CheckForMutexes('$($fixtureMutexes[1])') or
+       not CheckForMutexes('$($fixtureMutexes[2])')) then
+    RaiseException('Upgrade fixture lost the reserved application mutexes before installing');
+end;
+"@
         $message += "`r`n" + [regex]::Match($Policy, '(?m)^CloseRunningAppToInstall=.*$').Value
+        $message += "`r`n" + [regex]::Match($Policy, '(?m)^ProcessorTooOld=.*$').Value
     }
     $app = Join-Path $Fixture 'previous-install'
     New-Item -ItemType Directory -Path "$app\Assets" | Out-Null
@@ -67,19 +88,22 @@ $startupGuard
     $setup = Join-Path $Fixture 'cleanup-test.exe'
     $args = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
     if ($startupGuard) {
-        # The first delete path is absent, as in an ordinary upgrade. A later
-        # path would be deleted if the callback were skipped.
         $sentinel = Join-Path $app 'SayFlex.Pet.exe'
         [IO.File]::WriteAllText($sentinel, 'retired file before upgrade')
-        $running = [Threading.Mutex]::new($false, $fixtureMutex)
-        try {
-            $log = Join-Path $Fixture 'running-app.log'
-            $run = Start-Process -FilePath $setup -ArgumentList "$args /LOG=`"$log`"" -WindowStyle Hidden -PassThru -Wait
-            $run.ExitCode | Should Not Be 0
-            (Get-Content -LiteralPath $log -Raw) | Should Match ([regex]::Escape($fixtureMutex))
-            [IO.File]::ReadAllText($sentinel) | Should Be 'retired file before upgrade'
-            [IO.File]::ReadAllText((Join-Path $app 'SayFlex.exe')) | Should Be 'previous version'
-        } finally { $running.Dispose() }
+        foreach ($blockedMutex in $fixtureMutexes) {
+            $running = [Threading.Mutex]::new($false, $blockedMutex)
+            try {
+                $log = Join-Path $Fixture "running-$([Array]::IndexOf($fixtureMutexes, $blockedMutex)).log"
+                $run = Start-Process -FilePath $setup -ArgumentList "$args /LOG=`"$log`"" -WindowStyle Hidden -PassThru -Wait
+                $run.ExitCode | Should Be 7 # PrepareToInstall rejected the upgrade.
+                $installLog = Get-Content -LiteralPath $log -Raw
+                $installLog | Should Match ([regex]::Escape($blockedMutex))
+                $installLog | Should Not Match 'Starting the installation process\.'
+                [IO.File]::ReadAllText($sentinel) | Should Be 'retired file before upgrade'
+                [IO.File]::ReadAllText((Join-Path $app 'SayFlex.exe')) | Should Be 'previous version'
+                (Join-Path $app 'Assets\legacy\kept.txt') | Should Not Exist
+            } finally { $running.Dispose() }
+        }
     }
     $lockFiles = foreach ($name in $RetiredNames) {
         if ($name -eq 'pet-assets') { 'pet-assets\sprites\orb.png' } else { $name }
@@ -121,15 +145,16 @@ function Get-RetiredFixtureNames {
 }
 
 Describe 'Installer upgrade start and mutation order' {
-    It 'lets Restart Manager run before the first production install mutation' {
+    It 'blocks production setup before file changes and retains Restart Manager' {
         $source = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\..\installer\SayFlex.iss') -Raw
         $setup = [regex]::Match($source, '(?ms)^\[Setup\]\r?\n(.*?)(?=^\[)').Groups[1].Value
         $setup | Should Not Match '(?m)^AppMutex=.*Local\\SayFlex\.Desktop'
         $setup | Should Match '(?m)^CloseApplications=yes\r?$'
 
         $deletes = [regex]::Match($source, '(?ms)^\[InstallDelete\]\r?\n(.*?)(?=^\[)').Groups[1].Value
-        # Production takes the else branch of the first per-channel rule.
-        $deletes | Should Match '\A(?:;[^\r\n]*\r?\n)*#ifdef TestNvidia\r?\nType: [^\r\n]+\r?\n#else\r?\n(?:;[^\r\n]*\r?\n)*Type: files; Name: "\{app\}\\SayFlex\.Companion\.exe"; BeforeInstall: ReserveInstallMutexes\r?\n'
+        $deletes | Should Not Match 'BeforeInstall:\s*ReserveInstallMutexes'
+        $source | Should Match '(?ms)^function PrepareToInstall\b.*?^  Result := ReserveInstallMutexes;'
+        $source | Should Match '(?m)^AppMutex=Local\\SayFlex\.TestNvidia\.Desktop\r?$'
     }
 }
 
@@ -176,6 +201,13 @@ SourceDir=$(Split-Path -Parent $installer)
             $output = & $compiler /Q "/O$fixture" /O- $wrapper 2>&1
             if ($LASTEXITCODE -ne 0) { throw "Installer preprocessing failed: $output" }
             $policy = Get-Content -LiteralPath $processed -Encoding UTF8 -Raw
+            if ($testChannel) {
+                $policy | Should Match '(?m)^AppMutex=Local\\SayFlex\.TestNvidia\.Desktop\r?$'
+                $policy | Should Not Match '(?m)^function ReserveInstallMutexes\b'
+            } else {
+                $policy | Should Not Match '(?m)^AppMutex='
+                $policy | Should Match '(?m)^  Result := ReserveInstallMutexes;'
+            }
             Test-RetiredFileCleanup $compiler $fixture $policy $retiredNames
             foreach ($name in $retiredNames) {
                 $stale = Join-Path $fixture $name
