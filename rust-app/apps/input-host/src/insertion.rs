@@ -11,7 +11,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{clipboard, hotkeys, insertion_adapter, sta_dispatcher};
+use crate::{
+    clipboard, hotkeys,
+    insertion_adapter::{self, DeliveryMode},
+    sta_dispatcher,
+};
 use rust_protocol::{
     InputHostEvent, InsertionDelivery, InsertionMethod, RequestId, SessionId, TargetSnapshot,
     Transcript,
@@ -25,6 +29,7 @@ enum InsertionCommand {
         transcript: Transcript,
         target: TargetSnapshot,
         add_trailing_space: bool,
+        mode: DeliveryMode,
     },
     Copy {
         transcript: Transcript,
@@ -105,6 +110,7 @@ impl InsertionService {
                             transcript,
                             target,
                             add_trailing_space,
+                            mode,
                         } => {
                             let key = InsertionKey::new(&transcript, target);
                             match insert_transcript(
@@ -114,6 +120,7 @@ impl InsertionService {
                                 target,
                                 &transcript.text,
                                 add_trailing_space,
+                                mode,
                             ) {
                                 Ok(()) => {}
                                 Err(InsertFailure { code, message }) => {
@@ -216,7 +223,13 @@ impl InsertionService {
         }
     }
 
-    pub fn insert(&self, transcript: Transcript, target: TargetSnapshot, add_trailing_space: bool) {
+    pub(crate) fn insert(
+        &self,
+        transcript: Transcript,
+        target: TargetSnapshot,
+        add_trailing_space: bool,
+        mode: DeliveryMode,
+    ) {
         let key = InsertionKey::new(&transcript, target);
         let inserted = self
             .pending_inserts
@@ -236,6 +249,7 @@ impl InsertionService {
                 transcript,
                 target,
                 add_trailing_space,
+                mode,
             })
             .is_err()
         {
@@ -334,6 +348,7 @@ fn insert_transcript(
     target_snapshot: TargetSnapshot,
     text: &str,
     add_trailing_space: bool,
+    mode: DeliveryMode,
 ) -> Result<(), InsertFailure> {
     let started = Instant::now();
     let session = InsertionSession::new(session_id, target_snapshot, text, add_trailing_space);
@@ -369,6 +384,7 @@ fn insert_transcript(
         clipboard_host,
         session.target,
         &session.payload,
+        mode,
         &mut announce_dispatch,
     ) {
         Ok(receipt) => receipt,
@@ -392,11 +408,11 @@ fn insert_transcript(
                 failure.message,
             ));
             return Err(InsertFailure {
-                code: match failure.state {
+                code: failure.recovery_code.unwrap_or(match failure.state {
                     insertion_adapter::DeliveryFailureState::Superseded => "insert_target_changed",
                     insertion_adapter::DeliveryFailureState::Ambiguous => "insert_unconfirmed",
                     insertion_adapter::DeliveryFailureState::NotDelivered => "insert_not_delivered",
-                },
+                }),
                 message: format!("{:?}: {}", failure.state, failure.message),
             });
         }
@@ -435,16 +451,20 @@ fn replace_selection(
     if !hotkeys::wait_until_injection_safe(INJECTION_IDLE_TIMEOUT) {
         return Err("physical modifier keys did not become idle".to_owned());
     }
-    let receipt = insertion_adapter::deliver(clipboard_host, target_snapshot, text, &mut || {})
-        .map_err(
-        |failure| {
+    let receipt = insertion_adapter::deliver(
+        clipboard_host,
+        target_snapshot,
+        text,
+        DeliveryMode::Automatic,
+        &mut || {},
+    )
+    .map_err(|failure| {
             crate::diagnostic_line(&format!(
                 "insertion action=replace_selection state={:?} request={request_id} target_pid={} method={:?} error={}",
                 failure.state, target_snapshot.process_id, failure.method, failure.message,
             ));
-            format!("{:?}: {}", failure.state, failure.message)
-        },
-    )?;
+        format!("{:?}: {}", failure.state, failure.message)
+    })?;
     if let Some(clipboard_receipt) = receipt.clipboard_receipt {
         crate::diagnostic_line(&format!(
             "clipboard_transaction action=settle request={request_id} result={:?} original_sequence={} replacement_sequence={} settled_sequence={}",

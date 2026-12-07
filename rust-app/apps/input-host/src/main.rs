@@ -309,6 +309,16 @@ fn run_insertion_smoke() -> Result<(), Box<dyn std::error::Error>> {
     let (events, receiver) = mpsc::channel();
     let insertion = insertion::InsertionService::start(events)?;
     let session_id = SessionId::new();
+    let mode = if std::env::var("SAYFLEX_INSERTION_SMOKE_FORCE_CLIPBOARD_TRANSACTION").as_deref()
+        == Ok("1")
+    {
+        insertion_adapter::DeliveryMode::ClipboardSmoke {
+            verify_uia: std::env::var("SAYFLEX_INSERTION_SMOKE_DISABLE_UIA_VERIFY").as_deref()
+                != Ok("1"),
+        }
+    } else {
+        insertion_adapter::DeliveryMode::Automatic
+    };
     insertion.insert(
         Transcript {
             session_id,
@@ -321,6 +331,7 @@ fn run_insertion_smoke() -> Result<(), Box<dyn std::error::Error>> {
         },
         target,
         false,
+        mode,
     );
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -532,7 +543,12 @@ fn read_commands(
                 transcript,
                 target,
                 add_trailing_space,
-            } => insertion.insert(transcript, target, add_trailing_space),
+            } => insertion.insert(
+                transcript,
+                target,
+                add_trailing_space,
+                insertion_adapter::DeliveryMode::Automatic,
+            ),
             InputHostCommand::CopyTranscript { transcript } => {
                 insertion.copy(transcript);
             }
@@ -541,7 +557,12 @@ fn read_commands(
             }
             InputHostCommand::InsertIntoForeground { transcript } => {
                 match crate::target::capture_text_target() {
-                    Some(target) => insertion.insert(transcript, target, false),
+                    Some(target) => insertion.insert(
+                        transcript,
+                        target,
+                        false,
+                        insertion_adapter::DeliveryMode::Manual,
+                    ),
                     None => {
                         let _ = events.send(InputHostEvent::Failed {
                             session_id: Some(transcript.session_id),

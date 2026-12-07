@@ -1898,6 +1898,9 @@ msgstr "Активне вікно змінилося."
 msgid "The application did not confirm the paste. Check whether the text appeared before you insert it again."
 msgstr "Програма не підтвердила вставлення. Перевірте, чи з'явився текст, перш ніж вставляти знову."
 
+msgid "Multi-line text could not be inserted here. Use Copy."
+msgstr "Не вдалося вставити сюди багаторядковий текст. Натисніть «Копіювати»."
+
 msgid "The application did not accept the text."
 msgstr "Програма не прийняла текст."
 
@@ -1940,8 +1943,11 @@ msgstr "Мовна модель завантажиться, коли ви поч
 msgid "Details and cancel are in Models."
 msgstr "Подробиці та скасування — у розділі «Моделі»."
 
-msgid "INSERTION"
-msgstr "ВСТАВЛЕННЯ"
+msgid "MANUAL INSERTION"
+msgstr "РУЧНЕ ВСТАВЛЕННЯ"
+
+msgid "Applies to the Insert button in the dictation recovery card."
+msgstr "Діє для кнопки «Вставити» в картці відновлення диктування."
 
 msgid "Paste through the clipboard"
 msgstr "Вставляти через буфер обміну"

@@ -45,6 +45,7 @@ pub(crate) fn failure_reason(code: &str) -> Option<UiText> {
         "insert_target_changed" => UiText::InsertFailedTargetChanged,
         "insert_unconfirmed" => UiText::InsertFailedUnconfirmed,
         "insert_not_delivered" | "insert_transcript" => UiText::InsertFailedNotDelivered,
+        "insert_multiline_requires_copy" => UiText::InsertFailedMultilineRequiresCopy,
         "insert_modifiers_busy" => UiText::InsertFailedModifiersBusy,
         "insert_protected_field" => UiText::InsertFailedProtectedField,
         _ => return None,
@@ -275,6 +276,7 @@ mod tests {
             "insert_target_changed",
             "insert_unconfirmed",
             "insert_not_delivered",
+            "insert_multiline_requires_copy",
             "insert_transcript",
             "insert_modifiers_busy",
             "insert_protected_field",
@@ -284,6 +286,10 @@ mod tests {
         assert_eq!(
             failure_reason("insert_target_changed"),
             Some(UiText::InsertFailedTargetChanged)
+        );
+        assert_eq!(
+            failure_reason("insert_multiline_requires_copy"),
+            Some(UiText::InsertFailedMultilineRequiresCopy)
         );
         assert_eq!(failure_reason("copy_text"), None);
         assert_eq!(failure_reason("invalid_command"), None);

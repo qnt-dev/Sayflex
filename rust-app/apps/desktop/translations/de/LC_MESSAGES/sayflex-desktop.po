@@ -1898,6 +1898,9 @@ msgstr "Das aktive Fenster hat gewechselt."
 msgid "The application did not confirm the paste. Check whether the text appeared before you insert it again."
 msgstr "Die Anwendung hat das Einfügen nicht bestätigt. Prüfen Sie, ob der Text erschienen ist, bevor Sie ihn erneut einfügen."
 
+msgid "Multi-line text could not be inserted here. Use Copy."
+msgstr "Mehrzeiliger Text konnte hier nicht eingefügt werden. Wählen Sie „Kopieren“."
+
 msgid "The application did not accept the text."
 msgstr "Die Anwendung hat den Text nicht angenommen."
 
@@ -1940,8 +1943,11 @@ msgstr "Das Sprachmodell wird geladen, sobald Sie zu diktieren beginnen."
 msgid "Details and cancel are in Models."
 msgstr "Details und Abbrechen finden Sie unter Modelle."
 
-msgid "INSERTION"
-msgstr "EINFÜGEN"
+msgid "MANUAL INSERTION"
+msgstr "MANUELLES EINFÜGEN"
+
+msgid "Applies to the Insert button in the dictation recovery card."
+msgstr "Gilt für „Einfügen“ in der Wiederherstellungskarte für Diktate."
 
 msgid "Paste through the clipboard"
 msgstr "Über die Zwischenablage einfügen"

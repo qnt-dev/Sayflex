@@ -653,8 +653,13 @@ enum TranslationDelivery {
 }
 
 impl TranslationDelivery {
-    fn after_value_check(self, protected_values_changed: bool) -> Self {
-        if protected_values_changed {
+    fn for_selection_result(self, translated_text: &str, protected_values_changed: bool) -> Self {
+        // Only InputHost knows whether a native adapter can replace this field.
+        // Keep multi-line automatic replacements available in the preview.
+        if protected_values_changed
+            || (self == Self::Replace
+                && translated_text.contains(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}']))
+        {
             Self::Preview
         } else {
             self
@@ -11077,7 +11082,7 @@ fn route_translation_result(
                 .map_or(completed, translator_status::TranslatorNotice::message)
         }
         TranslationOrigin::Selection { target, delivery } => match delivery
-            .after_value_check(result.protected_values_changed)
+            .for_selection_result(&result.translated_text, result.protected_values_changed)
         {
             TranslationDelivery::Preview => {
                 state
@@ -11626,15 +11631,34 @@ mod selection_release_gate_tests {
     fn a_changed_value_requires_review_before_automatic_delivery() {
         for delivery in [TranslationDelivery::Replace, TranslationDelivery::Copy] {
             assert_eq!(
-                delivery.after_value_check(true),
+                delivery.for_selection_result("one line", true),
                 TranslationDelivery::Preview
             );
-            assert_eq!(delivery.after_value_check(false), delivery);
+            assert_eq!(delivery.for_selection_result("one line", false), delivery);
         }
         assert_eq!(
-            TranslationDelivery::Preview.after_value_check(true),
+            TranslationDelivery::Preview.for_selection_result("one line", true),
             TranslationDelivery::Preview
         );
+    }
+
+    #[test]
+    fn multiline_selection_replacement_uses_preview_without_disabling_copy() {
+        for separator in ['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}'] {
+            let translation = format!("first{separator}second");
+            assert_eq!(
+                TranslationDelivery::Replace.for_selection_result(&translation, false),
+                TranslationDelivery::Preview
+            );
+            assert_eq!(
+                TranslationDelivery::Copy.for_selection_result(&translation, false),
+                TranslationDelivery::Copy
+            );
+            assert_eq!(
+                TranslationDelivery::Copy.for_selection_result(&translation, true),
+                TranslationDelivery::Preview
+            );
+        }
     }
 
     #[test]

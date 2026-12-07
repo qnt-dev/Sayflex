@@ -48,6 +48,13 @@ pub enum InjectionError {
         expected: u32,
         win32: u32,
     },
+    #[error("typing stopped after {units_sent} of {total_units} UTF-16 units: {cause}")]
+    TypingInterrupted {
+        units_sent: u32,
+        total_units: u32,
+        #[source]
+        cause: Box<InjectionError>,
+    },
 }
 
 const EM_REPLACESEL: u32 = 0x00c2;
@@ -345,47 +352,57 @@ pub fn type_text(
     target: TargetSnapshot,
     expected_focus: u64,
     text: &str,
+    mut verify_uia_focus: impl FnMut() -> Result<(), InjectionError>,
 ) -> Result<(), InjectionError> {
-    ensure_injection_safe()?;
     let units = unicode_typing_units(text)?;
+    ensure_injection_safe()?;
     let focused = ensure_target_not_protected(target)?;
     verify_known_focus(expected_focus, focused)?;
-    let mut typed = 0_u32;
-    for batch in units.chunks(TYPED_BATCH) {
-        let check_focus = ensure_injection_safe().and_then(|()| {
-            if ensure_target_not_protected(target)? == focused {
-                Ok(())
-            } else {
-                Err(InjectionError::TargetChanged)
-            }
-        });
-        if let Err(error) = check_focus {
-            return Err(if typed == 0 {
-                error
-            } else {
-                InjectionError::Partial {
-                    sent: typed,
-                    expected: units.len() as u32,
-                    win32: 0,
-                }
-            });
+    type_unicode_units(
+        &units,
+        || {
+            verify_uia_focus()?;
+            ensure_injection_safe()?;
+            verify_paste_focus(target, focused)
+        },
+        send,
+    )
+}
+
+fn type_unicode_units(
+    mut units: &[u16],
+    mut check_focus: impl FnMut() -> Result<(), InjectionError>,
+    mut send_batch: impl FnMut(&[INPUT]) -> Result<(), InjectionError>,
+) -> Result<(), InjectionError> {
+    let expected = units.len() as u32;
+    let mut typed = 0;
+    while !units.is_empty() {
+        let mut batch_len = units.len().min(TYPED_BATCH);
+        // Keep both units of a supplementary character in the same dispatch.
+        if batch_len < units.len() && (0xd800..=0xdbff).contains(&units[batch_len - 1]) {
+            batch_len -= 1;
         }
-        let inputs = batch
-            .iter()
-            .flat_map(|unit| [unicode_key(*unit, false), unicode_key(*unit, true)])
-            .collect::<Vec<_>>();
-        if let Err(error) = send(&inputs) {
+        let (batch, remaining) = units.split_at(batch_len);
+        let dispatch = check_focus().and_then(|()| {
+            let inputs = batch
+                .iter()
+                .flat_map(|unit| [unicode_key(*unit, false), unicode_key(*unit, true)])
+                .collect::<Vec<_>>();
+            send_batch(&inputs)
+        });
+        if let Err(error) = dispatch {
             return Err(if typed == 0 {
                 error
             } else {
-                InjectionError::Partial {
-                    sent: typed,
-                    expected: units.len() as u32,
-                    win32: 0,
+                InjectionError::TypingInterrupted {
+                    units_sent: typed,
+                    total_units: expected,
+                    cause: Box::new(error),
                 }
             });
         }
         typed += batch.len() as u32;
+        units = remaining;
     }
     Ok(())
 }
@@ -644,6 +661,59 @@ mod tests {
             unicode_typing_units("ok 🚀").unwrap(),
             "ok 🚀".encode_utf16().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn unicode_typing_rechecks_focus_between_batches() {
+        use std::cell::Cell;
+
+        let checks = Cell::new(0);
+        let mut batches = Vec::new();
+        let units = super::unicode_typing_units(&"a".repeat(super::TYPED_BATCH + 1)).unwrap();
+        let result = super::type_unicode_units(
+            &units,
+            || {
+                checks.set(checks.get() + 1);
+                if checks.get() == 1 {
+                    Ok(())
+                } else {
+                    Err(InjectionError::TargetChanged)
+                }
+            },
+            |inputs| {
+                batches.push(inputs.len());
+                Ok(())
+            },
+        );
+
+        assert_eq!(checks.get(), 2);
+        assert_eq!(batches, [super::TYPED_BATCH * 2]);
+        assert!(matches!(
+            result,
+            Err(InjectionError::TypingInterrupted { units_sent, total_units, cause })
+                if units_sent == super::TYPED_BATCH as u32
+                    && total_units == units.len() as u32
+                    && matches!(*cause, InjectionError::TargetChanged)
+        ));
+    }
+
+    #[test]
+    fn unicode_typing_keeps_a_surrogate_pair_in_one_batch() {
+        let mut batches = Vec::new();
+        let units =
+            super::unicode_typing_units(&format!("{}🙂", "a".repeat(super::TYPED_BATCH - 1)))
+                .unwrap();
+        super::type_unicode_units(
+            &units,
+            || Ok(()),
+            |inputs| {
+                batches.push(inputs.len());
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(batches, [(super::TYPED_BATCH - 1) * 2, 4]);
     }
 
     #[test]

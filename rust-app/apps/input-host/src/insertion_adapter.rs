@@ -4,6 +4,23 @@ use std::time::{Duration, Instant};
 
 use crate::{clipboard, inject, target, uia_selection, wezterm};
 
+#[derive(Clone, Copy)]
+pub(crate) enum DeliveryMode {
+    Automatic,
+    Manual,
+    ClipboardSmoke { verify_uia: bool },
+}
+
+impl DeliveryMode {
+    fn uses_unicode_fallback(self, avoid_clipboard: bool) -> bool {
+        match self {
+            Self::Automatic => true,
+            Self::Manual => avoid_clipboard,
+            Self::ClipboardSmoke { .. } => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeliveryReceipt {
     pub method: InsertionMethod,
@@ -24,6 +41,7 @@ pub struct DeliveryFailure {
     /// Where it stopped: `precheck` (before any route was tried) or the route.
     pub stage: &'static str,
     pub state: DeliveryFailureState,
+    pub recovery_code: Option<&'static str>,
     pub message: String,
 }
 
@@ -32,7 +50,7 @@ pub struct DeliveryFailure {
 /// program can take the foreground for a moment; the user has not left.
 const FOREGROUND_RETURN_GRACE: Duration = Duration::from_millis(450);
 
-/// The user chose to keep dictation off the clipboard (Settings > Dictation).
+/// Saved fallback preference for the recovery card's explicit Insert action.
 static AVOID_CLIPBOARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_avoid_clipboard(avoid: bool) {
@@ -50,10 +68,11 @@ const FOREGROUND_RETURN_POLL: Duration = Duration::from_millis(25);
 ///
 /// `on_dispatched` runs once the paste command has reached the target and
 /// before the clipboard transaction waits for its acknowledgement.
-pub fn deliver(
+pub(crate) fn deliver(
     clipboard_host: &mut clipboard::ClipboardPasteHost,
     target_snapshot: TargetSnapshot,
     payload: &str,
+    mode: DeliveryMode,
     on_dispatched: &mut dyn FnMut(),
 ) -> Result<DeliveryReceipt, DeliveryFailure> {
     let _transaction =
@@ -61,6 +80,7 @@ pub fn deliver(
             method: InsertionMethod::ClipboardTransaction,
             stage: "precheck",
             state: DeliveryFailureState::NotDelivered,
+            recovery_code: None,
             message: error.to_string(),
         })?;
     // Protection checks are mandatory for every route, including test routes
@@ -75,8 +95,7 @@ pub fn deliver(
             failure.stage = "precheck";
             failure
         })?;
-    let force_clipboard_transaction =
-        std::env::var("SAYFLEX_INSERTION_SMOKE_FORCE_CLIPBOARD_TRANSACTION").as_deref() == Ok("1");
+    let force_clipboard_transaction = matches!(mode, DeliveryMode::ClipboardSmoke { .. });
 
     if !force_clipboard_transaction && target::is_wezterm_target(target_snapshot) {
         return wezterm::send_text(target_snapshot, payload)
@@ -95,6 +114,7 @@ pub fn deliver(
                 } else {
                     DeliveryFailureState::NotDelivered
                 },
+                recovery_code: None,
                 message: error.to_string(),
             });
     }
@@ -119,27 +139,39 @@ pub fn deliver(
         }
     }
 
-    if !force_clipboard_transaction && avoids_clipboard() {
-        // Typed key by key: slower, and an editor's auto-completion may act
-        // on it, but no other program can read it from the clipboard.
-        return inject::type_text(target_snapshot, initial_focus.native, payload)
-            .map(|()| {
-                on_dispatched();
-                DeliveryReceipt {
-                    method: InsertionMethod::UnicodeInput,
-                    delivery: InsertionDelivery::Dispatched,
-                    clipboard_receipt: None,
-                }
-            })
-            .map_err(|error| {
-                let no_keys_sent = matches!(error, inject::InjectionError::Partial { sent: 0, .. });
-                let mut failure = injection_failure(InsertionMethod::UnicodeInput, error);
-                if no_keys_sent {
-                    failure.state = DeliveryFailureState::NotDelivered;
-                }
-                failure.stage = "unicode_input";
-                failure
-            });
+    if mode.uses_unicode_fallback(avoids_clipboard()) {
+        // Keep the first known UIA field bound to all batches. A target that
+        // offered no identity at precheck still has its native focus guard.
+        let expected_uia = initial_focus
+            .uia
+            .runtime_id
+            .as_deref()
+            .map(uia_selection::focus_fingerprint);
+        return inject::type_text(target_snapshot, initial_focus.native, payload, || {
+            if let Some(expected_uia) = expected_uia {
+                let current =
+                    observed_focused_text_result(uia_selection::focused_identity(target_snapshot))?;
+                verify_recorded_uia_focus(Some(expected_uia), current.runtime_id.as_deref())?;
+            }
+            Ok(())
+        })
+        .map(|()| {
+            on_dispatched();
+            DeliveryReceipt {
+                method: InsertionMethod::UnicodeInput,
+                delivery: InsertionDelivery::Dispatched,
+                clipboard_receipt: None,
+            }
+        })
+        .map_err(|error| {
+            let no_keys_sent = matches!(error, inject::InjectionError::Partial { sent: 0, .. });
+            let mut failure = injection_failure(InsertionMethod::UnicodeInput, error);
+            if no_keys_sent {
+                failure.state = DeliveryFailureState::NotDelivered;
+            }
+            failure.stage = "unicode_input";
+            failure
+        });
     }
 
     let paste_focus = inject::check_paste_target_responsive(target_snapshot, initial_focus.native)
@@ -152,7 +184,7 @@ pub fn deliver(
     // UIA text is an optional acknowledgement channel. A positive protected
     // result is a terminal denial independently of that optional text.
     let verification_disabled_for_smoke =
-        std::env::var("SAYFLEX_INSERTION_SMOKE_DISABLE_UIA_VERIFY").as_deref() == Ok("1");
+        matches!(mode, DeliveryMode::ClipboardSmoke { verify_uia: false });
     let mut last_observation = Instant::now() - Duration::from_millis(75);
     clipboard::dispatch_paste(
         clipboard_host,
@@ -259,6 +291,7 @@ pub fn deliver(
             | clipboard::ClipboardError::InvalidData
             | clipboard::ClipboardError::Ole(_) => DeliveryFailureState::NotDelivered,
         },
+        recovery_code: None,
         message: error.to_string(),
     })
 }
@@ -434,8 +467,11 @@ fn injection_failure(method: InsertionMethod, error: inject::InjectionError) -> 
             inject::InjectionError::TargetChanged | inject::InjectionError::ClipboardSuperseded => {
                 DeliveryFailureState::Superseded
             }
-            inject::InjectionError::Partial { .. } => DeliveryFailureState::Ambiguous,
+            inject::InjectionError::Partial { .. }
+            | inject::InjectionError::TypingInterrupted { .. } => DeliveryFailureState::Ambiguous,
         },
+        recovery_code: matches!(error, inject::InjectionError::MultilineTyping)
+            .then_some("insert_multiline_requires_copy"),
         message: error.to_string(),
     }
 }
@@ -622,6 +658,35 @@ mod tests {
             || Ok(FocusedTextOutcome::Unavailable),
         );
         assert!(retry_original.is_ok());
+    }
+
+    #[test]
+    fn automatic_insertion_never_uses_the_saved_clipboard_preference() {
+        use super::DeliveryMode;
+
+        for avoid_clipboard in [false, true] {
+            assert!(DeliveryMode::Automatic.uses_unicode_fallback(avoid_clipboard));
+            assert!(
+                !DeliveryMode::ClipboardSmoke { verify_uia: false }
+                    .uses_unicode_fallback(avoid_clipboard)
+            );
+        }
+        assert!(!DeliveryMode::Manual.uses_unicode_fallback(false));
+        assert!(DeliveryMode::Manual.uses_unicode_fallback(true));
+    }
+
+    #[test]
+    fn multiline_unicode_refusal_can_open_the_recovery_card() {
+        let failure = super::injection_failure(
+            rust_protocol::InsertionMethod::UnicodeInput,
+            InjectionError::MultilineTyping,
+        );
+
+        assert_eq!(failure.state, super::DeliveryFailureState::NotDelivered);
+        assert_eq!(
+            failure.recovery_code,
+            Some("insert_multiline_requires_copy")
+        );
     }
 
     #[test]

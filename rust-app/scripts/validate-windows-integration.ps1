@@ -65,6 +65,29 @@ function Invoke-SelectionFixture {
     }
 }
 
+function Invoke-UnsupportedHostSelectionFixture {
+    $fixture = 'selection-shortcut-fixture.ps1'
+    $env:SAYFLEX_SELECTION_SMOKE_CLIPBOARD_MARKER = 'SAYFLEX_SHORTCUT_CLIPBOARD_SENTINEL'
+    $receiptJson = & powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File (
+        Join-Path $rustRoot "tests\fixtures\$fixture"
+    )
+    if ($LASTEXITCODE -ne 0) {
+        throw "$fixture exited with code $LASTEXITCODE"
+    }
+
+    $receipt = ($receiptJson -join "`n") | ConvertFrom-Json
+    if ($receipt.input_host_reported_no_text -ne $true) {
+        throw "$fixture did not report the expected InputHost rejection"
+    }
+    [pscustomobject]@{
+        Fixture = $fixture
+        Method = 'NoText'
+        Characters = 0
+        Milliseconds = $null
+        ClipboardDisposition = 'MarkerAndSequencePreserved'
+    }
+}
+
 function Invoke-InsertionFixture {
     param(
         [Parameter(Mandatory)][string]$Text,
@@ -155,12 +178,7 @@ try {
                 -ExpectedText 'SAYFLEX_SELECTION_FIXTURE_TEXT' `
                 -ExpectedMethod 'WindowMessage' `
                 -ClipboardMarker 'SAYFLEX_WINDOW_MESSAGE_CLIPBOARD_SENTINEL'
-        $results += Invoke-SelectionFixture `
-                -Script 'tests\fixtures\selection-shortcut-fixture.ps1' `
-                -Output 'target\shortcut-smoke.out' `
-                -ExpectedText 'SAYFLEX_SHORTCUT_SELECTION_TEXT' `
-                -ExpectedMethod 'Shortcut(ControlC)' `
-                -ClipboardMarker 'SAYFLEX_SHORTCUT_CLIPBOARD_SENTINEL'
+        $results += Invoke-UnsupportedHostSelectionFixture
     }
     $results += Invoke-InsertionFixture `
         -Text $multilingualInsertionText `

@@ -155,8 +155,10 @@ global hook or touch another application:
 .\target\debug\sayflex-desktop.exe --layout-preview
 ```
 
-Three controlled selection fixtures exercise UI Automation, native-message and
-keyboard-shortcut capture without depending on a user's document:
+Three controlled selection fixtures verify UI Automation, native-message capture,
+and safe rejection when the PowerShell host has no supported copy shortcut.
+Run the clipboard fixtures with a disposable clipboard in an interactive Windows
+session:
 
 ```powershell
 $env:SAYFLEX_RUN_SELECTION_SMOKE = '1'
@@ -166,11 +168,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\fixtures\selecti
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\fixtures\selection-shortcut-fixture.ps1
 Get-Content .\target\uia-smoke.out
 Get-Content .\target\window-message-smoke.out
-Get-Content .\target\shortcut-smoke.out
+Get-Content .\target\shortcut-smoke-receipt.json
 ```
 
-The same fixtures can be run as one validation gate against either a debug or
-published release input host:
+The unsupported-host receipt records the InputHost NoText error, the Ctrl+C
+callback count, and whether both the marker and clipboard sequence were
+preserved. The same fixtures can be run as one validation gate against either a
+debug or published release input host:
 
 ```powershell
 .\scripts\validate-windows-integration.ps1

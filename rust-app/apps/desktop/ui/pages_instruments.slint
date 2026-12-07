@@ -399,7 +399,7 @@ export component DictationPage inherits HorizontalLayout {
             text: root.release-mode-note;
         }
 
-        GroupLabel { text: @tr("INSERTION"); height: 30px; }
+        GroupLabel { text: @tr("MANUAL INSERTION"); height: 30px; }
         MenuButton {
             text: root.insertion-mode-value == "typed"
                 ? @tr("Type the text")
@@ -420,6 +420,7 @@ export component DictationPage inherits HorizontalLayout {
             ];
             chosen(value) => { root.set-insertion-mode(value); }
         }
+        SideNote { text: @tr("Applies to the Insert button in the dictation recovery card."); }
 
         GroupLabel { text: @tr("HISTORY"); height: 30px; }
         Toggle {

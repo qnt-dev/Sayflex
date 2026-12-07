@@ -101,9 +101,27 @@ pub fn begin_selected_text(target: TargetSnapshot) -> Result<PendingSelection, S
 /// focus or selection. It is used only as an observation channel for delivery
 /// verification; it never performs insertion itself.
 pub fn focused_text(target: TargetSnapshot) -> Result<FocusedTextOutcome, SelectionError> {
+    observe_focus(target, TextRequestKind::FullText)
+}
+
+pub(crate) fn focused_identity(
+    target: TargetSnapshot,
+) -> Result<FocusedTextOutcome, SelectionError> {
+    observe_focus(
+        target,
+        TextRequestKind::FocusProbe {
+            deadline: Instant::now() + ACTOR_RESPONSE_TIMEOUT,
+        },
+    )
+}
+
+fn observe_focus(
+    target: TargetSnapshot,
+    kind: TextRequestKind,
+) -> Result<FocusedTextOutcome, SelectionError> {
     let actor = TEXT_ACTOR.get_or_init(TextAutomationActor::start);
     match actor {
-        Ok(actor) => actor.focused_text(target),
+        Ok(actor) => actor.observe(target, kind),
         Err(error) => Err(SelectionError::ActorUnavailable(error.clone())),
     }
 }
@@ -255,12 +273,16 @@ impl TextAutomationActor {
         Ok(Self { requests })
     }
 
-    fn focused_text(&self, target: TargetSnapshot) -> Result<FocusedTextOutcome, SelectionError> {
+    fn observe(
+        &self,
+        target: TargetSnapshot,
+        kind: TextRequestKind,
+    ) -> Result<FocusedTextOutcome, SelectionError> {
         let (response, receiver) = mpsc::channel();
         self.requests
             .send(TextRequest {
                 target,
-                kind: TextRequestKind::FullText,
+                kind,
                 response,
             })
             .map_err(|error| SelectionError::ActorUnavailable(error.to_string()))?;

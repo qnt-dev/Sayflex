@@ -387,6 +387,7 @@ CudaGpuUnknown|GPU detection was unavailable. Activation checks NVIDIA compatibi
 InsertFailedTargetChanged|The active window changed.
 InsertFailedUnconfirmed|The application did not confirm the paste. Check whether the text appeared before you insert it again.
 InsertFailedNotDelivered|The application did not accept the text.
+InsertFailedMultilineRequiresCopy|Multi-line text could not be inserted here. Use Copy.
 InsertFailedModifiersBusy|A key was still held down, so the text was not pasted.
 InsertFailedProtectedField|This is a password field or a window without a text field. SayFlex does not paste dictation there.
 TranslationCheckNumbers|Check the numbers, dates and links: the translation may differ from the original.

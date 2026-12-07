@@ -1898,6 +1898,9 @@ msgstr "Cambió la ventana activa."
 msgid "The application did not confirm the paste. Check whether the text appeared before you insert it again."
 msgstr "La aplicación no confirmó el pegado. Comprueba si el texto apareció antes de insertarlo otra vez."
 
+msgid "Multi-line text could not be inserted here. Use Copy."
+msgstr "No se pudo insertar aquí el texto de varias líneas. Elige «Copiar»."
+
 msgid "The application did not accept the text."
 msgstr "La aplicación no aceptó el texto."
 
@@ -1940,8 +1943,11 @@ msgstr "El modelo de voz se carga cuando empiezas a dictar."
 msgid "Details and cancel are in Models."
 msgstr "Los detalles y la cancelación están en Modelos."
 
-msgid "INSERTION"
-msgstr "INSERCIÓN"
+msgid "MANUAL INSERTION"
+msgstr "INSERCIÓN MANUAL"
+
+msgid "Applies to the Insert button in the dictation recovery card."
+msgstr "Se aplica al botón «Insertar» de la tarjeta de recuperación del dictado."
 
 msgid "Paste through the clipboard"
 msgstr "Pegar mediante el portapapeles"
