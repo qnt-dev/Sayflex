@@ -463,6 +463,141 @@ export component ChoiceTile inherits Rectangle {
     }
 }
 
+// A scrollbar for anything that scrolls.
+//
+// Slint's Flickable and ListView both scroll silently: they take the wheel and
+// they take a drag, and neither draws anything to say there is more. A list cut
+// off at the bottom edge with no mark on it reads as a list that ends there.
+//
+// Bind it to the thing it reports on:
+//
+//     ScrollRail {
+//         content: list.viewport-height;
+//         shown: list.height;
+//         offset: -list.viewport-y;
+//         scrolled(next) => { list.viewport-y = -next; }
+//     }
+//
+// It shows itself only when there is somewhere to go, and it can be dragged.
+export component ScrollRail inherits Rectangle {
+    /// How long the content is along the axis this rail runs on.
+    in property <length> content;
+    /// How much of it is on screen.
+    in property <length> shown;
+    /// How far down, or across, the view currently is. Always positive, unlike
+    /// a Flickable's own viewport-x/y.
+    in property <length> offset;
+    in property <bool> horizontal: false;
+    callback scrolled(length);
+
+    /// How far the content can be scrolled.
+    property <length> reach: max(0px, root.content - root.shown);
+    /// How long the thumb is, and how far it can travel.
+    ///
+    /// The two are not independent: a thumb held to a minimum length has less
+    /// room to move than a proportional one, so a drag that used the whole
+    /// track as its scale ran ahead of the content and the thumb's own position
+    /// drifted from where the view actually was. Both now divide by the travel
+    /// the thumb really has.
+    // Held to a minimum so it stays grabbable, and to the track so it cannot
+    // exceed the rail it runs in: on a very short list the minimum was the
+    // larger of the two and the thumb hung off the end.
+    property <length> thumb-length: root.content <= 0px
+        ? root.track
+        : min(root.track, max(min(30px, root.track), root.shown / root.content * root.track));
+    property <length> thumb-travel: max(1px, root.track - root.thumb-length);
+    property <length> thumb-at: root.reach <= 0px
+        ? 0px
+        : root.offset / root.reach * root.thumb-travel;
+    property <length> keyboard-step: max(24px, root.shown / 6);
+
+    forward-focus: focus;
+    accessible-role: slider;
+    accessible-label: @tr("Scroll position");
+    accessible-enabled: root.reach > 0px;
+    accessible-orientation: root.horizontal ? Orientation.horizontal : Orientation.vertical;
+    accessible-value: root.offset / 1px;
+    accessible-value-minimum: 0;
+    accessible-value-maximum: root.reach / 1px;
+    accessible-value-step: root.keyboard-step / 1px;
+    accessible-action-set-value(value) => {
+        if (value.is-float()) {
+            root.scrolled(clamp(value.to-float() * 1px, 0px, root.reach));
+        }
+    }
+    accessible-action-increment => {
+        root.scrolled(min(root.reach, root.offset + root.keyboard-step));
+    }
+    accessible-action-decrement => {
+        root.scrolled(max(0px, root.offset - root.keyboard-step));
+    }
+
+    /// How long the rail is. The use site knows, because it knows the thing
+    /// being scrolled; the component cannot ask its parent for it.
+    in property <length> track;
+
+    visible: root.reach > 0px;
+    background: transparent;
+    width: root.horizontal ? root.track : 5px;
+    height: root.horizontal ? 5px : root.track;
+
+    thumb := Rectangle {
+        x: root.horizontal ? root.thumb-at : 0px;
+        y: root.horizontal ? 0px : root.thumb-at;
+        width: root.horizontal ? root.thumb-length : parent.width;
+        height: root.horizontal ? parent.height : root.thumb-length;
+        background: Sheet.muted;
+        opacity: grip.pressed ? 0.85 : (grip.has-hover ? 0.6 : 0.34);
+    }
+
+    grip := TouchArea {
+        property <length> from;
+        mouse-cursor: default;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                self.from = root.offset;
+            }
+        }
+        moved => {
+            // A pixel of thumb is `reach / thumb-travel` pixels of content.
+            // Dividing by the whole track instead made the view run ahead of
+            // the pointer whenever the thumb was at its minimum length.
+            root.scrolled(clamp(
+                self.from
+                    + (root.horizontal
+                        ? (self.mouse-x - self.pressed-x)
+                        : (self.mouse-y - self.pressed-y))
+                        * (root.reach / root.thumb-travel),
+                0px,
+                root.reach,
+            ));
+        }
+    }
+
+    focus := FocusScope {
+        enabled: root.reach > 0px;
+        key-pressed(event) => {
+            if (event.text == Key.DownArrow || event.text == Key.RightArrow || event.text == Key.PageDown) {
+                root.scrolled(min(root.reach, root.offset + root.keyboard-step));
+                return accept;
+            }
+            if (event.text == Key.UpArrow || event.text == Key.LeftArrow || event.text == Key.PageUp) {
+                root.scrolled(max(0px, root.offset - root.keyboard-step));
+                return accept;
+            }
+            if (event.text == Key.Home) {
+                root.scrolled(0px);
+                return accept;
+            }
+            if (event.text == Key.End) {
+                root.scrolled(root.reach);
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
 // ── a setting with a small fixed set of answers ──────────
 //
 // The panel opens under the row and closes on Escape, on a click outside, or
@@ -770,141 +905,6 @@ export component MenuButton inherits Rectangle {
                     scrolled(next) => { menu-scroll.viewport-y = -next; }
                 }
             }
-        }
-    }
-}
-
-// A scrollbar for anything that scrolls.
-//
-// Slint's Flickable and ListView both scroll silently: they take the wheel and
-// they take a drag, and neither draws anything to say there is more. A list cut
-// off at the bottom edge with no mark on it reads as a list that ends there.
-//
-// Bind it to the thing it reports on:
-//
-//     ScrollRail {
-//         content: list.viewport-height;
-//         shown: list.height;
-//         offset: -list.viewport-y;
-//         scrolled(next) => { list.viewport-y = -next; }
-//     }
-//
-// It shows itself only when there is somewhere to go, and it can be dragged.
-export component ScrollRail inherits Rectangle {
-    /// How long the content is along the axis this rail runs on.
-    in property <length> content;
-    /// How much of it is on screen.
-    in property <length> shown;
-    /// How far down, or across, the view currently is. Always positive, unlike
-    /// a Flickable's own viewport-x/y.
-    in property <length> offset;
-    in property <bool> horizontal: false;
-    callback scrolled(length);
-
-    /// How far the content can be scrolled.
-    property <length> reach: max(0px, root.content - root.shown);
-    /// How long the thumb is, and how far it can travel.
-    ///
-    /// The two are not independent: a thumb held to a minimum length has less
-    /// room to move than a proportional one, so a drag that used the whole
-    /// track as its scale ran ahead of the content and the thumb's own position
-    /// drifted from where the view actually was. Both now divide by the travel
-    /// the thumb really has.
-    // Held to a minimum so it stays grabbable, and to the track so it cannot
-    // exceed the rail it runs in: on a very short list the minimum was the
-    // larger of the two and the thumb hung off the end.
-    property <length> thumb-length: root.content <= 0px
-        ? root.track
-        : min(root.track, max(min(30px, root.track), root.shown / root.content * root.track));
-    property <length> thumb-travel: max(1px, root.track - root.thumb-length);
-    property <length> thumb-at: root.reach <= 0px
-        ? 0px
-        : root.offset / root.reach * root.thumb-travel;
-    property <length> keyboard-step: max(24px, root.shown / 6);
-
-    forward-focus: focus;
-    accessible-role: slider;
-    accessible-label: @tr("Scroll position");
-    accessible-enabled: root.reach > 0px;
-    accessible-orientation: root.horizontal ? Orientation.horizontal : Orientation.vertical;
-    accessible-value: root.offset / 1px;
-    accessible-value-minimum: 0;
-    accessible-value-maximum: root.reach / 1px;
-    accessible-value-step: root.keyboard-step / 1px;
-    accessible-action-set-value(value) => {
-        if (value.is-float()) {
-            root.scrolled(clamp(value.to-float() * 1px, 0px, root.reach));
-        }
-    }
-    accessible-action-increment => {
-        root.scrolled(min(root.reach, root.offset + root.keyboard-step));
-    }
-    accessible-action-decrement => {
-        root.scrolled(max(0px, root.offset - root.keyboard-step));
-    }
-
-    /// How long the rail is. The use site knows, because it knows the thing
-    /// being scrolled; the component cannot ask its parent for it.
-    in property <length> track;
-
-    visible: root.reach > 0px;
-    background: transparent;
-    width: root.horizontal ? root.track : 5px;
-    height: root.horizontal ? 5px : root.track;
-
-    thumb := Rectangle {
-        x: root.horizontal ? root.thumb-at : 0px;
-        y: root.horizontal ? 0px : root.thumb-at;
-        width: root.horizontal ? root.thumb-length : parent.width;
-        height: root.horizontal ? parent.height : root.thumb-length;
-        background: Sheet.muted;
-        opacity: grip.pressed ? 0.85 : (grip.has-hover ? 0.6 : 0.34);
-    }
-
-    grip := TouchArea {
-        property <length> from;
-        mouse-cursor: default;
-        pointer-event(event) => {
-            if (event.kind == PointerEventKind.down) {
-                self.from = root.offset;
-            }
-        }
-        moved => {
-            // A pixel of thumb is `reach / thumb-travel` pixels of content.
-            // Dividing by the whole track instead made the view run ahead of
-            // the pointer whenever the thumb was at its minimum length.
-            root.scrolled(clamp(
-                self.from
-                    + (root.horizontal
-                        ? (self.mouse-x - self.pressed-x)
-                        : (self.mouse-y - self.pressed-y))
-                        * (root.reach / root.thumb-travel),
-                0px,
-                root.reach,
-            ));
-        }
-    }
-
-    focus := FocusScope {
-        enabled: root.reach > 0px;
-        key-pressed(event) => {
-            if (event.text == Key.DownArrow || event.text == Key.RightArrow || event.text == Key.PageDown) {
-                root.scrolled(min(root.reach, root.offset + root.keyboard-step));
-                return accept;
-            }
-            if (event.text == Key.UpArrow || event.text == Key.LeftArrow || event.text == Key.PageUp) {
-                root.scrolled(max(0px, root.offset - root.keyboard-step));
-                return accept;
-            }
-            if (event.text == Key.Home) {
-                root.scrolled(0px);
-                return accept;
-            }
-            if (event.text == Key.End) {
-                root.scrolled(root.reach);
-                return accept;
-            }
-            reject
         }
     }
 }

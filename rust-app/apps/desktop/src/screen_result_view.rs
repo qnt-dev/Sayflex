@@ -5640,7 +5640,7 @@ mod tests {
             )
         };
         window.set_screen_translating(true);
-        super::apply_snapshot(&window, &snapshot).unwrap();
+        super::apply_snapshot(&window, &snapshot, None).unwrap();
         assert_eq!(window.get_screen_notice_height(), 52.0);
         let initial = geometry();
         let scroll = |delta_y| {
@@ -5658,7 +5658,7 @@ mod tests {
         assert!(bottom_before > 0.0, "the fixture must overflow the window");
         window.invoke_screen_keep_scroll_at_notice_change();
         window.set_screen_translating(false);
-        super::apply_snapshot(&window, &snapshot).unwrap();
+        super::apply_snapshot(&window, &snapshot, None).unwrap();
         update_timers_and_animations();
         assert_eq!(window.get_screen_notice_height(), 0.0);
         assert_eq!(
@@ -5681,7 +5681,7 @@ mod tests {
         assert!(natural_bottom < bottom_before);
 
         window.set_screen_translation_notice("Translation failed".into());
-        super::apply_snapshot(&window, &snapshot).unwrap();
+        super::apply_snapshot(&window, &snapshot, None).unwrap();
         assert_eq!(window.get_screen_notice_height(), 52.0);
         assert_eq!(geometry(), initial, "the failure notice moved the image");
     }
@@ -5758,7 +5758,7 @@ mod tests {
             expires_unix_ms: u64::MAX,
         };
         let window = crate::ScreenTranslationWindow::new().unwrap();
-        super::apply_snapshot(&window, &snapshot).unwrap();
+        super::apply_snapshot(&window, &snapshot, None).unwrap();
         let row = window.get_screen_blocks().row_data(0).unwrap();
 
         assert!(row.ocr_readings_disagree && !row.low_confidence);
@@ -5812,7 +5812,7 @@ mod tests {
 
         // ORIG shows the capture itself, glyphs included.
         window.set_screen_view_mode(1);
-        super::apply_snapshot(&window, &snapshot).unwrap();
+        super::apply_snapshot(&window, &snapshot, None).unwrap();
         let original = window.window().take_snapshot().unwrap();
         assert!(!window.get_screen_use_repaired_image());
         assert_eq!(sample(&original, 190, 36 + 38), [30, 30, 30]);
@@ -6194,7 +6194,7 @@ mod tests {
         };
         let window = crate::ScreenTranslationWindow::new().unwrap();
         window.set_screen_view_mode(3);
-        super::apply_snapshot(&window, &snapshot).unwrap();
+        super::apply_snapshot(&window, &snapshot, None).unwrap();
         let row = window.get_screen_blocks().row_data(0).unwrap();
         assert!(row.placed && row.callout && !row.failed && !row.not_placeable);
         assert_eq!(row.angle, 90.0);
@@ -6228,7 +6228,7 @@ mod tests {
         assert_ne!(sample(&rendered), [20, 30, 40, 255]);
 
         window.set_screen_view_mode(1);
-        super::apply_snapshot(&window, &snapshot).unwrap();
+        super::apply_snapshot(&window, &snapshot, None).unwrap();
         assert!(!window.get_screen_use_repaired_image());
         let original_view = window.window().take_snapshot().unwrap();
         assert_eq!(sample(&original_view), [20, 30, 40, 255]);
@@ -6515,7 +6515,7 @@ mod tests {
         };
         let window = crate::ScreenTranslationWindow::new().unwrap();
         slint::select_bundled_translation("en").unwrap();
-        super::apply_snapshot(&window, &snapshot).unwrap();
+        super::apply_snapshot(&window, &snapshot, None).unwrap();
         assert_eq!(window.get_screen_failed_blocks(), 4);
         let rows = window.get_screen_blocks();
         assert!(rows.row_data(0).unwrap().placed);
@@ -6688,7 +6688,7 @@ mod tests {
         window.set_screen_selected_block(0);
         window.set_screen_editor_visible(true);
         window.set_screen_editor_translation("Черновик Альфы".into());
-        super::apply_snapshot(&window, &document.result_snapshot().unwrap()).unwrap();
+        super::apply_snapshot(&window, &document.result_snapshot().unwrap(), None).unwrap();
         assert_eq!(window.get_screen_selected_block(), 0);
         assert!(window.get_screen_editor_visible());
 
@@ -8934,7 +8934,7 @@ mod tests {
         if std::env::var("SAYFLEX_SCREEN_SAMPLE_TRANSLATING").as_deref() == Ok("1") {
             preview.set_screen_translating(true);
         }
-        let layouts = super::apply_snapshot(&preview, &snapshot)
+        let layouts = super::apply_snapshot(&preview, &snapshot, None)
             .expect("snapshot should bind to the real view");
         if let Ok(expected) = std::env::var("SAYFLEX_SCREEN_SAMPLE_CUT") {
             use crate::screen_result::ScreenCopyMode;

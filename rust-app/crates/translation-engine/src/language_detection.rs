@@ -104,7 +104,8 @@ fn detect_language_from_evidence(
         && let Some(language) = detected
             .as_ref()
             .and_then(|info| supported_language(info.lang()))
-        && pair.contains(&language)
+        && (pair.contains(&language)
+            || latin_function_word_language_with_candidate(text, Some(language)) == Some(language))
     {
         return language;
     }
@@ -527,12 +528,20 @@ pub(crate) fn language_script(language: TranslationLanguage) -> whatlang::Script
 /// across most of the prose. Short shared-script labels may have no evidence.
 #[must_use]
 pub fn latin_function_word_language(text: &str) -> Option<TranslationLanguage> {
+    latin_function_word_language_with_candidate(text, None)
+}
+
+fn latin_function_word_language_with_candidate(
+    text: &str,
+    detector_candidate: Option<TranslationLanguage>,
+) -> Option<TranslationLanguage> {
     use std::collections::HashSet;
 
     // Small grammatical vocabularies, deliberately excluding UI/content words.
     // Count distinct words so repeated labels cannot manufacture evidence.
-    // Require two independent words and a clear lead. Shared auxiliary forms
-    // belong to both vocabularies, so they cannot manufacture that lead.
+    // Ordinarily require two independent words and a clear lead. One unique
+    // word can corroborate an otherwise weak detector candidate after masking.
+    // Shared auxiliary forms belong to both vocabularies.
     const FUNCTION_WORDS: [(TranslationLanguage, &str); 9] = [
         (
             TranslationLanguage::English,
@@ -588,7 +597,10 @@ pub fn latin_function_word_language(text: &str) -> Option<TranslationLanguage> {
     let mut scores = score_words(&words);
     scores.sort_unstable_by_key(|(_, score)| std::cmp::Reverse(*score));
     let (language, score) = scores[0];
-    if score < 2 || score < scores[1].1 + 2 {
+    let runner_up = scores[1].1;
+    let corroborated =
+        detector_candidate == Some(language) && words.len() >= 3 && score == 1 && runner_up == 0;
+    if !corroborated && (score < 2 || score < runner_up + 2) {
         return None;
     }
 
@@ -627,14 +639,10 @@ pub fn reliable_latin_language(text: &str) -> Option<TranslationLanguage> {
         return Some(language);
     }
     let prose = unquoted_language_evidence(text);
-    if prose
+    prose
         .split(|character: char| !character.is_alphabetic())
         .filter(|word| !word.is_empty())
-        .nth(3)
-        .is_none()
-    {
-        return None;
-    }
+        .nth(3)?;
     let detected = whatlang::detect(&prose)?;
     if detected.script() == whatlang::Script::Latin && detected.is_reliable() {
         return supported_language(detected.lang());
@@ -779,6 +787,29 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn masked_latin_prose_needs_corroboration_to_override_the_preferred_pair() {
+        use TranslationLanguage::{English, French};
+
+        let policy = Default::default();
+        assert_eq!(
+            super::latin_function_word_language("Ouvrez et gardez."),
+            None
+        );
+        assert_eq!(
+            super::detect_screen_prose_language("Ouvrez et gardez.", policy),
+            French
+        );
+        assert_eq!(
+            super::detect_screen_prose_language("Open and keep.", policy),
+            English
+        );
+        assert_eq!(
+            super::detect_screen_prose_language("Please wait.", policy),
+            English
+        );
     }
 
     #[test]

@@ -105,9 +105,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn comparison_contains_all_nineteen_models_in_worker_catalog_order() {
+    fn comparison_contains_all_models_in_worker_catalog_order() {
         let rows = rows(UiLocale::English).unwrap();
-        assert_eq!(rows.len(), 19);
         let ids: Vec<&str> = rows.iter().map(|row| row.catalog_id.as_str()).collect();
         assert_eq!(
             ids,
@@ -129,6 +128,9 @@ mod tests {
                 "firefox-ko-en-v3",
                 "firefox-hi-en-v3",
                 "firefox-ar-en-v3",
+                "firefox-pl-en-v3",
+                "firefox-cs-en-v3",
+                "firefox-tr-en-v3",
                 "qwen35-4b-q4",
                 "qwen35-9b-q4",
             ]

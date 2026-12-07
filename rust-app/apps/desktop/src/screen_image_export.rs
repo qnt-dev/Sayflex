@@ -125,7 +125,7 @@ pub(crate) fn render_translated_frame_if_visible(
         None => {
             let window = ScreenTranslationWindow::new().map_err(|error| error.to_string())?;
             window.set_screen_view_mode(3);
-            apply_snapshot(&window, snapshot)?;
+            apply_snapshot(&window, snapshot, None)?;
             let Some(projection) = ImageProjection::from_window_if_visible(&window)? else {
                 return Ok(None);
             };

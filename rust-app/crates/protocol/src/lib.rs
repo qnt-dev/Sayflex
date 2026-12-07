@@ -3262,7 +3262,7 @@ translated_text:string)",
  blocks[].completion:string,blocks[].failure_message:string,blocks[].translated_text:string,\
  capabilities.context_instructions:bool,capabilities.glossary_guidance:bool,\
  capabilities.structured_blocks:bool,processing_duration_ms:number,request_id:string,\
- source_language:string,target_language:string)",
+ source_language:string,source_uncertain:bool,target_language:string)",
                 "translation_providers(statuses[])",
             ]
         );
@@ -4439,6 +4439,11 @@ mod complete_wire_schema_tests {
             *shape = previous.to_owned();
         }
         for shape in &mut schema {
+            if shape.starts_with("translation.event.screen_blocks_completed(") {
+                let uncertainty = "source_uncertain:bool,";
+                assert_eq!(shape.matches(uncertainty).count(), 1, "{shape}");
+                *shape = shape.replace(uncertainty, "");
+            }
             if shape.contains("target.keyboard_layout:number") {
                 for focus in [
                     "target.focused_window_handle:number,",

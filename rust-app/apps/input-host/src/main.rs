@@ -366,10 +366,13 @@ fn run_insertion_smoke() -> Result<(), Box<dyn std::error::Error>> {
         },
         "chars": text.chars().count(),
     });
-    let release_file = std::env::var_os("SAYFLEX_INSERTION_SMOKE_RELEASE_FILE").map(PathBuf::from);
-    if release_file.is_none() {
-        insertion.shutdown();
-    }
+    let release_gate =
+        if let Some(release_file) = std::env::var_os("SAYFLEX_INSERTION_SMOKE_RELEASE_FILE") {
+            Some((PathBuf::from(release_file), insertion))
+        } else {
+            insertion.shutdown();
+            None
+        };
     {
         let stdout = io::stdout();
         let mut writer = stdout.lock();
@@ -377,7 +380,7 @@ fn run_insertion_smoke() -> Result<(), Box<dyn std::error::Error>> {
         writer.write_all(b"\n")?;
         writer.flush()?;
     }
-    if let Some(release_file) = release_file {
+    if let Some((release_file, insertion)) = release_gate {
         let timeout = std::env::var("SAYFLEX_INSERTION_SMOKE_RELEASE_TIMEOUT_MS")
             .ok()
             .and_then(|value| value.parse::<u64>().ok())

@@ -1446,10 +1446,11 @@ fn protected_symbol_tokens(text: &str) -> Vec<String> {
 mod tests {
     use std::sync::Arc;
 
+    use rust_ocr_engine::ReconstructedElement;
     use rust_platform_windows::screen_capture::RgbaFrame;
     use rust_protocol::{
-        BlockCompletion, PhysicalRect, RequestId, ScreenBlockId, ScreenTextBlock, SourceContext,
-        TranslatedScreenBlock,
+        BlockCompletion, PhysicalQuad, PhysicalRect, RequestId, ScreenBlockId, ScreenTextBlock,
+        SourceContext, TranslatedScreenBlock,
     };
 
     use super::{

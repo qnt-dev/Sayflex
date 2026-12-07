@@ -4000,8 +4000,9 @@ mod screen_progress_tests {
         assert_eq!(target, TranslationLanguage::Russian);
         assert!(uncertain);
         assert_eq!(
-            resolve_screen_direction_with_evidence(&rows, Some(Spanish), Some(English), policy),
-            Ok(((Spanish, English), false))
+            resolve_screen_direction_with_evidence(&rows, Some(Spanish), Some(English), policy)
+                .unwrap(),
+            ((Spanish, English), false)
         );
     }
 

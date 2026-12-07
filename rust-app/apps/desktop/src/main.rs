@@ -8291,13 +8291,10 @@ fn update_screen_result_surface(
         !translating && snapshot.source_uncertain,
     );
     let can_retry = runtime.screen_translation.borrow().can_retry(request_id);
-    let notice = snapshot
-        .unavailable_provider
-        .filter(|_| !translating)
-        .map_or_else(String::new, |provider| {
-            provider.message(active_locale(runtime.state.borrow().ui_locale))
-        });
-    apply_screen_image_snapshot(slot, snapshot, translating, can_retry, notice.into())?;
+    let notice = screen_result_provider_notice(snapshot, translating, || {
+        active_locale(runtime.state.borrow().ui_locale)
+    });
+    apply_screen_image_snapshot(slot, snapshot, translating, can_retry, notice)?;
     after_layout();
     present_screen_result(slot, anchor)?;
     #[cfg(all(feature = "inspect", windows))]
@@ -8376,6 +8373,20 @@ fn screen_source_language_label(language: TranslationLanguage, uncertain: bool) 
         label.push('?');
     }
     label
+}
+
+#[cfg(feature = "screen-translation")]
+fn screen_result_provider_notice(
+    snapshot: &screen_result::ScreenResultSnapshot,
+    translating: bool,
+    locale: impl FnOnce() -> UiLocale,
+) -> slint::SharedString {
+    snapshot
+        .unavailable_provider
+        .filter(|_| !translating)
+        .map_or_else(slint::SharedString::default, |provider| {
+            provider.message(locale()).into()
+        })
 }
 
 #[cfg(feature = "screen-translation")]
@@ -12522,9 +12533,10 @@ mod translation_failure_transition_tests {
         apply_screen_image_snapshot, cloak_compact_previews_owned,
         close_screen_translation_request, completed_screen_result_snapshot,
         finish_cancelled_screen_translation, finish_screen_translation_failure,
-        save_screen_translation_edit, screen_translation::ScreenTranslationBegin,
-        show_translation_preview_at, take_pending_translation_install_offer,
-        take_superseded_screen_compact, take_terminal_compact_for_screen_result,
+        save_screen_translation_edit, screen_result_provider_notice,
+        screen_translation::ScreenTranslationBegin, show_translation_preview_at,
+        take_pending_translation_install_offer, take_superseded_screen_compact,
+        take_terminal_compact_for_screen_result,
     };
     use crate::{
         localization::UiLocale,
@@ -12701,7 +12713,7 @@ mod translation_failure_transition_tests {
             &restored.borrow().display_snapshot(retry).unwrap(),
             true,
             false,
-            UiLocale::English,
+            Default::default(),
         )
         .unwrap();
         assert!(window.get_screen_translating());
@@ -12726,7 +12738,7 @@ mod translation_failure_transition_tests {
         );
         let can_retry = restored.borrow().can_retry(retry);
         assert!(can_retry);
-        apply_screen_image_snapshot(&slot, &result, false, can_retry, UiLocale::English).unwrap();
+        apply_screen_image_snapshot(&slot, &result, false, can_retry, Default::default()).unwrap();
 
         let rows = window.get_screen_blocks();
         assert_eq!(rows.row_data(0).unwrap().translation, MANUAL_TRANSLATION);
@@ -12846,7 +12858,8 @@ mod translation_failure_transition_tests {
             (UiLocale::English, "Microsoft Azure is unavailable."),
             (UiLocale::Russian, "Microsoft Azure сейчас недоступен."),
         ] {
-            apply_screen_image_snapshot(&slot, &snapshot, false, true, locale).unwrap();
+            let notice = screen_result_provider_notice(&snapshot, false, || locale);
+            apply_screen_image_snapshot(&slot, &snapshot, false, true, notice).unwrap();
             assert_eq!(slot.window.get_screen_translation_notice(), expected);
             assert!(slot.window.get_screen_translation_retry_enabled());
         }
@@ -12861,7 +12874,8 @@ mod translation_failure_transition_tests {
         assert!(finish_screen_translation_failure(&restored, reopened, cause).is_none());
         let pending = restored.borrow().display_snapshot(retry).unwrap();
         let retry_slot = ScreenResultWindowSlot::test_slot(retry, 0);
-        apply_screen_image_snapshot(&retry_slot, &pending, true, false, UiLocale::English).unwrap();
+        let notice = screen_result_provider_notice(&pending, true, || UiLocale::English);
+        apply_screen_image_snapshot(&retry_slot, &pending, true, false, notice).unwrap();
         assert!(retry_slot.window.get_screen_translation_notice().is_empty());
 
         restored
@@ -12918,7 +12932,7 @@ mod translation_failure_transition_tests {
             outgoing.borrow_mut().push(text);
         });
         let window = &*slot.window;
-        apply_screen_image_snapshot(&slot, &snapshot, true, false, UiLocale::English).unwrap();
+        apply_screen_image_snapshot(&slot, &snapshot, true, false, Default::default()).unwrap();
         window.set_screen_selected_block(0);
         window.set_screen_view_mode(0);
         window.show().unwrap();
@@ -12984,7 +12998,7 @@ mod translation_failure_transition_tests {
             .apply_partial(id, 0, ScreenBlockId::from("block-1"), "Альфа".into(), None)
             .unwrap();
         let first = coordinator.borrow().display_snapshot(id).unwrap();
-        apply_screen_image_snapshot(&slot, &first, true, true, UiLocale::English).unwrap();
+        apply_screen_image_snapshot(&slot, &first, true, true, Default::default()).unwrap();
         slot.window.set_screen_selected_block(1);
         coordinator
             .borrow_mut()
@@ -13013,7 +13027,7 @@ mod translation_failure_transition_tests {
 
         assert!(coordinator.borrow_mut().take_partial_refresh(id));
         let second = coordinator.borrow().display_snapshot(id).unwrap();
-        apply_screen_image_snapshot(&slot, &second, true, true, UiLocale::English).unwrap();
+        apply_screen_image_snapshot(&slot, &second, true, true, Default::default()).unwrap();
         assert_eq!(slot.window.get_screen_copy_ready_blocks(), 2);
         assert_eq!(
             delivered_texts(),
@@ -13119,7 +13133,7 @@ mod translation_failure_transition_tests {
             slint::select_bundled_translation("en").unwrap();
             let events = Rc::clone(&events);
             slot.wire_copy_action(move |event| events.borrow_mut().push(event));
-            apply_screen_image_snapshot(&slot, &snapshot, true, false, UiLocale::English).unwrap();
+            apply_screen_image_snapshot(&slot, &snapshot, true, false, Default::default()).unwrap();
             slot.window.show().unwrap();
             slot.window.window().set_size(LogicalSize::new(600., 400.));
             windows.borrow_mut().insert(slot.clone());
@@ -13211,7 +13225,7 @@ mod translation_failure_transition_tests {
         assert_status(&reopened, false, false, true);
 
         // An unchanged display refresh does not alter the acknowledged payload.
-        apply_screen_image_snapshot(&reopened, &snapshot, true, false, UiLocale::English).unwrap();
+        apply_screen_image_snapshot(&reopened, &snapshot, true, false, Default::default()).unwrap();
         assert_status(&reopened, false, false, true);
         let advance = |number, text: &str| {
             coordinator
@@ -13225,7 +13239,7 @@ mod translation_failure_transition_tests {
                 )
                 .unwrap();
             let next = coordinator.borrow().display_snapshot(id).unwrap();
-            apply_screen_image_snapshot(&reopened, &next, true, false, UiLocale::English).unwrap();
+            apply_screen_image_snapshot(&reopened, &next, true, false, Default::default()).unwrap();
             assert_eq!(reopened.window.get_screen_copy_ready_blocks(), number);
         };
         advance(2, "Бета");
@@ -13336,7 +13350,7 @@ mod translation_failure_transition_tests {
         let slot = crate::screen_result_window::ScreenResultWindowSlot::test_slot(request_id, 0);
         let window = &slot.window;
 
-        apply_screen_image_snapshot(&slot, &snapshot, true, true, UiLocale::English).unwrap();
+        apply_screen_image_snapshot(&slot, &snapshot, true, true, Default::default()).unwrap();
         assert!(window.get_screen_translating());
         assert!(!window.get_screen_translation_retry_enabled());
         assert_eq!(window.get_screen_notice_height(), 52.0);
@@ -13388,7 +13402,8 @@ mod translation_failure_transition_tests {
         );
         let can_retry = coordinator.borrow().can_retry(request_id);
         assert!(can_retry, "partial terminal failure retains retry metadata");
-        apply_screen_image_snapshot(&slot, &snapshot, false, can_retry, UiLocale::English).unwrap();
+        apply_screen_image_snapshot(&slot, &snapshot, false, can_retry, Default::default())
+            .unwrap();
         assert!(!window.get_screen_translating());
         assert!(window.get_screen_translation_retry_enabled());
         assert_eq!(window.get_screen_failed_blocks(), 1);

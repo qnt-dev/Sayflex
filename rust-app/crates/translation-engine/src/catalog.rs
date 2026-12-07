@@ -253,9 +253,14 @@ mod tests {
     #[test]
     fn built_in_catalog_has_fast_and_quality_multilingual_packs() {
         let catalog = TranslationCatalog::load().unwrap();
-        assert_eq!(catalog.packs.len(), 15);
-        for tier in [TranslationTier::Tiny, TranslationTier::Teacher] {
+        let contextual_tiers = [TranslationTier::Tiny, TranslationTier::Teacher];
+        assert_eq!(
+            catalog.packs.len(),
+            TranslationLanguage::ALL.len() - 1 + contextual_tiers.len()
+        );
+        for tier in contextual_tiers {
             let pack = catalog.by_tier(tier).unwrap();
+            assert!(pack.backend.requires_llama_runtime());
             assert!(pack.supports(TranslationLanguage::Russian, TranslationLanguage::English));
             assert!(pack.supports(TranslationLanguage::English, TranslationLanguage::Russian));
             assert!(pack.supports(TranslationLanguage::Ukrainian, TranslationLanguage::English));

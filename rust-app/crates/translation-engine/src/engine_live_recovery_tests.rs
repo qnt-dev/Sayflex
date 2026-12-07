@@ -235,12 +235,19 @@ impl CpuHarness {
             .stderr(Stdio::from(error_log))
             // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, before model load.
             .creation_flags(0x0800_0000 | 0x0000_4000);
-        let child = command
+        let job = rust_platform_windows::WorkerJob::new().map_err(anyhow::Error::msg)?;
+        let mut child = command
             .spawn()
             .context("could not start isolated CPU server")?;
+        if let Err(error) = job.assign(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(anyhow::Error::msg(error));
+        }
         let runtime = LlamaRuntime {
             port,
             child,
+            _job: job,
             client,
             async_client,
             async_runtime,
@@ -256,17 +263,17 @@ impl CpuHarness {
                 log_path.display()
             );
         };
-        let engine = TranslationEngine {
+        let mut engine = TranslationEngine::new(
             pack,
-            model_root: model
+            model
                 .parent()
                 .ok_or_else(|| anyhow!("model has no parent"))?
                 .to_path_buf(),
             // No executable exists here: a dead CPU child must never trigger the
             // production starter, which intentionally selects GPU devices.
-            runtime_root: restart_guard.path().to_path_buf(),
-            runtime: Some(ResidentRuntime::Llama(*runtime)),
-        };
+            restart_guard.path().to_path_buf(),
+        );
+        engine.runtime = Some(ResidentRuntime::Llama(*runtime));
         Ok(Self {
             engine,
             _restart_guard: restart_guard,

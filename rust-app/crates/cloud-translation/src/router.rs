@@ -315,7 +315,7 @@ impl Router {
             .into_iter()
             .zip(attempts)
             .map(|(result, attempts)| {
-                result.unwrap_or_else(|| {
+                result.unwrap_or({
                     if cancelled {
                         RouteOutcome::Cancelled { attempts }
                     } else if use_local {
@@ -380,7 +380,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use super::{AttemptOutcome, RequestExecutor, RouteOutcome, Router, Translation};
+    use super::{Attempt, AttemptOutcome, RequestExecutor, RouteOutcome, Router, Translation};
     use crate::{
         ProviderEntry, ProviderId,
         chain::Chain,

@@ -2443,8 +2443,12 @@ mod tests {
         use std::{cell::RefCell, rc::Rc, time::Duration};
 
         use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        use i_slint_core::{
+            lengths::logical_position_to_api,
+            window::{PopupWindowLocation, WindowInner},
+        };
         use slint::{
-            ComponentHandle, SharedString,
+            ComponentHandle, LogicalPosition, SharedString,
             platform::{Key, PointerEventButton, WindowEvent},
         };
 
@@ -2482,8 +2486,40 @@ mod tests {
         let last = ElementHandle::find_by_accessible_label(&settings, "Turkish")
             .find(|element| element.accessible_role() == Some(AccessibleRole::ListItem))
             .expect("last language option after keyboard scrolling");
-        last.mock_single_click(PointerEventButton::Left);
-        assert_eq!(selected.borrow().as_str(), "tr");
+        // ElementHandle reports popup-local coordinates for an embedded popup.
+        // Pointer events on the settings window use its coordinate system.
+        let popup_origin = {
+            let popups = WindowInner::from_pub(settings.window()).active_popups();
+            let [popup] = &*popups else {
+                panic!("expected one open language menu");
+            };
+            let PopupWindowLocation::ChildWindow(origin) = &popup.location else {
+                panic!("expected the testing backend to embed the language menu");
+            };
+            logical_position_to_api(*origin)
+        };
+        let row = last.absolute_position();
+        let size = last.size();
+        let position = LogicalPosition::new(
+            popup_origin.x + row.x + size.width / 2.0,
+            popup_origin.y + row.y + size.height / 2.0,
+        );
+        let button = PointerEventButton::Left;
+        settings
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        settings
+            .window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
+        settings
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        assert_eq!(
+            selected.borrow().as_str(),
+            "tr",
+            "popup row at {row:?} with size {size:?}, pointer at {position:?}"
+        );
 
         settings.set_translation_primary_language("Turkish".into());
         settings.set_translation_primary_language_value("tr".into());

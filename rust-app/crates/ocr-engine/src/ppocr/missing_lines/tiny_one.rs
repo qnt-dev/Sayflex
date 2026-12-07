@@ -130,9 +130,8 @@ impl PpOcrAdapter {
             } else {
                 proposal.paper
             };
-            let rgb = DynamicImage::ImageRgba8(scaled.clone()).to_rgb8();
-            let read =
-                self.recognize_once(&scaled, &std::sync::Arc::new(rgb), policy, cancellation)?;
+            let rgb = std::sync::Arc::new(DynamicImage::ImageRgba8(scaled.clone()).to_rgb8());
+            let read = self.recognize_once(&scaled, &rgb, policy, cancellation)?;
             let ink = proposal.ink;
             let local = Proposal {
                 ink: Area {

@@ -1073,7 +1073,9 @@ fn wire_screen_result_window(window: &ScreenTranslationWindow) {
 mod screen_result_window_tests {
     use std::cell::{Cell, RefCell};
 
-    use rust_protocol::RequestId;
+    use rust_protocol::{PhysicalRect, RequestId};
+
+    use crate::screen_result::{ScreenCopyMode, ScreenResultSnapshot};
 
     use super::{
         ScreenResultWindowRegistry, ScreenResultWindowSlot, get_or_create_screen_result_slot,
@@ -1216,7 +1218,7 @@ mod screen_result_window_tests {
         #[cfg(debug_assertions)]
         {
             use i_slint_backend_testing::ElementHandle;
-            use slint::LogicalSize;
+            use slint::{ComponentHandle, LogicalSize};
 
             slot.window.set_screen_image_content_width(348.0);
             slot.window.set_screen_image_content_height(100.0);

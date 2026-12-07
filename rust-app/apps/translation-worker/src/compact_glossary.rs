@@ -74,9 +74,7 @@ impl MaskedTerm {
         for replacement in &self.replacements {
             let marker = &replacement.marker;
             let mut hits = translated.match_indices(marker.as_str());
-            let Some((start, _)) = hits.next() else {
-                return None;
-            };
+            let (start, _) = hits.next()?;
             let end = start + marker.len();
             let word_neighbor = |c: char| c.is_alphanumeric() || c == '_';
             if hits.next().is_some()
