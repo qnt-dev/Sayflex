@@ -87,6 +87,7 @@ pub(crate) static NEXT_WORKER_INSTANCE: AtomicU64 = AtomicU64::new(1);
 pub(crate) struct WorkerProcess {
     pub(crate) child: Child,
     pub(crate) instance_id: u64,
+    started_at: Instant,
     startup: Option<WorkerStartup>,
     speech_model_prepare: SpeechModelPrepareWatchdog,
     translation_model_prepare: TranslationModelPrepareWatchdog,
@@ -97,9 +98,9 @@ enum StartupState {
     #[default]
     Unarmed,
     Waiting(Instant),
-    Ready,
+    Ready(Instant),
     Closed {
-        replied: bool,
+        ready_since: Option<Instant>,
     },
 }
 
@@ -124,23 +125,28 @@ impl WorkerStartup {
         if matches!(self.state, StartupState::Closed { .. }) || self.is_expired(now) {
             return false;
         }
-        if compatible_ready {
-            self.state = StartupState::Ready;
+        if compatible_ready && !self.has_replied() {
+            self.state = StartupState::Ready(now);
         }
         true
     }
 
     fn close(&mut self) {
         self.state = StartupState::Closed {
-            replied: self.has_replied(),
+            ready_since: self.ready_since(),
         };
     }
 
+    fn ready_since(&self) -> Option<Instant> {
+        match self.state {
+            StartupState::Ready(when) => Some(when),
+            StartupState::Closed { ready_since } => ready_since,
+            StartupState::Unarmed | StartupState::Waiting(_) => None,
+        }
+    }
+
     fn has_replied(&self) -> bool {
-        matches!(
-            self.state,
-            StartupState::Ready | StartupState::Closed { replied: true }
-        )
+        self.ready_since().is_some()
     }
 
     fn inherit_retry(&mut self, previous: Option<Self>) {
@@ -1071,6 +1077,7 @@ impl Workers {
                 self.fallback_speech_backend("model_prepare_timed_out")?;
                 return Ok(WorkerRecovery::Restarted);
             }
+            let started_at = self.speech_child.borrow().started_at;
             let decision = decide_worker_restart(
                 lifecycle,
                 true,
@@ -1078,6 +1085,7 @@ impl Workers {
                 startup,
                 self.restart_attempts.borrow_mut().entry(kind).or_default(),
                 Instant::now(),
+                Some(started_at),
             );
             let backend = self.active_speech_backend();
             if decision == RestartPolicyDecision::Restart {
@@ -1123,6 +1131,7 @@ impl Workers {
                 startup,
                 attempts,
                 now,
+                None,
             )
         };
         match decision {
@@ -1214,6 +1223,7 @@ fn decide_worker_restart(
     startup: Option<WorkerStartup>,
     attempts: &mut Vec<RestartAttempt>,
     now: Instant,
+    speech_started_at: Option<Instant>,
 ) -> RestartPolicyDecision {
     if !current_instance {
         return RestartPolicyDecision::Stale;
@@ -1224,13 +1234,33 @@ fn decide_worker_restart(
         WorkerLifecycle::Running => {}
     }
 
-    attempts.retain(|attempt| now.duration_since(attempt.at) < WORKER_RESTART_WINDOW);
+    let recent = |attempt: &RestartAttempt| now.duration_since(attempt.at) < WORKER_RESTART_WINDOW;
+    if let Some(started_at) = speech_started_at {
+        // Speech retries stay charged until one instance runs a full window
+        // after its first Ready. Use the exit monitor's uptime so a delayed
+        // notification or Windows session-end deferral cannot clear the budget.
+        let ran_healthy = startup
+            .and_then(|startup| startup.ready_since())
+            .is_some_and(|ready| {
+                exit.uptime.saturating_sub(ready.duration_since(started_at))
+                    >= WORKER_RESTART_WINDOW
+            });
+        if ran_healthy {
+            attempts.clear();
+        }
+    } else {
+        attempts.retain(recent);
+    }
     // A worker can wait for Ready longer than the rolling restart window.
     if startup.is_some_and(|startup| startup.is_retry && !startup.has_replied()) {
         return RestartPolicyDecision::RejectRepeatedHandshakeFailure;
     }
     let startup_failure = exit.uptime < WORKER_STARTUP_STABILITY;
-    if startup_failure && attempts.iter().any(|attempt| attempt.startup_failure) {
+    if startup_failure
+        && attempts
+            .iter()
+            .any(|attempt| attempt.startup_failure && recent(attempt))
+    {
         return RestartPolicyDecision::RejectRepeatedStartupFailure;
     }
     if attempts.len() >= 3 {
@@ -1636,6 +1666,7 @@ where
         WorkerProcess {
             child,
             instance_id,
+            started_at,
             startup: matches!(kind, WorkerKind::Speech | WorkerKind::Translation)
                 .then(WorkerStartup::default),
             speech_model_prepare: SpeechModelPrepareWatchdog::default(),
@@ -2044,6 +2075,7 @@ mod worker_lifecycle_tests {
             None,
             &mut attempts,
             Instant::now(),
+            None,
         );
 
         assert_eq!(decision, RestartPolicyDecision::Defer);
@@ -2060,6 +2092,7 @@ mod worker_lifecycle_tests {
             None,
             &mut attempts,
             Instant::now(),
+            None,
         );
 
         assert_eq!(decision, RestartPolicyDecision::Stop);
@@ -2078,6 +2111,7 @@ mod worker_lifecycle_tests {
                 None,
                 &mut attempts,
                 now,
+                None,
             ),
             RestartPolicyDecision::Restart
         );
@@ -2089,6 +2123,7 @@ mod worker_lifecycle_tests {
                 None,
                 &mut attempts,
                 now + Duration::from_secs(1),
+                None,
             ),
             RestartPolicyDecision::RejectRepeatedStartupFailure
         );
@@ -2121,6 +2156,8 @@ mod worker_lifecycle_tests {
         let later = now + WORKER_STARTUP_DEADLINE * 2;
         assert!(!startup.is_expired(later));
         assert!(startup.admit_event(false, later));
+        assert!(startup.admit_event(true, later));
+        assert_eq!(startup.ready_since(), Some(now + Duration::from_secs(1)));
     }
 
     #[test]
@@ -2222,6 +2259,7 @@ mod worker_lifecycle_tests {
                 Some(startup),
                 &mut attempts,
                 now + uptime,
+                None,
             ),
             RestartPolicyDecision::Restart
         );
@@ -2238,6 +2276,7 @@ mod worker_lifecycle_tests {
                 Some(retry),
                 &mut attempts,
                 now + uptime * 2,
+                None,
             ),
             RestartPolicyDecision::RejectRepeatedHandshakeFailure
         );
@@ -2263,9 +2302,102 @@ mod worker_lifecycle_tests {
                 Some(retry),
                 &mut attempts,
                 now + WORKER_STARTUP_DEADLINE * 2,
+                None,
             ),
             RestartPolicyDecision::Restart
         );
+    }
+
+    fn ready_startup(started_at: Instant, ready_after: Duration) -> WorkerStartup {
+        let mut startup = WorkerStartup::default();
+        startup.begin(started_at);
+        assert!(startup.admit_event(true, started_at + ready_after));
+        startup.close();
+        startup
+    }
+
+    #[test]
+    fn spaced_ready_speech_exits_spend_the_same_backend_budget() {
+        let mut started_at = Instant::now();
+        let mut attempts = Vec::new();
+        let uptime = Duration::from_secs(30);
+        for expected in [
+            RestartPolicyDecision::Restart,
+            RestartPolicyDecision::Restart,
+            RestartPolicyDecision::Restart,
+            RestartPolicyDecision::RejectRateLimit,
+        ] {
+            let startup = ready_startup(started_at, Duration::from_secs(1));
+            assert_eq!(
+                decide_worker_restart(
+                    WorkerLifecycle::Running,
+                    true,
+                    worker_exit(uptime),
+                    Some(startup),
+                    &mut attempts,
+                    started_at + uptime,
+                    Some(started_at),
+                ),
+                expected,
+            );
+            started_at += uptime;
+        }
+    }
+
+    #[test]
+    fn only_a_full_window_after_ready_resets_the_speech_budget() {
+        let now = Instant::now();
+        let mut attempts = vec![
+            RestartAttempt {
+                at: now,
+                startup_failure: false,
+            };
+            3
+        ];
+        let started_at = now + Duration::from_secs(1);
+        let uptime = Duration::from_secs(90);
+        let startup = ready_startup(started_at, Duration::from_secs(31));
+        let noticed_at = started_at + uptime + Duration::from_secs(120);
+        assert_eq!(
+            decide_worker_restart(
+                WorkerLifecycle::SessionEnding,
+                true,
+                worker_exit(uptime),
+                Some(startup),
+                &mut attempts,
+                noticed_at,
+                Some(started_at),
+            ),
+            RestartPolicyDecision::Defer
+        );
+        assert_eq!(attempts.len(), 3);
+        assert_eq!(
+            decide_worker_restart(
+                WorkerLifecycle::Running,
+                true,
+                worker_exit(uptime),
+                Some(startup),
+                &mut attempts,
+                noticed_at,
+                Some(started_at),
+            ),
+            RestartPolicyDecision::RejectRateLimit
+        );
+
+        let healthy_startup = ready_startup(noticed_at, Duration::from_secs(30));
+        assert_eq!(
+            decide_worker_restart(
+                WorkerLifecycle::Running,
+                true,
+                worker_exit(uptime),
+                Some(healthy_startup),
+                &mut attempts,
+                noticed_at + uptime,
+                Some(noticed_at),
+            ),
+            RestartPolicyDecision::Restart
+        );
+        assert_eq!(attempts.len(), 1);
     }
 
     #[test]
@@ -2281,6 +2413,7 @@ mod worker_lifecycle_tests {
             None,
             &mut attempts,
             Instant::now(),
+            None,
         );
 
         assert_eq!(decision, RestartPolicyDecision::Stale);

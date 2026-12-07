@@ -721,13 +721,13 @@ fn finalize_from_stable_prefix(
         prefix.source_language,
         Some(abort.clone()),
     );
-    finish_segmented_tail(recording, prefix, tail_result, || {
+    finish_segmented_tail(&tail, prefix, tail_result, || {
         engine.transcribe(recording, output_mode, Some(abort))
     })
 }
 
 fn finish_segmented_tail(
-    recording: &RecordedAudio,
+    tail: &RecordedAudio,
     prefix: &EngineTranscript,
     tail_result: anyhow::Result<EngineTranscript>,
     transcribe_full: impl FnOnce() -> anyhow::Result<EngineTranscript>,
@@ -737,11 +737,11 @@ fn finish_segmented_tail(
         // The isolated tail can have too little detected speech for decoding.
         Err(error)
             if error.is::<crate::vad::NoSpeech>()
-                && !tail_contains_speech(recording, prefix.source_sample_count) =>
+                && crate::vad::tail_signal_end(&tail.samples, tail.sample_rate_hz).is_none() =>
         {
             Ok(EngineTranscript {
-                audio_duration_ms: recording.duration_ms,
-                source_sample_count: recording.source_total_samples,
+                audio_duration_ms: tail.duration_ms,
+                source_sample_count: tail.source_total_samples,
                 ..prefix.clone()
             })
         }
@@ -1042,7 +1042,9 @@ mod tests {
         let prefix = transcript("Готовая фраза.", 16_000, Vec::new());
         let mut samples = vec![0.08; 16_000];
         samples.resize(20_000, 0.0);
-        let quiet = recording(samples.clone(), 16_000);
+        let quiet = recording(samples.clone(), 16_000)
+            .segment_from_absolute(prefix.source_sample_count)
+            .unwrap();
         let result =
             finish_segmented_tail(&quiet, &prefix, Err(crate::vad::NoSpeech.into()), || {
                 panic!("a quiet tail should not require decoding the recording again");
@@ -1051,8 +1053,10 @@ mod tests {
         assert_eq!(result.text, prefix.text);
         assert_eq!(result.source_sample_count, 20_000);
 
-        samples[16_000..17_280].fill(0.07);
-        let sounding = recording(samples, 16_000);
+        samples[16_000..17_280].fill(0.003);
+        let sounding = recording(samples, 16_000)
+            .segment_from_absolute(prefix.source_sample_count)
+            .unwrap();
         let result =
             finish_segmented_tail(&sounding, &prefix, Err(crate::vad::NoSpeech.into()), || {
                 Ok(transcript("Готовая фраза. Да.", 20_000, Vec::new()))

@@ -2997,6 +2997,7 @@ fn translate_provider_batches(
         }
     }
     let mut pending = pending.as_slice();
+    let mut use_local = false;
     while !pending.is_empty() {
         if !is_current() {
             return Err(TranslationCancelled.into());
@@ -3024,7 +3025,6 @@ fn translate_provider_batches(
         if outcomes.len() != batch.len() {
             bail!("screen translation route returned an unexpected number of translations");
         }
-        let mut use_local = false;
         let mut terminal_failure = None;
         for (&(index, block), outcome) in batch.iter().zip(outcomes) {
             match outcome {
@@ -3122,12 +3122,14 @@ fn translate_provider_batches(
             )?;
             return Err(TranslationRequestFailure(failure).into());
         }
-        if use_local {
-            return Ok(None);
-        }
     }
     if !is_current() {
         return Err(TranslationCancelled.into());
+    }
+    // Let every cloud batch finish first. The local engine gets only the rows
+    // that were not already published.
+    if use_local {
+        return Ok(None);
     }
     translated
         .into_iter()
@@ -5038,6 +5040,56 @@ mod screen_progress_tests {
             assert!(!published.contains_key(&ScreenBlockId::from("b")));
             assert_eq!(received.try_iter().count(), 1);
         }
+    }
+
+    #[test]
+    fn a_local_fallback_row_does_not_skip_the_next_cloud_batch() {
+        let mut plan = provider_plan();
+        let template = plan.blocks[1].clone();
+        for index in 2..17 {
+            plan.blocks.push(ScreenTextBlock {
+                block_id: ScreenBlockId::from(format!("block-{index}")),
+                ..template.clone()
+            });
+        }
+        let (events, received) = mpsc::channel();
+        let writer = EventWriter { events };
+        let mut published = HashMap::new();
+        let mut batch_sizes = Vec::new();
+        let result = super::translate_provider_batches(
+            &plan,
+            &writer,
+            context(),
+            &mut published,
+            &|| true,
+            16,
+            |blocks, _| {
+                batch_sizes.push(blocks.len());
+                blocks
+                    .iter()
+                    .map(|block| {
+                        if block.block_id.as_str() == "a" {
+                            Routed::UseLocalEngine {
+                                attempts: Vec::new(),
+                            }
+                        } else {
+                            Routed::Translated {
+                                provider: "fixture".into(),
+                                text: "Урон 25".into(),
+                                attempts: Vec::new(),
+                            }
+                        }
+                    })
+                    .collect()
+            },
+        )
+        .unwrap();
+
+        assert!(result.is_none(), "one row still requires the local engine");
+        assert_eq!(batch_sizes, [16, 1]);
+        let pending = unpublished_screen_blocks(&plan, &published);
+        assert!(matches!(pending.as_slice(), [block] if block.block_id.as_str() == "a"));
+        assert_eq!(received.try_iter().count(), 16);
     }
 
     #[test]

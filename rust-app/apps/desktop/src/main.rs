@@ -1726,14 +1726,61 @@ fn main() -> Result<(), Box<dyn Error>> {
         let _ = rust_app_core::diagnostics::initialize(&data_root().join("logs"), "desktop");
         rust_app_core::diagnostics::log_line(&format!("desktop lifecycle=failed error={error}"));
         let _ = rust_app_core::diagnostics::flush();
-        let title = if rust_platform_windows::user_locale_name().starts_with("ru") {
-            "Не удалось запустить SayFlex"
-        } else {
-            "Could not start SayFlex"
-        };
-        rust_platform_windows::show_error_dialog(title, &error.to_string());
+        if !env::args()
+            .skip(1)
+            .any(|argument| diagnostic_launch_argument(&argument))
+        {
+            let title = if rust_platform_windows::user_locale_name().starts_with("ru") {
+                "Не удалось запустить SayFlex"
+            } else {
+                "Could not start SayFlex"
+            };
+            rust_platform_windows::show_error_dialog(title, &error.to_string());
+        }
     }
     result
+}
+
+fn diagnostic_launch_argument(argument: &str) -> bool {
+    let name = argument.split_once('=').map_or(argument, |(name, _)| name);
+    matches!(
+        name,
+        "--build-id"
+            | "--protocol-version"
+            | "--screen-replay"
+            | "--staging-probe"
+            | "--indicator-presentation-probe"
+            | "--translation-presentation-probe"
+            | "--indicator-preview"
+            | "--indicator-preview-live"
+            | "--action-preview"
+            | "--insertion-notice-preview"
+            | "--translation-preview"
+            | "--layout-preview"
+            | "--first-run-preview"
+            | "--support-wallet-preview"
+            | "--settings-preview"
+            | "--settings-scroll-comparison"
+            | "--translator-preview"
+            | "--screen-translation-preview"
+    )
+}
+
+#[test]
+fn diagnostic_launches_return_errors_without_a_startup_dialog() {
+    for argument in [
+        "--screen-replay",
+        "--staging-probe",
+        "--indicator-presentation-probe=10",
+        "--first-run-preview=checked",
+        "--settings-scroll-comparison",
+        "--screen-translation-preview=processing",
+    ] {
+        assert!(diagnostic_launch_argument(argument), "{argument}");
+    }
+    for argument in ["--background", "--ui-locale=ru", "--screen-replay-output"] {
+        assert!(!diagnostic_launch_argument(argument), "{argument}");
+    }
 }
 
 fn run_desktop() -> Result<(), Box<dyn Error>> {

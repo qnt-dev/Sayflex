@@ -49,12 +49,33 @@ pub(crate) struct SpeechExtent {
 }
 
 impl SpeechExtent {
-    pub(crate) fn padded_end(&self, sample_count: usize) -> usize {
+    pub(crate) fn padded_end(&self, audio: &[f32]) -> usize {
         const TAIL_PADDING_SAMPLES: usize = 4_000; // 250 ms at 16 kHz.
-        self.last_speech_sample
+        let padded = self
+            .last_speech_sample
             .saturating_add(TAIL_PADDING_SAMPLES)
-            .min(sample_count)
+            .min(audio.len());
+        // A quiet word after a pause can fall outside VAD's last segment.
+        // Keep any later signal, then trim the remaining quiet suffix.
+        tail_signal_end(&audio[padded..], 16_000).map_or(padded, |end| {
+            (padded + end)
+                .saturating_add(TAIL_PADDING_SAMPLES)
+                .min(audio.len())
+        })
     }
+}
+
+/// End of the last 20 ms window above the near-silence floor.
+pub(crate) fn tail_signal_end(audio: &[f32], sample_rate_hz: u32) -> Option<usize> {
+    const MIN_SIGNAL_RMS: f32 = 0.001; // -60 dBFS, independent of earlier speech volume.
+    let window_samples = (sample_rate_hz as usize / 50).max(1);
+    audio
+        .chunks(window_samples)
+        .rposition(|window| {
+            let energy = window.iter().map(|sample| sample * sample).sum::<f32>();
+            energy > MIN_SIGNAL_RMS * MIN_SIGNAL_RMS * window.len() as f32
+        })
+        .map(|window| ((window + 1) * window_samples).min(audio.len()))
 }
 
 pub struct SpeechGate {
@@ -167,8 +188,27 @@ mod tests {
             duration_ms: 500,
             last_speech_sample: 8_000,
         };
-        assert_eq!(extent.padded_end(16_000), 12_000);
-        assert_eq!(extent.padded_end(9_000), 9_000);
+        let mut audio = vec![0.0; 16_000];
+        audio[..8_000].fill(0.08);
+        assert_eq!(extent.padded_end(&audio), 12_000);
+        assert_eq!(extent.padded_end(&audio[..9_000]), 9_000);
+    }
+
+    #[test]
+    fn late_quiet_activity_is_kept_with_padding_when_vad_misses_it() {
+        let extent = SpeechExtent {
+            duration_ms: 500,
+            last_speech_sample: 8_000,
+        };
+        let mut audio = vec![0.0002; 24_000];
+        audio[..8_000].fill(0.08);
+        assert_eq!(extent.padded_end(&audio), 12_000);
+
+        // A quiet pulse starts more than half a second after the last VAD segment.
+        for (index, sample) in audio[16_160..17_440].iter_mut().enumerate() {
+            *sample = 0.003 * (std::f32::consts::TAU * index as f32 / 80.0).sin();
+        }
+        assert_eq!(extent.padded_end(&audio), 21_440);
     }
 
     #[test]

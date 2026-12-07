@@ -9,9 +9,17 @@
 
 use std::{
     collections::BTreeMap,
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+static STORE_WRITES: Mutex<()> = Mutex::new(());
+static NEXT_SIBLING_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Encrypts and decrypts for the current user.
 pub trait SecretCipher {
@@ -19,14 +27,58 @@ pub trait SecretCipher {
     fn unprotect(&self, ciphertext: &[u8]) -> io::Result<Vec<u8>>;
 }
 
-fn read_secrets(path: &Path, cipher: &impl SecretCipher) -> io::Result<BTreeMap<String, String>> {
-    match fs::read(path) {
-        Ok(bytes) => cipher
-            .unprotect(&bytes)
-            .and_then(|plaintext| serde_json::from_slice(&plaintext).map_err(io::Error::other)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(error) => Err(error),
+enum ReadSecretsError {
+    Failed(io::Error),
+    Unreadable {
+        ciphertext: Vec<u8>,
+        error: io::Error,
+    },
+}
+
+impl ReadSecretsError {
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::Failed(error) | Self::Unreadable { error, .. } => error,
+        }
     }
+}
+
+fn read_secrets(
+    path: &Path,
+    cipher: &impl SecretCipher,
+) -> Result<BTreeMap<String, String>, ReadSecretsError> {
+    let ciphertext = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(ReadSecretsError::Failed(error)),
+    };
+    let plaintext = match cipher.unprotect(&ciphertext) {
+        Ok(plaintext) => plaintext,
+        Err(error) if invalid_ciphertext(&error) => {
+            return Err(ReadSecretsError::Unreadable { ciphertext, error });
+        }
+        Err(error) => return Err(ReadSecretsError::Failed(error)),
+    };
+    serde_json::from_slice(&plaintext).map_err(|_| ReadSecretsError::Unreadable {
+        ciphertext,
+        // A JSON type error can include the rejected string. Keep it out of diagnostics.
+        error: io::Error::new(io::ErrorKind::InvalidData, "invalid service key document"),
+    })
+}
+
+fn invalid_ciphertext(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::InvalidData {
+        return true;
+    }
+    #[cfg(windows)]
+    if let Some(code) = error.raw_os_error() {
+        use windows_sys::Win32::Foundation::{ERROR_INVALID_DATA, NTE_BAD_DATA};
+
+        // DPAPI reports invalid data as Win32 or crypto errors. Errors that
+        // could reflect account, permissions or key-service state are propagated.
+        return code == ERROR_INVALID_DATA as i32 || code == NTE_BAD_DATA;
+    }
+    false
 }
 
 pub struct CredentialStore<C: SecretCipher> {
@@ -36,7 +88,6 @@ pub struct CredentialStore<C: SecretCipher> {
     /// Set when an existing file could not be read, so the interface can say
     /// so instead of silently presenting an empty list of keys.
     recovery_message: Option<String>,
-    must_reload_before_write: bool,
 }
 
 impl<C: SecretCipher> CredentialStore<C> {
@@ -45,32 +96,24 @@ impl<C: SecretCipher> CredentialStore<C> {
     /// A file that cannot be decrypted is not deleted and not treated as
     /// fatal: it usually means the profile was copied to another machine or
     /// another Windows account, where by design the blob is unreadable. A
-    /// later write must recover the existing map before replacing that file.
+    /// nonblank save can replace proven unreadable contents after preserving them.
     pub fn open(path: PathBuf, cipher: C) -> Self {
-        let (secrets, recovery_message) = match read_secrets(&path, &cipher) {
-            Ok(secrets) => (secrets, None),
-            Err(error) => (
-                BTreeMap::new(),
-                Some(format!(
-                    "Stored service keys could not be read on this account: {error}"
-                )),
-            ),
-        };
+        let (secrets, recovery_message) =
+            match read_secrets(&path, &cipher).map_err(ReadSecretsError::into_io) {
+                Ok(secrets) => (secrets, None),
+                Err(error) => (
+                    BTreeMap::new(),
+                    Some(format!(
+                        "Stored service keys could not be read on this account: {error}"
+                    )),
+                ),
+            };
         Self {
             path,
             cipher,
             secrets,
-            must_reload_before_write: recovery_message.is_some(),
             recovery_message,
         }
-    }
-
-    fn reload_before_write(&mut self) -> io::Result<()> {
-        if self.must_reload_before_write {
-            self.secrets = read_secrets(&self.path, &self.cipher)?;
-            self.must_reload_before_write = false;
-        }
-        Ok(())
     }
 
     pub fn take_recovery_message(&mut self) -> Option<String> {
@@ -84,20 +127,30 @@ impl<C: SecretCipher> CredentialStore<C> {
         if secret.trim().is_empty() {
             return self.remove(provider);
         }
-        self.reload_before_write()?;
-        let mut next = self.secrets.clone();
+        let _write = STORE_WRITES
+            .lock()
+            .map_err(|_| io::Error::other("service key write lock is unavailable"))?;
+        let (mut next, previous) = match read_secrets(&self.path, &self.cipher) {
+            Ok(secrets) => (secrets, None),
+            Err(ReadSecretsError::Unreadable { ciphertext, .. }) => {
+                (BTreeMap::new(), Some(ciphertext))
+            }
+            Err(ReadSecretsError::Failed(error)) => return Err(error),
+        };
         next.insert(provider.to_owned(), secret.trim().to_owned());
-        self.commit(next)
+        self.commit(next, previous.as_deref())
     }
 
     pub fn remove(&mut self, provider: &str) -> io::Result<()> {
-        self.reload_before_write()?;
-        if !self.secrets.contains_key(provider) {
+        let _write = STORE_WRITES
+            .lock()
+            .map_err(|_| io::Error::other("service key write lock is unavailable"))?;
+        let mut next = read_secrets(&self.path, &self.cipher).map_err(ReadSecretsError::into_io)?;
+        if next.remove(provider).is_none() {
+            self.secrets = next;
             return Ok(());
         }
-        let mut next = self.secrets.clone();
-        next.remove(provider);
-        self.commit(next)
+        self.commit(next, None)
     }
 
     /// Writes first and adopts second.
@@ -105,9 +158,19 @@ impl<C: SecretCipher> CredentialStore<C> {
     /// The other order produces two states nobody can explain: a key that
     /// works until the application restarts, and a key that was deleted but
     /// comes back after one.
-    fn commit(&mut self, next: BTreeMap<String, String>) -> io::Result<()> {
-        self.save(&next)?;
+    fn commit(
+        &mut self,
+        next: BTreeMap<String, String>,
+        unreadable_predecessor: Option<&[u8]>,
+    ) -> io::Result<()> {
+        let backup = self.save(&next, unreadable_predecessor)?;
         self.secrets = next;
+        self.recovery_message = backup.map(|path| {
+            format!(
+                "Previous service keys could not be read. The encrypted file was preserved as {}.",
+                path.display(),
+            )
+        });
         Ok(())
     }
 
@@ -147,7 +210,11 @@ impl<C: SecretCipher> CredentialStore<C> {
         self.secrets.keys().map(String::as_str).collect()
     }
 
-    fn save(&self, secrets: &BTreeMap<String, String>) -> io::Result<()> {
+    fn save(
+        &self,
+        secrets: &BTreeMap<String, String>,
+        unreadable_predecessor: Option<&[u8]>,
+    ) -> io::Result<Option<PathBuf>> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -155,25 +222,71 @@ impl<C: SecretCipher> CredentialStore<C> {
             // Nothing left to protect: remove the file rather than leave an
             // encrypted empty map behind.
             return match fs::remove_file(&self.path) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                result => result,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                result => result.map(|()| None),
             };
         }
         let plaintext = serde_json::to_vec(secrets).map_err(io::Error::other)?;
         let ciphertext = self.cipher.protect(&plaintext)?;
-        write_atomically(&self.path, &ciphertext)
+        write_atomically(&self.path, &ciphertext, unreadable_predecessor)
     }
 }
 
-fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let temporary = path.with_extension("tmp");
-    fs::write(&temporary, bytes)?;
-    match fs::rename(&temporary, path) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let _ = fs::remove_file(&temporary);
-            Err(error)
+fn write_atomically(
+    path: &Path,
+    bytes: &[u8],
+    unreadable_predecessor: Option<&[u8]>,
+) -> io::Result<Option<PathBuf>> {
+    let temporary = write_unique_sibling(path, "tmp", bytes)?;
+    let result = (|| {
+        let backup = if let Some(original) = unreadable_predecessor {
+            let backup = write_unique_sibling(path, "unreadable", original)?;
+            // A profile may have been restored while protection or backup was
+            // running. Do not overwrite that newer file deliberately.
+            if fs::read(path)? != original {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "service key document changed during recovery",
+                ));
+            }
+            Some(backup)
+        } else {
+            None
+        };
+        fs::rename(&temporary, path)?;
+        Ok(backup)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn write_unique_sibling(path: &Path, label: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    let stem = path.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "service key file has no name")
+    })?;
+    loop {
+        let id = NEXT_SIBLING_ID.fetch_add(1, Ordering::Relaxed);
+        let mut filename = stem.to_os_string();
+        filename.push(format!(".{label}-{}-{id}", std::process::id()));
+        let sibling = path.with_file_name(filename);
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&sibling)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let persisted = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = persisted {
+            let _ = fs::remove_file(&sibling);
+            return Err(error);
         }
+        return Ok(sibling);
     }
 }
 
@@ -291,6 +404,149 @@ mod tests {
     }
 
     #[test]
+    fn explicit_save_preserves_the_unreadable_ciphertext_and_can_be_repeated() {
+        struct ForeignCipher;
+
+        impl SecretCipher for ForeignCipher {
+            fn protect(&self, plaintext: &[u8]) -> io::Result<Vec<u8>> {
+                XorCipher.protect(plaintext)
+            }
+
+            fn unprotect(&self, ciphertext: &[u8]) -> io::Result<Vec<u8>> {
+                if ciphertext.starts_with(b"foreign fixture ") {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "foreign test blob",
+                    ));
+                }
+                XorCipher.unprotect(ciphertext)
+            }
+        }
+
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("credentials.dat");
+        let first = b"foreign fixture one";
+        let second = b"foreign fixture two";
+        std::fs::write(&path, first).unwrap();
+        let mut store = CredentialStore::open(path.clone(), ForeignCipher);
+
+        assert!(!store.has("provider"));
+        assert!(store.remove("provider").is_err());
+        assert!(store.set("provider", " ").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+        assert!(unreadable_backups(directory.path()).is_empty());
+
+        store.set("provider", "first-synthetic-key").unwrap();
+        assert_eq!(store.secret("provider"), Some("first-synthetic-key"));
+        assert!(store.take_recovery_message().is_some());
+        assert_eq!(unreadable_backups(directory.path()), [first.to_vec()]);
+
+        // Detect a new bad document even after this object opened successfully.
+        std::fs::write(&path, second).unwrap();
+        store.set("provider", "second-synthetic-key").unwrap();
+        assert_eq!(
+            CredentialStore::open(path, ForeignCipher).secret("provider"),
+            Some("second-synthetic-key")
+        );
+        assert_eq!(
+            unreadable_backups(directory.path()),
+            [first.to_vec(), second.to_vec()]
+        );
+    }
+
+    #[test]
+    fn a_malformed_decrypted_document_is_backed_up_before_explicit_save() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("credentials.dat");
+        let original = XorCipher.protect(b"not a provider map").unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let mut store = CredentialStore::open(path.clone(), XorCipher);
+
+        store.set("provider", "synthetic-key").unwrap();
+        assert_eq!(unreadable_backups(directory.path()), [original]);
+        assert_eq!(
+            CredentialStore::open(path, XorCipher).secret("provider"),
+            Some("synthetic-key")
+        );
+    }
+
+    #[test]
+    fn unavailable_protection_keeps_the_unreadable_file_in_place() {
+        struct FailingProtection;
+
+        impl SecretCipher for FailingProtection {
+            fn protect(&self, _: &[u8]) -> io::Result<Vec<u8>> {
+                Err(io::Error::other("temporary protection failure"))
+            }
+
+            fn unprotect(&self, _: &[u8]) -> io::Result<Vec<u8>> {
+                Ok(b"malformed document".to_vec())
+            }
+        }
+
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("credentials.dat");
+        let original = b"opaque fixture bytes";
+        std::fs::write(&path, original).unwrap();
+        let mut store = CredentialStore::open(path.clone(), FailingProtection);
+
+        assert!(store.set("provider", "synthetic-key").is_err());
+        assert!(store.secret("provider").is_none());
+        assert_eq!(std::fs::read(path).unwrap(), original);
+        assert!(unreadable_backups(directory.path()).is_empty());
+    }
+
+    #[test]
+    fn recovery_preserves_a_document_changed_since_the_failed_read() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("credentials.dat");
+        let previous = b"old opaque fixture";
+        let current = b"new opaque fixture";
+        std::fs::write(&path, current).unwrap();
+
+        let error = super::write_atomically(&path, b"staged blob", Some(previous)).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(std::fs::read(path).unwrap(), current);
+        assert_eq!(unreadable_backups(directory.path()), [previous.to_vec()]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn raw_dpapi_errors_recover_only_data_specific_statuses() {
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, NTE_BAD_DATA,
+            NTE_BAD_KEY_STATE,
+        };
+
+        for status in [ERROR_INVALID_DATA as i32, NTE_BAD_DATA] {
+            assert!(super::invalid_ciphertext(&io::Error::from_raw_os_error(
+                status
+            )));
+        }
+        for status in [
+            ERROR_ACCESS_DENIED as i32,
+            ERROR_FILE_NOT_FOUND as i32,
+            NTE_BAD_KEY_STATE,
+        ] {
+            assert!(!super::invalid_ciphertext(&io::Error::from_raw_os_error(
+                status
+            )));
+        }
+    }
+
+    fn unreadable_backups(directory: &std::path::Path) -> Vec<Vec<u8>> {
+        let mut backups: Vec<_> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".unreadable-"))
+            .map(|entry| std::fs::read(entry.path()).unwrap())
+            .collect();
+        backups.sort();
+        backups
+    }
+
+    #[test]
     fn only_a_missing_file_is_an_empty_store() {
         let directory = tempdir().unwrap();
         let missing = directory.path().join("missing.dat");
@@ -301,6 +557,9 @@ mod tests {
         std::fs::create_dir(&not_a_file).unwrap();
         let mut failed = CredentialStore::open(not_a_file.clone(), XorCipher);
         assert!(failed.take_recovery_message().is_some());
+        assert!(failed.set("provider", "synthetic-key").is_err());
+        assert!(failed.remove("provider").is_err());
+        assert!(unreadable_backups(directory.path()).is_empty());
         assert!(
             not_a_file.is_dir(),
             "an I/O failure must not remove its source"

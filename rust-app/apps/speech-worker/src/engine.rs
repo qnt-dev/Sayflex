@@ -317,7 +317,7 @@ impl WhisperEngine {
                 Ok(speech) if speech.duration_ms < vad::MIN_SPEECH_MS => {
                     return Err(NoSpeech.into());
                 }
-                Ok(speech) => speech.padded_end(audio.len()),
+                Ok(speech) => speech.padded_end(&audio),
                 // A detector failure must not lose a dictation: decode anyway.
                 Err(error) => {
                     eprintln!("voice activity detection failed: {error:#}");
