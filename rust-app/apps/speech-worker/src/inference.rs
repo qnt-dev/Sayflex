@@ -16,7 +16,7 @@ use rust_protocol::{
 
 use crate::{
     audio::RecordedAudio,
-    engine::{DecodeAbort, EngineTranscript, WhisperEngine},
+    engine::{DecodeAbort, DecodeControl, EngineTranscript, WhisperEngine},
     history_actor::{HistoryCommand, queue_completion},
     transcription_mailbox::{SessionCancellationSet, SessionPublicationGuard},
 };
@@ -74,6 +74,7 @@ enum InferenceCommand {
 #[derive(Clone)]
 pub struct InferenceHandle {
     commands: Sender<InferenceCommand>,
+    events: Sender<SpeechWorkerEvent>,
     generation: Arc<AtomicU64>,
     active_session: Arc<Mutex<Option<SessionId>>>,
     candidate: Arc<Mutex<Option<PreviewCandidate>>>,
@@ -99,6 +100,7 @@ impl InferenceHandle {
         let cancellations = SessionCancellationSet::default();
         let finalizing_session = Arc::new(Mutex::new(None));
         let actor_finalizing_session = Arc::clone(&finalizing_session);
+        let actor_events = events.clone();
         thread::Builder::new()
             .name("speech-inference".to_owned())
             .spawn(move || {
@@ -108,12 +110,13 @@ impl InferenceHandle {
                     actor_preview_in_flight,
                     actor_stable_source_sample_count,
                     actor_finalizing_session,
-                    events,
+                    actor_events,
                     history,
                 )
             })?;
         Ok(Self {
             commands,
+            events,
             generation,
             active_session: Arc::new(Mutex::new(None)),
             candidate: Arc::new(Mutex::new(None)),
@@ -311,6 +314,10 @@ impl InferenceHandle {
             publication: publication.clone(),
             stopping: Arc::clone(&self.stopping),
         };
+        // Publish this before handing work to the actor so Queued precedes Started.
+        let _ = self
+            .events
+            .send(SpeechWorkerEvent::LocalInferenceQueued { session_id });
         if let Err(error) = self.commands.send(InferenceCommand::Finalize {
             recording,
             output_mode,
@@ -476,10 +483,13 @@ fn inference_loop(
                     existing_prefix
                         .as_ref()
                         .and_then(|prefix| prefix.source_language),
-                    Some(DecodeAbort::Preview {
-                        current: Arc::clone(&generation),
-                        expected: preview_generation,
-                    }),
+                    DecodeControl {
+                        abort: Some(DecodeAbort::Preview {
+                            current: Arc::clone(&generation),
+                            expected: preview_generation,
+                        }),
+                        progress: None,
+                    },
                 );
                 if generation.load(Ordering::Acquire) != preview_generation {
                     continue;
@@ -528,6 +538,17 @@ fn inference_loop(
                         && preview.output_mode == output_mode
                         && preview.transcript.source_sample_count <= recording.source_total_samples
                 });
+                let _ = events.send(SpeechWorkerEvent::LocalInferenceStarted { session_id });
+                let mut sequence = 0;
+                let mut advanced = || {
+                    if !publication.is_cancelled() {
+                        sequence += 1;
+                        let _ = events.send(SpeechWorkerEvent::LocalInferenceAdvanced {
+                            session_id,
+                            sequence,
+                        });
+                    }
+                };
                 let (engine_result, speculative_reuse) = match stable_prefix.as_ref() {
                     Some(prefix) => (
                         finalize_from_stable_prefix(
@@ -536,14 +557,20 @@ fn inference_loop(
                             output_mode,
                             &prefix.transcript,
                             abort,
+                            &mut advanced,
                         ),
                         true,
                     ),
                     None => (
-                        engine.transcribe(&recording, output_mode, Some(abort)),
+                        engine.transcribe(
+                            &recording,
+                            output_mode,
+                            DecodeControl::final_pass(abort, &mut advanced),
+                        ),
                         false,
                     ),
                 };
+                let _ = events.send(SpeechWorkerEvent::LocalInferenceFinished { session_id });
                 stable_source_sample_count.store(0, Ordering::Release);
                 let mut terminal_transferred = false;
                 match engine_result {
@@ -699,19 +726,32 @@ fn finalize_from_stable_prefix(
     output_mode: SpeechOutputMode,
     prefix: &EngineTranscript,
     abort: DecodeAbort,
+    progress: &mut dyn FnMut(),
 ) -> anyhow::Result<EngineTranscript> {
     if prefix.source_sample_count >= recording.source_total_samples {
-        return engine.transcribe(recording, output_mode, Some(abort));
+        return engine.transcribe(
+            recording,
+            output_mode,
+            DecodeControl::final_pass(abort, progress),
+        );
     }
 
     let Some(tail) = recording.segment_from_absolute(prefix.source_sample_count) else {
-        return engine.transcribe(recording, output_mode, Some(abort));
+        return engine.transcribe(
+            recording,
+            output_mode,
+            DecodeControl::final_pass(abort, progress),
+        );
     };
     // Whisper needs a small amount of audio to decode reliably. A sub-180 ms
     // spoken tail is rare, but re-running the authoritative recording is safer
     // than silently dropping a final syllable.
     if tail.segment_duration_ms() < crate::audio::MIN_AUDIO_MS {
-        return engine.transcribe(recording, output_mode, Some(abort));
+        return engine.transcribe(
+            recording,
+            output_mode,
+            DecodeControl::final_pass(abort, progress),
+        );
     }
     let prompt = context_prompt(&prefix.text);
     let tail_result = engine.transcribe_with_prompt(
@@ -719,10 +759,14 @@ fn finalize_from_stable_prefix(
         output_mode,
         Some(&prompt),
         prefix.source_language,
-        Some(abort.clone()),
+        DecodeControl::final_pass(abort.clone(), &mut *progress),
     );
     finish_segmented_tail(&tail, prefix, tail_result, || {
-        engine.transcribe(recording, output_mode, Some(abort))
+        engine.transcribe(
+            recording,
+            output_mode,
+            DecodeControl::final_pass(abort, progress),
+        )
     })
 }
 
@@ -965,6 +1009,12 @@ mod tests {
         assert!(
             inference.has_active_work(),
             "a queued final decode still owns the model"
+        );
+        assert_eq!(
+            received_events
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap(),
+            SpeechWorkerEvent::LocalInferenceQueued { session_id: older }
         );
         inference.begin_session(newer);
         inference.cancel_session(older);

@@ -16,6 +16,7 @@ use uuid::Uuid;
 // Version 40 separates the speech worker handshake from model file inventory.
 // Version 41 adds Polish, Czech, and Turkish to the translation language enum.
 // Version 42 correlates translation model preparation and its download progress.
+// Version 45 reports authoritative local speech inference lifecycle and progress.
 // All packaged processes must agree on this schema before exchanging commands.
 /// The shape of every message in this file, as one number.
 ///
@@ -26,7 +27,7 @@ use uuid::Uuid;
 /// happily. A desktop and a worker from those two builds would have agreed they
 /// understood each other and then quietly disagreed about where a translation
 /// came from.
-pub const PROTOCOL_VERSION: u32 = 44;
+pub const PROTOCOL_VERSION: u32 = 45;
 /// Source identity injected by the release builder. Development builds say so
 /// explicitly instead of pretending to belong to an arbitrary checkout.
 pub const BUILD_COMMIT: &str = match option_env!("SAYFLEX_BUILD_COMMIT") {
@@ -2057,6 +2058,23 @@ pub enum SpeechWorkerEvent {
     Processing {
         session_id: SessionId,
     },
+    /// The released recording is waiting for the serial local inference actor.
+    LocalInferenceQueued {
+        session_id: SessionId,
+    },
+    /// The local actor has started authoritative decoding, including preprocessing.
+    LocalInferenceStarted {
+        session_id: SessionId,
+    },
+    /// The decoder moved forward. Sequence is strictly increasing across native passes.
+    LocalInferenceAdvanced {
+        session_id: SessionId,
+        sequence: u32,
+    },
+    /// Local decoding returned. History can publish the terminal result separately.
+    LocalInferenceFinished {
+        session_id: SessionId,
+    },
     /// Capture reached its bounded duration. The retained prefix is processed normally.
     RecordingLimitReached {
         session_id: SessionId,
@@ -2889,6 +2907,10 @@ pub fn speech_event_name(event: &SpeechWorkerEvent) -> &'static str {
         SpeechWorkerEvent::Listening { .. } => "listening",
         SpeechWorkerEvent::AudioLevel { .. } => "audio_level",
         SpeechWorkerEvent::Processing { .. } => "processing",
+        SpeechWorkerEvent::LocalInferenceQueued { .. } => "local_inference_queued",
+        SpeechWorkerEvent::LocalInferenceStarted { .. } => "local_inference_started",
+        SpeechWorkerEvent::LocalInferenceAdvanced { .. } => "local_inference_advanced",
+        SpeechWorkerEvent::LocalInferenceFinished { .. } => "local_inference_finished",
         SpeechWorkerEvent::RecordingLimitReached { .. } => "recording_limit_reached",
         SpeechWorkerEvent::RecordingInterrupted { .. } => "recording_interrupted",
         SpeechWorkerEvent::Completed { .. } => "completed",
@@ -3032,8 +3054,8 @@ mod wire_schema_tests {
     #[test]
     fn the_wire_shape_belongs_to_this_version() {
         assert_eq!(
-            PROTOCOL_VERSION, 44,
-            "the wire schema below belongs to protocol 44: if a shape \
+            PROTOCOL_VERSION, 45,
+            "the wire schema below belongs to protocol 45: if a shape \
              changes, this number changes with it"
         );
     }
@@ -4147,6 +4169,13 @@ mod complete_wire_schema_tests {
                 spectrum: vec![0.25],
             },
             SpeechWorkerEvent::Processing { session_id },
+            SpeechWorkerEvent::LocalInferenceQueued { session_id },
+            SpeechWorkerEvent::LocalInferenceStarted { session_id },
+            SpeechWorkerEvent::LocalInferenceAdvanced {
+                session_id,
+                sequence: 1,
+            },
+            SpeechWorkerEvent::LocalInferenceFinished { session_id },
             SpeechWorkerEvent::RecordingLimitReached { session_id },
             SpeechWorkerEvent::RecordingInterrupted { session_id },
             SpeechWorkerEvent::Completed {
@@ -4273,7 +4302,9 @@ mod complete_wire_schema_tests {
         SpeechWorkerEvent::RecordingInterrupted { .. } => 19,
         SpeechWorkerEvent::ModelPrepareStarted { .. } => 20,
         SpeechWorkerEvent::ModelInstallStarted { .. } => 21, SpeechWorkerEvent::ModelInstallFailed { .. } => 22,
-        SpeechWorkerEvent::ModelInventory { .. } => 23, SpeechWorkerEvent::ModelInventoryFailed { .. } => 24
+        SpeechWorkerEvent::ModelInventory { .. } => 23, SpeechWorkerEvent::ModelInventoryFailed { .. } => 24,
+        SpeechWorkerEvent::LocalInferenceQueued { .. } => 25, SpeechWorkerEvent::LocalInferenceStarted { .. } => 26,
+        SpeechWorkerEvent::LocalInferenceAdvanced { .. } => 27, SpeechWorkerEvent::LocalInferenceFinished { .. } => 28
     );
 
     fn assert_complete<T>(values: &[T], index: fn(&T) -> usize, count: usize) {
@@ -4363,7 +4394,7 @@ mod complete_wire_schema_tests {
         assert_complete(&translation_commands, translation_command_index, 20);
         assert_complete(&translation_events, translation_event_index, 24);
         assert_complete(&speech_commands, speech_command_index, 19);
-        assert_complete(&speech_events, speech_event_index, 25);
+        assert_complete(&speech_events, speech_event_index, 29);
 
         let mut schema = Vec::new();
         append("input.event", &input_events, &mut schema);
@@ -4410,6 +4441,22 @@ mod complete_wire_schema_tests {
             (
                 "speech.event.recording_limit_reached(",
                 "speech.event.recording_limit_reached(session_id:string)",
+            ),
+            (
+                "speech.event.local_inference_queued(",
+                "speech.event.local_inference_queued(session_id:string)",
+            ),
+            (
+                "speech.event.local_inference_started(",
+                "speech.event.local_inference_started(session_id:string)",
+            ),
+            (
+                "speech.event.local_inference_advanced(",
+                "speech.event.local_inference_advanced(sequence:number,session_id:string)",
+            ),
+            (
+                "speech.event.local_inference_finished(",
+                "speech.event.local_inference_finished(session_id:string)",
             ),
             (
                 "speech.event.recording_interrupted(",

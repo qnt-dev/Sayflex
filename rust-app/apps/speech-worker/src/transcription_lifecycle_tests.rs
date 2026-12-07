@@ -78,6 +78,19 @@ fn verified_speech_fixture(audio: &[f32]) -> SpeechActivity {
     SpeechActivity::Detected
 }
 
+fn expect_local_decode_without_progress(
+    events: &mpsc::Receiver<SpeechWorkerEvent>,
+    session_id: SessionId,
+) {
+    for event in [
+        SpeechWorkerEvent::LocalInferenceQueued { session_id },
+        SpeechWorkerEvent::LocalInferenceStarted { session_id },
+        SpeechWorkerEvent::LocalInferenceFinished { session_id },
+    ] {
+        assert_eq!(events.recv_timeout(Duration::from_secs(2)).unwrap(), event);
+    }
+}
+
 // Inject the VAD verdict and use a loopback response to exercise the real
 // router, publication gate, inference owner and HTTP response parser.
 fn provider_response(
@@ -231,6 +244,7 @@ fn unavailable_vad_hands_the_original_recording_to_an_enabled_local_route() {
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+    expect_local_decode_without_progress(&events, session_id);
     assert!(matches!(
         events.recv_timeout(Duration::from_secs(2)).unwrap(),
         SpeechWorkerEvent::Failed { session_id: Some(id), code, message, .. }
@@ -348,6 +362,7 @@ fn local_fallback_preserves_a_newer_active_session() {
         inference.has_active_session(),
         "handing an older cloud request to local inference must not release newer capture"
     );
+    expect_local_decode_without_progress(&events, older);
     let event = events.recv_timeout(Duration::from_secs(2)).unwrap();
     assert!(
         matches!(event, SpeechWorkerEvent::Failed { session_id: Some(session_id), .. } if session_id == older),

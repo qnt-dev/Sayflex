@@ -16,7 +16,7 @@ use whisper_rs::{
     WhisperState, get_lang_id, get_lang_str,
 };
 
-use whisper_rs::whisper_rs_sys::ggml_log_level;
+use whisper_rs::whisper_rs_sys::{ggml_log_level, whisper_context, whisper_state};
 
 use crate::{
     audio::{MIN_AUDIO_MS, RecordedAudio, resample_bandlimited},
@@ -123,6 +123,21 @@ impl DecodeAbort {
                 publication,
                 stopping,
             } => stopping.load(Ordering::Acquire) || publication.is_cancelled(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct DecodeControl<'a> {
+    pub(crate) abort: Option<DecodeAbort>,
+    pub(crate) progress: Option<&'a mut dyn FnMut()>,
+}
+
+impl<'a> DecodeControl<'a> {
+    pub(crate) fn final_pass(abort: DecodeAbort, progress: &'a mut dyn FnMut()) -> Self {
+        Self {
+            abort: Some(abort),
+            progress: Some(progress),
         }
     }
 }
@@ -253,7 +268,7 @@ impl WhisperEngine {
             true,
             None,
             None,
-            None,
+            DecodeControl::default(),
         ) {
             self.release_runtime();
             return Err(error).context("speech backend warm-up probe failed");
@@ -270,9 +285,9 @@ impl WhisperEngine {
         &mut self,
         recording: &RecordedAudio,
         output_mode: SpeechOutputMode,
-        abort: Option<DecodeAbort>,
+        control: DecodeControl<'_>,
     ) -> Result<EngineTranscript> {
-        self.transcribe_with_prompt(recording, output_mode, None, None, abort)
+        self.transcribe_with_prompt(recording, output_mode, None, None, control)
     }
 
     pub(crate) fn transcribe_with_prompt(
@@ -281,7 +296,7 @@ impl WhisperEngine {
         output_mode: SpeechOutputMode,
         initial_prompt: Option<&str>,
         source_language_hint: Option<&str>,
-        abort: Option<DecodeAbort>,
+        control: DecodeControl<'_>,
     ) -> Result<EngineTranscript> {
         if recording.segment_duration_ms() < MIN_AUDIO_MS || recording.samples.is_empty() {
             bail!("recording is too short");
@@ -333,7 +348,7 @@ impl WhisperEngine {
             false,
             initial_prompt,
             source_language_hint,
-            abort,
+            control,
         )?;
         let segments = decoded
             .segments
@@ -367,7 +382,7 @@ impl WhisperEngine {
         single_segment: bool,
         initial_prompt: Option<&str>,
         source_language_hint: Option<&str>,
-        abort: Option<DecodeAbort>,
+        control: DecodeControl<'_>,
     ) -> Result<DecodedTranscript> {
         let language = match self
             .language
@@ -405,7 +420,7 @@ impl WhisperEngine {
         params.set_print_special(false);
         params.set_print_timestamps(false);
 
-        if let Some(abort) = abort.as_ref() {
+        if let Some(abort) = control.abort.as_ref() {
             // whisper_full() is synchronous. The stack reference remains valid for the complete
             // native call and avoids the allocation leak in whisper-rs 0.16's closure wrapper.
             unsafe {
@@ -413,6 +428,18 @@ impl WhisperEngine {
                 params.set_abort_callback_user_data(
                     std::ptr::from_ref(abort).cast_mut().cast::<c_void>(),
                 );
+            }
+        }
+
+        let mut progress = control
+            .progress
+            .map(|notify| NativeProgress { notify, percent: 0 });
+        if let Some(progress) = progress.as_mut() {
+            // Like the abort callback, this only borrows a stack value for full().
+            unsafe {
+                params.set_progress_callback(Some(progress_callback));
+                params
+                    .set_progress_callback_user_data(std::ptr::from_mut(progress).cast::<c_void>());
             }
         }
 
@@ -554,6 +581,30 @@ unsafe extern "C" fn abort_callback(user_data: *mut c_void) -> bool {
     unsafe { &*user_data.cast::<DecodeAbort>() }.was_cancelled()
 }
 
+struct NativeProgress<'a> {
+    notify: &'a mut dyn FnMut(),
+    percent: i32,
+}
+
+impl NativeProgress<'_> {
+    fn observe(&mut self, percent: i32) {
+        if percent > self.percent && percent <= 100 {
+            self.percent = percent;
+            (self.notify)();
+        }
+    }
+}
+
+unsafe extern "C" fn progress_callback(
+    _: *mut whisper_context,
+    _: *mut whisper_state,
+    percent: i32,
+    user_data: *mut c_void,
+) {
+    // Whisper calls this on the calling thread from its synchronous decode loop.
+    unsafe { &mut *user_data.cast::<NativeProgress<'_>>() }.observe(percent);
+}
+
 pub(crate) fn inference_threads() -> i32 {
     let available = std::thread::available_parallelism().map_or(8, usize::from);
     #[cfg(windows)]
@@ -600,6 +651,30 @@ mod tests {
         ranked_language_candidates, source_sample_at_timestamp, supports_direct_translation,
         whisper_decode_policy,
     };
+
+    #[test]
+    fn a_native_pass_reports_only_increasing_valid_progress() {
+        let mut milestones = 0;
+        let mut notify = || milestones += 1;
+        let mut pass = super::NativeProgress {
+            notify: &mut notify,
+            percent: 0,
+        };
+        for percent in [-1, 0, 20, 20, 15, 50, 101, 100, 100] {
+            pass.observe(percent);
+        }
+        assert_eq!(milestones, 3);
+
+        // A separate native pass starts at zero when a speculative tail
+        // needs to be retried on the whole recording.
+        let mut notify = || milestones += 1;
+        let mut fallback = super::NativeProgress {
+            notify: &mut notify,
+            percent: 0,
+        };
+        fallback.observe(10);
+        assert_eq!(milestones, 4);
+    }
 
     #[test]
     fn a_preview_epoch_change_does_not_cancel_an_older_final_decode() {

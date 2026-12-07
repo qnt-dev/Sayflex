@@ -162,6 +162,7 @@ mod settings_view;
 #[cfg(feature = "screen-translation")]
 mod source_context;
 mod speech_backend;
+mod speech_processing_watchdog;
 mod support_action;
 #[cfg(feature = "screen-translation")]
 mod translation_editor;
@@ -1101,6 +1102,7 @@ struct AppState {
     speech_capture_wait: Option<SpeechCaptureWait>,
     active_visualizer_style: Option<VisualizerStyle>,
     release_started: HashMap<SessionId, Instant>,
+    speech_processing_watchdog: speech_processing_watchdog::SpeechProcessingWatchdog,
     pending_insert_last: Option<PendingInsertLast>,
     pending_selection: Option<PendingSelection>,
     translation_models: Vec<TranslationModelSummary>,
@@ -1249,6 +1251,7 @@ impl AppState {
             speech_capture_wait: None,
             active_visualizer_style: None,
             release_started: HashMap::new(),
+            speech_processing_watchdog: Default::default(),
             pending_insert_last: None,
             pending_selection: None,
             translation_models: Vec::new(),
@@ -2282,17 +2285,19 @@ fn run_desktop() -> Result<(), Box<dyn Error>> {
             TimerMode::Repeated,
             std::time::Duration::from_secs(5),
             move || {
-                const SPEECH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
                 let now = Instant::now();
                 let (stall_speech, stall_text, model_wait_timed_out, speech_model_can_recover) = {
                     let state = state.borrow();
                     let stalled_capture = state.stalled_speech_capture(now);
                     let stalled_processing = (state.registry.active_session().is_none()
                         || stalled_capture.is_some())
-                        && state.release_started.iter().any(|(id, started)| {
-                            state.registry.phase(*id) == Some(SessionPhase::Processing)
-                                && now.saturating_duration_since(*started) >= SPEECH_DEADLINE
-                        });
+                        && state.speech_processing_watchdog.is_stalled(
+                            state.release_started.iter().filter_map(|(&id, &started)| {
+                                (state.registry.phase(id) == Some(SessionPhase::Processing))
+                                    .then_some((id, started))
+                            }),
+                            now,
+                        );
                     let speech = stalled_processing
                         || stalled_capture.is_some_and(|session_id| {
                             // Let an older released transcription finish on this
@@ -5649,6 +5654,7 @@ fn handle_worker_exit(
                 state.speech_reload_on_next_use = false;
                 state.speech_unloading = false;
                 state.speech_capture_wait = None;
+                state.speech_processing_watchdog = Default::default();
                 // A failed worker cannot finish older recordings that have
                 // already yielded their indicator to another session.
                 let orphaned: Vec<_> = state
@@ -9293,18 +9299,31 @@ fn handle_speech_event(
                 overlay.indicator.set_processing(true);
             }
         }
+        event @ (SpeechWorkerEvent::LocalInferenceQueued { session_id }
+        | SpeechWorkerEvent::LocalInferenceStarted { session_id }
+        | SpeechWorkerEvent::LocalInferenceAdvanced { session_id, .. }
+        | SpeechWorkerEvent::LocalInferenceFinished { session_id }) => {
+            let mut state = state.borrow_mut();
+            let processing = state.registry.phase(session_id) == Some(SessionPhase::Processing);
+            state
+                .speech_processing_watchdog
+                .observe(&event, processing, Instant::now());
+        }
         SpeechWorkerEvent::Completed {
             transcript,
             created_unix_ms,
         } => {
             let session_id = transcript.session_id;
-            let stored = matches!(
+            let stored = {
+                let mut state = state.borrow_mut();
                 state
-                    .borrow_mut()
-                    .registry
-                    .complete(session_id, transcript.clone()),
-                Ok(rust_app_core::CompletionDisposition::Stored)
-            );
+                    .speech_processing_watchdog
+                    .forget(session_id, Instant::now());
+                matches!(
+                    state.registry.complete(session_id, transcript.clone()),
+                    Ok(rust_app_core::CompletionDisposition::Stored)
+                )
+            };
             let plan = {
                 let mut state = state.borrow_mut();
                 let (replaced_existing, awaiting_target, captured_target) = if stored {
@@ -9465,6 +9484,9 @@ delivery={} target_pid={}",
             let (owns_indicator, insert_was_waiting) = {
                 let mut state = state.borrow_mut();
                 let _ = state.registry.cancel(session_id);
+                state
+                    .speech_processing_watchdog
+                    .forget(session_id, Instant::now());
                 let insert_was_waiting = state
                     .pending_insert_last
                     .take_if(|pending| pending.session_id == Some(session_id))
@@ -9599,6 +9621,9 @@ retryable={retryable} message={message}"
                 session_id.map_or((false, false), |session_id| {
                     let mut state = state.borrow_mut();
                     let _ = state.registry.fail(session_id);
+                    state
+                        .speech_processing_watchdog
+                        .forget(session_id, Instant::now());
                     let insert_was_waiting = state
                         .pending_insert_last
                         .take_if(|pending| pending.session_id == Some(session_id))

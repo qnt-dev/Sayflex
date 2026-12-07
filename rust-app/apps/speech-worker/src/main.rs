@@ -24,7 +24,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use audio::{AudioRecorder, RecordedAudio, RecordingStop};
-use engine::WhisperEngine;
+use engine::{DecodeControl, WhisperEngine};
 use history_actor::HistoryCommand;
 use inference::InferenceHandle;
 use model_actor::{EnsureMode, ModelCommand, catalog_summaries};
@@ -173,7 +173,7 @@ fn transcribe_wav_diagnostic() -> Result<()> {
     let mut engine = WhisperEngine::new();
     engine.prepare(Path::new(&model_path))?;
     let started = Instant::now();
-    let result = engine.transcribe(&recording, output_mode, None)?;
+    let result = engine.transcribe(&recording, output_mode, DecodeControl::default())?;
     let transcript = Transcript {
         session_id: recording.session_id,
         text: result.text,
