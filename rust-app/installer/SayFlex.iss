@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.8.14"
+  #define AppVersion "0.8.15"
 #endif
 
 #define TestAppDirectoryName "SayFlex-Test-Nvidia"
@@ -207,6 +207,10 @@ Type: files; Name: "{group}\Rust Voice.lnk"
 Type: files; Name: "{autodesktop}\StyleFlex.lnk"
 Type: files; Name: "{userstartup}\StyleFlex.lnk"
 Type: files; Name: "{group}\StyleFlex.lnk"
+; Setup only ever creates shortcuts. Without this, clearing the box left
+; SayFlex starting with Windows. A silent update asks nothing, so it keeps
+; whatever is there.
+Type: files; Name: "{userstartup}\SayFlex.lnk"; Tasks: not autostart; Check: not WizardSilent
 ; Earlier universal installers bundled NVIDIA cuBLAS here. No installer ships
 ; NVIDIA files any more; the app downloads them on the user's request.
 Type: filesandordirs; Name: "{app}\runtimes\cuda"
@@ -228,9 +232,10 @@ Type: files; Name: "{app}\installer-language"
 ; is a different application as far as the taskbar is concerned, so pinning one
 ; would leave a second button beside the running one.
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"; AppUserModelID: "{#AppIdentity}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon; AppUserModelID: "{#AppIdentity}"
+; A silent update asks nothing, so a shortcut that the user deleted stays away.
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon; Check: DesktopIconIsWanted; AppUserModelID: "{#AppIdentity}"
 #ifndef TestNvidia
-Name: "{userstartup}\SayFlex"; Filename: "{app}\{#AppExeName}"; Parameters: "--background"; Tasks: autostart; AppUserModelID: "SayFlex.Desktop"
+Name: "{userstartup}\SayFlex"; Filename: "{app}\{#AppExeName}"; Parameters: "--background"; Tasks: autostart; Check: AutostartIsWanted; AppUserModelID: "SayFlex.Desktop"
 #endif
 
 [Run]
@@ -238,6 +243,8 @@ Name: "{userstartup}\SayFlex"; Filename: "{app}\{#AppExeName}"; Parameters: "--b
 Filename: "{app}\{#AppExeName}"; Description: "Launch SayFlex Test"; Flags: nowait postinstall skipifsilent unchecked
 #else
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchTask}"; Flags: nowait postinstall skipifsilent
+; An update that SayFlex started itself opens the new version again.
+Filename: "{app}\{#AppExeName}"; Flags: nowait postinstall skipifnotsilent; Check: StartedBySayFlex
 #endif
 
 [Code]
@@ -265,6 +272,9 @@ var
   ExistingVersion: String;
   ExistingDirectory: String;
   ExplicitInstallerLanguage: Boolean;
+  ExplicitTasks: Boolean;
+  HadDesktopIcon: Boolean;
+  HadAutostart: Boolean;
   OriginalNextButtonLeft: Integer;
   OriginalNextButtonWidth: Integer;
   OriginalBackButtonLeft: Integer;
@@ -292,6 +302,31 @@ end;
 function ShouldApplyInstallerLanguage(Existing, Silent, ExplicitLanguage: Boolean): Boolean;
 begin
   Result := (not Existing) or (not Silent) or ExplicitLanguage;
+end;
+
+function KeepsShortcutChoice(Existing, Silent, ExplicitTasks, ShortcutExists: Boolean): Boolean;
+begin
+  Result := (not Existing) or (not Silent) or ExplicitTasks or ShortcutExists;
+end;
+
+{ Under this name or an earlier one, which [InstallDelete] removes. }
+function HasShortcut(Folder: String): Boolean;
+begin
+  Folder := AddBackslash(ExpandConstant(Folder));
+  Result := FileExists(Folder + '{#AppName}.lnk');
+#ifndef TestNvidia
+  Result := Result or FileExists(Folder + 'StyleFlex.lnk') or FileExists(Folder + 'Rust Voice.lnk');
+#endif
+end;
+
+function DesktopIconIsWanted: Boolean;
+begin
+  Result := KeepsShortcutChoice(ExistingInstallation, WizardSilent, ExplicitTasks, HadDesktopIcon);
+end;
+
+function AutostartIsWanted: Boolean;
+begin
+  Result := KeepsShortcutChoice(ExistingInstallation, WizardSilent, ExplicitTasks, HadAutostart);
 end;
 
 function NewInstallationId: String;
@@ -372,10 +407,17 @@ begin
     if not RegQueryStringValue(HKCU64, Key, 'Inno Setup: App Path', ExistingDirectory) then
       RegQueryStringValue(HKCU64, Key, 'InstallLocation', ExistingDirectory);
   end;
+  HadDesktopIcon := HasShortcut('{autodesktop}');
+  HadAutostart := HasShortcut('{userstartup}');
   ExplicitInstallerLanguage := False;
-  for Index := 1 to ParamCount do
+  ExplicitTasks := False;
+  for Index := 1 to ParamCount do begin
     if CompareText(Copy(ParamStr(Index), 1, 6), '/LANG=') = 0 then
       ExplicitInstallerLanguage := True;
+    if (CompareText(Copy(ParamStr(Index), 1, 7), '/TASKS=') = 0) or
+      (CompareText(Copy(ParamStr(Index), 1, 12), '/MERGETASKS=') = 0) then
+      ExplicitTasks := True;
+  end;
   WizardForm.WelcomeLabel1.Caption :=
     CustomMessage(InstallationAction(ExistingInstallation, ExistingVersion, '{#AppVersion}')) + ' {#AppName}';
   WizardForm.WelcomeLabel2.Caption := MaintenanceSummary + #13#10 + #13#10 + CustomMessage('MaintenanceContinue');
@@ -497,6 +539,24 @@ begin
   end;
 end;
 
+{ SayFlex passes /RELAUNCH=1 when the user presses "Install and restart". }
+function StartedBySayFlex: Boolean;
+begin
+  Result := ExpandConstant('{param:relaunch|0}') = '1';
+end;
+
+{ SayFlex starts its own update and then quits. Give it time for that. }
+procedure WaitForSayFlexToClose;
+var
+  Waited: Integer;
+begin
+  Waited := 0;
+  while (Waited < 20000) and CheckForMutexes('{#ProductionMutexName}') do begin
+    Sleep(200);
+    Waited := Waited + 200;
+  end;
+end;
+
 procedure DeinitializeSetup;
 begin
   ReleaseInstallMutexes;
@@ -509,6 +569,8 @@ begin
   Result := UnsupportedProcessorMessage;
   if Result <> '' then
     Exit;
+  if StartedBySayFlex then
+    WaitForSayFlexToClose;
   { Check before Restart Manager enumerates files, including /DIR overrides
     and aliases of an existing test directory. }
   TargetDirectory := CanonicalInstallPath(ExpandConstant('{app}'));
@@ -615,6 +677,8 @@ begin
   DataDir := UserDataDirectory;
   if not DirExists(DataDir) then
     Exit;
+  { Downloaded installers serve nobody after the program is gone. }
+  DelTree(DataDir + '\updates', True, True, True);
   if SuppressibleMsgBox(FmtMessage(CustomMessage('UninstallDeleteModels'), [DataDir]),
       mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then begin
     DelTree(DataDir + '\models', True, True, True);

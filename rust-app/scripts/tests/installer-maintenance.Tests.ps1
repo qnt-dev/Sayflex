@@ -127,7 +127,19 @@ $startupGuard
         [IO.Directory]::CreateDirectory((Split-Path -Parent $path)) | Out-Null
         [IO.File]::WriteAllText($path, 'unlocked')
     }
-    $run = Start-Process -FilePath $setup -ArgumentList $args -WindowStyle Hidden -PassThru -Wait
+    if ($startupGuard) {
+        # An update that SayFlex started waits for SayFlex to close.
+        $closing = [Threading.Mutex]::new($false, $fixtureMutexes[0])
+        try {
+            $run = Start-Process -FilePath $setup -ArgumentList "$args /RELAUNCH=1" -WindowStyle Hidden -PassThru
+            $null = $run.Handle # Keeps the exit code readable.
+            $run.WaitForExit(3000) | Should Be $false
+            [IO.File]::ReadAllText((Join-Path $app 'SayFlex.exe')) | Should Be 'previous version'
+        } finally { $closing.Dispose() }
+        $run.WaitForExit(30000) | Should Be $true
+    } else {
+        $run = Start-Process -FilePath $setup -ArgumentList $args -WindowStyle Hidden -PassThru -Wait
+    }
     $run.ExitCode | Should Be 0
     [IO.File]::ReadAllText((Join-Path $app 'SayFlex.exe')) | Should Be 'updated version'
     foreach ($name in $RetiredNames) {
@@ -155,6 +167,17 @@ Describe 'Installer upgrade start and mutation order' {
         $deletes | Should Not Match 'BeforeInstall:\s*ReserveInstallMutexes'
         $source | Should Match '(?ms)^function PrepareToInstall\b.*?^  Result := ReserveInstallMutexes;'
         $source | Should Match '(?m)^AppMutex=Local\\SayFlex\.TestNvidia\.Desktop\r?$'
+    }
+
+    It 'opens the new version only after an update that SayFlex started' {
+        $source = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\..\installer\SayFlex.iss') -Raw
+        $run = [regex]::Match($source, '(?ms)^\[Run\]\r?\n.*?^#else\r?\n(.*?)^#endif').Groups[1].Value
+        $launches = @($run -split '\r?\n' | Where-Object { $_ -match '^Filename:.*AppExeName' })
+        $launches.Count | Should Be 2
+        $launches[0] | Should Match 'skipifsilent'
+        $launches[1] | Should Match 'skipifnotsilent; Check: StartedBySayFlex$'
+        # The application must find its own mutex free when Setup opens it.
+        $source | Should Match '(?ms)CurStep = ssPostInstall.*?ReleaseInstallMutexes;'
     }
 }
 
@@ -265,6 +288,11 @@ begin
   Report(IntToStr(Ord(ShouldApplyInstallerLanguage(True, True, True))));
   Report(IntToStr(Ord(ShouldApplyInstallerLanguage(True, False, False))));
   Report(IntToStr(Ord(ShouldApplyInstallerLanguage(False, True, False))));
+  Report(IntToStr(Ord(KeepsShortcutChoice(True, True, False, False))));
+  Report(IntToStr(Ord(KeepsShortcutChoice(True, True, False, True))));
+  Report(IntToStr(Ord(KeepsShortcutChoice(True, True, True, False))));
+  Report(IntToStr(Ord(KeepsShortcutChoice(True, False, False, False))));
+  Report(IntToStr(Ord(KeepsShortcutChoice(False, True, False, False))));
   FirstId := NewInstallationId;
   SecondId := NewInstallationId;
   Report(FirstId);
@@ -300,6 +328,9 @@ end;
             $lines[0] | Should Be "Software\Microsoft\Windows\CurrentVersion\Uninstall\${id}_is1"
             ($lines[1..6] -join ',') | Should Be 'InstallAction,UpdateAction,ReinstallAction,ReinstallAction,ReplaceAction,ReplaceAction'
             ($lines[7..10] -join ',') | Should Be '0,1,1,1'
+            # A silent update leaves a deleted shortcut deleted.
+            ($lines[11..15] -join ',') | Should Be '0,1,1,1,1'
+            $lines = @($lines[0..10] + $lines[16..($lines.Count - 1)])
             $lines[11] | Should Match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
             $lines[12] | Should Match '^[0-9a-f-]{36}$'
             $lines[11] | Should Not Be $lines[12]

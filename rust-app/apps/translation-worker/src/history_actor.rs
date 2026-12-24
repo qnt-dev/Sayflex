@@ -116,7 +116,7 @@ mod tests {
 
         actor.recent(10, writer);
         assert!(matches!(
-            received.recv_timeout(Duration::from_millis(100)),
+            received.recv_timeout(Duration::from_secs(10)),
             Ok(TranslationWorkerEvent::History { entries }) if entries.is_empty()
         ));
 

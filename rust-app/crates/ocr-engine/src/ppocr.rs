@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     ops::Range,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use image::RgbaImage;
@@ -35,6 +35,7 @@ use crate::{CancellationToken, InferenceAdapter, OcrDocument, OcrError};
 mod caption_icon;
 mod content_window;
 mod emphatic_case;
+mod extended_latin;
 mod hyphenated_case;
 mod isolated_row_reread;
 mod line_orientation;
@@ -159,6 +160,19 @@ impl std::fmt::Debug for PpOcrAdapter {
             )
             .finish()
     }
+}
+
+/// A panic during recognition also leaves the session of that recognizer
+/// unusable. Load the recognizers again instead of failing every later request.
+fn lock_recognizers<T>(
+    recognizers: &Mutex<HashMap<ModelFamily, T>>,
+) -> MutexGuard<'_, HashMap<ModelFamily, T>> {
+    recognizers.lock().unwrap_or_else(|poisoned| {
+        recognizers.clear_poison();
+        let mut recognizers = poisoned.into_inner();
+        recognizers.clear();
+        recognizers
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -468,7 +482,7 @@ impl PpOcrAdapter {
         images: Vec<Arc<image::RgbImage>>,
         cancellation: &CancellationToken,
     ) -> Result<Vec<(String, f32)>, OcrError> {
-        let mut recognizers = self.recognizers.lock().map_err(|_| OcrError::Engine)?;
+        let mut recognizers = lock_recognizers(&self.recognizers);
         if let std::collections::hash_map::Entry::Vacant(entry) = recognizers.entry(family) {
             let dictionary = std::fs::read_to_string(self.paths.dictionary(family))
                 .map_err(|_| OcrError::ModelUnavailable)?;
@@ -1577,6 +1591,13 @@ impl PpOcrAdapter {
                 }
                 let primary: Vec<_> = families.iter().map(|(_, family)| *family).collect();
                 let (mut lines, _) = best_reading_per_line(&readings, crops.len());
+                self.restore_extended_latin(
+                    &crops,
+                    &readings,
+                    &mut lines,
+                    image_size,
+                    cancellation,
+                )?;
                 let mut first_disputed_byte =
                     self.reread_disputed_words(&crops, &readings, &mut lines, cancellation)?;
                 self.recover_missing_script_lines(
@@ -2049,6 +2070,23 @@ fn postprocess_text(family: ModelFamily, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{ModelFamily, postprocess_text, preferred_model_families};
+
+    #[test]
+    fn a_panic_while_reading_reloads_the_recognizers_for_the_next_request() {
+        let recognizers = std::sync::Mutex::new(std::collections::HashMap::from([(
+            super::ModelFamily::English,
+            "broken session",
+        )]));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _reading = super::lock_recognizers(&recognizers);
+            panic!("expected test panic");
+        }));
+        assert!(panicked.is_err());
+
+        assert!(super::lock_recognizers(&recognizers).is_empty());
+        super::lock_recognizers(&recognizers).insert(super::ModelFamily::English, "loaded again");
+        assert_eq!(super::lock_recognizers(&recognizers).len(), 1);
+    }
 
     #[test]
     fn recognition_batches_split_a_wide_outlier_and_keep_ordinary_inputs_in_order() {

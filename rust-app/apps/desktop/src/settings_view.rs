@@ -623,7 +623,7 @@ pub(crate) fn sync_action_settings(
     );
     settings.set_text_action_mode_label(
         match state.text_action_mode {
-            TextActionMode::Adaptive => text(locale, UiText::DecideFromText),
+            TextActionMode::Adaptive => text(locale, UiText::TranslateAtOnce),
             TextActionMode::AlwaysPalette => text(locale, UiText::AlwaysAsk),
         }
         .into(),
@@ -649,6 +649,7 @@ pub(crate) fn sync_action_settings(
     settings.set_translation_secondary_language_value(
         state.translation_secondary_language.code().into(),
     );
+    settings.set_selection_english_to_russian(state.selection_english_to_russian);
 
     // ── Visuals ──
     settings.set_selected_visualizer(state.visualizer_style.index());
@@ -802,6 +803,10 @@ fn hotkey_rows(state: &AppState) -> Vec<HotkeyRow> {
                     text(locale, UiText::ScreenTranslation),
                     text(locale, UiText::SelectScreenArea),
                 ),
+                HotkeyAction::Rewrite => (
+                    text(locale, UiText::RewriteAction),
+                    text(locale, UiText::RewriteActionDetail),
+                ),
                 HotkeyAction::PauseResume => (
                     text(locale, UiText::PauseResumeAction),
                     text(locale, UiText::AlwaysAvailable),
@@ -840,26 +845,30 @@ fn hotkey_rows(state: &AppState) -> Vec<HotkeyRow> {
                 } else {
                     "".into()
                 },
-                mode: if action == HotkeyAction::Translate {
-                    "text-action".into()
-                } else {
-                    "".into()
+                mode: match action {
+                    HotkeyAction::Dictate => "recording".into(),
+                    HotkeyAction::Translate => "text-action".into(),
+                    _ => "".into(),
                 },
-                mode_value: if action == HotkeyAction::Translate {
-                    match state.text_action_mode {
-                        TextActionMode::Adaptive => text(locale, UiText::DecideFromText).into(),
-                        TextActionMode::AlwaysPalette => text(locale, UiText::AlwaysAsk).into(),
+                mode_value: match action {
+                    HotkeyAction::Dictate if state.tap_to_record => {
+                        text(locale, UiText::HoldOrTap).into()
                     }
-                } else {
-                    "".into()
+                    HotkeyAction::Dictate => text(locale, UiText::HoldOnly).into(),
+                    HotkeyAction::Translate => match state.text_action_mode {
+                        TextActionMode::Adaptive => text(locale, UiText::TranslateAtOnce).into(),
+                        TextActionMode::AlwaysPalette => text(locale, UiText::AlwaysAsk).into(),
+                    },
+                    _ => "".into(),
                 },
-                mode_key: if action == HotkeyAction::Translate {
-                    match state.text_action_mode {
+                mode_key: match action {
+                    HotkeyAction::Dictate if state.tap_to_record => "tap".into(),
+                    HotkeyAction::Dictate => "hold".into(),
+                    HotkeyAction::Translate => match state.text_action_mode {
                         TextActionMode::Adaptive => "adaptive".into(),
                         TextActionMode::AlwaysPalette => "palette".into(),
-                    }
-                } else {
-                    "".into()
+                    },
+                    _ => "".into(),
                 },
             }
         })
@@ -927,6 +936,7 @@ const VISIBLE_HOTKEY_ACTIONS: &[HotkeyAction] = &[
     HotkeyAction::InsertLast,
     HotkeyAction::CorrectLayout,
     HotkeyAction::Translate,
+    HotkeyAction::Rewrite,
     HotkeyAction::PauseResume,
 ];
 
@@ -959,6 +969,7 @@ const fn hotkey_action_key(action: HotkeyAction) -> &'static str {
         HotkeyAction::CorrectLayout => "correct_layout",
         HotkeyAction::Translate => "translate",
         HotkeyAction::ScreenTranslate => "screen_translate",
+        HotkeyAction::Rewrite => "rewrite",
         HotkeyAction::PauseResume => "pause_resume",
     }
 }
@@ -1625,6 +1636,7 @@ pub(crate) fn sync_hotkey_capture_status(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn show_layout_chooser(
     request_id: RequestId,
     target: TargetSnapshot,
@@ -1633,7 +1645,10 @@ pub(crate) fn show_layout_chooser(
     chooser: &slint::Weak<SelectionChooser>,
     chooser_presenter: &OverlayPresenter,
     state: &Rc<RefCell<AppState>>,
+    workers: &Rc<Workers>,
 ) {
+    // A chooser that is still open belongs to an earlier press of the shortcut.
+    close_layout_chooser(chooser, chooser_presenter, state, workers, "superseded");
     let candidates = build_layout_candidates(&source_text);
     let locale = active_locale(state.borrow().ui_locale);
     if candidates.is_empty() {
@@ -1652,6 +1667,7 @@ pub(crate) fn show_layout_chooser(
                 rust_app_core::diagnostics::log_line(&format!(
                     "selection_chooser_overlay transition=failed stage=begin_prepare error={error}"
                 ));
+                release_selection(request_id, state, workers);
                 return;
             }
         };
@@ -1698,13 +1714,66 @@ pub(crate) fn show_layout_chooser(
             });
         if let Err(error) = configured {
             chooser_presenter.abort_prepare(chooser.window(), ticket, "configure", &error);
+            state.borrow_mut().pending_selection = None;
+            release_selection(request_id, state, workers);
             return;
         }
         chooser.set_prepared(true);
         if let Err(error) = chooser_presenter.await_frame(chooser.window(), ticket) {
             chooser.set_prepared(false);
             chooser_presenter.abort_prepare(chooser.window(), ticket, "await_frame", &error);
+            state.borrow_mut().pending_selection = None;
+            release_selection(request_id, state, workers);
         }
+    }
+}
+
+/// Forgets a captured selection that nothing will replace any more.
+pub(crate) fn release_selection(
+    request_id: RequestId,
+    state: &Rc<RefCell<AppState>>,
+    workers: &Workers,
+) {
+    state
+        .borrow_mut()
+        .selection_release_gates
+        .remove(&request_id);
+    let _ = workers
+        .input
+        .send(&InputHostCommand::CancelSelection { request_id });
+}
+
+fn close_layout_chooser(
+    chooser: &slint::Weak<SelectionChooser>,
+    presenter: &OverlayPresenter,
+    state: &Rc<RefCell<AppState>>,
+    workers: &Workers,
+    reason: &str,
+) {
+    let pending = state.borrow_mut().pending_selection.take();
+    if let Some(pending) = pending {
+        release_selection(pending.request_id, state, workers);
+    }
+    if let Some(chooser) = chooser.upgrade() {
+        chooser.set_prepared(false);
+        presenter.retire(chooser.window(), reason);
+    }
+}
+
+pub(crate) fn close_action_palette(
+    palette: &slint::Weak<ActionPalette>,
+    presenter: &OverlayPresenter,
+    state: &Rc<RefCell<AppState>>,
+    workers: &Workers,
+    reason: &str,
+) {
+    let pending = state.borrow_mut().pending_text_action.take();
+    if let Some(pending) = pending {
+        release_selection(pending.request_id, state, workers);
+    }
+    if let Some(palette) = palette.upgrade() {
+        palette.set_prepared(false);
+        presenter.retire(palette.window(), reason);
     }
 }
 
@@ -1767,10 +1836,13 @@ fn choose_translation_model(
         return;
     };
 
-    {
-        let mut state = state.borrow_mut();
-        state.translation_enabled = true;
-        state.translation_ready = false;
+    state.borrow_mut().translation_ready = false;
+    let mut bindings = state.borrow().hotkeys.clone();
+    let mut shortcut_refused = false;
+    if !bindings.translate.enabled {
+        // The switch on the Translation page and the shortcut are one setting.
+        bindings.translate.enabled = true;
+        shortcut_refused = !submit_hotkey_bindings(settings_weak, state, workers, bindings);
     }
     let command = if model.installed {
         TranslationWorkerCommand::SelectModel {
@@ -1793,20 +1865,19 @@ fn choose_translation_model(
         );
     } else {
         state.borrow_mut().translation_reload_on_next_use = false;
-        set_indicator_status(
-            settings_weak,
-            if model.installed {
-                text(
-                    active_locale(state.borrow().ui_locale),
-                    UiText::LoadingSelectedTranslationModel,
-                )
+        // The model row shows the download. Nothing else says that the shortcut
+        // stayed off.
+        if !shortcut_refused {
+            let message = if model.installed {
+                UiText::LoadingSelectedTranslationModel
             } else {
-                text(
-                    active_locale(state.borrow().ui_locale),
-                    UiText::DownloadingTranslationModel,
-                )
-            },
-        );
+                UiText::DownloadingTranslationModel
+            };
+            set_indicator_status(
+                settings_weak,
+                text(active_locale(state.borrow().ui_locale), message),
+            );
+        }
     }
     let _ = save_settings(&state.borrow());
     sync_action_settings(settings_weak, state);
@@ -1999,6 +2070,8 @@ pub(crate) fn wire_settings(
     recording_overlays: &RecordingOverlays,
     indicator_animation: &Rc<RefCell<IndicatorAnimation>>,
 ) {
+    crate::words_view::install(settings, state, workers);
+    crate::files_view::install(settings, state, workers);
     // Capturing a chord and applying it are separate user decisions. The old
     // path submitted the first non-modifier key immediately, leaving no field
     // to confirm what was captured and no Save action to make the boundary
@@ -2065,15 +2138,22 @@ pub(crate) fn wire_settings(
                 {
                     return;
                 }
+                // The switch replaces the process that holds the recording.
+                if app.speech_worker_is_in_use() {
+                    let locale = active_locale(app.ui_locale);
+                    drop(app);
+                    set_status_problem(&settings_weak, text(locale, UiText::FinishDictationFirst));
+                    sync_action_settings(&settings_weak, &state);
+                    return;
+                }
             }
             match workers.switch_speech_backend(preference) {
                 Ok(active) => {
                     let initialization = {
                         let mut state = state.borrow_mut();
+                        state.forget_speech_worker();
                         state.speech_backend_preference = preference;
                         state.speech_backend_active = Some(active);
-                        state.speech_worker_ready = false;
-                        state.speech_ready = false;
                         crate::initialize_speech_worker(&workers, &state)
                     };
                     let _ = save_settings(&state.borrow());
@@ -2939,6 +3019,7 @@ pub(crate) fn wire_settings(
                         HotkeyAction::CorrectLayout => text(locale, UiText::CorrectLayout),
                         HotkeyAction::Translate => text(locale, UiText::ActOnSelectionAction),
                         HotkeyAction::ScreenTranslate => text(locale, UiText::ScreenTranslation),
+                        HotkeyAction::Rewrite => text(locale, UiText::RewriteAction),
                         HotkeyAction::PauseResume => text(locale, UiText::PauseResumeAction),
                     }
                     .into(),
@@ -3011,6 +3092,20 @@ pub(crate) fn wire_settings(
         settings
             .window()
             .on_winit_window_event(move |_, event| handler(event));
+    }
+    {
+        let settings_weak = settings.as_weak();
+        let state = Rc::clone(state);
+        let workers = Rc::clone(workers);
+        settings.on_set_recording_mode(move |value| {
+            let tap_to_record = value == "tap";
+            state.borrow_mut().tap_to_record = tap_to_record;
+            let _ = workers
+                .input
+                .send(&InputHostCommand::SetRecordingMode { tap_to_record });
+            let _ = save_settings(&state.borrow());
+            sync_action_settings(&settings_weak, &state);
+        });
     }
     {
         let settings_weak = settings.as_weak();
@@ -3107,6 +3202,15 @@ pub(crate) fn wire_settings(
                     state.translation_primary_language = previous;
                 }
             }
+            let _ = save_settings(&state.borrow());
+            sync_action_settings(&settings_weak, &state);
+        });
+    }
+    {
+        let settings_weak = settings.as_weak();
+        let state = Rc::clone(state);
+        settings.on_set_selection_english_to_russian(move |enabled| {
+            state.borrow_mut().selection_english_to_russian = enabled;
             let _ = save_settings(&state.borrow());
             sync_action_settings(&settings_weak, &state);
         });
@@ -3266,6 +3370,7 @@ pub(crate) fn wire_chooser(
                 pending.request_id,
                 pending.target,
                 candidate.text.clone(),
+                None,
             );
         });
     }
@@ -3275,20 +3380,7 @@ pub(crate) fn wire_chooser(
         let workers = Rc::clone(workers);
         let presenter = presenter.clone();
         chooser.on_cancel(move || {
-            let pending = state.borrow_mut().pending_selection.take();
-            if let Some(pending) = pending {
-                state
-                    .borrow_mut()
-                    .selection_release_gates
-                    .remove(&pending.request_id);
-                let _ = workers.input.send(&InputHostCommand::CancelSelection {
-                    request_id: pending.request_id,
-                });
-            }
-            if let Some(chooser) = chooser_weak.upgrade() {
-                chooser.set_prepared(false);
-                presenter.retire(chooser.window(), "cancelled");
-            }
+            close_layout_chooser(&chooser_weak, &presenter, &state, &workers, "cancelled");
         });
     }
 }
@@ -3343,6 +3435,7 @@ pub(crate) fn wire_action_palette(
         let chooser = chooser.as_weak();
         let settings = settings.as_weak();
         let state = Rc::clone(state);
+        let workers = Rc::clone(workers);
         let palette_presenter = palette_presenter.clone();
         let chooser_presenter = chooser_presenter.clone();
         palette.on_correct_layout(move || {
@@ -3362,6 +3455,7 @@ pub(crate) fn wire_action_palette(
                 &chooser,
                 &chooser_presenter,
                 &state,
+                &workers,
             );
         });
     }
@@ -3371,20 +3465,7 @@ pub(crate) fn wire_action_palette(
         let workers = Rc::clone(workers);
         let presenter = palette_presenter.clone();
         palette.on_cancel(move || {
-            let pending = state.borrow_mut().pending_text_action.take();
-            if let Some(pending) = pending {
-                state
-                    .borrow_mut()
-                    .selection_release_gates
-                    .remove(&pending.request_id);
-                let _ = workers.input.send(&InputHostCommand::CancelSelection {
-                    request_id: pending.request_id,
-                });
-            }
-            if let Some(palette) = palette_weak.upgrade() {
-                palette.set_prepared(false);
-                presenter.retire(palette.window(), "cancelled");
-            }
+            close_action_palette(&palette_weak, &presenter, &state, &workers, "cancelled");
         });
     }
 }
@@ -3856,8 +3937,9 @@ mod hotkey_capture_tests {
         assert_eq!(hotkey_action_at(2), Some(HotkeyAction::CorrectLayout));
         assert_eq!(hotkey_action_at(3), Some(HotkeyAction::Translate));
         assert_eq!(hotkey_action_at(4), Some(HotkeyAction::ScreenTranslate));
-        assert_eq!(hotkey_action_at(5), Some(HotkeyAction::PauseResume));
-        assert_eq!(hotkey_action_at(6), None);
+        assert_eq!(hotkey_action_at(5), Some(HotkeyAction::Rewrite));
+        assert_eq!(hotkey_action_at(6), Some(HotkeyAction::PauseResume));
+        assert_eq!(hotkey_action_at(7), None);
         assert!(visible_hotkey_actions().contains(&HotkeyAction::ScreenTranslate));
     }
 
@@ -3909,7 +3991,7 @@ mod hotkey_capture_tests {
         assert!(row.locked_reason.is_empty());
         assert_eq!(
             hotkeys_summary(&state),
-            format!("Shortcuts active: 4 of {}", visible_hotkey_actions().len())
+            format!("Shortcuts active: 5 of {}", visible_hotkey_actions().len())
         );
     }
 
@@ -3937,7 +4019,7 @@ mod hotkey_capture_tests {
         assert!(row.enabled);
         assert_eq!(
             hotkeys_summary(&state),
-            format!("Shortcuts active: 5 of {}", visible_hotkey_actions().len())
+            format!("Shortcuts active: 6 of {}", visible_hotkey_actions().len())
         );
     }
 
@@ -5105,7 +5187,7 @@ mod winit_scroll_routing_tests {
             ));
             settings.window().take_snapshot().unwrap();
             let marker_y = || {
-                ElementHandle::find_by_accessible_label(&settings, "Models")
+                ElementHandle::find_by_accessible_label(&settings, "Words")
                     .next()
                     .unwrap()
                     .absolute_position()

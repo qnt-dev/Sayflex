@@ -5,7 +5,10 @@ use std::{
 };
 
 use anyhow::Result;
-use rust_protocol::{SpeechWorkerEvent, Transcript};
+use rust_app_core::{dictation_words::WordReplacements, filler_words};
+use rust_protocol::{
+    FileSegment, FileTranscriptionFailure, FillerCleanup, RequestId, SpeechWorkerEvent, Transcript,
+};
 
 use crate::{history::HistoryStore, transcription_mailbox::SessionPublicationGuard};
 
@@ -20,6 +23,19 @@ pub enum HistoryCommand {
     },
     SetEnabled {
         enabled: bool,
+    },
+    /// Every finished dictation passes here, from the local model and from any
+    /// service, before it is published and saved.
+    SetReplacements(WordReplacements),
+    SetFillerCleanup(FillerCleanup),
+    /// The transcript of a file. It gets the same corrections as a dictation
+    /// and is not kept.
+    PublishFile {
+        request_id: RequestId,
+        language: String,
+        duration_ms: u64,
+        complete: bool,
+        segments: Vec<FileSegment>,
     },
     Clear,
     #[cfg(test)]
@@ -116,6 +132,8 @@ pub fn start(path: PathBuf, events: Sender<SpeechWorkerEvent>) -> Result<History
         });
     }
     let mut enabled = true;
+    let mut replacements = WordReplacements::default();
+    let mut filler_cleanup = FillerCleanup::default();
     let (commands, receiver) = mpsc::channel();
     let thread = thread::Builder::new()
         .name("speech-history-writer".to_owned())
@@ -124,11 +142,55 @@ pub fn start(path: PathBuf, events: Sender<SpeechWorkerEvent>) -> Result<History
             let mut clear_pause: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)> = None;
             for command in receiver {
                 match command {
+                    HistoryCommand::SetReplacements(next) => replacements = next,
+                    HistoryCommand::SetFillerCleanup(level) => filler_cleanup = level,
+                    HistoryCommand::PublishFile {
+                        request_id,
+                        language,
+                        duration_ms,
+                        complete,
+                        mut segments,
+                    } => {
+                        // Whisper also parts sentences, so a segment is read
+                        // together with the end of the one before it.
+                        let mut before = None;
+                        segments.retain_mut(|segment| {
+                            let text = replacements.apply(&segment.text);
+                            let last = text.trim_end().chars().next_back();
+                            let cleaned =
+                                filler_words::clean_part(&text, &language, filler_cleanup, before);
+                            before = last.or(before);
+                            segment.text = cleaned.unwrap_or_default();
+                            !segment.text.trim().is_empty()
+                        });
+                        let _ = events.send(if segments.is_empty() {
+                            SpeechWorkerEvent::FileTranscriptionFailed {
+                                request_id,
+                                failure: FileTranscriptionFailure::NoSpeech,
+                                message: "only hesitations were recognized".to_owned(),
+                            }
+                        } else {
+                            SpeechWorkerEvent::FileTranscribed {
+                                request_id,
+                                language,
+                                duration_ms,
+                                complete,
+                                segments,
+                            }
+                        });
+                    }
                     HistoryCommand::Complete {
-                        transcript,
+                        mut transcript,
                         created_unix_ms,
                         publication,
                     } => {
+                        // A taught word may look like a hesitation, so the
+                        // user's own words are put in place first.
+                        transcript.text = filler_words::clean(
+                            &replacements.apply(&transcript.text),
+                            &transcript.language,
+                            filler_cleanup,
+                        );
                         // Publish before this command's disk write, but after every
                         // earlier history command. Immediate shutdown still joins
                         // this append, while Cancel can win until publication.

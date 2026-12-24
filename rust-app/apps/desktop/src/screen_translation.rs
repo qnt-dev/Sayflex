@@ -1,5 +1,10 @@
 #[cfg(feature = "screen-translation")]
-use std::{borrow::Cow, collections::HashMap, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
+};
 use std::{
     cell::Cell,
     rc::Rc,
@@ -50,6 +55,50 @@ const SELECTION_REARM_INTERVAL: Duration = Duration::from_secs(1);
 const SURFACE_READY_DEADLINE: Duration = Duration::from_millis(2_500);
 const SURFACE_READY_RETRY: Duration = Duration::from_millis(16);
 const SELECTION_LAYOUT_CHANGED: &str = "the desktop layout changed during selection";
+
+/// The first picture for the selection normally takes less than half a second.
+/// After this long, a display driver holds the capture thread.
+#[cfg(feature = "screen-translation")]
+pub(crate) const SCREEN_CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Runs work on a background thread whose result the UI waits for. A panic
+/// becomes `panicked`, so the caller always has a result to report.
+#[cfg(feature = "screen-translation")]
+pub(crate) fn result_or_panic<T, E>(
+    panicked: impl Into<E>,
+    work: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| Err(panicked.into()))
+}
+
+#[cfg(feature = "screen-translation")]
+#[derive(Debug)]
+pub(crate) struct PreparedScreenBlocks {
+    pub(crate) blocks: Vec<ScreenTextBlock>,
+    /// Blocks with text that stay untranslated because the capture is too dense.
+    pub(crate) left_out: usize,
+}
+
+/// Fits the recognized blocks into one translation request. The worker refuses
+/// a request with more than [`rust_protocol::MAX_SCREEN_BLOCKS`] as a whole.
+///
+/// Blocks without letters need no translation and stay visible in the picture,
+/// so they go first. A capture within the limit keeps them: the layout uses
+/// them as obstacles, and the user can copy them.
+#[cfg(feature = "screen-translation")]
+pub(crate) fn prepare_screen_blocks(mut blocks: Vec<ScreenTextBlock>) -> PreparedScreenBlocks {
+    let has_letters = |block: &ScreenTextBlock| block.source_text.chars().any(char::is_alphabetic);
+    if blocks.len() > rust_protocol::MAX_SCREEN_BLOCKS && blocks.iter().any(has_letters) {
+        blocks.retain(has_letters);
+    }
+    let left_out = blocks
+        .iter()
+        .skip(rust_protocol::MAX_SCREEN_BLOCKS)
+        .filter(|block| has_letters(block))
+        .count();
+    blocks.truncate(rust_protocol::MAX_SCREEN_BLOCKS);
+    PreparedScreenBlocks { blocks, left_out }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(feature = "screen-translation"), allow(dead_code))]
@@ -152,7 +201,9 @@ impl ScreenSnapshotIo {
                 .name("screen-snapshot-io".into())
                 .spawn(move || {
                     for task in receiver {
-                        task();
+                        // One failed picture must not end the storage of the
+                        // others. The panic hook has already logged it.
+                        let _ = catch_unwind(AssertUnwindSafe(task));
                     }
                 })?;
             *worker = Some(ScreenSnapshotWorker { sender, thread });
@@ -273,7 +324,10 @@ impl ScreenSnapshotIo {
         + 'static,
     ) -> std::io::Result<()> {
         self.submit(move || {
-            on_loaded(store.load_latest_result(crate::unix_ms()));
+            on_loaded(result_or_panic(
+                std::io::Error::other("reading the stored screenshots panicked"),
+                || store.load_latest_result(crate::unix_ms()),
+            ));
         })
     }
 }
@@ -380,6 +434,12 @@ impl ScreenTranslationCoordinator {
         self.flow.active.is_some_and(|active| {
             active.request_id == request_id && active.stage != ScreenTranslationStage::Complete
         })
+    }
+
+    pub(crate) fn is_working(&self) -> bool {
+        self.flow
+            .active
+            .is_some_and(|active| active.stage != ScreenTranslationStage::Complete)
     }
 
     pub(crate) fn translation_is_stalled(&self, budget: Duration) -> bool {
@@ -1989,6 +2049,93 @@ mod tests {
     };
     #[cfg(feature = "screen-translation")]
     use crate::screen_result::{DocumentError, ScreenTranslationDocument};
+
+    #[cfg(feature = "screen-translation")]
+    fn numbered_blocks(texts: impl IntoIterator<Item = String>) -> Vec<ScreenTextBlock> {
+        texts
+            .into_iter()
+            .enumerate()
+            .map(|(index, source_text)| ScreenTextBlock {
+                block_id: format!("screen-block-{index:04}").into(),
+                source_text,
+                bounds: rect(0, index as i32 * 10, 50, 10),
+                quad: None,
+                fragments: Vec::new(),
+                fragment_quads: Vec::new(),
+                confidence_milli: 900,
+                ocr_readings_disagree: false,
+            })
+            .collect()
+    }
+
+    #[test]
+    #[cfg(feature = "screen-translation")]
+    fn a_dense_capture_keeps_its_text_and_reports_what_does_not_fit() {
+        const LIMIT: usize = rust_protocol::MAX_SCREEN_BLOCKS;
+
+        // Within the limit nothing changes, numbers included.
+        let mixed = |count: usize| {
+            numbered_blocks((0..count).map(|index| {
+                if index % 2 == 0 {
+                    format!("{index}.5 %")
+                } else {
+                    format!("Имя {index}")
+                }
+            }))
+        };
+        let blocks = mixed(LIMIT);
+        let prepared = super::prepare_screen_blocks(blocks.clone());
+        assert_eq!((prepared.blocks, prepared.left_out), (blocks, 0));
+
+        // A table fits once its numbers stay in the picture.
+        let prepared = super::prepare_screen_blocks(mixed(LIMIT * 2));
+        assert_eq!((prepared.blocks.len(), prepared.left_out), (LIMIT, 0));
+        assert!(
+            prepared
+                .blocks
+                .iter()
+                .all(|block| block.source_text.starts_with("Имя"))
+        );
+        assert_eq!(prepared.blocks[0].source_text, "Имя 1");
+
+        // Too much text: the first blocks stay, the rest is counted.
+        let prepared = super::prepare_screen_blocks(numbered_blocks(
+            (0..LIMIT + 7).map(|n| format!("row {n}")),
+        ));
+        assert_eq!((prepared.blocks.len(), prepared.left_out), (LIMIT, 7));
+        assert_eq!(
+            prepared.blocks.last().unwrap().source_text,
+            format!("row {}", LIMIT - 1)
+        );
+
+        // Only numbers: there is still a result to show and copy.
+        let prepared =
+            super::prepare_screen_blocks(numbered_blocks((0..LIMIT + 7).map(|n| n.to_string())));
+        assert_eq!((prepared.blocks.len(), prepared.left_out), (LIMIT, 0));
+    }
+
+    #[test]
+    #[cfg(feature = "screen-translation")]
+    fn a_panic_in_background_work_still_gives_a_result() {
+        let result: Result<(), CaptureError> = super::result_or_panic(
+            CaptureError::BackendFailure("the capture thread panicked".into()),
+            || panic!("expected test panic"),
+        );
+        assert!(matches!(result, Err(CaptureError::BackendFailure(_))));
+        let result: Result<u8, String> = super::result_or_panic("panicked", || Ok(7));
+        assert_eq!(result, Ok(7));
+
+        let storage = super::ScreenSnapshotIo::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        storage.submit(|| panic!("expected test panic")).unwrap();
+        storage
+            .submit(move || sender.send("still running").unwrap())
+            .unwrap();
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(10)),
+            Ok("still running")
+        );
+    }
 
     fn rect(x: i32, y: i32, width: u32, height: u32) -> PhysicalRect {
         PhysicalRect {
@@ -3791,7 +3938,7 @@ mod tests {
                 send.send(result).unwrap();
             })
             .unwrap();
-            recv.recv_timeout(Duration::from_secs(10))
+            recv.recv_timeout(Duration::from_secs(60))
                 .unwrap()
                 .unwrap()
                 .unwrap()

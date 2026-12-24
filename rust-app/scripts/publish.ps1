@@ -723,6 +723,18 @@ only %LOCALAPPDATA%\SayFlex-Test-Nvidia. Do not delete %LOCALAPPDATA%\SayFlex.
             $buildManifest.source_snapshot = $sourceSnapshot
             Assert-TestNvidiaPayload -AppDirectory $output -Manifest ([pscustomobject]$buildManifest)
         }
+        else {
+            # The build takes most of an hour. A file edited meanwhile would be
+            # in the payload while the manifest names a commit without it.
+            $dirty = @(& git -C $rustRoot status --porcelain)
+            if ($LASTEXITCODE -ne 0 -or $dirty.Count -ne 0) {
+                throw 'The worktree changed during the build. The payload does not match the recorded commit.'
+            }
+            $builtCommit = (& git -C $rustRoot rev-parse HEAD).Trim()
+            if ($LASTEXITCODE -ne 0 -or $builtCommit -ne $gitCommit) {
+                throw 'HEAD moved during the build. The payload does not match the recorded commit.'
+            }
+        }
         $buildManifest | ConvertTo-Json -Depth 8 |
             Set-Content -LiteralPath (Join-Path $output 'build-manifest.json') -Encoding utf8
 

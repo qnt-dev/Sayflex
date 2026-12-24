@@ -80,11 +80,11 @@ use settings_document::{
     save_settings,
 };
 use settings_view::{
-    effective_hotkey_bindings, precreate_action_windows, prepend_history_row, set_indicator_status,
-    set_runtime_status, set_status_problem, show_layout_chooser, sync_action_settings,
-    sync_history, sync_hotkey_capture_status, sync_models, sync_output_mode,
-    sync_translation_models, wire_action_palette, wire_chooser, wire_settings, wire_translator,
-    wire_tray,
+    close_action_palette, effective_hotkey_bindings, precreate_action_windows, prepend_history_row,
+    release_selection, set_indicator_status, set_runtime_status, set_status_problem,
+    show_layout_chooser, sync_action_settings, sync_history, sync_hotkey_capture_status,
+    sync_models, sync_output_mode, sync_translation_models, wire_action_palette, wire_chooser,
+    wire_settings, wire_translator, wire_tray,
 };
 use slint::winit_030::{
     WinitWindowAccessor,
@@ -121,6 +121,8 @@ use worker_supervisor::{
 
 mod cuda_activation;
 mod cuda_setup;
+mod dictation_notice;
+mod files_view;
 mod first_run;
 mod flow_sphere;
 #[cfg(feature = "screen-translation")]
@@ -128,6 +130,7 @@ mod glossary_view;
 mod insertion_notice;
 mod installer_locale;
 mod localization;
+mod microphone_notice;
 #[cfg(feature = "screen-translation")]
 mod ocr_wire;
 mod overlay_presenter;
@@ -135,6 +138,7 @@ mod preview_modes;
 mod providers_view;
 mod pulse_matrix;
 mod resource_view;
+mod rewrite;
 #[cfg(feature = "screen-translation")]
 mod screen_geometry;
 #[cfg(feature = "screen-translation")]
@@ -170,8 +174,10 @@ mod translation_view;
 mod translator_copy;
 mod translator_direction;
 mod translator_status;
+mod updates_view;
 mod visualizer;
 mod wheel_scroll;
+mod words_view;
 mod worker_supervisor;
 
 #[cfg(feature = "screen-translation")]
@@ -259,6 +265,10 @@ fn take_audio_level() -> Option<AudioLevelFrame> {
 }
 
 enum RuntimeEvent {
+    /// A key stayed down, so the selected text could not be replaced.
+    ReplacementBlocked {
+        request_id: RequestId,
+    },
     Input {
         instance_id: u64,
         event: InputHostEvent,
@@ -269,6 +279,9 @@ enum RuntimeEvent {
         instance_id: u64,
         event: SpeechWorkerEvent,
     },
+    MediaFileChosen(std::path::PathBuf),
+    Update(updates_view::UpdateEvent),
+    FileDialog(files_view::DialogResult),
     /// A coalesced microphone frame is waiting in `LATEST_AUDIO_LEVEL`.
     SpeechAudioLevel {
         instance_id: u64,
@@ -352,6 +365,13 @@ enum RuntimeEvent {
     ScreenDeleteImageRequested {
         window_handle: u64,
     },
+    /// The user chose a file for a PNG, or closed the question.
+    #[cfg(feature = "screen-translation")]
+    ScreenSaveAnswered {
+        request_id: RequestId,
+        saving: bool,
+        notice: String,
+    },
     #[cfg(feature = "screen-translation")]
     StoredScreenshotSaved {
         request_id: RequestId,
@@ -406,9 +426,12 @@ enum RuntimeEvent {
     #[cfg(feature = "screen-translation")]
     ScreenCapturePrepared {
         request_id: RequestId,
-        physical_capture: overlay_presenter::PhysicalCapture,
+        /// `None` when the capture took too long and its hold ended early.
+        physical_capture: Option<overlay_presenter::PhysicalCapture>,
         result: Result<PreparedScreenCapture, rust_platform_windows::screen_capture::CaptureError>,
     },
+    #[cfg(feature = "screen-translation")]
+    ScreenCaptureOverdue(RequestId),
     #[cfg(feature = "screen-translation")]
     ScreenOcrPrepared {
         request_id: RequestId,
@@ -508,10 +531,14 @@ struct RuntimeUi {
     #[cfg(feature = "screen-translation")]
     screen_result_windows: Rc<RefCell<ScreenResultWindowRegistry>>,
     translator: slint::Weak<TranslatorWindow>,
+    tray: slint::Weak<AppTray>,
     state: Rc<RefCell<AppState>>,
     workers: Rc<Workers>,
     indicator_animation: Rc<RefCell<IndicatorAnimation>>,
     insertion_notice: Rc<insertion_notice::InsertionNoticeController>,
+    microphone_notice: Rc<microphone_notice::MicrophoneNoticeController>,
+    dictation_notice: Rc<dictation_notice::DictationNoticeController>,
+    rewrite: Rc<rewrite::RewriteController>,
     screen_selection: Rc<RefCell<DesktopScreenSelectionCoordinator>>,
     screen_translation: Rc<RefCell<ScreenTranslationCoordinator>>,
     #[cfg(feature = "screen-translation")]
@@ -525,6 +552,9 @@ struct RuntimeUi {
     screenshot_store: Option<Arc<ScreenshotStore>>,
     #[cfg(feature = "screen-translation")]
     screen_snapshot_io: Rc<ScreenSnapshotIo>,
+    /// The request that recognized more blocks than one translation takes.
+    #[cfg(feature = "screen-translation")]
+    dense_captures: RefCell<HashSet<RequestId>>,
     #[cfg(all(feature = "inspect", feature = "screen-translation"))]
     screen_replay: Option<Rc<RefCell<ScreenReplayProbe>>>,
 }
@@ -906,6 +936,13 @@ fn confirm_queued_model_install(runtime: &RuntimeUi) {
     ));
 }
 
+struct PendingReplacement {
+    request_id: RequestId,
+    text: String,
+    /// What must still be selected, where the text came from a selection.
+    expected: Option<String>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum SelectionReleaseGate {
     Pending,
@@ -937,6 +974,16 @@ struct ScreenTranslationRequest {
 }
 
 const TRANSLATION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// How long the translation process may stay silent about one text. The local
+/// engine allows itself 30 ms more per character of a long text, up to its
+/// limit of 32,000 (`translation_operation_timeout`), and ends the request
+/// itself. This stays a minute behind it.
+fn translation_deadline(text: &str) -> std::time::Duration {
+    let extra = text.chars().count().min(32_000).saturating_sub(4_000);
+    TRANSLATION_DEADLINE + std::time::Duration::from_millis(30 * extra as u64)
+}
+
 const SPEECH_CAPTURE_REPLY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1069,6 +1116,13 @@ struct AppState {
     fast_release_previews: bool,
     /// Type dictation instead of pasting it through the clipboard.
     avoid_clipboard_insertion: bool,
+    /// A short press of the dictation shortcut records until the next press.
+    tap_to_record: bool,
+    dictation_words: Vec<rust_protocol::DictationWord>,
+    filler_cleanup: rust_protocol::FillerCleanup,
+    files: files_view::Files,
+    check_for_updates: bool,
+    updates: updates_view::Updates,
     visualizer_style: VisualizerStyle,
     circular_spectrum_palette: CircularSpectrumPalette,
     broadcast_mic_palette: BroadcastMicPalette,
@@ -1099,6 +1153,9 @@ struct AppState {
     speech_reload_on_next_use: bool,
     speech_unloading: bool,
     indicator_session: Option<SessionId>,
+    /// The dictation whose shortcut gesture the input host still considers
+    /// open. It may outlive the recording: see `release_ended_dictation`.
+    open_gesture_session: Option<SessionId>,
     speech_capture_wait: Option<SpeechCaptureWait>,
     active_visualizer_style: Option<VisualizerStyle>,
     release_started: HashMap<SessionId, Instant>,
@@ -1126,6 +1183,7 @@ struct AppState {
     translation_blur_radius: u32,
     translation_primary_language: TranslationLanguage,
     translation_secondary_language: TranslationLanguage,
+    selection_english_to_russian: bool,
     screen_translation_target_language: Option<TranslationLanguage>,
     text_action_mode: TextActionMode,
     translation_delivery: TranslationDelivery,
@@ -1138,6 +1196,8 @@ struct AppState {
     pending_text_action: Option<PendingTextAction>,
     pending_selection_captures: HashMap<RequestId, u64>,
     selection_release_gates: HashMap<RequestId, SelectionReleaseGate>,
+    /// The text on its way into the selection, kept until it has arrived.
+    replacement: Option<PendingReplacement>,
     pending_translations: HashMap<RequestId, PendingTranslation>,
     translator_copy: translator_copy::TranslatorCopy,
     translator_direction: translator_direction::TranslatorDirection,
@@ -1229,6 +1289,12 @@ impl AppState {
             dictation_language: saved_settings.dictation_language,
             fast_release_previews: saved_settings.fast_release_previews,
             avoid_clipboard_insertion: saved_settings.avoid_clipboard_insertion,
+            tap_to_record: saved_settings.tap_to_record,
+            dictation_words: saved_settings.dictation_words.clone(),
+            filler_cleanup: saved_settings.filler_cleanup,
+            files: files_view::Files::default(),
+            check_for_updates: saved_settings.check_for_updates,
+            updates: updates_view::Updates::default(),
             visualizer_style: saved_settings.visualizer_style,
             circular_spectrum_palette: saved_settings.circular_spectrum_palette,
             broadcast_mic_palette: saved_settings.broadcast_mic_palette,
@@ -1248,6 +1314,7 @@ impl AppState {
             speech_reload_on_next_use: false,
             speech_unloading: false,
             indicator_session: None,
+            open_gesture_session: None,
             speech_capture_wait: None,
             active_visualizer_style: None,
             release_started: HashMap::new(),
@@ -1271,12 +1338,14 @@ impl AppState {
             translation_blur_radius: saved_settings.translation_blur_radius,
             translation_primary_language: saved_settings.translation_primary_language,
             translation_secondary_language: saved_settings.translation_secondary_language,
+            selection_english_to_russian: saved_settings.selection_english_to_russian,
             screen_translation_target_language: saved_settings.screen_translation_target_language,
             text_action_mode: saved_settings.text_action_mode,
             translation_delivery: saved_settings.translation_delivery,
             pending_text_action: None,
             pending_selection_captures: HashMap::new(),
             selection_release_gates: HashMap::new(),
+            replacement: None,
             pending_translations: HashMap::new(),
             translator_copy: translator_copy::TranslatorCopy::default(),
             translator_direction: translator_direction::TranslatorDirection::default(),
@@ -1419,6 +1488,63 @@ impl AppState {
                 && self.speech_waits_for_local()
                 && failure.catalog_id == self.selected_model_id
         })
+    }
+
+    /// Whether replacing the speech process now would lose something.
+    fn translation_model_is_downloading(&self) -> bool {
+        self.translation_models
+            .iter()
+            .any(|model| self.downloads.contains_key(&model.catalog_id))
+    }
+
+    fn speech_worker_is_in_use(&self) -> bool {
+        self.registry.has_pending_work()
+            || self.indicator_session.is_some()
+            || !self.downloads.is_empty()
+            || self.speech_unloading
+            || self.files.is_active()
+    }
+
+    /// The speech process is gone or was replaced. Nothing it still owed will
+    /// arrive: no transcript, no download progress, no answer about a model.
+    fn forget_speech_worker(&mut self) {
+        self.speech_worker_ready = false;
+        self.speech_ready = false;
+        self.speech_loaded_model_id = None;
+        self.speech_reload_on_next_use = false;
+        self.speech_unloading = false;
+        self.speech_capture_wait = None;
+        self.speech_processing_watchdog = Default::default();
+        self.files.worker_lost();
+        for model in &self.models {
+            self.downloads.remove(&model.catalog_id);
+            self.removing_models.remove(&model.catalog_id);
+        }
+        // Older recordings that have already yielded their indicator to
+        // another session cannot be finished either.
+        let orphaned: Vec<_> = self
+            .release_started
+            .keys()
+            .copied()
+            .filter(|id| self.registry.phase(*id) == Some(SessionPhase::Processing))
+            .collect();
+        for session_id in orphaned {
+            let _ = self.registry.fail(session_id);
+            self.targets.remove(&session_id);
+            self.release_started.remove(&session_id);
+            self.pending_insert_last
+                .take_if(|pending| pending.session_id == Some(session_id));
+        }
+    }
+
+    /// Ends the dictation that owns the overlay, without a transcript.
+    fn end_active_dictation(&mut self) -> Option<SessionId> {
+        self.active_visualizer_style = None;
+        let session_id = self.indicator_session.take()?;
+        let _ = self.registry.fail(session_id);
+        self.targets.remove(&session_id);
+        self.release_started.remove(&session_id);
+        Some(session_id)
     }
 
     fn expect_speech_capture_reply(
@@ -1626,6 +1752,16 @@ impl AppState {
             .map(|wait| wait.request)
     }
 
+    /// Whether the text of the newest dictation is still to come.
+    fn dictation_in_progress(&self) -> bool {
+        self.registry
+            .latest_session()
+            .and_then(|session_id| self.registry.phase(session_id))
+            .is_some_and(|phase| {
+                matches!(phase, SessionPhase::Listening | SessionPhase::Processing)
+            })
+    }
+
     fn latest_transcript(&self) -> Option<&Transcript> {
         self.registry
             .latest_transcript()
@@ -1758,6 +1894,9 @@ fn diagnostic_launch_argument(argument: &str) -> bool {
             | "--indicator-preview-live"
             | "--action-preview"
             | "--insertion-notice-preview"
+            | "--microphone-notice-preview"
+            | "--rewrite-notice-preview"
+            | "--rewrite-message-preview"
             | "--translation-preview"
             | "--layout-preview"
             | "--first-run-preview"
@@ -1846,6 +1985,17 @@ fn run_desktop() -> Result<(), Box<dyn Error>> {
     }
     if env::args().any(|argument| argument == "--insertion-notice-preview") {
         return preview_modes::run_insertion_notice_preview();
+    }
+    if env::args().any(|argument| argument == "--microphone-notice-preview") {
+        return preview_modes::run_microphone_notice_preview();
+    }
+    if env::args().any(|argument| argument == "--rewrite-notice-preview") {
+        return preview_modes::run_rewrite_notice_preview();
+    }
+    if let Some(argument) =
+        env::args().find(|argument| argument.starts_with("--rewrite-message-preview"))
+    {
+        return preview_modes::run_rewrite_message_preview(argument.ends_with("=working"));
     }
     if let Some(long_text) = translation_preview_mode() {
         return run_translation_preview(long_text);
@@ -2209,6 +2359,7 @@ fn run_desktop() -> Result<(), Box<dyn Error>> {
         settings_view::sync_glossary(&settings.as_weak(), &glossary_view.borrow());
     }
     wire_tray(&tray, &settings, &translator, &state, &workers);
+    let _update_timers = updates_view::install_page(&settings, &tray, &state);
     wire_chooser(&chooser, &chooser_presenter, &state, &workers);
     wire_action_palette(
         &action_palette,
@@ -2286,6 +2437,17 @@ fn run_desktop() -> Result<(), Box<dyn Error>> {
             std::time::Duration::from_secs(5),
             move || {
                 let now = Instant::now();
+                let stall_file = {
+                    let mut state = state.borrow_mut();
+                    // Ending the process would also end these.
+                    let busy = state.indicator_session.is_some()
+                        || state.registry.has_pending_work()
+                        || state
+                            .models
+                            .iter()
+                            .any(|model| state.downloads.contains_key(&model.catalog_id));
+                    state.files.is_stalled(now, busy)
+                };
                 let (stall_speech, stall_text, model_wait_timed_out, speech_model_can_recover) = {
                     let state = state.borrow();
                     let stalled_capture = state.stalled_speech_capture(now);
@@ -2307,12 +2469,13 @@ fn run_desktop() -> Result<(), Box<dyn Error>> {
                                     && state.registry.phase(*id) == Some(SessionPhase::Processing)
                             })
                         });
-                    let text = state
-                        .pending_translations
-                        .values()
-                        .any(|pending| pending.started.elapsed() >= TRANSLATION_DEADLINE);
+                    let text = state.pending_translations.values().any(|pending| {
+                        let elapsed = pending.started.elapsed();
+                        elapsed >= TRANSLATION_DEADLINE
+                            && elapsed >= translation_deadline(&pending.source_text)
+                    });
                     (
-                        speech,
+                        speech || stall_file,
                         text,
                         state.model_wait_has_timed_out(now),
                         state.speech_model_recovery_allowed(),
@@ -2321,9 +2484,19 @@ fn run_desktop() -> Result<(), Box<dyn Error>> {
                 if model_wait_timed_out {
                     dispatch_runtime_event(RuntimeEvent::TranslationModelWaitWatchdog);
                 }
-                let stall_screen = screen_translation
-                    .borrow()
-                    .translation_is_stalled(TRANSLATION_DEADLINE);
+                let stall_screen = {
+                    let screen = screen_translation.borrow();
+                    // One long block can take as long as a long text.
+                    #[cfg(feature = "screen-translation")]
+                    let budget = screen
+                        .active_translation_source()
+                        .map_or(TRANSLATION_DEADLINE, |(_, _, text)| {
+                            translation_deadline(&text)
+                        });
+                    #[cfg(not(feature = "screen-translation"))]
+                    let budget = TRANSLATION_DEADLINE;
+                    screen.translation_is_stalled(budget)
+                };
                 for (kind, stalled) in [
                     (WorkerKind::Speech, stall_speech),
                     (WorkerKind::Translation, stall_text || stall_screen),
@@ -2343,6 +2516,9 @@ fn run_desktop() -> Result<(), Box<dyn Error>> {
         );
     }
     let insertion_notice = insertion_notice::InsertionNoticeController::new(&workers)?;
+    let microphone_notice = microphone_notice::MicrophoneNoticeController::new()?;
+    let dictation_notice = dictation_notice::DictationNoticeController::new(settings.as_weak())?;
+    let rewrite = rewrite::RewriteController::new(&state, &workers, settings.as_weak())?;
     install_runtime_handler(RuntimeUi {
         settings: settings.as_weak(),
         recording_overlays: recording_overlays.clone(),
@@ -2354,10 +2530,14 @@ fn run_desktop() -> Result<(), Box<dyn Error>> {
         #[cfg(feature = "screen-translation")]
         screen_result_windows: Rc::clone(&screen_result_windows),
         translator: translator.as_weak(),
+        tray: tray.as_weak(),
         state: Rc::clone(&state),
         workers: Rc::clone(&workers),
         indicator_animation: Rc::clone(&indicator_animation),
         insertion_notice,
+        microphone_notice,
+        dictation_notice,
+        rewrite,
         screen_selection,
         screen_translation,
         #[cfg(feature = "screen-translation")]
@@ -2368,6 +2548,8 @@ fn run_desktop() -> Result<(), Box<dyn Error>> {
         screen_capture_backend,
         #[cfg(feature = "screen-translation")]
         screen_snapshot_io: Rc::new(ScreenSnapshotIo::default()),
+        #[cfg(feature = "screen-translation")]
+        dense_captures: RefCell::default(),
         #[cfg(feature = "screen-translation")]
         screenshot_store: {
             #[cfg(all(feature = "inspect", feature = "screen-translation"))]
@@ -2489,6 +2671,11 @@ fn run_desktop() -> Result<(), Box<dyn Error>> {
 fn configure_ui_backend() -> Result<(), slint::PlatformError> {
     slint::BackendSelector::new()
         .backend_name("winit".into())
+        // The overlays are created hidden while the program starts. An
+        // activating first show put the keyboard focus into one of them, and
+        // whatever the user typed then went nowhere until the next click.
+        // Windows that want the focus ask for it when they are presented.
+        .with_winit_window_attributes_hook(|attributes| attributes.with_active(false))
         .select()
 }
 
@@ -3429,14 +3616,47 @@ fn start_indicator_animation_with_optional_settings_preview(
 }
 
 fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
+    apply_runtime_event(event, runtime);
+    release_ended_dictation(runtime);
+}
+
+/// Tells the input host when a dictation stopped recording for any reason
+/// other than its shortcut: it was refused, reached the time limit, or the
+/// microphone or a worker failed. A hands-free recording has no key release to
+/// report that, so its next press would otherwise count as the end of it.
+fn release_ended_dictation(runtime: &RuntimeUi) {
+    let ended = {
+        let mut state = runtime.state.borrow_mut();
+        let AppState {
+            open_gesture_session,
+            registry,
+            ..
+        } = &mut *state;
+        open_gesture_session
+            .take_if(|session| registry.phase(*session) != Some(SessionPhase::Listening))
+    };
+    if let Some(session_id) = ended {
+        let _ = runtime
+            .workers
+            .input
+            .send(&InputHostCommand::ReleaseDictation { session_id });
+    }
+}
+
+fn apply_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
     let Some(event) = event.filter_current_worker(|kind, instance_id| {
         runtime.workers.is_current_instance(kind, instance_id)
     }) else {
         return;
     };
     match event {
+        RuntimeEvent::ReplacementBlocked { request_id } => {
+            offer_unplaced_replacement(request_id, UiText::InsertFailedModifiersBusy, runtime);
+        }
         RuntimeEvent::Input { event, .. } => {
-            handle_input_event(event, runtime);
+            if !runtime.rewrite.handle_input(&event) {
+                handle_input_event(event, runtime);
+            }
         }
         #[cfg(all(feature = "inspect", feature = "screen-translation"))]
         RuntimeEvent::ScreenReplayTick => drive_screen_replay(runtime),
@@ -3465,6 +3685,25 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
             }
         }
         #[cfg(feature = "screen-translation")]
+        RuntimeEvent::ScreenCaptureOverdue(request_id) => {
+            // The thread may still answer. Its result is stale from now on, and
+            // the next capture does not wait for it.
+            runtime.screen_capture_backend.abandon_stuck_capture();
+            if !runtime.screen_translation.borrow().is_selecting(request_id) {
+                return;
+            }
+            runtime.screen_translation.borrow_mut().complete(request_id);
+            show_screen_translation_outcome(
+                request_id,
+                None,
+                ScreenTranslationOutcome::CaptureUnavailable,
+                runtime,
+            );
+            rust_app_core::diagnostics::log_line(&format!(
+                "screen_translation request={request_id} stage=capture result=overdue"
+            ));
+        }
+        #[cfg(feature = "screen-translation")]
         RuntimeEvent::ScreenCapturePrepared {
             request_id,
             physical_capture,
@@ -3472,6 +3711,8 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
         } => {
             // The physical worker has stopped sampling, including for a stale
             // or failed request. Another worker can still own its own hold.
+            // Without a hold the request was overdue, and the user has heard so.
+            let overdue = physical_capture.is_none();
             drop(physical_capture);
             runtime.screen_capture_backend.expire_reuse_frames();
             let capture_backend = Arc::clone(&runtime.screen_capture_backend);
@@ -3480,7 +3721,7 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
                     + std::time::Duration::from_millis(10),
                 move || capture_backend.expire_reuse_frames(),
             );
-            if !runtime.screen_translation.borrow().is_selecting(request_id) {
+            if overdue || !runtime.screen_translation.borrow().is_selecting(request_id) {
                 rust_app_core::diagnostics::log_line(&format!(
                     "screen_translation request={request_id} stage=capture result=stale_ignored"
                 ));
@@ -3570,6 +3811,35 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
             runtime
                 .workers
                 .observe_speech_model_prepare(instance_id, &event);
+            if let SpeechWorkerEvent::MicrophoneSignal {
+                session_id,
+                silent,
+                microphone,
+            } = &event
+            {
+                if *silent {
+                    let locale = active_locale(runtime.state.borrow().ui_locale);
+                    runtime
+                        .microphone_notice
+                        .show(*session_id, microphone, locale);
+                } else {
+                    runtime.microphone_notice.resolve(*session_id);
+                }
+                return;
+            }
+            let failure = match &event {
+                SpeechWorkerEvent::Failed {
+                    session_id: Some(session_id),
+                    code,
+                    ..
+                } if runtime.state.borrow().indicator_session == Some(*session_id) => {
+                    dictation_notice::failure(code)
+                }
+                _ => None,
+            };
+            let recording_before = runtime.state.borrow().indicator_session.is_some();
+            let backend_failed = matches!(&event, SpeechWorkerEvent::Failed { session_id: None, code, .. }
+                if code == "model_prepare");
             handle_speech_event(
                 event,
                 &runtime.settings,
@@ -3578,6 +3848,23 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
                 &runtime.workers,
                 &runtime.indicator_animation,
             );
+            let recording_lost = backend_failed
+                && recording_before
+                && runtime.state.borrow().indicator_session.is_none();
+            if let Some((reason, remedy)) = failure.or_else(|| {
+                recording_lost.then_some((
+                    UiText::DictationModelFailed,
+                    Some(dictation_notice::Remedy::Models),
+                ))
+            }) {
+                let locale = active_locale(runtime.state.borrow().ui_locale);
+                runtime.dictation_notice.show(
+                    UiText::DictationFailed,
+                    localization::text(locale, reason),
+                    remedy,
+                    locale,
+                );
+            }
         }
         RuntimeEvent::SpeechAudioLevel { instance_id } => {
             let Some(frame) = take_audio_level() else {
@@ -3617,7 +3904,17 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
                         .borrow_mut()
                         .extend_deferred_translation_wait(catalog_id, Instant::now());
                 }
-                handle_translation_event(event, runtime);
+                let handled = runtime.rewrite.handle_translation(&event);
+                if handled {
+                    // Translations may have waited for the model all the time.
+                    let mut state = runtime.state.borrow_mut();
+                    for pending in state.pending_translations.values_mut() {
+                        pending.started = Instant::now();
+                    }
+                }
+                if !handled {
+                    handle_translation_event(event, runtime);
+                }
             }
         }
         #[cfg(feature = "screen-translation")]
@@ -3940,11 +4237,26 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
             previous_notice,
             result,
         } => {
-            finish_prepare_translated_image(request_id, &previous_notice, result, runtime);
+            finish_prepare_translated_image(request_id, previous_notice, result, runtime);
         }
         #[cfg(feature = "screen-translation")]
         RuntimeEvent::ScreenDeleteImageRequested { window_handle } => {
             delete_screen_translation_image(window_handle, runtime);
+        }
+        #[cfg(feature = "screen-translation")]
+        RuntimeEvent::ScreenSaveAnswered {
+            request_id,
+            saving,
+            notice,
+        } => {
+            let slot = runtime
+                .screen_result_windows
+                .borrow()
+                .slot_for_request(request_id);
+            if let Some(slot) = slot {
+                slot.window.set_screen_saving_file(saving);
+                set_screen_action_notice(&slot.window, &notice);
+            }
         }
         #[cfg(feature = "screen-translation")]
         RuntimeEvent::StoredScreenshotSaved { request_id, result } => {
@@ -4019,6 +4331,24 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
         RuntimeEvent::ConfirmQueuedModelInstall => {
             confirm_queued_model_install(runtime);
         }
+        RuntimeEvent::MediaFileChosen(path) => {
+            files_view::start(path, &runtime.settings, &runtime.state, &runtime.workers);
+        }
+        RuntimeEvent::Update(event) => {
+            let busy =
+                runtime.rewrite.is_busy() || runtime.screen_translation.borrow().is_working();
+            updates_view::handle(
+                event,
+                &runtime.settings,
+                &runtime.tray,
+                &runtime.state,
+                &runtime.workers,
+                busy,
+            );
+        }
+        RuntimeEvent::FileDialog(result) => {
+            files_view::dialog_ended(result, &runtime.settings, &runtime.state);
+        }
         RuntimeEvent::TranslationModelWaitWatchdog => {
             fail_waiting_for_translation_model(runtime, ModelWaitFailure::Timeout(Instant::now()));
             if !runtime.workers.translation_preparation_in_progress() {
@@ -4055,10 +4385,19 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
                 ));
                 return;
             }
-            {
-                let mut state = runtime.state.borrow_mut();
-                state.indicator_session = None;
-                state.active_visualizer_style = None;
+            if worker_exit_affects_dictation(kind) {
+                let active = runtime.state.borrow_mut().end_active_dictation();
+                if let Some(session_id) = active {
+                    let _ = runtime
+                        .workers
+                        .speech
+                        .send(&SpeechWorkerCommand::Cancel { session_id });
+                }
+                runtime.indicator_animation.borrow_mut().stop();
+                runtime.recording_overlays.retire_all("worker_error");
+                if let Some(session_id) = active {
+                    report_lost_dictation(kind, session_id, false, runtime);
+                }
             }
             // A worker that has fallen over owes answers it will never send.
             // A key save waiting on one of them would otherwise hold the form
@@ -4080,8 +4419,6 @@ fn handle_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
                     "the worker stopped",
                 );
             }
-            runtime.indicator_animation.borrow_mut().stop();
-            runtime.recording_overlays.retire_all("worker_error");
             if let Some(settings) = runtime.settings.upgrade() {
                 settings.set_runtime_status(state_text(&runtime.state, UiText::WorkerError).into());
             }
@@ -4588,7 +4925,11 @@ fn save_screen_glossary(retry: bool, runtime: &RuntimeUi) {
         source_language: active.source_language,
         target_language: active.target_language,
         example,
-        context: active.context.clone(),
+        // The words around the block are not part of what the user approved.
+        context: SourceContext {
+            nearby_text: None,
+            ..active.context.clone()
+        },
         origin: if corrected {
             GlossaryOrigin::Corrected
         } else {
@@ -4751,12 +5092,10 @@ fn save_screen_translation_file(
         );
         return;
     };
+    let previous_notice = slot.window.get_screen_action_notice().to_string();
     if !translated {
-        match choose_screen_png(&slot, kind) {
-            Ok(Some(destination)) => write_screen_png(&slot, destination, crop, None, runtime),
-            Ok(None) => {}
-            Err(error) => finish_save_screen_translation_file(request_id, Err(error), runtime),
-        }
+        slot.window.set_screen_saving_file(true);
+        save_screen_png(&slot, previous_notice, crop, None, runtime);
         return;
     }
     let displayed_projection = if slot.window.get_screen_view_mode() == 3 {
@@ -4772,7 +5111,6 @@ fn save_screen_translation_file(
     };
     // In ORIG/DUAL the text can be ready without fitting anywhere on the image.
     // Determine actual coverage off the UI thread before asking for a filename.
-    let previous_notice = slot.window.get_screen_action_notice().to_string();
     slot.window.set_screen_saving_file(true);
     set_screen_action_notice(
         &slot.window,
@@ -4796,7 +5134,7 @@ fn save_screen_translation_file(
 #[cfg(feature = "screen-translation")]
 fn finish_prepare_translated_image(
     request_id: RequestId,
-    previous_notice: &str,
+    previous_notice: String,
     result: Result<Option<screen_image_export::TranslatedImage>, String>,
     runtime: &RuntimeUi,
 ) {
@@ -4808,23 +5146,13 @@ fn finish_prepare_translated_image(
         return;
     };
     match result {
-        Ok(Some(image)) => {
-            let kind = screen_image_export::ScreenImageExportKind::Translated;
-            match choose_screen_png(&slot, kind) {
-                Ok(Some(destination)) => write_screen_png(
-                    &slot,
-                    destination,
-                    Arc::new(image.frame),
-                    Some(image.coverage),
-                    runtime,
-                ),
-                Ok(None) => {
-                    slot.window.set_screen_saving_file(false);
-                    set_screen_action_notice(&slot.window, previous_notice);
-                }
-                Err(error) => finish_save_screen_translation_file(request_id, Err(error), runtime),
-            }
-        }
+        Ok(Some(image)) => save_screen_png(
+            &slot,
+            previous_notice,
+            Arc::new(image.frame),
+            Some(image.coverage),
+            runtime,
+        ),
         Ok(None) => {
             slot.window.set_screen_saving_file(false);
             set_screen_action_notice(
@@ -4836,42 +5164,60 @@ fn finish_prepare_translated_image(
     }
 }
 
+/// Asks where the PNG goes and writes it. The window counts as saving from the
+/// question on, so it is not reused and does not ask twice.
 #[cfg(feature = "screen-translation")]
-fn choose_screen_png(
+fn save_screen_png(
     slot: &screen_result_window::ScreenResultWindowSlot,
-    kind: screen_image_export::ScreenImageExportKind,
-) -> Result<Option<std::path::PathBuf>, String> {
-    let request_id = slot.request_id();
-    let suggested_name = format!("sayflex-screen-{request_id}-{}.png", kind.file_suffix());
-    rust_platform_windows::choose_png_save_path(Some(slot.handle()), &suggested_name, "")
-        .map_err(|error| error.to_string())
-}
-
-#[cfg(feature = "screen-translation")]
-fn write_screen_png(
-    slot: &screen_result_window::ScreenResultWindowSlot,
-    destination: std::path::PathBuf,
+    previous_notice: String,
     frame: Arc<rust_platform_windows::screen_capture::RgbaFrame>,
     coverage: Option<screen_image_export::OverlayCoverage>,
     runtime: &RuntimeUi,
 ) {
+    use screen_image_export::ScreenImageExportKind;
+
     let request_id = slot.request_id();
-    slot.window.set_screen_saving_file(true);
-    let status = if coverage.is_some() {
-        UiText::ScreenTranslatedImageSaving
+    let (kind, status) = if coverage.is_some() {
+        (
+            ScreenImageExportKind::Translated,
+            UiText::ScreenTranslatedImageSaving,
+        )
     } else {
-        UiText::ScreenImageSaving
+        (ScreenImageExportKind::Original, UiText::ScreenImageSaving)
     };
-    set_screen_action_notice(&slot.window, state_text(&runtime.state, status));
-    if let Err(error) = std::thread::Builder::new()
-        .name("screen-snapshot-save".to_owned())
-        .spawn(move || {
-            let result = save_frame_permanent(&frame, &destination)
-                .map(|()| coverage)
-                .map_err(|error| error.to_string());
-            dispatch_runtime_event(RuntimeEvent::StoredScreenshotSaved { request_id, result });
-        })
-    {
+    let saving = state_text(&runtime.state, status).to_owned();
+    let suggested_name = format!("sayflex-screen-{request_id}-{}.png", kind.file_suffix());
+    let opened = rust_platform_windows::save_file_dialog(
+        Some(slot.handle()),
+        &suggested_name,
+        ("PNG", "png"),
+        move |choice| {
+            let result = match choice {
+                Ok(Some(destination)) => {
+                    dispatch_runtime_event(RuntimeEvent::ScreenSaveAnswered {
+                        request_id,
+                        saving: true,
+                        notice: saving,
+                    });
+                    save_frame_permanent(&frame, &destination).map_err(|error| error.to_string())
+                }
+                Ok(None) => {
+                    dispatch_runtime_event(RuntimeEvent::ScreenSaveAnswered {
+                        request_id,
+                        saving: false,
+                        notice: previous_notice,
+                    });
+                    return;
+                }
+                Err(error) => Err(error.to_string()),
+            };
+            dispatch_runtime_event(RuntimeEvent::StoredScreenshotSaved {
+                request_id,
+                result: result.map(|()| coverage),
+            });
+        },
+    );
+    if let Err(error) = opened {
         finish_save_screen_translation_file(request_id, Err(error.to_string()), runtime);
     }
 }
@@ -5468,6 +5814,14 @@ fn fail_waiting_for_translation_model(runtime: &RuntimeUi, failure: ModelWaitFai
     let message = state_text(&runtime.state, status);
     if let Some(request) = selection.as_ref() {
         set_status_problem(&runtime.settings, message);
+        show_selection_translation_preview(
+            request.request_id,
+            request.target,
+            &request.text,
+            message,
+            &runtime.translation_previews,
+            true,
+        );
         rust_app_core::diagnostics::log_line(&format!(
             "translation_pipeline request={} stage=failed kind={reason}",
             request.request_id
@@ -5585,6 +5939,7 @@ fn handle_worker_exit(
         "worker kind={kind:?} instance={instance_id} exit_code={exit_code} uptime_ms={}",
         exit.uptime.as_millis()
     ));
+    runtime.rewrite.worker_exited(kind);
 
     #[cfg(feature = "screen-translation")]
     if kind == WorkerKind::Ocr {
@@ -5612,9 +5967,12 @@ fn handle_worker_exit(
                 );
             }
             Ok(WorkerRecovery::Deferred | WorkerRecovery::Stopping | WorkerRecovery::Stale) => {}
-            Err(error) => rust_app_core::diagnostics::log_line(&format!(
-                "ocr_worker recovery=failed error={error}"
-            )),
+            Err(error) => {
+                runtime.workers.forget_ocr(instance_id);
+                rust_app_core::diagnostics::log_line(&format!(
+                    "ocr_worker recovery=failed next=on_demand error={error}"
+                ));
+            }
         }
         return;
     }
@@ -5642,36 +6000,33 @@ fn handle_worker_exit(
     #[cfg(not(feature = "screen-translation"))]
     let failed_screen_translation: Option<(RequestId, PhysicalRect, String)> = None;
 
+    let lost_download = {
+        let state = runtime.state.borrow();
+        match kind {
+            WorkerKind::Speech => state
+                .models
+                .iter()
+                .any(|model| state.downloads.contains_key(&model.catalog_id)),
+            WorkerKind::Translation => state.translation_model_is_downloading(),
+            _ => false,
+        }
+    };
+    // SayFlex itself ends the process when the microphone does not answer.
+    let microphone_hung = kind == WorkerKind::Speech && {
+        let state = runtime.state.borrow();
+        state.stalled_speech_capture(Instant::now()).is_some()
+            // Otherwise the model may be what does not answer.
+            && !state
+                .release_started
+                .keys()
+                .any(|id| state.registry.phase(*id) == Some(SessionPhase::Processing))
+    };
     let (active_session, orphaned_translations) = {
         let mut state = runtime.state.borrow_mut();
         let mut orphaned = Vec::new();
         match kind {
             WorkerKind::Input => state.input_ready = false,
-            WorkerKind::Speech => {
-                state.speech_worker_ready = false;
-                state.speech_ready = false;
-                state.speech_loaded_model_id = None;
-                state.speech_reload_on_next_use = false;
-                state.speech_unloading = false;
-                state.speech_capture_wait = None;
-                state.speech_processing_watchdog = Default::default();
-                // A failed worker cannot finish older recordings that have
-                // already yielded their indicator to another session.
-                let orphaned: Vec<_> = state
-                    .release_started
-                    .keys()
-                    .copied()
-                    .filter(|id| state.registry.phase(*id) == Some(SessionPhase::Processing))
-                    .collect();
-                for session_id in orphaned {
-                    let _ = state.registry.fail(session_id);
-                    state.targets.remove(&session_id);
-                    state.release_started.remove(&session_id);
-                    state
-                        .pending_insert_last
-                        .take_if(|pending| pending.session_id == Some(session_id));
-                }
-            }
+            WorkerKind::Speech => state.forget_speech_worker(),
             WorkerKind::Translation => {
                 state.translation_worker_ready = false;
                 state.translation_ready = false;
@@ -5699,21 +6054,19 @@ fn handle_worker_exit(
             WorkerKind::Ocr => {}
         }
         let active = if affects_dictation {
-            let active = state.indicator_session.take();
-            state.active_visualizer_style = None;
-            if let Some(session_id) = active {
-                let _ = state.registry.fail(session_id);
-                state.targets.remove(&session_id);
-                state.release_started.remove(&session_id);
-            }
-            active
+            state.end_active_dictation()
         } else {
             None
         };
         (active, orphaned)
     };
-    if kind == WorkerKind::Translation {
-        sync_translation_models(&runtime.settings, &runtime.state);
+    match kind {
+        WorkerKind::Translation => sync_translation_models(&runtime.settings, &runtime.state),
+        WorkerKind::Speech => {
+            sync_models(&runtime.settings, &runtime.state);
+            files_view::sync_all(&runtime.settings, &runtime.state);
+        }
+        _ => {}
     }
     let history_owner = match kind {
         WorkerKind::Speech => Some(HistoryOwner::Speech),
@@ -5814,6 +6167,9 @@ fn handle_worker_exit(
     if affects_dictation {
         runtime.indicator_animation.borrow_mut().stop();
         runtime.recording_overlays.retire_all("worker_exit");
+        if let Some(session_id) = active_session {
+            report_lost_dictation(kind, session_id, microphone_hung, runtime);
+        }
     }
 
     match runtime.workers.recover(kind, instance_id, exit) {
@@ -5896,6 +6252,43 @@ fn handle_worker_exit(
             );
         }
     }
+    if lost_download {
+        set_status_problem(
+            &runtime.settings,
+            state_text(&runtime.state, UiText::ModelDownloadInterrupted),
+        );
+    }
+}
+
+/// Says that a dictation ended with the process that worked on it.
+fn report_lost_dictation(
+    kind: WorkerKind,
+    session_id: SessionId,
+    microphone_hung: bool,
+    runtime: &RuntimeUi,
+) {
+    let locale = active_locale(runtime.state.borrow().ui_locale);
+    let transcript = runtime.state.borrow().transcripts.get(&session_id).cloned();
+    let reason = match (kind, transcript) {
+        // The text exists, but nobody knows whether it arrived.
+        (WorkerKind::Input, Some(transcript)) => {
+            runtime
+                .insertion_notice
+                .show(transcript, UiText::InsertFailedUnconfirmed, locale);
+            return;
+        }
+        (WorkerKind::Input, None) => UiText::DictationInputLost,
+        // The text has been written down, and the input host still inserts it.
+        (_, Some(_)) => return,
+        (_, None) if microphone_hung => UiText::DictationNoMicrophone,
+        (_, None) => UiText::DictationModelFailed,
+    };
+    runtime.dictation_notice.show(
+        UiText::DictationFailed,
+        localization::text(locale, reason),
+        None,
+        locale,
+    );
 }
 
 fn close_screen_translation_request(
@@ -6188,7 +6581,7 @@ fn handle_prepared_screen_ocr(
         );
         return;
     };
-    Timer::single_shot(std::time::Duration::from_secs(30), move || {
+    Timer::single_shot(ocr_deadline(rect), move || {
         dispatch_runtime_event(RuntimeEvent::OcrWatchdog {
             request_id,
             instance_id,
@@ -6280,7 +6673,16 @@ fn handle_ocr_event(instance_id: u64, event: OcrWorkerEvent, runtime: &RuntimeUi
                         return;
                     };
                     let expected_text = reconstructed.text;
-                    let blocks = screen_blocks_from_ocr(reconstructed.elements);
+                    let screen_translation::PreparedScreenBlocks { blocks, left_out } =
+                        screen_translation::prepare_screen_blocks(screen_blocks_from_ocr(
+                            reconstructed.elements,
+                        ));
+                    if left_out > 0 {
+                        runtime.dense_captures.borrow_mut().insert(request_id);
+                        rust_app_core::diagnostics::log_line(&format!(
+                            "screen_translation request={request_id} stage=document left_out={left_out}"
+                        ));
+                    }
                     let created_unix_ms = unix_ms();
                     let context = runtime
                         .screen_translation
@@ -6442,6 +6844,23 @@ fn handle_ocr_event(instance_id: u64, event: OcrWorkerEvent, runtime: &RuntimeUi
             ));
         }
     }
+}
+
+#[cfg(feature = "screen-translation")]
+fn take_capture_hold(
+    hold: &Mutex<Option<overlay_presenter::PhysicalCapture>>,
+) -> Option<overlay_presenter::PhysicalCapture> {
+    hold.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
+/// How long the OCR process may take for a capture. A dense one on a slow
+/// processor needs far more than the second that a usual capture takes here.
+#[cfg(feature = "screen-translation")]
+fn ocr_deadline(capture: PhysicalRect) -> std::time::Duration {
+    let pixels = u64::from(capture.width) * u64::from(capture.height);
+    std::time::Duration::from_secs((30 + pixels / 100_000).min(180))
 }
 
 #[cfg(feature = "screen-translation")]
@@ -6700,6 +7119,10 @@ fn handle_input_event(event: InputHostEvent, runtime: &RuntimeUi) {
         InputHostEvent::Ready { protocol_version } => {
             if protocol_version == PROTOCOL_VERSION {
                 state.borrow_mut().input_ready = true;
+                // A restarted process knows nothing of the pause. It hears of
+                // it before it gets the shortcuts.
+                let paused = state.borrow().input_paused;
+                let _ = workers.input.send(&InputHostCommand::SetPaused { paused });
                 let operation_id = RequestId::new();
                 let bindings = effective_hotkey_bindings(state.borrow().hotkeys.clone());
                 state.borrow_mut().pending_hotkeys = Some((operation_id, bindings.clone()));
@@ -6719,6 +7142,10 @@ fn handle_input_event(event: InputHostEvent, runtime: &RuntimeUi) {
                 let _ = workers
                     .input
                     .send(&InputHostCommand::SetInsertionPolicy { avoid_clipboard });
+                let tap_to_record = state.borrow().tap_to_record;
+                let _ = workers
+                    .input
+                    .send(&InputHostCommand::SetRecordingMode { tap_to_record });
                 set_runtime_status(settings, state_text(state, UiText::InputReady));
             } else {
                 state.borrow_mut().input_ready = false;
@@ -6834,6 +7261,9 @@ fn handle_input_event(event: InputHostEvent, runtime: &RuntimeUi) {
                     let _ = presenter.cloak_for_capture()?;
                 }
                 runtime.insertion_notice.cloak_for_capture()?;
+                runtime.microphone_notice.cloak_for_capture()?;
+                runtime.dictation_notice.cloak_for_capture()?;
+                runtime.rewrite.cloak_for_capture()?;
                 let _ = cloak_compact_previews_owned(&runtime.translation_previews)?;
                 let _ = runtime
                     .screen_result_windows
@@ -6855,38 +7285,45 @@ fn handle_input_event(event: InputHostEvent, runtime: &RuntimeUi) {
                 ));
                 return;
             }
+            let hold = Arc::new(Mutex::new(Some(physical_capture)));
+            let capture_hold = Arc::clone(&hold);
             let capture_backend = Arc::clone(&runtime.screen_capture_backend);
             let spawn = std::thread::Builder::new()
                 .name(format!("screen-capture-{request_id}"))
                 .spawn(move || {
                     let capture_started = Instant::now();
-                    let result = capture_backend.capture().map(|capture| {
-                        let context_started = Instant::now();
-                        let inventory = rust_platform_windows::WindowInventory::capture(
-                            capture.generation(),
-                            capture.bounds(),
-                            Instant::now() + std::time::Duration::from_millis(120),
-                        );
-                        match &inventory {
-                            Ok(inventory) => rust_app_core::diagnostics::log_line(&format!(
-                                "screen_translation request={request_id} stage=window_snapshot duration_ms={} windows={} generation={} result=ready",
-                                context_started.elapsed().as_millis(),
-                                inventory.len(),
-                                inventory.generation(),
-                            )),
-                            Err(error) => rust_app_core::diagnostics::log_line(&format!(
-                                "screen_translation request={request_id} stage=window_snapshot duration_ms={} result=unavailable error_kind={}",
-                                context_started.elapsed().as_millis(),
-                                match error {
-                                    rust_platform_windows::WindowSnapshotError::DeadlineExceeded => "deadline",
-                                    rust_platform_windows::WindowSnapshotError::Enumeration(_) => "enumeration",
-                                },
-                            )),
-                        }
-                        PreparedScreenCapture {
-                            capture,
-                            inventory: inventory.ok(),
-                        }
+                    let panicked = rust_platform_windows::screen_capture::CaptureError::BackendFailure(
+                        "the capture thread panicked".to_owned(),
+                    );
+                    let result = screen_translation::result_or_panic(panicked, || {
+                        capture_backend.capture().map(|capture| {
+                            let context_started = Instant::now();
+                            let inventory = rust_platform_windows::WindowInventory::capture(
+                                capture.generation(),
+                                capture.bounds(),
+                                Instant::now() + std::time::Duration::from_millis(120),
+                            );
+                            match &inventory {
+                                Ok(inventory) => rust_app_core::diagnostics::log_line(&format!(
+                                    "screen_translation request={request_id} stage=window_snapshot duration_ms={} windows={} generation={} result=ready",
+                                    context_started.elapsed().as_millis(),
+                                    inventory.len(),
+                                    inventory.generation(),
+                                )),
+                                Err(error) => rust_app_core::diagnostics::log_line(&format!(
+                                    "screen_translation request={request_id} stage=window_snapshot duration_ms={} result=unavailable error_kind={}",
+                                    context_started.elapsed().as_millis(),
+                                    match error {
+                                        rust_platform_windows::WindowSnapshotError::DeadlineExceeded => "deadline",
+                                        rust_platform_windows::WindowSnapshotError::Enumeration(_) => "enumeration",
+                                    },
+                                )),
+                            }
+                            PreparedScreenCapture {
+                                capture,
+                                inventory: inventory.ok(),
+                            }
+                        })
                     });
                     match &result {
                         Ok(prepared) => rust_app_core::diagnostics::log_line(&format!(
@@ -6906,11 +7343,12 @@ fn handle_input_event(event: InputHostEvent, runtime: &RuntimeUi) {
                     }
                     dispatch_runtime_event(RuntimeEvent::ScreenCapturePrepared {
                         request_id,
-                        physical_capture,
+                        physical_capture: take_capture_hold(&capture_hold),
                         result,
                     });
                 });
             if let Err(error) = spawn {
+                drop(take_capture_hold(&hold));
                 runtime.screen_translation.borrow_mut().complete(request_id);
                 show_screen_translation_outcome(
                     request_id,
@@ -6921,7 +7359,16 @@ fn handle_input_event(event: InputHostEvent, runtime: &RuntimeUi) {
                 rust_app_core::diagnostics::log_line(&format!(
                     "screen_translation request={request_id} stage=capture result=thread_failed error={error}"
                 ));
+                return;
             }
+            Timer::single_shot(screen_translation::SCREEN_CAPTURE_TIMEOUT, move || {
+                // Whoever takes the hold reports the result.
+                if let Some(overdue) = take_capture_hold(&hold) {
+                    // The windows of SayFlex may show again, also this notice.
+                    drop(overdue);
+                    dispatch_runtime_event(RuntimeEvent::ScreenCaptureOverdue(request_id));
+                }
+            });
         }
         #[cfg(not(feature = "screen-translation"))]
         InputHostEvent::ScreenCaptureRequested { request_id } => {
@@ -7018,8 +7465,22 @@ fn handle_input_event(event: InputHostEvent, runtime: &RuntimeUi) {
             started_unix_ms,
             target,
         } => {
+            state.borrow_mut().open_gesture_session = Some(session_id);
+            let refuse = |reason: &str, remedy| {
+                runtime.dictation_notice.show(
+                    UiText::DictationNotStarted,
+                    reason,
+                    remedy,
+                    active_locale(state.borrow().ui_locale),
+                );
+            };
+            if state.borrow().updates.is_installing() {
+                refuse(state_text(state, UiText::UpdateIsInstalling), None);
+                return;
+            }
             if !state.borrow().input_ready {
                 set_status_problem(settings, state_text(state, UiText::InputWorkerNotReady));
+                refuse(state_text(state, UiText::InputWorkerNotReady), None);
                 return;
             }
             let (path_ready, worker_ready, waits_for_local) = {
@@ -7042,6 +7503,7 @@ fn handle_input_event(event: InputHostEvent, runtime: &RuntimeUi) {
                     } else {
                         set_status_problem(settings, &status);
                     }
+                    refuse(&status, Some(dictation_notice::Remedy::Models));
                     return;
                 }
                 let message = if !worker_ready {
@@ -7056,6 +7518,11 @@ fn handle_input_event(event: InputHostEvent, runtime: &RuntimeUi) {
                     UiText::NoTranscriptionProviderReady
                 };
                 set_indicator_status(settings, state_text(state, message));
+                refuse(
+                    state_text(state, message),
+                    (message == UiText::NoTranscriptionProviderReady)
+                        .then_some(dictation_notice::Remedy::Providers),
+                );
                 return;
             }
             if state.borrow().indicator_session.is_some() {
@@ -7063,6 +7530,7 @@ fn handle_input_event(event: InputHostEvent, runtime: &RuntimeUi) {
                     settings,
                     state_text(state, UiText::FinishingPreviousDictation),
                 );
+                refuse(state_text(state, UiText::FinishingPreviousDictation), None);
                 return;
             }
             let begin = state
@@ -7099,9 +7567,12 @@ fn handle_input_event(event: InputHostEvent, runtime: &RuntimeUi) {
                 state.targets.remove(&session_id);
                 state.indicator_session = None;
                 state.active_visualizer_style = None;
+                drop(state);
                 set_status_problem(settings, &message);
+                refuse(&message, None);
                 return;
             }
+            runtime.dictation_notice.hide("dictation_started");
             state.borrow_mut().expect_speech_capture_reply(
                 session_id,
                 SpeechCaptureReply::Listening,
@@ -7132,6 +7603,9 @@ fn handle_input_event(event: InputHostEvent, runtime: &RuntimeUi) {
         InputHostEvent::DictationEnd { session_id, target } => {
             let disposition = {
                 let mut state = state.borrow_mut();
+                state
+                    .open_gesture_session
+                    .take_if(|open| *open == session_id);
                 let disposition = state.registry.end(session_id);
                 if disposition == Ok(EndDisposition::StartProcessing) {
                     // The initial accessibility probe ran in parallel with recording.
@@ -7233,7 +7707,14 @@ fn handle_input_event(event: InputHostEvent, runtime: &RuntimeUi) {
                         "insert_last decision=unavailable target_pid={}",
                         target.process_id
                     ));
-                    set_indicator_status(settings, state_text(state, UiText::NoTranscriptToInsert));
+                    let reason = state_text(state, UiText::NoTranscriptToInsert);
+                    set_indicator_status(settings, reason);
+                    runtime.dictation_notice.show(
+                        UiText::DictationInsertionFailed,
+                        reason,
+                        None,
+                        active_locale(state.borrow().ui_locale),
+                    );
                 }
             }
         }
@@ -7319,10 +7800,17 @@ uia_ms={:?} clipboard_ms={:?} total_ms={}",
                 request_id, release_wait_ms,
             ));
             if let Some((target, text)) = deferred {
+                let expected = state
+                    .borrow()
+                    .replacement
+                    .as_ref()
+                    .filter(|pending| pending.request_id == request_id)
+                    .and_then(|pending| pending.expected.clone());
                 let _ = workers.input.send(&InputHostCommand::ReplaceSelection {
                     request_id,
                     target,
                     text,
+                    expected,
                 });
             }
         }
@@ -7350,11 +7838,13 @@ uia_ms={:?} clipboard_ms={:?} total_ms={}",
                     settings,
                     &state_message(state, UiText::TranslationReadyBut, &[("message", &message)]),
                 );
+                offer_unplaced_replacement(request_id, UiText::InsertFailedModifiersBusy, runtime);
             }
         }
         InputHostEvent::SelectionCaptureFailed {
             request_id,
             message,
+            ..
         } => {
             let mut app = state.borrow_mut();
             app.pending_selection_captures.remove(&request_id);
@@ -7476,10 +7966,16 @@ speculative_reuse={} method={} delivery={}",
             set_indicator_status(settings, state_text(state, UiText::LatestTranscriptCopied));
         }
         InputHostEvent::SelectionReplaced { request_id } => {
-            let _ = request_id;
+            state
+                .borrow_mut()
+                .replacement
+                .take_if(|pending| pending.request_id == request_id);
             set_indicator_status(settings, state_text(state, UiText::ReplacementSent));
         }
         InputHostEvent::TextCopied { request_id } => {
+            if files_view::copied(request_id, true, settings, state) {
+                return;
+            }
             if settings_view::finish_translator_copy(
                 runtime.translator.upgrade().as_ref(),
                 state,
@@ -7509,14 +8005,29 @@ speculative_reuse={} method={} delivery={}",
                 "input_host_action result=failed session={session_id:?} code={code} message={message}"
             ));
             if session_id.is_none()
+                && request_id.is_none()
+                && let Some((heading, reason)) = dictation_notice::refused_shortcut(&code)
+            {
+                let reason = state_text(state, reason);
+                set_indicator_status(settings, reason);
+                runtime.dictation_notice.show(
+                    heading,
+                    reason,
+                    None,
+                    active_locale(state.borrow().ui_locale),
+                );
+                return;
+            }
+            if session_id.is_none()
                 && code == "copy_text"
                 && let Some(request_id) = request_id
-                && settings_view::finish_translator_copy(
-                    runtime.translator.upgrade().as_ref(),
-                    state,
-                    request_id,
-                    false,
-                )
+                && (files_view::copied(request_id, false, settings, state)
+                    || settings_view::finish_translator_copy(
+                        runtime.translator.upgrade().as_ref(),
+                        state,
+                        request_id,
+                        false,
+                    ))
             {
                 return;
             }
@@ -7529,8 +8040,13 @@ speculative_reuse={} method={} delivery={}",
                     &runtime.state,
                 );
             }
-            #[cfg(not(feature = "screen-translation"))]
-            let _ = request_id;
+            if let Some(request_id) = request_id
+                && let Some(reason) = insertion_notice::failure_reason(&code)
+                && offer_unplaced_replacement(request_id, reason, runtime)
+            {
+                set_indicator_status(settings, state_text(state, reason));
+                return;
+            }
             let owns_indicator = {
                 let mut state = state.borrow_mut();
                 if session_id.is_some() && state.indicator_session == session_id {
@@ -7656,6 +8172,7 @@ fn handle_text_action(
                     chooser,
                     chooser_presenter,
                     state,
+                    workers,
                 );
             } else {
                 state
@@ -7669,12 +8186,36 @@ fn handle_text_action(
             }
         }
         TextActionIntent::Translate => {
+            let (always_ask, layout_enabled, translation_enabled, delivery) = {
+                let state = state.borrow();
+                (
+                    state.text_action_mode == TextActionMode::AlwaysPalette,
+                    state.layout_enabled,
+                    state.translation_enabled,
+                    state.translation_delivery,
+                )
+            };
+            if always_ask && translation_enabled {
+                show_action_palette(
+                    request_id,
+                    target,
+                    text,
+                    request_started_unix_ms,
+                    layout_enabled,
+                    translation_enabled,
+                    action_palette,
+                    action_palette_presenter,
+                    state,
+                    workers,
+                );
+                return;
+            }
             begin_selection_translation(
                 SelectionTranslationRequest {
                     request_id,
                     target,
                     text,
-                    delivery: TranslationDelivery::Preview,
+                    delivery,
                     request_started_unix_ms,
                     source_language: None,
                     target_language: None,
@@ -7685,6 +8226,8 @@ fn handle_text_action(
                 workers,
             );
         }
+        // `RewriteController` takes these events before they come here.
+        TextActionIntent::Rewrite => {}
         TextActionIntent::Adaptive => {
             let (layout_enabled, translation_enabled, mode, delivery) = {
                 let state = state.borrow();
@@ -7730,63 +8273,93 @@ fn handle_text_action(
                         chooser,
                         chooser_presenter,
                         state,
+                        workers,
                     );
                 }
                 return;
             }
 
-            state.borrow_mut().pending_text_action = Some(PendingTextAction {
+            show_action_palette(
                 request_id,
                 target,
-                text: text.clone(),
+                text,
                 request_started_unix_ms,
-            });
-            if let Some(palette) = action_palette.upgrade() {
-                palette.set_prepared(false);
-                let ticket = match action_palette_presenter.begin_prepare() {
-                    Ok(ticket) => ticket,
-                    Err(error) => {
-                        rust_app_core::diagnostics::log_line(&format!(
-                            "action_palette_overlay transition=failed stage=begin_prepare \
+                layout_enabled,
+                translation_enabled,
+                action_palette,
+                action_palette_presenter,
+                state,
+                workers,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_action_palette(
+    request_id: RequestId,
+    target: TargetSnapshot,
+    text: String,
+    request_started_unix_ms: u64,
+    layout_enabled: bool,
+    translation_enabled: bool,
+    action_palette: &slint::Weak<ActionPalette>,
+    action_palette_presenter: &OverlayPresenter,
+    state: &Rc<RefCell<AppState>>,
+    workers: &Rc<Workers>,
+) {
+    // A palette that is still open belongs to an earlier press of the shortcut.
+    close_action_palette(
+        action_palette,
+        action_palette_presenter,
+        state,
+        workers,
+        "superseded",
+    );
+    state.borrow_mut().pending_text_action = Some(PendingTextAction {
+        request_id,
+        target,
+        text: text.clone(),
+        request_started_unix_ms,
+    });
+    if let Some(palette) = action_palette.upgrade() {
+        palette.set_prepared(false);
+        let ticket = match action_palette_presenter.begin_prepare() {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                rust_app_core::diagnostics::log_line(&format!(
+                    "action_palette_overlay transition=failed stage=begin_prepare \
 error={error}"
-                        ));
-                        return;
-                    }
-                };
-                palette.set_source_panel_height(adaptive_text_panel_height(
-                    &text, 70, 2, 4, 15.0, 16.0,
                 ));
-                palette.set_source_text(text.into());
-                palette.set_translation_enabled(translation_enabled);
-                palette.set_layout_enabled(layout_enabled);
-                let configured = slint_window_handle(palette.window())
-                    .ok_or_else(|| "native action-palette HWND is unavailable".to_owned())
-                    .and_then(|handle| {
-                        rust_platform_windows::configure_action_window_for_target(
-                            handle,
-                            target.window_handle,
-                        )
-                    });
-                if let Err(error) = configured {
-                    action_palette_presenter.abort_prepare(
-                        palette.window(),
-                        ticket,
-                        "configure",
-                        &error,
-                    );
-                    return;
-                }
-                palette.set_prepared(true);
-                if let Err(error) = action_palette_presenter.await_frame(palette.window(), ticket) {
-                    palette.set_prepared(false);
-                    action_palette_presenter.abort_prepare(
-                        palette.window(),
-                        ticket,
-                        "await_frame",
-                        &error,
-                    );
-                }
+                state.borrow_mut().pending_text_action = None;
+                release_selection(request_id, state, workers);
+                return;
             }
+        };
+        palette.set_source_panel_height(adaptive_text_panel_height(&text, 70, 2, 4, 15.0, 16.0));
+        palette.set_source_text(text.into());
+        palette.set_translation_enabled(translation_enabled);
+        palette.set_layout_enabled(layout_enabled);
+        let configured = slint_window_handle(palette.window())
+            .ok_or_else(|| "native action-palette HWND is unavailable".to_owned())
+            .and_then(|handle| {
+                rust_platform_windows::configure_action_window_for_target(
+                    handle,
+                    target.window_handle,
+                )
+            });
+        if let Err(error) = configured {
+            action_palette_presenter.abort_prepare(palette.window(), ticket, "configure", &error);
+            state.borrow_mut().pending_text_action = None;
+            release_selection(request_id, state, workers);
+            return;
+        }
+        palette.set_prepared(true);
+        if let Err(error) = action_palette_presenter.await_frame(palette.window(), ticket) {
+            palette.set_prepared(false);
+            action_palette_presenter.abort_prepare(palette.window(), ticket, "await_frame", &error);
+            state.borrow_mut().pending_text_action = None;
+            release_selection(request_id, state, workers);
         }
     }
 }
@@ -7807,6 +8380,13 @@ fn begin_selection_translation(
         source_language,
         target_language,
     } = request;
+    let (source_language, target_language) = match (source_language, target_language) {
+        (None, None) if state.borrow().selection_english_to_russian => (
+            Some(TranslationLanguage::English),
+            Some(TranslationLanguage::Russian),
+        ),
+        direction => direction,
+    };
     {
         let mut state = state.borrow_mut();
         if let Some(wait) = state.queued_selection_translation.take() {
@@ -7840,7 +8420,16 @@ fn begin_selection_translation(
             .borrow_mut()
             .selection_release_gates
             .remove(&request_id);
-        set_indicator_status(settings, state_text(state, UiText::TranslationDisabled));
+        let message = state_text(state, UiText::TranslationDisabled);
+        set_status_problem(settings, message);
+        show_selection_translation_preview(
+            request_id,
+            target,
+            &text,
+            message,
+            translation_previews,
+            true,
+        );
         rust_app_core::diagnostics::log_line(&format!(
             "translation_pipeline request={request_id} stage=rejected \
 reason=translation_disabled"
@@ -7852,7 +8441,16 @@ reason=translation_disabled"
             .borrow_mut()
             .selection_release_gates
             .remove(&request_id);
-        set_indicator_status(settings, state_text(state, UiText::ChooseTranslationRoute));
+        let message = state_text(state, UiText::ChooseTranslationRoute);
+        set_status_problem(settings, message);
+        show_selection_translation_preview(
+            request_id,
+            target,
+            &text,
+            message,
+            translation_previews,
+            true,
+        );
         rust_app_core::diagnostics::log_line(&format!(
             "translation_pipeline request={request_id} stage=rejected reason=no_selected_model"
         ));
@@ -8783,6 +9381,16 @@ fn initialize_speech_worker(
         fast_release_previews: state.fast_release_previews,
         prepare_local_model: state.local_speech_enabled(),
     })?;
+    workers
+        .speech
+        .send(&SpeechWorkerCommand::SetDictationWords {
+            words: state.dictation_words.clone(),
+        })?;
+    workers
+        .speech
+        .send(&SpeechWorkerCommand::SetFillerCleanup {
+            level: state.filler_cleanup,
+        })?;
     if !state.transcription_chain.is_empty() {
         workers
             .speech
@@ -8844,18 +9452,29 @@ fn select_translation_model(
 
 fn fallback_and_initialize_speech(
     settings: &slint::Weak<SettingsWindow>,
+    recording_overlays: &RecordingOverlays,
+    indicator_animation: &Rc<RefCell<IndicatorAnimation>>,
     state: &Rc<RefCell<AppState>>,
     workers: &Rc<Workers>,
     reason: &str,
 ) -> Result<SpeechBackend, String> {
     let backend = workers.fallback_speech_backend(reason)?;
+    // The recording was in the process that has just been replaced.
+    if let Some(session_id) = state.borrow_mut().end_active_dictation() {
+        rust_app_core::diagnostics::log_line(&format!(
+            "transcription result=failed session={session_id} code=speech_backend_replaced"
+        ));
+        indicator_animation.borrow_mut().stop();
+        recording_overlays.retire_all("speech_backend_replaced");
+    }
     let initialization = {
         let mut state = state.borrow_mut();
+        state.forget_speech_worker();
         state.speech_backend_active = Some(backend);
-        state.speech_worker_ready = false;
-        state.speech_ready = false;
         initialize_speech_worker(workers, &state)
     };
+    sync_models(settings, state);
+    files_view::sync(settings, state);
     sync_action_settings(settings, state);
     initialization.map_err(|error| error.to_string())?;
     Ok(backend)
@@ -9126,6 +9745,23 @@ fn handle_speech_event(
             );
         }
         SpeechWorkerEvent::ModelPrepareStarted { .. } => {}
+        SpeechWorkerEvent::FileTranscriptionAdvanced {
+            request_id,
+            position_ms,
+            duration_ms,
+        } => files_view::advanced(request_id, position_ms, duration_ms, settings, state),
+        SpeechWorkerEvent::FileTranscribed {
+            request_id,
+            duration_ms,
+            complete,
+            segments,
+            ..
+        } => files_view::completed(request_id, duration_ms, complete, segments, settings, state),
+        SpeechWorkerEvent::FileTranscriptionFailed {
+            request_id,
+            failure,
+            message,
+        } => files_view::failed(request_id, failure, &message, settings, state),
         SpeechWorkerEvent::ModelReady {
             catalog_id,
             backend,
@@ -9164,6 +9800,8 @@ fn handle_speech_event(
                     ));
                     match fallback_and_initialize_speech(
                         settings,
+                        recording_overlays,
+                        indicator_animation,
                         state,
                         workers,
                         "reported_backend_mismatch",
@@ -9283,6 +9921,8 @@ fn handle_speech_event(
                 set_indicator_status(settings, state_text(state, notice));
             }
         }
+        // Answered before dispatch, where the notice window is at hand.
+        SpeechWorkerEvent::MicrophoneSignal { .. } => {}
         SpeechWorkerEvent::Processing { session_id } => {
             state
                 .borrow_mut()
@@ -9397,14 +10037,19 @@ delivery={} target_pid={}",
                     },
                     transcript.text.chars().count(),
                 ));
-                state.borrow_mut().indicator_session = None;
-                state.borrow_mut().active_visualizer_style = None;
-                indicator_animation.borrow_mut().stop();
-                recording_overlays.retire_all("target_lost");
-                set_indicator_status(
-                    settings,
-                    state_text(state, UiText::TranscriptSavedTargetLost),
-                );
+                // An older dictation may end while the next one is recorded.
+                if state.borrow().indicator_session == Some(session_id) {
+                    state.borrow_mut().indicator_session = None;
+                    state.borrow_mut().active_visualizer_style = None;
+                    indicator_animation.borrow_mut().stop();
+                    recording_overlays.retire_all("target_lost");
+                }
+                if stored {
+                    set_indicator_status(
+                        settings,
+                        state_text(state, UiText::TranscriptSavedTargetLost),
+                    );
+                }
             }
             match plan.history {
                 HistoryUpdate::Rebuild => sync_history(settings, state),
@@ -9582,6 +10227,8 @@ delivery={} target_pid={}",
                 ));
                 match fallback_and_initialize_speech(
                     settings,
+                    recording_overlays,
+                    indicator_animation,
                     state,
                     workers,
                     "model_prepare_failed",
@@ -9646,15 +10293,20 @@ retryable={retryable} message={message}"
                 indicator_animation.borrow_mut().stop();
                 recording_overlays.retire_all("transcription_failed");
             }
-            if code == "speech_vad_unavailable" {
-                set_indicator_status(settings, state_text(state, UiText::CloudSpeechCheckFailed));
+            if session_id.is_some() && code == "no_speech" {
+                set_indicator_status(settings, state_text(state, UiText::NoSpeechHeard));
+            } else if session_id.is_some() {
+                // The log keeps the technical text. Here it only hid what to do.
+                let reason = dictation_notice::failure(&code)
+                    .map_or(UiText::DictationFailed, |(reason, _)| reason);
+                set_status_problem(settings, state_text(state, reason));
             } else if insert_was_waiting {
                 set_indicator_status(
                     settings,
                     state_text(state, UiText::DictationInsertionFailed),
                 );
             } else {
-                set_indicator_status(
+                set_status_problem(
                     settings,
                     &state_message(
                         state,
@@ -9890,6 +10542,8 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
             sync_translation_models(settings, state);
             sync_action_settings(settings, state);
         }
+        // `RewriteController` takes this event before it comes here.
+        TranslationWorkerEvent::Rewritten { .. } => {}
         TranslationWorkerEvent::ModelRemoved {
             catalog_id,
             removed_bytes,
@@ -10298,6 +10952,22 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
                     match snapshot_result {
                         Ok((snapshot, _, _)) => {
                             show_screen_image_result(request_id, anchor, &snapshot, false, runtime);
+                            if runtime.dense_captures.borrow().contains(&request_id) {
+                                let slot = runtime
+                                    .screen_result_windows
+                                    .borrow()
+                                    .slot_for_request(request_id);
+                                if let Some(slot) = slot {
+                                    set_screen_action_notice(
+                                        &slot.window,
+                                        &state_message(
+                                            state,
+                                            UiText::ScreenTooDense,
+                                            &[("count", &snapshot.blocks.len().to_string())],
+                                        ),
+                                    );
+                                }
+                            }
                             persist_completed_screen_snapshot(
                                 &snapshot,
                                 Some(rust_protocol::ScreenTranslationDirection {
@@ -10920,20 +11590,20 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
                     .selection_release_gates
                     .remove(&queued.request_id);
             }
-            let queued_request_id = if affects_selected_model {
+            let queued_selection = if affects_selected_model {
                 state
                     .borrow_mut()
                     .queued_selection_translation
                     .take()
-                    .map(|wait| wait.request.request_id)
+                    .map(|wait| wait.request)
             } else {
                 None
             };
-            if let Some(queued_request_id) = queued_request_id {
+            if let Some(queued) = queued_selection.as_ref() {
                 state
                     .borrow_mut()
                     .selection_release_gates
-                    .remove(&queued_request_id);
+                    .remove(&queued.request_id);
             }
             #[cfg(feature = "screen-translation")]
             let queued_screen = if affects_selected_model {
@@ -10989,6 +11659,16 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
                             .clear_current_request(request_id);
                     }
                 }
+            }
+            if let Some(queued) = queued_selection {
+                show_selection_translation_preview(
+                    queued.request_id,
+                    queued.target,
+                    &queued.text,
+                    &technical_message,
+                    translation_previews,
+                    true,
+                );
             }
             #[cfg(feature = "screen-translation")]
             if let Some(queued) = queued_screen {
@@ -11179,6 +11859,7 @@ fn route_translation_result(
                     result.request_id,
                     target,
                     result.translated_text,
+                    Some(pending.source_text),
                 ) {
                     ReplacementDispatch::Dispatched => completed,
                     ReplacementDispatch::Deferred => {
@@ -11295,8 +11976,14 @@ fn dispatch_or_defer_selection_replacement(
     request_id: RequestId,
     target: TargetSnapshot,
     text: String,
+    expected: Option<String>,
 ) -> ReplacementDispatch {
     let mut app = state.borrow_mut();
+    app.replacement = Some(PendingReplacement {
+        request_id,
+        text: text.clone(),
+        expected: expected.clone(),
+    });
     let (next, dispatch) = release_gate_for_replacement(
         app.selection_release_gates.remove(&request_id),
         target,
@@ -11312,11 +11999,38 @@ fn dispatch_or_defer_selection_replacement(
                 request_id,
                 target,
                 text,
+                expected,
             });
             ReplacementDispatch::Dispatched
         }
-        other => other,
+        ReplacementDispatch::Blocked(message) => {
+            dispatch_runtime_event(RuntimeEvent::ReplacementBlocked { request_id });
+            ReplacementDispatch::Blocked(message)
+        }
+        ReplacementDispatch::Deferred => ReplacementDispatch::Deferred,
     }
+}
+
+/// Shows a translation or a corrected text that could not take the place of
+/// the selection, with a way to insert or copy it. Only the status line of the
+/// Settings window told about it before, so the text seemed lost.
+fn offer_unplaced_replacement(request_id: RequestId, reason: UiText, runtime: &RuntimeUi) -> bool {
+    let mut state = runtime.state.borrow_mut();
+    let Some(PendingReplacement { text, .. }) = state
+        .replacement
+        .take_if(|pending| pending.request_id == request_id)
+    else {
+        return false;
+    };
+    // A session of its own: if Insert fails too, the text comes back.
+    let transcript = Transcript::of_text(text);
+    state
+        .transcripts
+        .insert(transcript.session_id, transcript.clone());
+    let locale = active_locale(state.ui_locale);
+    drop(state);
+    runtime.insertion_notice.show(transcript, reason, locale);
+    true
 }
 
 /// Makes a window a normal application window, once it has one.
@@ -11352,6 +12066,7 @@ where
                         "could not configure `{name}` as a standard application window: {error}"
                     );
                 }
+                rust_platform_windows::activate_window(handle);
             }
             None => eprintln!("`{name}` never received a native window handle"),
         }
@@ -13949,7 +14664,23 @@ mod screen_translation_privacy_tests {
 mod screen_translation_outcome_tests {
     use rust_platform_windows::screen_capture::CaptureError;
 
-    use super::{ScreenTranslationOutcome, screen_outcome_for_capture_error};
+    use super::{ScreenTranslationOutcome, ocr_deadline, screen_outcome_for_capture_error};
+
+    #[test]
+    fn a_larger_capture_gets_more_time_for_recognition() {
+        let seconds = |width, height| {
+            ocr_deadline(rust_protocol::PhysicalRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            })
+            .as_secs()
+        };
+        assert_eq!(seconds(689, 886), 36);
+        assert_eq!(seconds(3840, 2160), 112);
+        assert_eq!(seconds(u32::MAX, u32::MAX), 180);
+    }
 
     #[test]
     fn protected_and_empty_capture_failures_keep_their_user_facing_meaning() {

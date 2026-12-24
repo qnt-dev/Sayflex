@@ -62,8 +62,9 @@ a service echoes back in an error is removed before that error reaches the log.
   the active selection and are never written to disk, copied to the clipboard,
   included in diagnostics, crash metadata, or sent to a cloud translation
   provider. Only the selected crop can be persisted.
-- Temporary selected crops and their result metadata are kept by default for
-  up to 24 hours and 500 MB under the current user's SayFlex data directory.
+- Screen translation history is off by default. When the user turns it on,
+  selected crops and their result metadata are kept for up to 24 hours and
+  500 MB under the current user's SayFlex data directory.
   Oldest-first size eviction can delete them sooner; pinning does not extend
   their lifetime. Users can disable future retention, delete temporary crops
   immediately, or explicitly save a permanent image file. Expiry removes the
@@ -102,8 +103,11 @@ a service echoes back in an error is removed before that error reaches the log.
   gesture. The application releases only keys whose corresponding key-down it
   injected itself.
 - Text insertion is rejected if the foreground target changed or physical
-  command keys are still held. Long Unicode insertion revalidates the target
-  between bounded chunks.
+  command keys are still held. Typed text leaves as one input sequence after a
+  final focus check. Text above 2,000 characters leaves as several sequences,
+  because Windows drops the rest of a longer one. The foreground window is
+  checked again after each sequence. A change stops the insertion and is
+  reported as unconfirmed.
 - Input into elevated applications is not supported from the normal
   non-elevated process because of Windows UIPI. SayFlex does not attempt to
   bypass UAC.
@@ -116,12 +120,22 @@ a service echoes back in an error is removed before that error reaches the log.
 - A verification receipt avoids re-hashing multi-gigabyte models on every
   launch. It is a corruption/incomplete-download check, not a boundary against
   malicious code already running as the same Windows user.
+- An update of SayFlex is offered only from the releases of its own GitHub
+  repository, over HTTPS. The installer must have the exact name, place, size
+  and SHA-256 that the release lists, and is checked again right before it
+  starts. The checksum comes from the same place as the file: it finds a damaged
+  or replaced download, not a compromised repository. Nothing is downloaded or
+  installed without the user's click.
+- Media files are decoded by Windows Media Foundation inside the speech
+  process, which runs with the rights of the user.
 - The current unsigned per-user build likewise cannot defend its executables or
   models from an attacker that already has write access as that user. Release
   checksums and reproducible CI protect distribution integrity; Authenticode
   signing can be added later without changing the runtime architecture.
-- CUDA discovery accepts only an installed NVIDIA toolkit directory and does
-  not search arbitrary writable entries inherited through `PATH`.
+- The CUDA runtime comes from an installed NVIDIA toolkit directory, or from
+  the download the user accepted in Settings, whose archives and files are
+  checked by SHA-256. SayFlex does not search arbitrary writable entries
+  inherited through `PATH`.
 
 ## Reporting
 

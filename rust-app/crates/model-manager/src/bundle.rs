@@ -4,6 +4,7 @@ use std::{
     fs::{self, File},
     io,
     path::{Component, Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
 use serde::{Deserialize, Serialize};
@@ -169,8 +170,7 @@ impl BundleInstaller {
 
         fs::create_dir_all(&self.root)?;
         let final_path = self.bundle_path(bundle);
-        let temporary_path = self.root.join(format!(".{}.download", bundle.id));
-        remove_directory_if_present(&temporary_path)?;
+        let temporary_path = self.root.join(staging_directory_name(&bundle.id));
         fs::create_dir_all(&temporary_path)?;
 
         let total_bytes = bundle.total_bytes();
@@ -181,6 +181,13 @@ impl BundleInstaller {
                 let destination = temporary_path.join(&artifact.relative_path);
                 if let Some(parent) = destination.parent() {
                     fs::create_dir_all(parent)?;
+                }
+                // Left by an interrupted attempt. A partial file fails the size
+                // check before any hashing.
+                if let Ok(stamp) = verify_installed_artifact(&destination, artifact) {
+                    artifacts.push(artifact_receipt(artifact, stamp));
+                    completed_bytes = completed_bytes.saturating_add(artifact.bytes);
+                    continue;
                 }
                 let download_destination = if artifact.compression.is_some() {
                     let file_name = destination
@@ -251,7 +258,14 @@ impl BundleInstaller {
             Ok(final_path)
         })();
 
-        if result.is_err() {
+        // An interrupted download keeps its files so the next attempt resumes;
+        // a verification failure does not, because those bytes are known to be
+        // wrong. On a full disk the files would stand in their own way.
+        if result.as_ref().is_err_and(|error| match error {
+            ModelInstallError::Io(error) => error.kind() == io::ErrorKind::StorageFull,
+            ModelInstallError::Download(_) | ModelInstallError::Cancelled => false,
+            _ => true,
+        }) {
             let _ = remove_directory_if_present(&temporary_path);
         }
         result
@@ -260,6 +274,36 @@ impl BundleInstaller {
     pub fn remove(&self, bundle: &BundleDescriptor) -> Result<(), ModelInstallError> {
         bundle.validate()?;
         remove_directory_if_present(&self.bundle_path(bundle))
+    }
+
+    /// Deletes interrupted downloads that nobody will resume: those of bundles
+    /// that the catalog no longer offers, and forgotten ones.
+    pub fn remove_abandoned_downloads<'a>(
+        &self,
+        offered: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), ModelInstallError> {
+        let offered = offered
+            .into_iter()
+            .map(staging_directory_name)
+            .collect::<Vec<_>>();
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if entry.file_type()?.is_dir()
+                && name.starts_with('.')
+                && name.ends_with(".download")
+                && (!offered.iter().any(|offered| offered == name) || is_forgotten(&entry.path()))
+            {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
+        Ok(())
     }
 
     /// Removes the installed bundle together with exact staging and backup
@@ -271,7 +315,7 @@ impl BundleInstaller {
         bundle.validate()?;
         let targets = [
             self.bundle_path(bundle),
-            self.root.join(format!(".{}.download", bundle.id)),
+            self.root.join(staging_directory_name(&bundle.id)),
             self.root.join(format!("{}.previous", bundle.id)),
         ];
         let mut removed = RemovalReceipt::default();
@@ -282,6 +326,34 @@ impl BundleInstaller {
         }
         Ok(removed)
     }
+}
+
+/// Whether nothing was written to an interrupted download for a long time.
+/// Without a readable time the download stays.
+fn is_forgotten(staging: &Path) -> bool {
+    const FORGOTTEN_AFTER: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+
+    fn last_written(path: &Path) -> Option<SystemTime> {
+        let mut newest = fs::metadata(path).ok()?.modified().ok()?;
+        for entry in fs::read_dir(path).ok()? {
+            let entry = entry.ok()?;
+            let modified = if entry.file_type().ok()?.is_dir() {
+                last_written(&entry.path())?
+            } else {
+                entry.metadata().ok()?.modified().ok()?
+            };
+            newest = newest.max(modified);
+        }
+        Some(newest)
+    }
+
+    last_written(staging)
+        .and_then(|written| written.elapsed().ok())
+        .is_some_and(|age| age >= FORGOTTEN_AFTER)
+}
+
+fn staging_directory_name(bundle_id: &str) -> String {
+    format!(".{bundle_id}.download")
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -547,6 +619,149 @@ mod tests {
             Err(ModelInstallError::ChecksumMismatch { .. })
         ));
         assert!(!installer.bundle_path(&bundle).exists());
+    }
+
+    /// Serves the fixtures until the network fails at `broken`, half way
+    /// through that artifact.
+    struct InterruptedFetcher<'a> {
+        fixtures: MapFetcher,
+        broken: &'a str,
+        error: fn() -> ModelInstallError,
+    }
+
+    impl ArtifactFetcher for InterruptedFetcher<'_> {
+        fn fetch(
+            &self,
+            url: &str,
+            destination: &Path,
+            expected_bytes: u64,
+            progress: &mut dyn FnMut(DownloadProgress),
+        ) -> Result<(), ModelInstallError> {
+            if url == self.broken {
+                let bytes = &self.fixtures.0[url];
+                fs::write(destination, &bytes[..bytes.len() / 2])?;
+                return Err((self.error)());
+            }
+            self.fixtures
+                .fetch(url, destination, expected_bytes, progress)
+        }
+    }
+
+    /// Completes a partial file the way `HttpFetcher` does.
+    struct ResumingFetcher {
+        fixtures: MapFetcher,
+        resumed_from: std::sync::Mutex<Vec<(String, u64)>>,
+    }
+
+    impl ArtifactFetcher for ResumingFetcher {
+        fn fetch(
+            &self,
+            url: &str,
+            destination: &Path,
+            expected_bytes: u64,
+            progress: &mut dyn FnMut(DownloadProgress),
+        ) -> Result<(), ModelInstallError> {
+            let partial = fs::read(destination).unwrap_or_default();
+            assert!(self.fixtures.0[url].starts_with(&partial));
+            self.resumed_from
+                .lock()
+                .unwrap()
+                .push((url.to_owned(), partial.len() as u64));
+            self.fixtures
+                .fetch(url, destination, expected_bytes, progress)
+        }
+    }
+
+    #[test]
+    fn an_interrupted_bundle_resumes_without_repeating_finished_artifacts() {
+        let mut bundle =
+            zstd_bundle("5a9aaf6b319b6cdb5f3ef4ff520599018f2df654ddc4d9bb73dcb687092c77b8");
+        bundle.artifacts.extend(self::bundle().artifacts);
+        let fixtures = || {
+            MapFetcher(HashMap::from([
+                ("fixture:model.zst".to_owned(), zstd_fixture()),
+                ("fixture:model".to_owned(), b"hello".to_vec()),
+                ("fixture:config".to_owned(), b"{}".to_vec()),
+            ]))
+        };
+        for error in [
+            || ModelInstallError::Download("connection lost".to_owned()),
+            || ModelInstallError::Cancelled,
+        ] {
+            let directory = tempdir().unwrap();
+            let installer = BundleInstaller::new(directory.path().to_owned());
+            let interrupted = InterruptedFetcher {
+                fixtures: fixtures(),
+                broken: "fixture:model",
+                error,
+            };
+            assert!(
+                installer
+                    .ensure_installed(&bundle, &interrupted, |_| {})
+                    .is_err()
+            );
+            assert!(!installer.is_installed(&bundle).unwrap());
+
+            let fetcher = ResumingFetcher {
+                fixtures: fixtures(),
+                resumed_from: std::sync::Mutex::default(),
+            };
+            let mut received = Vec::new();
+            let path = installer
+                .ensure_installed(&bundle, &fetcher, |progress| {
+                    received.push(progress.bytes_received);
+                })
+                .unwrap();
+
+            assert_eq!(
+                fetcher.resumed_from.into_inner().unwrap(),
+                [
+                    ("fixture:model".to_owned(), 2),
+                    ("fixture:config".to_owned(), 0)
+                ]
+            );
+            assert!(received.is_sorted() && received[0] >= 44, "{received:?}");
+            assert_eq!(fs::read(path.join("ru-en/model.bin")).unwrap(), b"hello");
+            assert!(installer.is_installed(&bundle).unwrap());
+            assert!(!directory.path().join(".firefox-pair.download").exists());
+        }
+    }
+
+    #[test]
+    fn a_download_with_wrong_bytes_starts_over() {
+        let directory = tempdir().unwrap();
+        let installer = BundleInstaller::new(directory.path().to_owned());
+        let fetcher = MapFetcher(HashMap::from([
+            ("fixture:model".to_owned(), b"wrong".to_vec()),
+            ("fixture:config".to_owned(), b"{}".to_vec()),
+        ]));
+
+        assert!(matches!(
+            installer.ensure_installed(&bundle(), &fetcher, |_| {}),
+            Err(ModelInstallError::ChecksumMismatch { .. })
+        ));
+        assert!(!directory.path().join(".pair-tiny.download").exists());
+    }
+
+    #[test]
+    fn only_downloads_that_the_catalog_no_longer_offers_are_abandoned() {
+        let directory = tempdir().unwrap();
+        let installer = BundleInstaller::new(directory.path().join("models"));
+        installer.remove_abandoned_downloads(["offered"]).unwrap();
+        for name in [".offered.download", ".retired.download", "retired"] {
+            let path = directory.path().join("models").join(name);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("model.bin"), b"partial").unwrap();
+        }
+
+        installer.remove_abandoned_downloads(["offered"]).unwrap();
+
+        let mut left = fs::read_dir(directory.path().join("models"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        left.sort();
+        assert_eq!(left, [".offered.download", "retired"]);
     }
 
     #[test]

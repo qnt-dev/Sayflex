@@ -1,7 +1,17 @@
+use std::{
+    any::Any,
+    borrow::Cow,
+    cell::RefCell,
+    collections::HashMap,
+    sync::{Arc, Weak},
+};
+
 use rust_ocr_engine::is_russian_read_more_label;
 use rust_platform_windows::screen_capture::RgbaFrame;
 use rust_protocol::{BlockCompletion, PhysicalQuad, PhysicalRect, ScreenBlockId};
-use slint::{Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
+use slint::{
+    ComponentHandle, Image, Model, ModelRc, ModelTracker, Rgba8Pixel, SharedPixelBuffer, VecModel,
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::screen_geometry::{OrientedBox, repair_oriented};
@@ -253,24 +263,178 @@ pub(crate) struct LogicalTextSize {
 
 pub(crate) trait ScreenTextMeasurer {
     fn measure(&self, text: &str, width: f32, font_size: f32, bold: bool) -> LogicalTextSize;
+
+    /// The source glyphs of one block. They depend on the picture and on the
+    /// recognized geometry only, so they stay valid while translations arrive.
+    fn source_glyphs(
+        &self,
+        frame: &RgbaFrame,
+        rect: PixelRect,
+        reach: (i64, i64),
+        single_line: bool,
+    ) -> Option<GlyphMetrics> {
+        measure_source_glyphs(frame, rect, reach, single_line)
+    }
+}
+
+fn measure_source_glyphs(
+    frame: &RgbaFrame,
+    rect: PixelRect,
+    reach: (i64, i64),
+    single_line: bool,
+) -> Option<GlyphMetrics> {
+    if single_line {
+        single_line_glyph_metrics(frame, rect, reach)
+    } else {
+        glyph_metrics(frame, rect, reach)
+    }
+}
+
+type SourceGlyphsKey = ([i64; 4], (i64, i64), bool);
+type TextSizeKey = (String, u32, u32, bool);
+
+#[derive(Default)]
+struct Measurements {
+    source_glyphs: RefCell<HashMap<SourceGlyphsKey, Option<GlyphMetrics>>>,
+    text_sizes: RefCell<HashMap<TextSizeKey, LogicalTextSize>>,
+    /// Sizes of the previous layout. Those that the next one does not use are
+    /// dropped, or every partial translation would leave its own behind.
+    earlier_text_sizes: RefCell<HashMap<TextSizeKey, LogicalTextSize>>,
+}
+
+impl Measurements {
+    fn start_layout(&self) {
+        self.earlier_text_sizes.replace(self.text_sizes.take());
+    }
 }
 
 struct SlintScreenTextMeasurer<'a> {
     window: &'a ScreenTranslationWindow,
+    measured: &'a Measurements,
 }
 
 impl ScreenTextMeasurer for SlintScreenTextMeasurer<'_> {
     fn measure(&self, text: &str, width: f32, font_size: f32, bold: bool) -> LogicalTextSize {
-        self.window.set_measure_text(text.into());
-        self.window.set_measure_width(width.max(1.0));
-        self.window
-            .set_measure_font_size(font_size.max(MIN_FONT_SIZE));
-        self.window
-            .set_measure_font_weight(if bold { BOLD_WEIGHT } else { REGULAR_WEIGHT });
-        LogicalTextSize {
-            width: self.window.get_measured_text_width(),
-            height: self.window.get_measured_text_height(),
+        let width = width.max(1.0);
+        let font_size = font_size.max(MIN_FONT_SIZE);
+        let key = (text.to_owned(), width.to_bits(), font_size.to_bits(), bold);
+        if let Some(size) = self.measured.text_sizes.borrow().get(&key) {
+            return *size;
         }
+        let earlier = self.measured.earlier_text_sizes.borrow_mut().remove(&key);
+        let size = earlier.unwrap_or_else(|| {
+            self.window.set_measure_text(text.into());
+            self.window.set_measure_width(width);
+            self.window.set_measure_font_size(font_size);
+            self.window
+                .set_measure_font_weight(if bold { BOLD_WEIGHT } else { REGULAR_WEIGHT });
+            LogicalTextSize {
+                width: self.window.get_measured_text_width(),
+                height: self.window.get_measured_text_height(),
+            }
+        });
+        self.measured.text_sizes.borrow_mut().insert(key, size);
+        size
+    }
+
+    fn source_glyphs(
+        &self,
+        frame: &RgbaFrame,
+        rect: PixelRect,
+        reach: (i64, i64),
+        single_line: bool,
+    ) -> Option<GlyphMetrics> {
+        let area = [rect.left, rect.top, rect.right, rect.bottom];
+        *self
+            .measured
+            .source_glyphs
+            .borrow_mut()
+            .entry((area, reach, single_line))
+            .or_insert_with(|| measure_source_glyphs(frame, rect, reach, single_line))
+    }
+}
+
+/// What a window shows, and what that was computed from. A translation refreshes
+/// its window many times a second; only what changed is computed again.
+///
+/// It lives in the row model of the window, so it ends together with the rows
+/// whose text it repeats. It holds no pixels: the pictures stay in the window
+/// alone, where closing the result and the retention limit clear them.
+#[derive(Default)]
+struct RenderCache {
+    frame: Weak<RgbaFrame>,
+    scale_factor: f32,
+    measured: Measurements,
+    layout: Option<RenderedLayout>,
+    repair: Option<Repair>,
+}
+
+#[derive(PartialEq)]
+struct LayoutInputs {
+    crop_size: CropPixelSize,
+    blocks: Vec<BlockLayoutInput>,
+    projection: ResultViewMode,
+    work_area: LogicalWorkArea,
+    pixel_to_logical: f32,
+}
+
+struct RenderedLayout {
+    inputs: LayoutInputs,
+    plan: ScreenResultLayoutPlan,
+    backgrounds: Vec<Option<[u8; 3]>>,
+}
+
+struct Repair {
+    inputs: RepairInputs,
+    failed_quads: Vec<PhysicalQuad>,
+}
+
+impl RenderCache {
+    fn take(window: &ScreenTranslationWindow, frame: Option<&Arc<RgbaFrame>>) -> Self {
+        let frame = frame.map_or_else(Weak::new, Arc::downgrade);
+        let scale_factor = window.window().scale_factor();
+        window
+            .get_screen_blocks()
+            .as_any()
+            .downcast_ref::<SnapshotRows>()
+            .map(|rows| rows.cache.take())
+            .filter(|cache| {
+                Weak::ptr_eq(&cache.frame, &frame) && cache.scale_factor == scale_factor
+            })
+            .unwrap_or_else(|| Self {
+                frame,
+                scale_factor,
+                ..Self::default()
+            })
+    }
+}
+
+struct SnapshotRows {
+    rows: VecModel<ScreenBlockOverlay>,
+    cache: RefCell<RenderCache>,
+}
+
+impl Model for SnapshotRows {
+    type Data = ScreenBlockOverlay;
+
+    fn row_count(&self) -> usize {
+        self.rows.row_count()
+    }
+
+    fn row_data(&self, row: usize) -> Option<Self::Data> {
+        self.rows.row_data(row)
+    }
+
+    fn set_row_data(&self, row: usize, data: Self::Data) {
+        self.rows.set_row_data(row, data);
+    }
+
+    fn model_tracker(&self) -> &dyn ModelTracker {
+        self.rows.model_tracker()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
     }
 }
 
@@ -595,11 +759,7 @@ fn plan_screen_result_layout_for_display(
             });
             let metrics = frame.and_then(|frame| {
                 let reach = horizontal_reach(index, blocks);
-                if line_boxes.len() == 1 {
-                    single_line_glyph_metrics(frame, measure_bounds, reach)
-                } else {
-                    glyph_metrics(frame, measure_bounds, reach)
-                }
+                measurer.source_glyphs(frame, measure_bounds, reach, line_boxes.len() == 1)
             });
             let presented = mark_source_continuation(
                 presented_translation(&block.source, &block.translation),
@@ -3354,47 +3514,40 @@ fn apply_snapshot_for_display(
         height: screen_height - 52.0,
     };
     let projection = ResultViewMode::from_ui(requested_mode);
-    let mut plan = plan_screen_result_layout_for_display(
+    let frame = snapshot.crop.as_deref();
+    let mut cache = RenderCache::take(preview, snapshot.crop.as_ref());
+    // A stored cache belongs to rows that were shown over this very capture.
+    let crop_is_shown = cache.layout.is_some()
+        && frame.is_some_and(|frame| {
+            let shown = preview.get_screen_crop_image().size();
+            (shown.width, shown.height) == (frame.rect.width, frame.rect.height)
+        });
+    if cache.repair.is_some() != preview.get_screen_use_repaired_image() {
+        cache.repair = None;
+        cache.layout = None;
+    }
+    let inputs = LayoutInputs {
         crop_size,
-        &inputs,
+        blocks: inputs,
         projection,
         work_area,
-        &SlintScreenTextMeasurer { window: preview },
-        snapshot.crop.as_deref(),
         pixel_to_logical,
-    );
-    let frame = snapshot.crop.as_deref();
-    let scale = frame.map(|frame| {
-        (
-            plan.image_width / frame.rect.width.max(1) as f32,
-            plan.image_height / frame.rect.height.max(1) as f32,
-        )
-    });
-    let repaired = frame
-        .zip(scale)
-        .filter(|_| {
-            !plan.masks.is_empty()
-                || !plan.oriented_masks.is_empty()
-                || !plan.plain_text_masks.is_empty()
-        })
-        .map(|(frame, scale)| {
-            let (image, failed_quads) = repaired_image(frame, &plan, scale);
-            // If the picture offers no safe background sample, retain its
-            // pixels and use the existing opaque label instead of guessing.
-            for block in &mut plan.blocks {
-                if inputs.iter().any(|input| {
-                    input.block_id == block.block_id
-                        && (input
-                            .fragment_quads
-                            .iter()
-                            .any(|quad| failed_quads.contains(quad))
-                            || input.quad.is_some_and(|quad| failed_quads.contains(&quad)))
-                }) {
-                    block.callout = true;
-                }
-            }
-            image
-        });
+    };
+    let mut new_repair = None;
+    let layout = match cache.layout.take() {
+        Some(layout) if layout.inputs == inputs => layout,
+        _ => {
+            let (layout, image) = render_layout(preview, inputs, frame, &mut cache);
+            new_repair = image;
+            layout
+        }
+    };
+    let RenderedLayout {
+        inputs: LayoutInputs { blocks: inputs, .. },
+        plan,
+        backgrounds,
+    } = &layout;
+    let scale = frame.map(|frame| image_scale(frame, plan));
     let layouts = &plan.blocks;
     let mut occupied = Vec::new();
     if layouts.iter().any(|row| row.not_placeable) {
@@ -3436,13 +3589,9 @@ fn apply_snapshot_for_display(
     let rows = layouts
         .iter()
         .zip(&snapshot.blocks)
+        .zip(backgrounds)
         .enumerate()
-        .map(|(index, (block, document_block))| {
-            let background = block.source_background.or_else(|| {
-                frame.zip(scale).and_then(|(frame, scale)| {
-                    surrounding_color(frame, (block.x, block.y, block.width, block.height), scale)
-                })
-            });
+        .map(|(index, ((block, document_block), &background))| {
             let ink = label_ink(block.source_ink, background);
             let incomplete = inputs
                 .iter()
@@ -3586,7 +3735,6 @@ fn apply_snapshot_for_display(
     }
     preview.set_screen_paint_blocks(ModelRc::new(VecModel::from(paint_blocks)));
     preview.set_screen_has_overflow_pairs(rows.iter().any(|row| row.dual_pair));
-    preview.set_screen_blocks(ModelRc::new(VecModel::from(rows)));
     preview.set_screen_connectors(ModelRc::new(VecModel::from(connectors)));
     preview.set_screen_image_content_width(plan.image_width);
     preview.set_screen_image_content_height(plan.image_height);
@@ -3605,19 +3753,114 @@ fn apply_snapshot_for_display(
         preview.set_screen_selected_block(-1);
         preview.set_screen_editor_visible(false);
     }
-    preview.set_screen_crop_image(match snapshot.crop.as_deref() {
-        Some(frame) => frame_image(frame)?,
-        None => Image::default(),
-    });
+    if !crop_is_shown {
+        preview.set_screen_crop_image(match frame {
+            Some(frame) => frame_image(frame)?,
+            None => Image::default(),
+        });
+    }
     preview.set_screen_capture_reported_protection(
         snapshot
             .crop
             .as_deref()
             .is_some_and(RgbaFrame::display_reported_protected_content),
     );
-    preview.set_screen_use_repaired_image(repaired.is_some());
-    preview.set_screen_repaired_image(repaired.unwrap_or_default());
-    Ok(layouts.to_vec())
+    preview.set_screen_use_repaired_image(cache.repair.is_some());
+    if new_repair.is_some() || cache.repair.is_none() {
+        preview.set_screen_repaired_image(new_repair.unwrap_or_default());
+    }
+    let layouts = layouts.to_vec();
+    cache.layout = Some(layout);
+    preview.set_screen_blocks(ModelRc::new(SnapshotRows {
+        rows: VecModel::from(rows),
+        cache: RefCell::new(cache),
+    }));
+    Ok(layouts)
+}
+
+/// Plans the labels and rebuilds the picture under them. The image is `None`
+/// when the window already shows the right one, or when nothing is replaced;
+/// `cache.repair` tells which.
+fn render_layout(
+    window: &ScreenTranslationWindow,
+    inputs: LayoutInputs,
+    frame: Option<&RgbaFrame>,
+    cache: &mut RenderCache,
+) -> (RenderedLayout, Option<Image>) {
+    cache.measured.start_layout();
+    let mut plan = plan_screen_result_layout_for_display(
+        inputs.crop_size,
+        &inputs.blocks,
+        inputs.projection,
+        inputs.work_area,
+        &SlintScreenTextMeasurer {
+            window,
+            measured: &cache.measured,
+        },
+        frame,
+        inputs.pixel_to_logical,
+    );
+    let scale = frame.map(|frame| image_scale(frame, &plan));
+    let shown_repair = cache.repair.take();
+    let mut image = None;
+    if let Some((frame, scale)) = frame.zip(scale).filter(|_| {
+        !plan.masks.is_empty()
+            || !plan.oriented_masks.is_empty()
+            || !plan.plain_text_masks.is_empty()
+    }) {
+        let repair_inputs = RepairInputs::new(frame, &plan, scale);
+        let repair = shown_repair
+            .filter(|shown| shown.inputs == repair_inputs)
+            .unwrap_or_else(|| {
+                let (repaired, failed_quads) = repair_inputs.repaired_image(frame);
+                image = Some(repaired);
+                Repair {
+                    inputs: repair_inputs,
+                    failed_quads,
+                }
+            });
+        // If the picture offers no safe background sample, retain its
+        // pixels and use the existing opaque label instead of guessing.
+        for block in &mut plan.blocks {
+            if inputs.blocks.iter().any(|input| {
+                input.block_id == block.block_id
+                    && (input
+                        .fragment_quads
+                        .iter()
+                        .any(|quad| repair.failed_quads.contains(quad))
+                        || input
+                            .quad
+                            .is_some_and(|quad| repair.failed_quads.contains(&quad)))
+            }) {
+                block.callout = true;
+            }
+        }
+        cache.repair = Some(repair);
+    }
+    let backgrounds = plan
+        .blocks
+        .iter()
+        .map(|block| {
+            block.source_background.or_else(|| {
+                frame.zip(scale).and_then(|(frame, scale)| {
+                    surrounding_color(frame, (block.x, block.y, block.width, block.height), scale)
+                })
+            })
+        })
+        .collect();
+    let layout = RenderedLayout {
+        inputs,
+        plan,
+        backgrounds,
+    };
+    (layout, image)
+}
+
+fn image_scale(frame: &RgbaFrame, plan: &ScreenResultLayoutPlan) -> (f32, f32) {
+    (
+        plan.image_width / frame.rect.width.max(1) as f32,
+        plan.image_height / frame.rect.height.max(1) as f32,
+    )
 }
 
 pub(crate) fn has_exported_translation(row: &ScreenBlockOverlay) -> bool {
@@ -3627,162 +3870,204 @@ pub(crate) fn has_exported_translation(row: &ScreenBlockOverlay) -> bool {
         && !row.translation.trim().is_empty()
 }
 
-/// The capture with the replaced text rebuilt from its background: under the
-/// source glyphs, with a margin for their anti-aliased edges, except where
-/// text that stays unchanged is drawn. A wider translation is drawn over the
-/// untouched picture beside it.
+/// The areas of the capture that [`RepairInputs::repaired_image`] rebuilds and
+/// respects, in capture pixels.
+#[derive(PartialEq)]
+struct RepairInputs {
+    regions: Vec<PixelRect>,
+    protected: Vec<PixelRect>,
+    sampling_exclusions: Vec<PixelRect>,
+    owned_overlap: Vec<PixelRect>,
+    oriented_masks: Vec<PhysicalQuad>,
+    protected_quads: Vec<PhysicalQuad>,
+    plain_text_masks: Vec<(PixelRect, [u8; 3])>,
+}
+
+#[cfg(test)]
 fn repaired_image(
-    frame: &rust_platform_windows::screen_capture::RgbaFrame,
+    frame: &RgbaFrame,
     plan: &ScreenResultLayoutPlan,
     scale: (f32, f32),
 ) -> (Image, Vec<PhysicalQuad>) {
-    let to_pixels = |(x, y, width, height): LayoutRect| PixelRect {
-        left: (x / scale.0).floor() as i64,
-        top: (y / scale.1).floor() as i64,
-        right: ((x + width) / scale.0).ceil() as i64,
-        bottom: ((y + height) / scale.1).ceil() as i64,
-    };
-    let regions = plan
-        .masks
-        .iter()
-        .map(|mask| {
-            let mut region = to_pixels((mask.x, mask.y, mask.width, mask.height))
-                .inflate(MASK_MARGIN, MASK_MARGIN);
-            if let Some(&left) = plan.mask_left_limits.get(&mask.block_id) {
-                region.left = region.left.max(left);
+    RepairInputs::new(frame, plan, scale).repaired_image(frame)
+}
+
+impl RepairInputs {
+    fn new(frame: &RgbaFrame, plan: &ScreenResultLayoutPlan, scale: (f32, f32)) -> Self {
+        let to_pixels = |(x, y, width, height): LayoutRect| PixelRect {
+            left: (x / scale.0).floor() as i64,
+            top: (y / scale.1).floor() as i64,
+            right: ((x + width) / scale.0).ceil() as i64,
+            bottom: ((y + height) / scale.1).ceil() as i64,
+        };
+        let regions = plan
+            .masks
+            .iter()
+            .map(|mask| {
+                let mut region = to_pixels((mask.x, mask.y, mask.width, mask.height))
+                    .inflate(MASK_MARGIN, MASK_MARGIN);
+                if let Some(&left) = plan.mask_left_limits.get(&mask.block_id) {
+                    region.left = region.left.max(left);
+                }
+                region
+            })
+            .collect::<Vec<_>>();
+        let mut protected = Vec::new();
+        let mut sampling_exclusions = Vec::new();
+        let mut owned_overlap = Vec::new();
+        let replaced_lines = plan
+            .blocks
+            .iter()
+            .zip(&plan.source_fragments)
+            .filter(|(block, _)| block.placed && block.replace_source && block.angle == 0.0)
+            .flat_map(|(block, fragments)| {
+                fragments
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(move |(index, fragment)| {
+                        (
+                            fragment,
+                            index + 1 == fragments.len() && block.source.trim_end().ends_with('.'),
+                            fragments.len() == 1 && !block.overflow,
+                            block.placed_in_margin && index + 1 == fragments.len(),
+                        )
+                    })
+            })
+            .map(|(fragment, ends_with_period, single_line, margin_tail)| {
+                (
+                    to_pixels(fragment),
+                    ends_with_period,
+                    single_line,
+                    margin_tail,
+                )
+            })
+            .collect::<Vec<_>>();
+        for (index, block) in plan.blocks.iter().enumerate() {
+            if block.replace_source
+                || plan
+                    .masks
+                    .iter()
+                    .any(|mask| mask.block_id == block.block_id)
+            {
+                continue;
             }
-            region
-        })
-        .collect::<Vec<_>>();
-    let mut protected = Vec::new();
-    let mut sampling_exclusions = Vec::new();
-    let mut owned_overlap = Vec::new();
-    let replaced_lines = plan
-        .blocks
-        .iter()
-        .zip(&plan.source_fragments)
-        .filter(|(block, _)| block.placed && block.replace_source && block.angle == 0.0)
-        .flat_map(|(block, fragments)| {
-            fragments
-                .iter()
-                .copied()
-                .enumerate()
-                .map(move |(index, fragment)| {
-                    (
-                        fragment,
-                        index + 1 == fragments.len() && block.source.trim_end().ends_with('.'),
-                        fragments.len() == 1 && !block.overflow,
-                        block.placed_in_margin && index + 1 == fragments.len(),
-                    )
-                })
-        })
-        .map(|(fragment, ends_with_period, single_line, margin_tail)| {
-            (
-                to_pixels(fragment),
-                ends_with_period,
-                single_line,
-                margin_tail,
-            )
-        })
-        .collect::<Vec<_>>();
-    for (index, block) in plan.blocks.iter().enumerate() {
-        if block.replace_source
-            || plan
-                .masks
-                .iter()
-                .any(|mask| mask.block_id == block.block_id)
-        {
-            continue;
-        }
-        let horizontal = block
-            .source_quad
-            .and_then(OrientedBox::new)
-            .is_none_or(|oriented| oriented.angle.abs() < 2.0);
-        for kept in plan.source_fragments[index].iter().copied().map(to_pixels) {
-            if horizontal {
-                for &(replaced, ends_with_period, single_line, margin_tail) in &replaced_lines {
-                    let ink = if replaced.top < kept.top {
-                        upper_ink_inside_lower_padding(frame, replaced, kept, ends_with_period)
-                            .or_else(|| {
-                                if margin_tail {
-                                    anchored_overlap_ink(frame, replaced, kept, InkAnchor::Above)
-                                } else {
-                                    None
-                                }
-                            })
-                    } else if single_line {
-                        lower_ink_inside_upper_padding(frame, kept, replaced)
-                    } else {
-                        None
-                    };
-                    if let Some(ink) = ink {
-                        owned_overlap.extend(ink);
+            let horizontal = block
+                .source_quad
+                .and_then(OrientedBox::new)
+                .is_none_or(|oriented| oriented.angle.abs() < 2.0);
+            for kept in plan.source_fragments[index].iter().copied().map(to_pixels) {
+                if horizontal {
+                    for &(replaced, ends_with_period, single_line, margin_tail) in &replaced_lines {
+                        let ink = if replaced.top < kept.top {
+                            upper_ink_inside_lower_padding(frame, replaced, kept, ends_with_period)
+                                .or_else(|| {
+                                    if margin_tail {
+                                        anchored_overlap_ink(
+                                            frame,
+                                            replaced,
+                                            kept,
+                                            InkAnchor::Above,
+                                        )
+                                    } else {
+                                        None
+                                    }
+                                })
+                        } else if single_line {
+                            lower_ink_inside_upper_padding(frame, kept, replaced)
+                        } else {
+                            None
+                        };
+                        if let Some(ink) = ink {
+                            owned_overlap.extend(ink);
+                        }
                     }
                 }
+                protected.push(kept);
             }
-            protected.push(kept);
-        }
-        sampling_exclusions.push(to_pixels((
-            block.source_x,
-            block.source_y,
-            block.source_width,
-            block.source_height,
-        )));
-    }
-    let (mut pixels, _) = repaired_pixels_with_owned_overlap(
-        frame,
-        &regions,
-        &protected,
-        &sampling_exclusions,
-        &owned_overlap,
-    );
-    let protected_quads = plan
-        .blocks
-        .iter()
-        .filter(|block| !block.replace_source)
-        .map(|block| {
-            if let Some(quad) = block.source_quad {
-                return quad;
-            }
-            let r = to_pixels((
+            sampling_exclusions.push(to_pixels((
                 block.source_x,
                 block.source_y,
                 block.source_width,
                 block.source_height,
-            ));
-            PhysicalQuad {
-                points: [
-                    (r.left, r.top),
-                    (r.right, r.top),
-                    (r.right, r.bottom),
-                    (r.left, r.bottom),
-                ]
-                .map(|(x, y)| rust_protocol::PhysicalPoint {
-                    x: x as i32,
-                    y: y as i32,
-                }),
-            }
-        })
-        .collect::<Vec<_>>();
-    let failed = repair_oriented(frame, &mut pixels, &plan.oriented_masks, &protected_quads);
-    let stride = frame.rect.width as usize * 4;
-    for &(rect, [red, green, blue]) in &plan.plain_text_masks {
-        for y in rect.top as usize..rect.bottom as usize {
-            let from = y * stride + rect.left as usize * 4;
-            let to = y * stride + rect.right as usize * 4;
-            for pixel in pixels[from..to].chunks_exact_mut(4) {
-                pixel.copy_from_slice(&[red, green, blue, 255]);
-            }
+            )));
+        }
+        let protected_quads = plan
+            .blocks
+            .iter()
+            .filter(|block| !block.replace_source)
+            .map(|block| {
+                if let Some(quad) = block.source_quad {
+                    return quad;
+                }
+                let r = to_pixels((
+                    block.source_x,
+                    block.source_y,
+                    block.source_width,
+                    block.source_height,
+                ));
+                PhysicalQuad {
+                    points: [
+                        (r.left, r.top),
+                        (r.right, r.top),
+                        (r.right, r.bottom),
+                        (r.left, r.bottom),
+                    ]
+                    .map(|(x, y)| rust_protocol::PhysicalPoint {
+                        x: x as i32,
+                        y: y as i32,
+                    }),
+                }
+            })
+            .collect::<Vec<_>>();
+        Self {
+            regions,
+            protected,
+            sampling_exclusions,
+            owned_overlap,
+            oriented_masks: plan.oriented_masks.clone(),
+            protected_quads,
+            plain_text_masks: plan.plain_text_masks.clone(),
         }
     }
-    (
-        Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-            &pixels,
-            frame.rect.width,
-            frame.rect.height,
-        )),
-        failed,
-    )
+
+    /// The capture with the replaced text rebuilt from its background: under the
+    /// source glyphs, with a margin for their anti-aliased edges, except where
+    /// text that stays unchanged is drawn. A wider translation is drawn over the
+    /// untouched picture beside it.
+    fn repaired_image(&self, frame: &RgbaFrame) -> (Image, Vec<PhysicalQuad>) {
+        let (mut pixels, _) = repaired_pixels_with_owned_overlap(
+            frame,
+            &self.regions,
+            &self.protected,
+            &self.sampling_exclusions,
+            &self.owned_overlap,
+        );
+        let failed = repair_oriented(
+            frame,
+            &mut pixels,
+            &self.oriented_masks,
+            &self.protected_quads,
+        );
+        let stride = frame.rect.width as usize * 4;
+        for &(rect, [red, green, blue]) in &self.plain_text_masks {
+            for y in rect.top as usize..rect.bottom as usize {
+                let from = y * stride + rect.left as usize * 4;
+                let to = y * stride + rect.right as usize * 4;
+                for pixel in pixels[from..to].chunks_exact_mut(4) {
+                    pixel.copy_from_slice(&[red, green, blue, 255]);
+                }
+            }
+        }
+        (
+            Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+                &pixels,
+                frame.rect.width,
+                frame.rect.height,
+            )),
+            failed,
+        )
+    }
 }
 
 /// The design's plate, kept where the picture offers no colour: a callout
@@ -4004,7 +4289,7 @@ fn frame_image(frame: &RgbaFrame) -> Result<Image, String> {
         .checked_mul(4)
         .ok_or_else(|| "screen crop row is too wide".to_owned())? as usize;
     let packed = if frame.stride as usize == row_bytes {
-        frame.pixels.clone()
+        Cow::Borrowed(frame.pixels.as_slice())
     } else {
         let mut packed = Vec::with_capacity(row_bytes.saturating_mul(frame.rect.height as usize));
         for row in frame.pixels.chunks_exact(frame.stride as usize) {
@@ -4013,7 +4298,7 @@ fn frame_image(frame: &RgbaFrame) -> Result<Image, String> {
                     .ok_or_else(|| "screen crop stride is too small".to_owned())?,
             );
         }
-        packed
+        Cow::Owned(packed)
     };
     if packed.len() != row_bytes.saturating_mul(frame.rect.height as usize) {
         return Err("screen crop pixel buffer is incomplete".to_owned());
@@ -4676,7 +4961,11 @@ mod tests {
             complete: true,
             confidence_milli: 960,
         };
-        let measurer = super::SlintScreenTextMeasurer { window: &window };
+        let measured = super::Measurements::default();
+        let measurer = super::SlintScreenTextMeasurer {
+            window: &window,
+            measured: &measured,
+        };
         let measured = measurer.measure(&block.translation, 600.0, 22.0, false);
         assert!(
             measured.width > 600.0,
@@ -5696,6 +5985,173 @@ mod tests {
         super::apply_snapshot(&window, &snapshot, None).unwrap();
         assert_eq!(window.get_screen_notice_height(), 52.0);
         assert_eq!(geometry(), initial, "the failure notice moved the image");
+    }
+
+    #[test]
+    fn refreshes_reuse_unchanged_pixels_and_show_the_same_picture_as_a_new_window() {
+        use std::sync::Arc;
+
+        use rust_protocol::{BlockCompletion, RequestId, SourceContext};
+        use slint::Model;
+
+        use crate::screen_result::{ScreenResultBlockSnapshot, ScreenResultSnapshot};
+
+        i_slint_backend_testing::init_no_event_loop();
+        let capture = |paper: u8, ink: u8| {
+            let mut pixels = [paper, paper, paper, 255].repeat(400 * 200);
+            for row in 0..3 {
+                // Separate stems with gaps, like letters of one line.
+                for x in (40..200).filter(|x| x % 7 < 3) {
+                    for y in row * 50 + 24..row * 50 + 38 {
+                        pixels[(y * 400 + x) * 4..][..3].copy_from_slice(&[ink; 3]);
+                    }
+                }
+            }
+            let area = PhysicalRect {
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 200,
+            };
+            Arc::new(RgbaFrame::try_new(area, 1_600, pixels).unwrap())
+        };
+        let request_id = RequestId::new();
+        let snapshot =
+            |crop: Option<&Arc<RgbaFrame>>, translations: [(&str, bool); 3]| ScreenResultSnapshot {
+                source_uncertain: false,
+                route_capabilities: None,
+                unavailable_provider: None,
+                request_id,
+                capture_id: request_id,
+                revision: 1,
+                crop: crop.cloned(),
+                crop_rect: PhysicalRect {
+                    x: 0,
+                    y: 0,
+                    width: 400,
+                    height: 200,
+                },
+                blocks: translations
+                    .into_iter()
+                    .enumerate()
+                    .map(|(row, (translation, complete))| {
+                        let bounds = PhysicalRect {
+                            x: 36,
+                            y: row as i32 * 50 + 20,
+                            width: 168,
+                            height: 22,
+                        };
+                        ScreenResultBlockSnapshot {
+                            ocr_readings_disagree: false,
+                            quad: None,
+                            fragment_quads: Vec::new(),
+                            block_id: format!("row-{row}").into(),
+                            source: "Several source words".to_owned(),
+                            translation: translation.to_owned(),
+                            completion: if complete {
+                                BlockCompletion::Completed
+                            } else {
+                                BlockCompletion::Failed
+                            },
+                            failure_message: None,
+                            bounds,
+                            fragments: vec![bounds],
+                            confidence_milli: 980,
+                        }
+                    })
+                    .collect(),
+                context: SourceContext::default(),
+                created_unix_ms: 1,
+                expires_unix_ms: u64::MAX,
+            };
+        let new_window = |mode| {
+            let window = crate::ScreenTranslationWindow::new().unwrap();
+            window.set_screen_view_mode(mode);
+            window.set_screen_translating(true);
+            window
+        };
+        let window = new_window(3);
+        // Shared buffers keep their address; a copy of the pixels gets a new one.
+        type Picture = Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>;
+        let address = |picture: &Picture| picture.as_ref().map(|pixels| pixels.as_bytes().as_ptr());
+        let bytes = |picture: Picture| picture.map(|pixels| pixels.as_bytes().to_vec());
+        let refresh = |snapshot: &ScreenResultSnapshot| {
+            window.set_measure_text("nothing measured".into());
+            // An expired picture changes the mode, so the new window starts first.
+            let fresh = new_window(window.get_screen_view_mode());
+            let layouts = super::apply_snapshot(&window, snapshot, None).unwrap();
+            assert_eq!(
+                layouts,
+                super::apply_snapshot(&fresh, snapshot, None).unwrap()
+            );
+            let shown = |window: &crate::ScreenTranslationWindow| {
+                (
+                    window.get_screen_blocks().iter().collect::<Vec<_>>(),
+                    window.get_screen_paint_blocks().iter().collect::<Vec<_>>(),
+                    window.get_screen_use_repaired_image(),
+                    bytes(window.get_screen_crop_image().to_rgba8()),
+                    bytes(window.get_screen_repaired_image().to_rgba8()),
+                )
+            };
+            assert!(
+                shown(&window) == shown(&fresh),
+                "the cached picture differs"
+            );
+            (
+                window.get_screen_crop_image().to_rgba8(),
+                window.get_screen_repaired_image().to_rgba8(),
+                window.get_measure_text() != "nothing measured",
+            )
+        };
+
+        let page = capture(240, 30);
+        let first = snapshot(Some(&page), [("Первый", true), ("", false), ("", false)]);
+        let (crop, repaired, measured) = refresh(&first);
+        assert!(measured && crop.is_some() && window.get_screen_use_repaired_image());
+
+        let (same_crop, same_repaired, measured) = refresh(&first);
+        assert!(!measured, "an unchanged refresh planned the layout again");
+        assert_eq!(address(&same_crop), address(&crop));
+        assert_eq!(address(&same_repaired), address(&repaired));
+
+        // A partial translation does not replace pixels yet.
+        let partial = snapshot(Some(&page), [("Первый", true), ("Вто", false), ("", false)]);
+        let (same_crop, same_repaired, _) = refresh(&partial);
+        assert_eq!(address(&same_crop), address(&crop));
+        assert_eq!(address(&same_repaired), address(&repaired));
+
+        let second = snapshot(
+            Some(&page),
+            [("Первый", true), ("Второй", true), ("", false)],
+        );
+        let (same_crop, next_repaired, _) = refresh(&second);
+        assert_eq!(address(&same_crop), address(&crop));
+        assert_ne!(address(&next_repaired), address(&repaired));
+
+        window.set_screen_view_mode(1);
+        let (same_crop, ..) = refresh(&second);
+        assert_eq!(address(&same_crop), address(&crop));
+        assert!(!window.get_screen_use_repaired_image());
+        window.set_screen_view_mode(3);
+        refresh(&second);
+
+        // Closing a result clears its pictures; rows alone must not bring them back.
+        window.set_screen_crop_image(slint::Image::default());
+        window.set_screen_use_repaired_image(false);
+        window.set_screen_repaired_image(slint::Image::default());
+        refresh(&second);
+
+        // The same geometry over other pixels is another picture.
+        refresh(&snapshot(
+            Some(&capture(20, 230)),
+            [("Первый", true), ("Второй", true), ("", false)],
+        ));
+        refresh(&snapshot(
+            None,
+            [("Первый", true), ("Второй", true), ("", false)],
+        ));
+        assert!(window.get_screen_crop_image().to_rgba8().is_none());
+        assert!(window.get_screen_repaired_image().to_rgba8().is_none());
     }
 
     #[test]

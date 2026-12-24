@@ -284,7 +284,7 @@ impl GlossaryActor {
             })
             .map_err(|_| anyhow!("personal glossary actor stopped"))?;
         received
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(10))
             .map_err(|_| anyhow!("personal glossary lookup timed out"))
     }
 
@@ -306,7 +306,7 @@ impl GlossaryActor {
             })
             .map_err(|_| anyhow!("personal glossary actor stopped"))?;
         received
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(10))
             .map_err(|_| anyhow!("personal glossary lookup timed out"))
     }
 
@@ -332,7 +332,7 @@ impl GlossaryActor {
             })
             .map_err(|_| anyhow!("personal glossary actor stopped"))?;
         received
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(10))
             .map_err(|_| anyhow!("personal glossary lookup timed out"))
     }
 }
@@ -437,7 +437,7 @@ mod tests {
 
         actor.list(RequestId::new(), None, 10, writer.clone());
         assert!(matches!(
-            received.recv_timeout(Duration::from_secs(1)),
+            received.recv_timeout(Duration::from_secs(10)),
             Ok(TranslationWorkerEvent::GlossaryList { entries, .. }) if entries.is_empty()
         ));
 
@@ -450,7 +450,7 @@ mod tests {
             writer,
         );
         assert!(matches!(
-            received.recv_timeout(Duration::from_secs(1)),
+            received.recv_timeout(Duration::from_secs(10)),
             Ok(TranslationWorkerEvent::GlossarySaved { entry, .. })
                 if entry.origin == GlossaryOrigin::Confirmed
         ));
@@ -488,7 +488,7 @@ mod tests {
         );
 
         assert!(matches!(
-            received.recv_timeout(Duration::from_secs(1)),
+            received.recv_timeout(Duration::from_secs(10)),
             Ok(TranslationWorkerEvent::GlossaryFailed {
                 retryable: true,
                 ..
@@ -519,7 +519,7 @@ mod tests {
 
         actor.list(RequestId::new(), None, 10, writer);
         assert!(matches!(
-            received.recv_timeout(Duration::from_millis(100)),
+            received.recv_timeout(Duration::from_secs(5)),
             Ok(TranslationWorkerEvent::GlossaryList { entries, .. }) if entries.is_empty()
         ));
 

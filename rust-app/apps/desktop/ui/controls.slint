@@ -344,6 +344,8 @@ export component Stepper inherits Rectangle {
 // typing replaces it.
 export component Field inherits Rectangle {
     in property <string> placeholder;
+    // What a screen reader calls the field.
+    in property <string> name: root.placeholder;
     in property <bool> masked: false;
     in property <bool> invalid: false;
     in property <bool> read-only: false;
@@ -371,7 +373,7 @@ export component Field inherits Rectangle {
         input := TextInput {
             horizontal-stretch: 1;
             single-line: true;
-            accessible-label: root.placeholder;
+            accessible-label: root.name;
             input-type: root.masked ? InputType.password : InputType.text;
             read-only: root.read-only;
             text <=> root.value;

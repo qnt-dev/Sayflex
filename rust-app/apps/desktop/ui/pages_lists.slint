@@ -5,9 +5,9 @@
 
 import { ListView } from "std-widgets.slint";
 import { Sheet } from "sheet.slint";
-import { ModelRow, ProviderRow, HistoryRow, GlossaryRow } from "rows.slint";
+import { ModelRow, ProviderRow, HistoryRow, GlossaryRow, WordRow } from "rows.slint";
 import { RowAction, ConfirmAction, Toggle, Field, FieldNote, MenuButton, MenuOption, ScrollRail } from "controls.slint";
-import { ListHead, ListRow, Note, GroupLabel, PageLede } from "parts.slint";
+import { FormRow, ListHead, ListRow, Note, GroupLabel, PageLede } from "parts.slint";
 
 // ── Models ───────────────────────────────────────────────
 export component ModelsPage inherits VerticalLayout {
@@ -34,7 +34,7 @@ export component ModelsPage inherits VerticalLayout {
     spacing: 0px;
 
     ListHead {
-        index: "04 / 11";
+        index: "06 / 13";
         title: @tr("Models");
         lede: @tr("Downloaded once, verified by SHA-256, then used from disk. An interrupted download resumes where it stopped.");
         claim: root.summary;
@@ -163,7 +163,7 @@ export component ProvidersPage inherits VerticalLayout {
     spacing: 0px;
 
     ListHead {
-        index: "05 / 11";
+        index: "07 / 13";
         title: @tr("Provider order");
         lede: @tr("Speech and text use separate provider lists. The first enabled provider is tried first; failed services move down. Make one provider exclusive, or place a cloud service above This computer to keep a local fallback.");
         claim: root.claim;
@@ -391,7 +391,7 @@ export component HistoryPage inherits VerticalLayout {
     spacing: 0px;
 
     ListHead {
-        index: "07 / 11";
+        index: "09 / 13";
         title: @tr("History");
         lede: root.keeping
             ? @tr("Kept on this device only. The insert-latest shortcut uses the newest entry.")
@@ -587,7 +587,7 @@ export component GlossaryPage inherits VerticalLayout {
     spacing: 0px;
 
     ListHead {
-        index: "08 / 11";
+        index: "10 / 13";
         title: @tr("Personal glossary");
         lede: @tr("This glossary contains terms you saved. Each rule applies to its own languages and context.");
         claim: @tr("Stored on this device");
@@ -693,4 +693,172 @@ export component GlossaryPage inherits VerticalLayout {
             scrolled(next) => { list.viewport-y = -next; }
         }
     }
+}
+
+// ── Dictation words ─────────────────────────────────────
+component WordFields inherits VerticalLayout {
+    in-out property <string> written;
+    in-out property <string> heard;
+    callback submitted();
+
+    // The fields keep their width. Without the rows around them they would
+    // hold the whole page to it.
+    spacing: 8px;
+
+    GroupLabel { text: @tr("WRITE IT LIKE THIS"); }
+    HorizontalLayout {
+        alignment: start;
+        Field {
+            name: @tr("WRITE IT LIKE THIS");
+            width: 420px;
+            value <=> root.written;
+            accepted => { root.submitted(); }
+        }
+    }
+    GroupLabel { text: @tr("INSTEAD OF"); }
+    HorizontalLayout {
+        alignment: start;
+        Field {
+            name: @tr("INSTEAD OF");
+            width: 420px;
+            value <=> root.heard;
+            placeholder: @tr("Optional. Separate variants with commas.");
+            accepted => { root.submitted(); }
+        }
+    }
+}
+
+export component WordsPage inherits VerticalLayout {
+    in property <[WordRow]> rows;
+    in-out property <string> draft-written;
+    in-out property <string> draft-heard;
+    // -1: no row is being edited.
+    in-out property <int> editing: -1;
+    in-out property <string> edited-written;
+    in-out property <string> edited-heard;
+    in-out property <string> problem;
+    // The row that `problem` belongs to. -1: the word that is being added.
+    in property <int> problem-row: -1;
+    in property <string> filler-cleanup: "sounds";
+    callback set-filler-cleanup(string);
+    callback add(string, string);
+    callback save(int, string, string);
+    callback remove(int);
+
+    spacing: 0px;
+
+    ListHead {
+        index: "03 / 13";
+        title: @tr("Dictation words");
+        lede: @tr("Add names and terms that dictation gets wrong. The program listens for them and corrects them before it inserts the text.");
+        claim: @tr("Stored on this device");
+    }
+
+    FormRow {
+        label: @tr("Filler words");
+        hint: @tr("What dictation leaves out of the finished text");
+        MenuButton {
+            compact: true;
+            text: root.filler-cleanup == "off" ? @tr("Keep everything")
+                : root.filler-cleanup == "phrases" ? @tr("Remove filler phrases too")
+                : @tr("Remove hesitations");
+            value: root.filler-cleanup;
+            current-index: root.filler-cleanup == "off" ? 0
+                : root.filler-cleanup == "phrases" ? 2 : 1;
+            options: [
+                { value: "off", label: @tr("Keep everything"), note: @tr("The text stays as the model heard it") },
+                { value: "sounds", label: @tr("Remove hesitations"), note: @tr("Sounds such as “um” and “uh”") },
+                { value: "phrases", label: @tr("Remove filler phrases too"), note: @tr("Also “you know” or “I mean” between commas") },
+            ];
+            chosen(value) => { root.set-filler-cleanup(value); }
+        }
+    }
+
+    Rectangle { height: 18px; }
+
+    WordFields {
+        written <=> root.draft-written;
+        heard <=> root.draft-heard;
+        submitted => { root.add(root.draft-written, root.draft-heard); }
+    }
+
+    HorizontalLayout {
+        padding-top: 10px;
+        padding-bottom: 16px;
+        spacing: 12px;
+        alignment: start;
+        RowAction {
+            label: @tr("Add word");
+            primary: true;
+            enabled: root.draft-written != "";
+            clicked => { root.add(root.draft-written, root.draft-heard); }
+        }
+        if root.problem != "" && root.problem-row < 0 : FieldNote {
+            width: 420px;
+            problem: true;
+            text: root.problem;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.rows.length == 0 : Text {
+        text: @tr("No words yet");
+        color: Sheet.muted;
+        font-size: Sheet.detail-size;
+    }
+
+    for row[index] in root.rows : VerticalLayout {
+        spacing: 0px;
+        FormRow {
+            label: row.written;
+            hint: row.heard == "" ? @tr("Only the spelling") : @tr("Instead of: {}", row.heard);
+            RowAction {
+                label: root.editing == index ? @tr("Cancel") : @tr("Edit");
+                clicked => {
+                    root.problem = "";
+                    if root.editing == index {
+                        root.editing = -1;
+                    } else {
+                        root.editing = index;
+                        root.edited-written = row.written;
+                        root.edited-heard = row.heard;
+                    }
+                }
+            }
+            Rectangle { width: 8px; }
+            ConfirmAction {
+                label: @tr("Delete");
+                question: @tr("Delete this word?");
+                confirmed => { root.remove(index); }
+            }
+        }
+        if root.editing == index : VerticalLayout {
+            padding-left: 28px;
+            padding-top: 8px;
+            padding-bottom: 16px;
+            spacing: 10px;
+            WordFields {
+                written <=> root.edited-written;
+                heard <=> root.edited-heard;
+                submitted => { root.save(index, root.edited-written, root.edited-heard); }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: start;
+                RowAction {
+                    label: @tr("Save");
+                    enabled: root.edited-written != "";
+                    clicked => { root.save(index, root.edited-written, root.edited-heard); }
+                }
+                if root.problem != "" && root.problem-row == index : FieldNote {
+                    width: 420px;
+                    problem: true;
+                    text: root.problem;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    Rectangle { vertical-stretch: 1; }
 }

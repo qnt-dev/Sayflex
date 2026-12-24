@@ -31,6 +31,88 @@ const VISIBLE_FOR: Duration = Duration::from_secs(20);
 const TICK: Duration = Duration::from_millis(500);
 const PREVIEW_CHARACTERS: usize = 90;
 
+const OVERLAY: &str = "insertion_notice_overlay";
+
+/// A small message window over other applications that never takes the focus.
+pub(crate) trait NoticeWindow: ComponentHandle + 'static {
+    fn mark_prepared(&self, prepared: bool);
+}
+
+impl NoticeWindow for InsertionNotice {
+    fn mark_prepared(&self, prepared: bool) {
+        self.set_prepared(prepared);
+    }
+}
+
+/// Creates the native window off screen once, like the other action windows,
+/// so the first message does not wait for window creation.
+pub(crate) fn precreate(
+    notice: &impl NoticeWindow,
+    presenter: &OverlayPresenter,
+    name: &'static str,
+) {
+    notice.mark_prepared(false);
+    notice
+        .window()
+        .set_position(PhysicalPosition::new(-32_000, -32_000));
+    if notice.show().is_err() {
+        return;
+    }
+    let notice = notice.as_weak();
+    let presenter = presenter.clone();
+    let _ = slint::spawn_local(async move {
+        let Some(notice) = notice.upgrade() else {
+            return;
+        };
+        let attached = notice
+            .window()
+            .winit_window()
+            .await
+            .ok()
+            .as_deref()
+            .and_then(native_window_handle)
+            .is_some_and(|handle| {
+                rust_platform_windows::prepare_notice_window(handle)
+                    .and_then(|()| presenter.attach(handle))
+                    .is_ok()
+            });
+        if !attached {
+            rust_app_core::diagnostics::log_line(&format!("{name} transition=failed stage=attach"));
+        }
+    });
+}
+
+/// Puts the notice near the pointer. False when Windows refused to show it.
+pub(crate) fn present(
+    notice: &impl NoticeWindow,
+    presenter: &OverlayPresenter,
+    name: &'static str,
+) -> bool {
+    let ticket = match presenter.begin_prepare() {
+        Ok(ticket) => ticket,
+        Err(error) => {
+            rust_app_core::diagnostics::log_line(&format!(
+                "{name} transition=failed stage=begin_prepare error={error}"
+            ));
+            return false;
+        }
+    };
+    let configured = slint_window_handle(notice.window())
+        .ok_or_else(|| "the native notice window is unavailable".to_owned())
+        .and_then(rust_platform_windows::configure_notice_window);
+    if let Err(error) = configured {
+        presenter.abort_prepare(notice.window(), ticket, "configure", &error);
+        return false;
+    }
+    notice.mark_prepared(true);
+    if let Err(error) = presenter.await_frame(notice.window(), ticket) {
+        notice.mark_prepared(false);
+        presenter.abort_prepare(notice.window(), ticket, "await_frame", &error);
+        return false;
+    }
+    true
+}
+
 pub(crate) struct InsertionNoticeController {
     window: InsertionNotice,
     presenter: OverlayPresenter,
@@ -48,6 +130,7 @@ pub(crate) fn failure_reason(code: &str) -> Option<UiText> {
         "insert_multiline_requires_copy" => UiText::InsertFailedMultilineRequiresCopy,
         "insert_modifiers_busy" => UiText::InsertFailedModifiersBusy,
         "insert_protected_field" => UiText::InsertFailedProtectedField,
+        "replace_selection_changed" => UiText::RewriteSelectionChanged,
         _ => return None,
     })
 }
@@ -62,7 +145,7 @@ impl InsertionNoticeController {
         let window = InsertionNotice::new().map_err(|error| error.to_string())?;
         let presenter = OverlayPresenter::install_always_renderable(
             window.window(),
-            "insertion_notice_overlay",
+            OVERLAY,
             OverlayContract::Interactive,
             None,
         )
@@ -74,7 +157,7 @@ impl InsertionNoticeController {
             timer: Rc::new(Timer::default()),
         });
         controller.wire(workers);
-        controller.precreate();
+        precreate(&controller.window, &controller.presenter, OVERLAY);
         Ok(controller)
     }
 
@@ -141,42 +224,6 @@ impl InsertionNoticeController {
         }
     }
 
-    /// Creates the native window off screen once, like the other action
-    /// windows, so the first failure does not wait for window creation.
-    fn precreate(&self) {
-        self.window.set_prepared(false);
-        self.window
-            .window()
-            .set_position(PhysicalPosition::new(-32_000, -32_000));
-        if self.window.show().is_err() {
-            return;
-        }
-        let window = self.window.as_weak();
-        let presenter = self.presenter.clone();
-        let _ = slint::spawn_local(async move {
-            let Some(window) = window.upgrade() else {
-                return;
-            };
-            let attached = window
-                .window()
-                .winit_window()
-                .await
-                .ok()
-                .as_deref()
-                .and_then(native_window_handle)
-                .is_some_and(|handle| {
-                    rust_platform_windows::prepare_notice_window(handle)
-                        .and_then(|()| presenter.attach(handle))
-                        .is_ok()
-                });
-            if !attached {
-                rust_app_core::diagnostics::log_line(
-                    "insertion_notice_overlay transition=failed stage=attach",
-                );
-            }
-        });
-    }
-
     pub(crate) fn show(&self, transcript: Transcript, reason: UiText, locale: UiLocale) {
         if self.window.get_prepared() {
             self.hide_action()("replaced");
@@ -187,33 +234,11 @@ impl InsertionNoticeController {
             transcript.session_id
         ));
         *self.transcript.borrow_mut() = Some(transcript);
-        let ticket = match self.presenter.begin_prepare() {
-            Ok(ticket) => ticket,
-            Err(error) => {
-                rust_app_core::diagnostics::log_line(&format!(
-                    "insertion_notice_overlay transition=failed stage=begin_prepare error={error}"
-                ));
-                return;
-            }
-        };
         self.window.set_reason(text(locale, reason).into());
         self.window.set_preview(preview.into());
-        let configured = slint_window_handle(self.window.window())
-            .ok_or_else(|| "native insertion-notice HWND is unavailable".to_owned())
-            .and_then(rust_platform_windows::configure_notice_window);
-        if let Err(error) = configured {
-            self.presenter
-                .abort_prepare(self.window.window(), ticket, "configure", &error);
-            return;
+        if present(&self.window, &self.presenter, OVERLAY) {
+            self.arm_timer();
         }
-        self.window.set_prepared(true);
-        if let Err(error) = self.presenter.await_frame(self.window.window(), ticket) {
-            self.window.set_prepared(false);
-            self.presenter
-                .abort_prepare(self.window.window(), ticket, "await_frame", &error);
-            return;
-        }
-        self.arm_timer();
     }
 
     /// Hides the notice for this session, if it is the one shown: a later

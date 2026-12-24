@@ -27,7 +27,7 @@ use uuid::Uuid;
 /// happily. A desktop and a worker from those two builds would have agreed they
 /// understood each other and then quietly disagreed about where a translation
 /// came from.
-pub const PROTOCOL_VERSION: u32 = 45;
+pub const PROTOCOL_VERSION: u32 = 46;
 /// Source identity injected by the release builder. Development builds say so
 /// explicitly instead of pretending to belong to an arbitrary checkout.
 pub const BUILD_COMMIT: &str = match option_env!("SAYFLEX_BUILD_COMMIT") {
@@ -187,6 +187,60 @@ pub struct Transcript {
     pub latency: TranscriptionLatency,
 }
 
+/// One spoken passage of a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSegment {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+/// Why a file has no transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileTranscriptionFailure {
+    Cancelled,
+    /// Another file is still being written down.
+    Busy,
+    /// No local speech model is ready.
+    NoModel,
+    /// Windows does not know the format, or the file is damaged.
+    Unreadable,
+    /// This edition of Windows comes without its media features.
+    NoMediaFeatures,
+    NoSound,
+    NoSpeech,
+    Failed,
+}
+
+/// What the dictation leaves out of the finished text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FillerCleanup {
+    Off,
+    /// Hesitations: "um", "э-э".
+    #[default]
+    Sounds,
+    /// Also phrases such as "you know" when they are set off by commas.
+    Phrases,
+}
+
+impl Transcript {
+    /// Text that was not dictated but takes the same way into a program.
+    #[must_use]
+    pub fn of_text(text: String) -> Self {
+        Self {
+            session_id: SessionId::new(),
+            text,
+            language: String::new(),
+            audio_duration_ms: 0,
+            processing_duration_ms: 0,
+            provider: None,
+            latency: TranscriptionLatency::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptionLatency {
     /// Time spent stopping capture and taking ownership of the recorded buffer.
@@ -220,6 +274,16 @@ pub struct ModelSummary {
     pub selected: bool,
     pub recommended: bool,
     pub supports_speech_translation: bool,
+}
+
+/// A word or phrase the user taught the dictation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DictationWord {
+    /// Inserted exactly like this.
+    pub written: String,
+    /// What the recognizer makes of it. Empty when only the spelling matters.
+    #[serde(default)]
+    pub heard: Vec<String>,
 }
 
 /// One row of the user's ordered transcription list, as it travels between the
@@ -298,6 +362,8 @@ pub enum TextActionIntent {
     Adaptive,
     Translate,
     CorrectLayout,
+    /// Turn dictated speech into clear written text.
+    Rewrite,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -756,6 +822,8 @@ pub enum InputHostEvent {
     },
     SelectionCaptureFailed {
         request_id: RequestId,
+        /// The window answered, and no text is selected there.
+        nothing_selected: bool,
         message: String,
     },
     InsertionCompleted {
@@ -845,16 +913,18 @@ pub enum HotkeyAction {
     CorrectLayout,
     Translate,
     ScreenTranslate,
+    Rewrite,
     PauseResume,
 }
 
 impl HotkeyAction {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Dictate,
         Self::InsertLast,
         Self::CorrectLayout,
         Self::Translate,
         Self::ScreenTranslate,
+        Self::Rewrite,
         Self::PauseResume,
     ];
 }
@@ -925,11 +995,17 @@ pub struct HotkeyBindings {
     pub translate: HotkeyBinding,
     #[serde(default = "default_screen_translate_binding")]
     pub screen_translate: HotkeyBinding,
+    #[serde(default = "default_rewrite_binding")]
+    pub rewrite: HotkeyBinding,
     pub pause_resume: HotkeyBinding,
 }
 
 fn default_screen_translate_binding() -> HotkeyBinding {
     HotkeyBinding::enabled(HotkeySpec::control_alt(u16::from(b'G')))
+}
+
+fn default_rewrite_binding() -> HotkeyBinding {
+    HotkeyBinding::enabled(HotkeySpec::control_alt(u16::from(b'R')))
 }
 
 impl Default for HotkeyBindings {
@@ -943,6 +1019,7 @@ impl Default for HotkeyBindings {
                 enabled: false,
             },
             screen_translate: default_screen_translate_binding(),
+            rewrite: default_rewrite_binding(),
             pause_resume: HotkeyBinding::enabled(HotkeySpec::control_alt(u16::from(b'P'))),
         }
     }
@@ -957,6 +1034,7 @@ impl HotkeyBindings {
             HotkeyAction::CorrectLayout => &self.correct_layout,
             HotkeyAction::Translate => &self.translate,
             HotkeyAction::ScreenTranslate => &self.screen_translate,
+            HotkeyAction::Rewrite => &self.rewrite,
             HotkeyAction::PauseResume => &self.pause_resume,
         }
     }
@@ -969,6 +1047,7 @@ impl HotkeyBindings {
             HotkeyAction::CorrectLayout => &mut self.correct_layout,
             HotkeyAction::Translate => &mut self.translate,
             HotkeyAction::ScreenTranslate => &mut self.screen_translate,
+            HotkeyAction::Rewrite => &mut self.rewrite,
             HotkeyAction::PauseResume => &mut self.pause_resume,
         }
     }
@@ -1023,6 +1102,20 @@ pub enum InputHostCommand {
     SetInsertionPolicy {
         avoid_clipboard: bool,
     },
+    /// `tap_to_record`: a short press of the dictation shortcut records until
+    /// the next press. A longer one records while the keys are held, always.
+    SetRecordingMode {
+        tap_to_record: bool,
+    },
+    /// Restores the pause state in a restarted input host.
+    SetPaused {
+        paused: bool,
+    },
+    /// This session no longer records, whatever the shortcut keys are doing.
+    /// It ends a hands-free recording that the user has not ended.
+    ReleaseDictation {
+        session_id: SessionId,
+    },
     CopyText {
         request_id: RequestId,
         text: String,
@@ -1031,6 +1124,11 @@ pub enum InputHostCommand {
         request_id: RequestId,
         target: TargetSnapshot,
         text: String,
+        /// The selection the text was made from. When something else is
+        /// selected by now, nothing is replaced and the command fails with
+        /// `replace_selection_changed`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<String>,
     },
     CancelSelection {
         request_id: RequestId,
@@ -1524,6 +1622,12 @@ pub enum TranslationWorkerCommand {
         target_language: Option<TranslationLanguage>,
         language_policy: TranslationLanguagePolicy,
     },
+    /// Rewrites dictated text in its own language with a local model. The text
+    /// never goes to a translation service and is not kept in the history.
+    Rewrite {
+        request_id: RequestId,
+        text: String,
+    },
     TranslateBlocks {
         request_id: RequestId,
         base_revision: u64,
@@ -1890,6 +1994,12 @@ pub enum TranslationWorkerEvent {
         request_id: RequestId,
         failure: TranslationFailureReport,
     },
+    /// The answer to `Rewrite`.
+    Rewritten {
+        request_id: RequestId,
+        text: String,
+        processing_duration_ms: u64,
+    },
     Failed {
         request_id: Option<RequestId>,
         /// The model the failure belongs to, when it belongs to one.
@@ -1973,6 +2083,22 @@ pub enum SpeechWorkerCommand {
     SetFastReleasePreviews {
         enabled: bool,
     },
+    /// Writes down the sound of an audio or video file with the local model.
+    TranscribeFile {
+        request_id: RequestId,
+        path: String,
+    },
+    CancelFileTranscription {
+        request_id: RequestId,
+    },
+    /// How much of the hesitation is taken out of a finished dictation.
+    SetFillerCleanup {
+        level: FillerCleanup,
+    },
+    /// Replaces the words the user taught the dictation.
+    SetDictationWords {
+        words: Vec<DictationWord>,
+    },
     GetHistory {
         limit: usize,
     },
@@ -1994,6 +2120,26 @@ pub enum SpeechWorkerEvent {
     },
     ModelInventory {
         models: Vec<ModelSummary>,
+    },
+    FileTranscriptionAdvanced {
+        request_id: RequestId,
+        position_ms: u64,
+        /// Unknown when the file does not say how long it is.
+        duration_ms: Option<u64>,
+    },
+    FileTranscribed {
+        request_id: RequestId,
+        language: String,
+        duration_ms: u64,
+        /// `false` when a problem ended the work at `duration_ms`.
+        complete: bool,
+        segments: Vec<FileSegment>,
+    },
+    FileTranscriptionFailed {
+        request_id: RequestId,
+        failure: FileTranscriptionFailure,
+        /// For the log only.
+        message: String,
     },
     ModelInventoryFailed {
         message: String,
@@ -2054,6 +2200,15 @@ pub enum SpeechWorkerEvent {
         session_id: SessionId,
         peak: f32,
         spectrum: Vec<f32>,
+    },
+    /// Whether the open microphone delivers any sound at all. Sent only for a
+    /// recording that stayed silent: once with `silent`, and once more without
+    /// it if sound arrives after that.
+    MicrophoneSignal {
+        session_id: SessionId,
+        silent: bool,
+        /// The name Windows shows for the device, empty when it has none.
+        microphone: String,
     },
     Processing {
         session_id: SessionId,
@@ -2228,7 +2383,7 @@ mod tests {
             HotkeySpec::control_alt(u16::from(b'G'))
         );
         assert!(HotkeyBindings::default().screen_translate.enabled);
-        assert_eq!(HotkeyAction::ALL.len(), 6);
+        assert_eq!(HotkeyAction::ALL.len(), 7);
         round_trip(InputHostEvent::ScreenCaptureRequested { request_id });
         round_trip(InputHostCommand::SetScreenCaptureMode {
             request_id,
@@ -2244,6 +2399,31 @@ mod tests {
             rgba_base64: "AAAAAAAAAAA=".into(),
         });
         round_trip(OcrWorkerEvent::Cancelled { request_id });
+    }
+
+    #[test]
+    fn older_settings_get_the_rewrite_shortcut_and_older_peers_no_expected_selection() {
+        let mut stored = serde_json::to_value(HotkeyBindings::default()).unwrap();
+        stored.as_object_mut().unwrap().remove("rewrite");
+        let bindings: HotkeyBindings = serde_json::from_value(stored).unwrap();
+        assert_eq!(bindings, HotkeyBindings::default());
+        assert_eq!(
+            bindings.rewrite,
+            super::HotkeyBinding::enabled(HotkeySpec::control_alt(u16::from(b'R')))
+        );
+
+        let replacement = InputHostCommand::ReplaceSelection {
+            request_id: RequestId::new(),
+            target: TargetSnapshot::default(),
+            text: "text".to_owned(),
+            expected: None,
+        };
+        assert!(
+            !serde_json::to_string(&replacement)
+                .unwrap()
+                .contains("expected")
+        );
+        round_trip(replacement);
     }
 
     #[test]
@@ -2884,6 +3064,7 @@ pub fn translation_event_name(event: &TranslationWorkerEvent) -> &'static str {
         TranslationWorkerEvent::TranslationProviders { .. } => "translation_providers",
         TranslationWorkerEvent::CredentialSaved { .. } => "credential_saved",
         TranslationWorkerEvent::RequestFailed { .. } => "request_failed",
+        TranslationWorkerEvent::Rewritten { .. } => "rewritten",
         TranslationWorkerEvent::Failed { .. } => "failed",
     }
 }
@@ -2913,6 +3094,10 @@ pub fn speech_event_name(event: &SpeechWorkerEvent) -> &'static str {
         SpeechWorkerEvent::LocalInferenceFinished { .. } => "local_inference_finished",
         SpeechWorkerEvent::RecordingLimitReached { .. } => "recording_limit_reached",
         SpeechWorkerEvent::RecordingInterrupted { .. } => "recording_interrupted",
+        SpeechWorkerEvent::FileTranscriptionAdvanced { .. } => "file_transcription_advanced",
+        SpeechWorkerEvent::FileTranscribed { .. } => "file_transcribed",
+        SpeechWorkerEvent::FileTranscriptionFailed { .. } => "file_transcription_failed",
+        SpeechWorkerEvent::MicrophoneSignal { .. } => "microphone_signal",
         SpeechWorkerEvent::Completed { .. } => "completed",
         SpeechWorkerEvent::Cancelled { .. } => "cancelled",
         SpeechWorkerEvent::History { .. } => "history",
@@ -3054,8 +3239,8 @@ mod wire_schema_tests {
     #[test]
     fn the_wire_shape_belongs_to_this_version() {
         assert_eq!(
-            PROTOCOL_VERSION, 45,
-            "the wire schema below belongs to protocol 45: if a shape \
+            PROTOCOL_VERSION, 46,
+            "the wire schema below belongs to protocol 46: if a shape \
              changes, this number changes with it"
         );
     }
@@ -3660,6 +3845,7 @@ mod complete_wire_schema_tests {
             },
             InputHostEvent::SelectionCaptureFailed {
                 request_id,
+                nothing_selected: true,
                 message: "message".to_owned(),
             },
             InputHostEvent::InsertionCompleted {
@@ -3718,6 +3904,13 @@ mod complete_wire_schema_tests {
             InputHostCommand::SetInsertionPolicy {
                 avoid_clipboard: true,
             },
+            InputHostCommand::SetRecordingMode {
+                tap_to_record: true,
+            },
+            InputHostCommand::SetPaused { paused: true },
+            InputHostCommand::ReleaseDictation {
+                session_id: SessionId::new(),
+            },
             InputHostCommand::CopyText {
                 request_id,
                 text: "text".to_owned(),
@@ -3726,6 +3919,7 @@ mod complete_wire_schema_tests {
                 request_id,
                 target: target(),
                 text: "text".to_owned(),
+                expected: Some("text".to_owned()),
             },
             InputHostCommand::CancelSelection { request_id },
             InputHostCommand::SetScreenCaptureMode {
@@ -3814,6 +4008,10 @@ mod complete_wire_schema_tests {
                 source_language: Some(TranslationLanguage::English),
                 target_language: Some(TranslationLanguage::Russian),
                 language_policy: TranslationLanguagePolicy::default(),
+            },
+            TranslationWorkerCommand::Rewrite {
+                request_id,
+                text: "text".to_owned(),
             },
             TranslationWorkerCommand::TranslateBlocks {
                 request_id,
@@ -4011,6 +4209,11 @@ mod complete_wire_schema_tests {
                 created_unix_ms: 1,
             },
             TranslationWorkerEvent::Cancelled { request_id },
+            TranslationWorkerEvent::Rewritten {
+                request_id,
+                text: "text".to_owned(),
+                processing_duration_ms: 1,
+            },
             TranslationWorkerEvent::History {
                 entries: vec![TranslationHistoryEntry {
                     result: translation_result_full(),
@@ -4098,6 +4301,20 @@ mod complete_wire_schema_tests {
                 language: DictationLanguage::Ukrainian,
             },
             SpeechWorkerCommand::SetFastReleasePreviews { enabled: true },
+            SpeechWorkerCommand::SetFillerCleanup {
+                level: FillerCleanup::Phrases,
+            },
+            SpeechWorkerCommand::TranscribeFile {
+                request_id,
+                path: "C:/recordings/meeting.m4a".into(),
+            },
+            SpeechWorkerCommand::CancelFileTranscription { request_id },
+            SpeechWorkerCommand::SetDictationWords {
+                words: vec![DictationWord {
+                    written: "SayFlex".to_owned(),
+                    heard: vec!["say flex".to_owned()],
+                }],
+            },
             SpeechWorkerCommand::GetHistory { limit: 1 },
             SpeechWorkerCommand::SetHistoryEnabled { enabled: true },
             SpeechWorkerCommand::ClearHistory,
@@ -4178,6 +4395,32 @@ mod complete_wire_schema_tests {
             SpeechWorkerEvent::LocalInferenceFinished { session_id },
             SpeechWorkerEvent::RecordingLimitReached { session_id },
             SpeechWorkerEvent::RecordingInterrupted { session_id },
+            SpeechWorkerEvent::FileTranscriptionAdvanced {
+                request_id,
+                position_ms: 25_000,
+                duration_ms: Some(60_000),
+            },
+            SpeechWorkerEvent::FileTranscribed {
+                request_id,
+                language: "en".into(),
+                duration_ms: 60_000,
+                complete: true,
+                segments: vec![FileSegment {
+                    start_ms: 100,
+                    end_ms: 1_900,
+                    text: "Hello.".into(),
+                }],
+            },
+            SpeechWorkerEvent::FileTranscriptionFailed {
+                request_id,
+                failure: FileTranscriptionFailure::NoSound,
+                message: "the file has no sound".into(),
+            },
+            SpeechWorkerEvent::MicrophoneSignal {
+                session_id,
+                silent: true,
+                microphone: "microphone".to_owned(),
+            },
             SpeechWorkerEvent::Completed {
                 transcript: transcript(),
                 created_unix_ms: 1,
@@ -4239,7 +4482,10 @@ mod complete_wire_schema_tests {
         InputHostCommand::ReplaceSelection { .. } => 4, InputHostCommand::CancelSelection { .. } => 5,
         InputHostCommand::SetScreenCaptureMode { .. } => 6, InputHostCommand::Shutdown => 7,
         InputHostCommand::InsertIntoForeground { .. } => 8,
-        InputHostCommand::SetInsertionPolicy { .. } => 9
+        InputHostCommand::SetInsertionPolicy { .. } => 9,
+        InputHostCommand::SetRecordingMode { .. } => 10,
+        InputHostCommand::ReleaseDictation { .. } => 11,
+        InputHostCommand::SetPaused { .. } => 12
     );
     index_fn!(ocr_command_index, OcrWorkerCommand,
         OcrWorkerCommand::Recognize { .. } => 0, OcrWorkerCommand::Cancel { .. } => 1,
@@ -4259,7 +4505,8 @@ mod complete_wire_schema_tests {
         TranslationWorkerCommand::SetTranslationProviders { .. } => 12, TranslationWorkerCommand::SetTranslationProviderCredential { .. } => 13,
         TranslationWorkerCommand::GetTranslationProviders => 14, TranslationWorkerCommand::GetHistory { .. } => 15,
         TranslationWorkerCommand::SetHistoryEnabled { .. } => 16, TranslationWorkerCommand::ClearHistory => 17,
-        TranslationWorkerCommand::UnloadLocalModel => 18, TranslationWorkerCommand::Shutdown => 19
+        TranslationWorkerCommand::UnloadLocalModel => 18, TranslationWorkerCommand::Shutdown => 19,
+        TranslationWorkerCommand::Rewrite { .. } => 20
     );
     index_fn!(translation_event_index, TranslationWorkerEvent,
         TranslationWorkerEvent::Ready { .. } => 0, TranslationWorkerEvent::ModelDownloadProgress { .. } => 1,
@@ -4274,7 +4521,8 @@ mod complete_wire_schema_tests {
         TranslationWorkerEvent::CredentialSaved { .. } => 18, TranslationWorkerEvent::RequestFailed { .. } => 19,
         TranslationWorkerEvent::Failed { .. } => 20, TranslationWorkerEvent::HistoryCleared { .. } => 21,
         TranslationWorkerEvent::ModelPreparationStarted { .. } => 22,
-        TranslationWorkerEvent::ModelPreparationFinished { .. } => 23
+        TranslationWorkerEvent::ModelPreparationFinished { .. } => 23,
+        TranslationWorkerEvent::Rewritten { .. } => 24
     );
     index_fn!(speech_command_index, SpeechWorkerCommand,
         SpeechWorkerCommand::Initialize { .. } => 0, SpeechWorkerCommand::Begin { .. } => 1,
@@ -4284,6 +4532,10 @@ mod complete_wire_schema_tests {
         SpeechWorkerCommand::SetTranscriptionProviders { .. } => 8, SpeechWorkerCommand::SetProviderCredential { .. } => 9,
         SpeechWorkerCommand::GetTranscriptionProviders => 10, SpeechWorkerCommand::SetOutputMode { .. } => 11,
         SpeechWorkerCommand::SetDictationLanguage { .. } => 12, SpeechWorkerCommand::SetFastReleasePreviews { .. } => 13,
+        SpeechWorkerCommand::SetDictationWords { .. } => 19,
+        SpeechWorkerCommand::SetFillerCleanup { .. } => 20,
+        SpeechWorkerCommand::TranscribeFile { .. } => 21,
+        SpeechWorkerCommand::CancelFileTranscription { .. } => 22,
         SpeechWorkerCommand::GetHistory { .. } => 14, SpeechWorkerCommand::SetHistoryEnabled { .. } => 15,
         SpeechWorkerCommand::ClearHistory => 16, SpeechWorkerCommand::UnloadLocalModel => 17,
         SpeechWorkerCommand::Shutdown => 18
@@ -4300,11 +4552,15 @@ mod complete_wire_schema_tests {
         SpeechWorkerEvent::Failed { .. } => 16, SpeechWorkerEvent::HistoryCleared { .. } => 17,
         SpeechWorkerEvent::RecordingLimitReached { .. } => 18,
         SpeechWorkerEvent::RecordingInterrupted { .. } => 19,
+        SpeechWorkerEvent::FileTranscriptionAdvanced { .. } => 30,
+        SpeechWorkerEvent::FileTranscribed { .. } => 31,
+        SpeechWorkerEvent::FileTranscriptionFailed { .. } => 32,
         SpeechWorkerEvent::ModelPrepareStarted { .. } => 20,
         SpeechWorkerEvent::ModelInstallStarted { .. } => 21, SpeechWorkerEvent::ModelInstallFailed { .. } => 22,
         SpeechWorkerEvent::ModelInventory { .. } => 23, SpeechWorkerEvent::ModelInventoryFailed { .. } => 24,
         SpeechWorkerEvent::LocalInferenceQueued { .. } => 25, SpeechWorkerEvent::LocalInferenceStarted { .. } => 26,
-        SpeechWorkerEvent::LocalInferenceAdvanced { .. } => 27, SpeechWorkerEvent::LocalInferenceFinished { .. } => 28
+        SpeechWorkerEvent::LocalInferenceAdvanced { .. } => 27, SpeechWorkerEvent::LocalInferenceFinished { .. } => 28,
+        SpeechWorkerEvent::MicrophoneSignal { .. } => 29
     );
 
     fn assert_complete<T>(values: &[T], index: fn(&T) -> usize, count: usize) {
@@ -4388,13 +4644,13 @@ mod complete_wire_schema_tests {
         let speech_events = speech_events();
 
         assert_complete(&input_events, input_event_index, 20);
-        assert_complete(&input_commands, input_command_index, 10);
+        assert_complete(&input_commands, input_command_index, 13);
         assert_complete(&ocr_commands, ocr_command_index, 3);
         assert_complete(&ocr_events, ocr_event_index, 4);
-        assert_complete(&translation_commands, translation_command_index, 20);
-        assert_complete(&translation_events, translation_event_index, 24);
-        assert_complete(&speech_commands, speech_command_index, 19);
-        assert_complete(&speech_events, speech_event_index, 29);
+        assert_complete(&translation_commands, translation_command_index, 21);
+        assert_complete(&translation_events, translation_event_index, 25);
+        assert_complete(&speech_commands, speech_command_index, 23);
+        assert_complete(&speech_events, speech_event_index, 33);
 
         let mut schema = Vec::new();
         append("input.event", &input_events, &mut schema);
@@ -4410,6 +4666,58 @@ mod complete_wire_schema_tests {
         // Verify the newer wire shapes and retain the protocol 36 fingerprint
         // for the rest of the contract.
         for (prefix, expected) in [
+            (
+                "input.command.set_recording_mode(",
+                "input.command.set_recording_mode(tap_to_record:bool)",
+            ),
+            (
+                "input.command.set_paused(",
+                "input.command.set_paused(paused:bool)",
+            ),
+            (
+                "input.command.release_dictation(",
+                "input.command.release_dictation(session_id:string)",
+            ),
+            (
+                "speech.command.transcribe_file(",
+                "speech.command.transcribe_file(path:string,request_id:string)",
+            ),
+            (
+                "speech.command.cancel_file_transcription(",
+                "speech.command.cancel_file_transcription(request_id:string)",
+            ),
+            (
+                "speech.event.file_transcription_advanced(",
+                "speech.event.file_transcription_advanced(duration_ms:number,position_ms:number,request_id:string)",
+            ),
+            (
+                "speech.event.file_transcribed(",
+                "speech.event.file_transcribed(complete:bool,duration_ms:number,language:string,request_id:string,segments[].end_ms:number,segments[].start_ms:number,segments[].text:string)",
+            ),
+            (
+                "speech.event.file_transcription_failed(",
+                "speech.event.file_transcription_failed(failure:string,message:string,request_id:string)",
+            ),
+            (
+                "speech.command.set_filler_cleanup(",
+                "speech.command.set_filler_cleanup(level:string)",
+            ),
+            (
+                "speech.command.set_dictation_words(",
+                "speech.command.set_dictation_words(words[].heard[]:string,words[].written:string)",
+            ),
+            (
+                "speech.event.microphone_signal(",
+                "speech.event.microphone_signal(microphone:string,session_id:string,silent:bool)",
+            ),
+            (
+                "translation.command.rewrite(",
+                "translation.command.rewrite(request_id:string,text:string)",
+            ),
+            (
+                "translation.event.rewritten(",
+                "translation.event.rewritten(processing_duration_ms:number,request_id:string,text:string)",
+            ),
             (
                 "translation.event.model_preparation_started(",
                 "translation.event.model_preparation_started(operation_id:number)",
@@ -4466,7 +4774,7 @@ mod complete_wire_schema_tests {
             let event = schema
                 .iter()
                 .position(|shape| shape.starts_with(prefix))
-                .expect("the new worker event is present");
+                .expect("the new message is present");
             assert_eq!(schema.remove(event), expected);
         }
         for (updated, previous) in [
@@ -4490,6 +4798,28 @@ mod complete_wire_schema_tests {
                 let uncertainty = "source_uncertain:bool,";
                 assert_eq!(shape.matches(uncertainty).count(), 1, "{shape}");
                 *shape = shape.replace(uncertainty, "");
+            }
+            if shape.starts_with("input.event.selection_capture_failed(") {
+                assert!(shape.contains("nothing_selected:bool,"), "{shape}");
+                *shape = shape.replace("nothing_selected:bool,", "");
+            }
+            if shape.starts_with("input.command.replace_selection(") {
+                assert!(shape.contains("expected:string,"), "{shape}");
+                *shape = shape.replace("expected:string,", "");
+            }
+            if shape.contains("configuration.bindings.") {
+                for field in [
+                    "enabled:bool,",
+                    "spec.modifiers.alt:bool,",
+                    "spec.modifiers.control:bool,",
+                    "spec.modifiers.shift:bool,",
+                    "spec.modifiers.windows:bool,",
+                    "spec.virtual_key:number,",
+                ] {
+                    let field = format!("configuration.bindings.rewrite.{field}");
+                    assert_eq!(shape.matches(&field).count(), 1, "{shape}");
+                    *shape = shape.replace(&field, "");
+                }
             }
             if shape.contains("target.keyboard_layout:number") {
                 for focus in [

@@ -36,11 +36,16 @@ same-user threat model, are documented in [`SECURITY.md`](SECURITY.md).
 ## Windows hotkeys
 
 - Hold `Ctrl + Alt + Space` to record; release `Space` or either required
-  modifier to transcribe and insert.
+  modifier to transcribe and insert. A short tap records without holding the
+  keys until the next press. The Hotkeys page can turn the tap off.
 - `Ctrl + Alt + V` inserts the newest dictation into the currently focused
   target. If that dictation is still processing, the request waits for that
   exact session instead of inserting an older transcript. A later cancelled
   or failed recording does not hide the newest successfully completed text.
+- `Ctrl + Alt + R` turns the selected text, or the last dictation when nothing
+  is selected, into clear written text and puts it in the same place. A local
+  Qwen model does this; the text never leaves the computer. If the selection
+  changed in the meantime, a notice offers the result with Insert and Copy.
 - `Ctrl + Alt + K` captures selected text and offers explicit RU/EN keyboard
   layout candidates. Ordinary text is never changed automatically.
 - `Ctrl + Alt + F` captures selected text once, translates it, and opens the
@@ -51,9 +56,9 @@ same-user threat model, are documented in [`SECURITY.md`](SECURITY.md).
   recognizes text locally and opens the screen result in ORIG, DUAL, or ON
   IMAGE mode. Escape or right-click cancels selection.
 
-Screen translation retains only the selected crop, never a full-monitor
-frame. Temporary crops are kept for up to 24 hours and 500 MB; the oldest can
-be removed earlier when the size limit is reached. Pinning does not extend the
+Screen translation never keeps a full-monitor frame. Its history is off by
+default. When it is on, selected crops are kept for up to 24 hours and 500 MB;
+the oldest can be removed earlier when the size limit is reached. Pinning does not extend the
 retention period. The result text and explicitly confirmed glossary entries
 remain available after the temporary image expires. Double-clicking a
 translated block opens its correction editor; Save or explicit Confirm writes
@@ -100,9 +105,10 @@ recommendation. Qwen supports structured screen blocks, automatic context and
 glossary guidance. Compact packs preserve block identity but intentionally
 advertise limited context/glossary capability.
 
-Translation and layout correction can be disabled independently.
-`Ctrl+Alt+F` translates the selected text immediately into a compact Acrylic
-preview; `Ctrl+Alt+K` corrects keyboard layout. The translation worker can
+Translation and layout correction can be disabled independently. Translation
+starts switched off, together with its shortcut, until a translation model or
+service is chosen. `Ctrl+Alt+F` then translates the selected text into a
+compact Acrylic preview, or replaces or copies it if Settings say so; `Ctrl+Alt+K` corrects keyboard layout. The translation worker can
 remain warm for the lowest latency or unload after every request to reduce
 memory. Voice and translation history can be disabled and cleared from
 Settings.
@@ -116,10 +122,24 @@ selected engine loads again automatically the next time its feature is used.
 
 The universal installer ships isolated CUDA, Vulkan and CPU speech workers.
 `Auto` tries CUDA, then Vulkan, then CPU, but accepts a backend only after the
-selected Whisper model completes a real warm-up inference. CUDA carries its
-application-local runtime and kernels for RTX 30/40/50 generations; Vulkan is
+selected Whisper model completes a real warm-up inference. CUDA carries
+kernels for RTX 30/40/50 generations and uses NVIDIA's runtime libraries, an
+optional download in Settings; Vulkan is
 the cross-vendor GPU fallback. Settings expose `Auto`, `CUDA`, `Vulkan` and
 `CPU` and report the backend that is actually active.
+
+The Files page transcribes audio and video files with the same local engine and
+saves plain text or SubRip subtitles. Windows Media Foundation decodes the
+file. It is heard in passages of at most 29 seconds, cut at the quietest place;
+a dictation that starts meanwhile interrupts the current passage and goes first.
+
+Dictated text passes the user's word list and then the filler-word rules of its
+language. The Words page sets how much they remove.
+
+An installed copy asks GitHub for a newer release 30 seconds after it starts and
+once a day. The About page shows it, downloads it and starts Setup on request.
+Setup runs with `/SILENT /RELAUNCH=1`, waits for SayFlex to close and opens the
+new version.
 
 Release optimization defaults to **fastest** and incrementally prepares only
 new audio after each eligible natural pause. Users who prefer lower sustained
@@ -130,10 +150,26 @@ prepared segments without unloading the already warmed model.
 
 ```powershell
 cd .\rust-app
-cargo test --workspace
-.\scripts\publish.ps1
-.\scripts\build-installer.ps1 -SkipPublish
+cargo test --workspace --locked
+.\scripts\build-installer.ps1
 ```
+
+Releases are built on a developer's computer with these steps:
+
+1. Raise the version in `Cargo.toml`, `Cargo.lock`, `installer\SayFlex.iss` and
+   the repository's `README.md`, and give it a section in `CHANGELOG.md`.
+2. Run the tests, `cargo clippy`, `cargo deny check` and
+   `scripts\check-ui-translations.ps1`.
+3. Commit. `build-installer.ps1` refuses a worktree with uncommitted changes.
+4. Run `scripts\build-installer.ps1`. It builds every process, tests the
+   optimized programs, verifies the payload and writes the installer and its
+   SHA-256 to `dist`. The installer of an earlier version stays there as the way
+   back.
+5. Install it and try it before you publish it. `-PublicRelease` additionally
+   requires that the version tag on GitHub points to the commit.
+
+The GitHub workflow builds and signs a release only when its signing settings
+exist; until then this route is the only one.
 
 The measured warm-path design and benchmark gate are documented in
 [`docs/LATENCY_ARCHITECTURE.md`](docs/LATENCY_ARCHITECTURE.md).

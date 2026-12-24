@@ -7,6 +7,40 @@ new entries belong here.
 Format: newest first, grouped by product. Dates are the day the work landed,
 not the day it shipped.
 
+## 0.8.15
+
+- Tap the dictation shortcut to record without holding it. The next press ends
+  the recording.
+- Say so when the microphone gives no sound during a recording.
+- Add the Words page: names and terms that recognition should know, and
+  replacements that are applied to every dictation.
+- Add `Ctrl + Alt + R`: a local Qwen model rewrites the selected text or the
+  last dictation as clear written text, in the same place.
+- Leave hesitations such as “um” out of dictated text. The Words page can also
+  remove filler phrases or keep everything.
+- Add the Files page: audio and video files become text or subtitles on this
+  computer. A file that fails or is cancelled leaves the earlier text in place.
+- Show a new version of SayFlex on the About page, and download and install it
+  on request. SayFlex asks GitHub at start and once a day unless that is
+  switched off. An update keeps the folder and does not bring back shortcuts
+  that were deleted.
+- Keep the program the user works in active when SayFlex shows a window.
+- Do not insert a dictation when another window came to the front, and keep
+  clipboard content in more formats.
+- Explain a failed dictation, translation, rewrite or insertion in plain words,
+  also when a SayFlex process stops.
+- Replace selected text with its translation only while that text is still
+  selected.
+- Give long translations more time, keep a finished translation when a second
+  pass fails, and divide blocks and sentences that are too long for the model.
+- Resume an interrupted download instead of starting again. Parts that nobody
+  touched for 14 days are deleted.
+- Take the screen another way when the display driver does not answer.
+- Restore letters such as č, ł or ß in captures only where the reading is
+  certain.
+- Choose where a screenshot is saved without freezing SayFlex.
+- Clearing “Start SayFlex with Windows” in Setup removes the earlier shortcut.
+
 ## 0.8.14
 
 - Improve screen OCR for small text and dense layouts. Keep translated blocks

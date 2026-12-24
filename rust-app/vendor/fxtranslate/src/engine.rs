@@ -398,9 +398,9 @@ impl Engine {
 
     /// Translate one sentence assumed to be a single unit. If it fits the context
     /// window it is translated whole (identical to [`translate`](Engine::translate));
-    /// otherwise it is hard-wrapped into window-sized token slices whose
-    /// translations are concatenated — accepting a seam. Marian does the same
-    /// (`max-length-break` wrapping); a single sentence over ~127 tokens is rare.
+    /// otherwise it is wrapped into window-sized pieces, cut between clauses or
+    /// words, whose translations are joined — accepting a seam. A single sentence
+    /// over ~127 tokens is rare.
     fn translate_within_window_while(
         &self,
         sentence: &str,
@@ -419,17 +419,18 @@ impl Engine {
                 terminations: vec![termination],
             });
         }
-        let mut out = String::new();
-        let mut terminations = Vec::new();
-        for slice in ids.chunks(crate::segment::MAX_SOURCE_TOKENS) {
-            let mut piece = slice.to_vec();
-            piece.push(eos);
+        let spans =
+            crate::segment::wrap_sentence(sentence, |text| self.src_vocab.encode(text).len());
+        let mut outputs = Vec::with_capacity(spans.len());
+        let mut terminations = Vec::with_capacity(spans.len());
+        for span in &spans {
+            let piece = self.src_vocab.encode_with_eos(span.of(sentence));
             let (translated, termination) = self.greedy_while(&piece, should_continue)?;
-            out.push_str(&self.trg_vocab.decode(&translated));
+            outputs.push(self.trg_vocab.decode(&translated));
             terminations.push(termination);
         }
         Some(CheckedTranslation {
-            text: out,
+            text: crate::segment::join_wrapped(sentence, &spans, &outputs),
             terminations,
         })
     }

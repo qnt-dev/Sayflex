@@ -2,7 +2,7 @@ use std::{
     fmt,
     num::NonZeroU32,
     slice,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Mutex, TryLockError},
     time::{Duration, Instant},
 };
 
@@ -94,6 +94,19 @@ fn replace_session<T, E>(
     Ok(())
 }
 
+/// A timeout leaves the duplication usable. After any other error it may stay
+/// broken, so the next request must start with a new session.
+fn capture_or_drop_session<S, T>(
+    slot: &mut Option<S>,
+    capture: impl FnOnce(&mut S) -> Result<T, CaptureError>,
+) -> Result<T, CaptureError> {
+    let result = capture(slot.as_mut().expect("DXGI session was just created"));
+    if !matches!(result, Ok(_) | Err(CaptureError::TemporaryUnavailable(_))) {
+        *slot = None;
+    }
+    result
+}
+
 pub struct DxgiDesktopCaptureBackend {
     session: Mutex<Option<DxgiCaptureSession>>,
 }
@@ -116,7 +129,12 @@ impl Default for DxgiDesktopCaptureBackend {
 
 impl DxgiDesktopCaptureBackend {
     pub(super) fn expire_cached_frames(&self, now: Instant) {
-        let mut session = lock(&self.session);
+        // The UI thread calls this. The session stays locked while a capture runs.
+        let mut session = match self.session.try_lock() {
+            Ok(session) => session,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
         if let Some(session) = session.as_mut() {
             for output in &mut session.outputs {
                 if let Some(frame) = output.last_frame.as_mut() {
@@ -137,17 +155,24 @@ impl DxgiDesktopCaptureBackend {
 impl DesktopCaptureBackend for DxgiDesktopCaptureBackend {
     fn capture(&self) -> Result<DesktopCapture, CaptureError> {
         let topology = current_topology()?;
-        let mut session = lock(&self.session);
+        // A capture that hangs in the display driver keeps the session. Waiting
+        // for it would only delay the other method.
+        let mut session = match self.session.try_lock() {
+            Ok(session) => session,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                return Err(CaptureError::BackendFailure(
+                    "another capture is still running".to_owned(),
+                ));
+            }
+        };
         if session.as_ref().is_none_or(|session| {
             topology_requires_rebuild(&session.topology, &topology)
                 || !unsafe { session.factory.IsCurrent() }.as_bool()
         }) {
             replace_session(&mut session, DxgiCaptureSession::create)?;
         }
-        let result = session
-            .as_mut()
-            .expect("DXGI session was just created")
-            .capture();
+        let result = capture_or_drop_session(&mut session, DxgiCaptureSession::capture);
         if !matches!(result, Err(CaptureError::AccessLost)) {
             return result;
         }
@@ -156,15 +181,8 @@ impl DesktopCaptureBackend for DxgiDesktopCaptureBackend {
         // transition, driver reset, or output reconfiguration. Rebuild once in
         // place so the next request does not inherit the lost session.
         replace_session(&mut session, DxgiCaptureSession::create)?;
-        session
-            .as_mut()
-            .expect("DXGI session was just recreated")
-            .capture()
+        capture_or_drop_session(&mut session, DxgiCaptureSession::capture)
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn current_topology() -> Result<Vec<CaptureTopologyEntry>, CaptureError> {
@@ -323,7 +341,7 @@ fn append_adapter_outputs(
     adapter: &IDXGIAdapter1,
     captures: &mut Vec<DxgiOutputCapture>,
 ) -> Result<(), CaptureError> {
-    let (device, context) = create_device(adapter)?;
+    let mut adapter_device = None;
     let mut output_index = 0;
     loop {
         let output = match unsafe { adapter.EnumOutputs(output_index) } {
@@ -337,6 +355,14 @@ fn append_adapter_outputs(
         if !description.AttachedToDesktop.as_bool() {
             continue;
         }
+        // An adapter without a monitor may refuse a device. It must not stop
+        // the capture of the other adapters.
+        if adapter_device.is_none() {
+            adapter_device = Some(create_device(adapter)?);
+        }
+        let (device, context) = adapter_device
+            .as_ref()
+            .expect("the adapter device was just created");
         let output: IDXGIOutput1 = output
             .cast()
             .map_err(|error| map_dxgi_error_at("IDXGIOutput1 cast", error))?;
@@ -353,7 +379,7 @@ fn append_adapter_outputs(
             .saturating_mul(8);
         let (duplication, hdr_color) = duplicate_output(
             &output,
-            &device,
+            device,
             description.DeviceName,
             fp16_bytes <= super::MAX_CAPTURE_BYTES as u64,
         )?;
@@ -728,11 +754,51 @@ mod tests {
 
     use super::{
         BootstrapFrameDisposition, CachedFrame, CaptureTopologyEntry, DxgiDesktopCaptureBackend,
-        classify_bootstrap_frame, lock, replace_session, topology_requires_rebuild,
+        capture_or_drop_session, classify_bootstrap_frame, replace_session,
+        topology_requires_rebuild,
     };
     use crate::screen_capture::{
-        CAPTURE_REUSE_TTL, CapturedOutput, DesktopCaptureBackend, Rotation,
+        CAPTURE_REUSE_TTL, CaptureError, CapturedOutput, DesktopCaptureBackend, Rotation,
+        WindowsDesktopCaptureBackend,
     };
+
+    #[test]
+    fn a_capture_that_never_returns_blocks_neither_the_ui_nor_the_next_capture() {
+        let backend = WindowsDesktopCaptureBackend::default();
+        let stuck = backend.dxgi();
+        let _running = stuck.session.lock().unwrap();
+        // It does not wait for the driver, and the other method takes over.
+        assert!(stuck.capture().is_err());
+        backend.expire_reuse_frames();
+
+        backend.abandon_stuck_capture();
+        assert!(backend.dxgi().session.try_lock().is_ok());
+    }
+
+    #[test]
+    fn only_a_timeout_keeps_a_failed_session() {
+        let mut slot = Some(());
+        assert_eq!(capture_or_drop_session(&mut slot, |()| Ok(7)), Ok(7));
+        assert!(slot.is_some());
+        let timeout = CaptureError::TemporaryUnavailable("no new frame".into());
+        assert!(capture_or_drop_session(&mut slot, |()| Err::<(), _>(timeout)).is_err());
+        assert!(slot.is_some());
+        for error in [
+            CaptureError::AccessLost,
+            CaptureError::BackendFailure("device removed".into()),
+            CaptureError::OverlappingOutputs {
+                first: 0,
+                second: 1,
+            },
+        ] {
+            slot = Some(());
+            assert_eq!(
+                capture_or_drop_session(&mut slot, |()| Err::<(), _>(error.clone())),
+                Err(error)
+            );
+            assert!(slot.is_none());
+        }
+    }
 
     #[test]
     fn rebuilding_releases_old_duplication_before_create_and_clears_failed_slot() {
@@ -769,7 +835,10 @@ mod tests {
         let first = backend.capture().expect("initial DXGI capture");
         assert!(first.output_bounds().len() > 0);
         drop(first);
-        lock(&backend.session)
+        backend
+            .session
+            .lock()
+            .unwrap()
             .as_mut()
             .expect("session exists")
             .topology

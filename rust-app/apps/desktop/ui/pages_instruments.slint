@@ -29,7 +29,7 @@ export component OverviewPage inherits VerticalLayout {
     spacing: 0px;
 
     ListHead {
-        index: "01 / 11";
+        index: "01 / 13";
         title: @tr("Overview");
         claim: root.claim;
         claim-signal: root.audio-leaves-device;
@@ -134,7 +134,7 @@ export component DictationPage inherits HorizontalLayout {
         spacing: 0px;
 
         StageHeading {
-            index: "02 / 11";
+            index: "02 / 13";
             title: @tr("Dictation");
             subtitle: root.subtitle;
         }
@@ -384,7 +384,7 @@ export component DictationPage inherits HorizontalLayout {
                 {
                     value: "fastest",
                     label: @tr("Fast response"),
-                    note: @tr("Prepares results during natural pauses"),
+                    note: @tr("Prepares results as you speak and keeps the model loaded"),
                     reason: root.release-mode-locked ? root.release-mode-note : "",
                 },
                 {
@@ -484,7 +484,7 @@ export component VisualsPage inherits HorizontalLayout {
         spacing: 0px;
 
         StageHeading {
-            index: "06 / 11";
+            index: "08 / 13";
             title: @tr("Visuals");
             subtitle: root.subtitle;
         }
@@ -687,7 +687,7 @@ export component ResourcesPage inherits VerticalLayout {
     spacing: 0px;
 
     ListHead {
-        index: "10 / 11";
+        index: "12 / 13";
         title: @tr("Resources");
         lede: @tr("Live resource use by function.");
     }
@@ -779,7 +779,7 @@ export component ResourcesPage inherits VerticalLayout {
     Rectangle { height: 8px; }
 
     Note {
-        text: @tr("SayFlex may unload idle engines to protect system resources. Active work is never interrupted.");
+        text: @tr("SayFlex unloads idle engines to protect system resources. With Fast response, the speech model stays loaded. Active work is never interrupted.");
         action: "";
     }
 
@@ -795,11 +795,17 @@ export component AboutPage inherits VerticalLayout {
     in-out property <string> ui-locale: "system";
     in property <string> ui-locale-label: @tr("System language");
     callback set-ui-locale(string);
+    in property <bool> updates-supported: false;
+    in property <bool> update-automatic: true;
+    in property <string> update-state: "idle";
+    in property <string> update-text;
+    callback set-update-automatic(bool);
+    callback update-action(string);
 
     spacing: 0px;
 
     ListHead {
-        index: "11 / 11";
+        index: "13 / 13";
         title: @tr("About");
         lede: @tr("Version, interface language, and software notices.");
     }
@@ -892,6 +898,39 @@ export component AboutPage inherits VerticalLayout {
                 { value: "ko", label: "한국어", note: "", reason: "", danger: false, separator: false },
             ];
             chosen(value) => { root.set-ui-locale(value); }
+        }
+    }
+
+    if root.updates-supported : FormRow {
+        label: @tr("Check for new versions");
+        hint: @tr("SayFlex asks GitHub when it starts and once a day");
+        Toggle {
+            checked: root.update-automatic;
+            toggled(next) => { root.set-update-automatic(next); }
+        }
+    }
+
+    if root.updates-supported : FormRow {
+        label: @tr("New version");
+        hint: root.update-text;
+        if root.update-state == "available" || root.update-state == "ready" : RowAction {
+            label: @tr("What is new");
+            clicked => { root.update-action("notes"); }
+        }
+        if root.update-state == "available" || root.update-state == "ready" : Rectangle { width: 8px; }
+        // One button for every step, so the keyboard stays on it.
+        RowAction {
+            property <string> action: root.update-state == "available" ? "download"
+                : root.update-state == "downloading" ? "cancel"
+                : root.update-state == "ready" || root.update-state == "starting" ? "install"
+                : "check";
+            label: self.action == "download" ? @tr("Download")
+                : self.action == "cancel" ? @tr("Cancel")
+                : self.action == "install" ? @tr("Install and restart")
+                : @tr("Check now");
+            primary: self.action == "download" || self.action == "install";
+            enabled: root.update-state != "checking" && root.update-state != "starting";
+            clicked => { root.update-action(self.action); }
         }
     }
 

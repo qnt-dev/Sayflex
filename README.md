@@ -2,7 +2,7 @@
 
 SayFlex is a local-first Windows utility for voice dictation, selected-text
 translation, and RU/EN keyboard-layout correction. The current Rust/Slint
-release candidate is version **0.8.14**.
+release candidate is version **0.8.15**.
 
 Audio, local speech recognition, layout correction, and installed translation
 models run on the user's computer by default. Optional cloud providers remain
@@ -12,6 +12,11 @@ off until the user supplies credentials and enables them.
 
 - Hold `Ctrl + Alt + Space` to dictate into the currently focused application.
 - Press `Ctrl + Alt + V` to insert the newest successful dictation.
+- Press `Ctrl + Alt + R` to have a local model rewrite the selected text or the
+  last dictation as clear written text.
+- Teach dictation your names and terms, and leave hesitations such as “um” out
+  of the text.
+- Turn audio and video files into text or subtitles on this computer.
 - Press `Ctrl + Alt + F` to translate selected text.
 - Press `Ctrl + Alt + G` to freeze the desktop, select a region, recognize its
   text locally, and show the translation either as text or on the captured
@@ -37,6 +42,10 @@ The installer does not bundle multi-gigabyte model files. The first-run screen
 asks before downloading the recommended local Whisper model, and translation
 models are downloaded only after an explicit choice in Settings. Every model
 and local runtime download is pinned and verified by byte length and SHA-256.
+
+An installed copy asks GitHub once a day whether a newer version exists. This
+can be switched off under Settings → About. A new version is downloaded and
+installed only on request.
 
 Cloud speech and translation are separate provider lists. They are disabled by
 default, and the application explains when audio or text may leave the device.

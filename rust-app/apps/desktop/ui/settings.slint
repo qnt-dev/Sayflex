@@ -7,9 +7,10 @@
 
 import { Sheet } from "sheet.slint";
 import { Fact } from "parts.slint";
-import { ModelRow, ProviderRow, HistoryRow, GlossaryRow, HotkeyRow, ResourceRow } from "rows.slint";
+import { ModelRow, ProviderRow, HistoryRow, GlossaryRow, WordRow, FileTranscriptRow, HotkeyRow, ResourceRow } from "rows.slint";
 import { RowAction, ScrollRail } from "controls.slint";
-import { ModelsPage, ProvidersPage, HistoryPage, GlossaryPage } from "pages_lists.slint";
+import { ModelsPage, ProvidersPage, HistoryPage, GlossaryPage, WordsPage } from "pages_lists.slint";
+import { FilesPage } from "pages_files.slint";
 import { TranslationPage, HotkeysPage } from "pages_forms.slint";
 import { OverviewPage, DictationPage, VisualsPage, ResourcesPage, AboutPage } from "pages_instruments.slint";
 import { SlateLine } from "recording_visual.slint";
@@ -17,14 +18,16 @@ import { SlateLine } from "recording_visual.slint";
 component NavItem inherits Rectangle {
     in property <string> label;
     in property <bool> active: false;
+    // Something waits for the user on this page.
+    in property <bool> waiting: false;
     callback clicked();
 
     forward-focus: focus;
     accessible-role: tab;
     accessible-label: root.label;
     accessible-enabled: true;
-    accessible-checkable: true;
-    accessible-checked: root.active;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.active;
     accessible-action-default => { root.clicked(); }
 
     height: 42px;
@@ -57,6 +60,12 @@ component NavItem inherits Rectangle {
             vertical-alignment: center;
         }
         Rectangle { horizontal-stretch: 1; }
+        if root.waiting : Rectangle {
+            width: 7px;
+            height: 7px;
+            y: (parent.height - self.height) / 2;
+            background: Sheet.signal;
+        }
     }
 
     touch := TouchArea {
@@ -79,6 +88,7 @@ component NavItem inherits Rectangle {
 
 component SettingsNavigation inherits VerticalLayout {
     in property <int> active-page;
+    in property <bool> update-known;
     callback select-page(int);
 
     width: Sheet.nav-width;
@@ -93,6 +103,9 @@ component SettingsNavigation inherits VerticalLayout {
 
     NavItem { label: @tr("Overview"); active: root.active-page == 0; clicked => { root.select-page(0); } }
     NavItem { label: @tr("Dictation"); active: root.active-page == 1; clicked => { root.select-page(1); } }
+    // Added later, so these two have the last numbers and a place beside Dictation.
+    NavItem { label: @tr("Words"); active: root.active-page == 11; clicked => { root.select-page(11); } }
+    NavItem { label: @tr("Files"); active: root.active-page == 12; clicked => { root.select-page(12); } }
     NavItem { label: @tr("Translation"); active: root.active-page == 2; clicked => { root.select-page(2); } }
     NavItem { label: @tr("Models"); active: root.active-page == 3; clicked => { root.select-page(3); } }
     NavItem { label: @tr("Providers"); active: root.active-page == 4; clicked => { root.select-page(4); } }
@@ -101,7 +114,7 @@ component SettingsNavigation inherits VerticalLayout {
     NavItem { label: @tr("Glossary"); active: root.active-page == 7; clicked => { root.select-page(7); } }
     NavItem { label: @tr("Hotkeys"); active: root.active-page == 8; clicked => { root.select-page(8); } }
     NavItem { label: @tr("Resources"); active: root.active-page == 9; clicked => { root.select-page(9); } }
-    NavItem { label: @tr("About"); active: root.active-page == 10; clicked => { root.select-page(10); } }
+    NavItem { label: @tr("About"); waiting: root.update-known; active: root.active-page == 10; clicked => { root.select-page(10); } }
 
     Rectangle { vertical-stretch: 1; }
 }
@@ -202,13 +215,14 @@ export component SettingsWindow inherits Window {
     in-out property <string> translation-delivery: "preview";
     in property <string> translation-delivery-label: @tr("Show a preview");
     in-out property <string> text-action-mode: "adaptive";
-    in property <string> text-action-mode-label: @tr("Decide from the text");
+    in property <string> text-action-mode-label: @tr("Translate at once");
     in-out property <bool> translation-warm: true;
     in-out property <int> translation-blur-radius: 3;
     in-out property <string> translation-primary-language: "English";
     in-out property <string> translation-primary-language-value: "en";
     in-out property <string> translation-secondary-language: "Russian";
     in-out property <string> translation-secondary-language-value: "ru";
+    in property <bool> selection-english-to-russian: false;
     in property <string> translation-note: "";
     in property <string> translation-note-action: "";
     in property <bool> translation-note-signal: false;
@@ -226,6 +240,40 @@ export component SettingsWindow inherits Window {
     in property <string> provider-claim: "";
     in property <[HistoryRow]> history-rows;
     in property <string> history-scope: "";
+    in property <[WordRow]> word-rows;
+    in-out property <string> word-draft-written: "";
+    in-out property <string> word-draft-heard: "";
+    in-out property <int> word-editing: -1;
+    in-out property <string> word-edited-written: "";
+    in-out property <string> word-edited-heard: "";
+    in-out property <string> word-problem: "";
+    in property <int> word-problem-row: -1;
+    in property <string> filler-cleanup: "sounds";
+    callback set-filler-cleanup(string);
+    callback add-word(string, string);
+    callback save-word(int, string, string);
+    callback remove-word(int);
+    // The page About: a newer SayFlex.
+    in property <bool> updates-supported: false;
+    in property <bool> update-automatic: true;
+    in property <bool> update-known: false;
+    // idle · checking · available · downloading · ready · starting
+    in property <string> update-state: "idle";
+    in property <string> update-text: "";
+    callback set-update-automatic(bool);
+    callback update-action(string);
+    in property <[FileTranscriptRow]> file-rows;
+    in property <string> file-name: "";
+    in property <bool> file-running: false;
+    in property <float> file-progress: 0;
+    in property <string> file-progress-text: "";
+    in property <string> file-note: "";
+    in property <bool> file-note-problem: false;
+    callback choose-file();
+    callback cancel-file();
+    callback copy-file-text();
+    callback save-file-text();
+    callback save-file-subtitles();
     in property <[GlossaryRow]> glossary-rows;
     in-out property <string> glossary-query: "";
     in-out property <string> glossary-editing-id: "";
@@ -249,6 +297,9 @@ export component SettingsWindow inherits Window {
     in-out property <length> hotkeys-scroll-y: 0px;
     in-out property <length> hotkeys-scroll-content-height: 0px;
     in-out property <length> hotkeys-scroll-shown-height: 0px;
+    in-out property <length> files-scroll-y: 0px;
+    in-out property <length> files-scroll-content-height: 0px;
+    in-out property <length> files-scroll-shown-height: 0px;
     in property <string> hotkeys-summary: "";
     in property <bool> hotkeys-summary-signal: false;
     in-out property <int> hotkey-capture-index: -1;
@@ -318,10 +369,12 @@ export component SettingsWindow inherits Window {
     callback set-translation-enabled(bool);
     callback set-translation-delivery(string);
     callback set-text-action-mode(string);
+    callback set-recording-mode(string);
     callback set-translation-warm(bool);
     callback set-translation-blur(int);
     callback set-translation-primary-language(string);
     callback set-translation-secondary-language(string);
+    callback set-selection-english-to-russian(bool);
     callback set-screenshot-retention-enabled(bool);
     callback open-latest-screen-translation();
     callback delete-screenshots-now();
@@ -417,7 +470,8 @@ export component SettingsWindow inherits Window {
                 || root.active-page == 4
                 || root.active-page == 6
                 || root.active-page == 7
-                || root.active-page == 8;
+                || root.active-page == 8
+                || root.active-page == 12;
             // The fixed floor only describes the smallest page. Form pages can
             // grow when settings are added (Translation now does), so the
             // scroll extent must come from the active page's actual layout.
@@ -447,6 +501,7 @@ export component SettingsWindow inherits Window {
 
             form-navigation := SettingsNavigation {
                 active-page: root.active-page;
+                update-known: root.update-known;
                 select-page(index) => {
                     root.active-page = index;
                     work.viewport-x = 0px;
@@ -536,6 +591,7 @@ export component SettingsWindow inherits Window {
                     primary-language-value: root.translation-primary-language-value;
                     secondary-language: root.translation-secondary-language;
                     secondary-language-value: root.translation-secondary-language-value;
+                    selection-english-to-russian: root.selection-english-to-russian;
                     note-text: root.translation-note;
                     note-action: root.translation-note-action;
                     note-signal: root.translation-note-signal;
@@ -552,6 +608,7 @@ export component SettingsWindow inherits Window {
                     set-blur(value) => { root.set-translation-blur(value); }
                     set-primary-language(value) => { root.set-translation-primary-language(value); }
                     set-secondary-language(value) => { root.set-translation-secondary-language(value); }
+                    set-selection-english-to-russian(value) => { root.set-selection-english-to-russian(value); }
                     set-screenshot-retention-enabled(next) => { root.set-screenshot-retention-enabled(next); }
                     open-latest-screen-translation => { root.open-latest-screen-translation(); }
                     delete-screenshots-now => { root.delete-screenshots-now(); }
@@ -651,6 +708,22 @@ export component SettingsWindow inherits Window {
                     copy-history(index) => { root.copy-history(index); }
                 }
 
+                if root.active-page == 11 : WordsPage {
+                    rows: root.word-rows;
+                    draft-written <=> root.word-draft-written;
+                    draft-heard <=> root.word-draft-heard;
+                    editing <=> root.word-editing;
+                    edited-written <=> root.word-edited-written;
+                    edited-heard <=> root.word-edited-heard;
+                    problem <=> root.word-problem;
+                    problem-row: root.word-problem-row;
+                    filler-cleanup: root.filler-cleanup;
+                    set-filler-cleanup(value) => { root.set-filler-cleanup(value); }
+                    add(written, heard) => { root.add-word(written, heard); }
+                    save(index, written, heard) => { root.save-word(index, written, heard); }
+                    remove(index) => { root.remove-word(index); }
+                }
+
                 if root.active-page == 7 && !work.page-owns-scroll : GlossaryPage {
                     rail-overhang: Sheet.rail-overhang;
                     rows: root.glossary-rows;
@@ -681,7 +754,13 @@ export component SettingsWindow inherits Window {
                     reset-row(index) => { root.reset-hotkey(index); }
                     cancel-capture => { root.cancel-hotkey-capture(); }
                     save-capture => { root.save-hotkey-capture(); }
-                    set-mode(menu, value) => { root.set-text-action-mode(value); }
+                    set-mode(menu, value) => {
+                        if (menu == "recording") {
+                            root.set-recording-mode(value);
+                        } else {
+                            root.set-text-action-mode(value);
+                        }
+                    }
                 }
 
                 if root.active-page == 9 : ResourcesPage {
@@ -696,6 +775,12 @@ export component SettingsWindow inherits Window {
                     ui-locale <=> root.ui-locale;
                     ui-locale-label: root.ui-locale-label;
                     set-ui-locale(value) => { root.set-ui-locale(value); }
+                    updates-supported: root.updates-supported;
+                    update-automatic: root.update-automatic;
+                    update-state: root.update-state;
+                    update-text: root.update-text;
+                    set-update-automatic(value) => { root.set-update-automatic(value); }
+                    update-action(action) => { root.update-action(action); }
                 }
             }
         }
@@ -734,6 +819,7 @@ export component SettingsWindow inherits Window {
                             width: list-navigation.width;
                             height: list-navigation.viewport-height;
                             active-page: root.active-page;
+                            update-known: root.update-known;
                             select-page(index) => {
                                 root.active-page = index;
                                 work.viewport-x = 0px;
@@ -815,6 +901,29 @@ export component SettingsWindow inherits Window {
                             copy-history(index) => { root.copy-history(index); }
                         }
 
+                        if root.active-page == 12 : files-list-page := FilesPage {
+                            rail-overhang: Sheet.rail-overhang;
+                            scroll-y <=> root.files-scroll-y;
+                            scroll-content-height <=> root.files-scroll-content-height;
+                            changed scroll-shown-height => {
+                                if (root.files-scroll-shown-height != self.scroll-shown-height) {
+                                    root.files-scroll-shown-height = self.scroll-shown-height;
+                                }
+                            }
+                            rows: root.file-rows;
+                            name: root.file-name;
+                            running: root.file-running;
+                            progress: root.file-progress;
+                            progress-text: root.file-progress-text;
+                            note: root.file-note;
+                            note-problem: root.file-note-problem;
+                            choose => { root.choose-file(); }
+                            cancel => { root.cancel-file(); }
+                            copy-text => { root.copy-file-text(); }
+                            save-text => { root.save-file-text(); }
+                            save-subtitles => { root.save-file-subtitles(); }
+                        }
+
                         if root.active-page == 7 : glossary-list-page := GlossaryPage {
                             rail-overhang: Sheet.rail-overhang;
                             scroll-y <=> root.glossary-scroll-y;
@@ -858,7 +967,13 @@ export component SettingsWindow inherits Window {
                             reset-row(index) => { root.reset-hotkey(index); }
                             cancel-capture => { root.cancel-hotkey-capture(); }
                             save-capture => { root.save-hotkey-capture(); }
-                            set-mode(menu, value) => { root.set-text-action-mode(value); }
+                            set-mode(menu, value) => {
+                        if (menu == "recording") {
+                            root.set-recording-mode(value);
+                        } else {
+                            root.set-text-action-mode(value);
+                        }
+                    }
                         }
                     }
                 }

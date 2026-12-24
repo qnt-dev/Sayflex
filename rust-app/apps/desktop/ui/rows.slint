@@ -74,6 +74,13 @@ export struct HistoryRow {
 
 // One user-approved translation rule. Machine output never appears here until
 // the user has corrected or explicitly confirmed it.
+// One word the user taught the dictation.
+export struct WordRow {
+    written: string,
+    /// Comma-separated variants the recognizer writes instead.
+    heard: string,
+}
+
 export struct GlossaryRow {
     entry-id: string,
     source: string,
@@ -83,6 +90,12 @@ export struct GlossaryRow {
     example: string,
     origin: string,
     updated: string,
+}
+
+// One passage of a transcribed file.
+export struct FileTranscriptRow {
+    time: string,
+    text: string,
 }
 
 // One command SayFlex registers.

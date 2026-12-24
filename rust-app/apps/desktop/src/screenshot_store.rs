@@ -18,6 +18,7 @@ use thiserror::Error;
 use crate::screen_result::{
     DocumentError, PersistedScreenResult, ScreenResultSnapshot, ScreenTranslationDocument,
 };
+use crate::screen_translation::result_or_panic;
 use crate::translator_status::ScreenUnavailableProvider;
 
 const DEFAULT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -484,37 +485,57 @@ impl ScreenshotStore {
         &self,
         now_unix_ms: u64,
     ) -> Result<Option<RestoredScreenTranslation>, ScreenshotStoreError> {
-        let stored = {
-            let _write = self
-                .write_lock
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let latest = fs::read_dir(&self.root)?
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| path.extension().is_some_and(|value| value == "json"))
-                .filter_map(|path| {
-                    let metadata: ScreenshotMetadata =
-                        serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
-                    metadata.matches_document_path(&path).then_some(metadata)
-                })
-                .filter(|metadata| {
-                    metadata.expires_unix_ms > now_unix_ms
-                        && !metadata.blocks.is_empty()
-                        && !self.was_deleted(metadata.request_id)
-                })
-                .max_by_key(|metadata| (metadata.created_unix_ms, metadata.request_id.to_string()));
-            let Some(latest) = latest else {
-                return Ok(None);
-            };
+        let _write = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut newest_first = fs::read_dir(&self.root)?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|value| value == "json"))
+            .filter_map(|path| {
+                let metadata: ScreenshotMetadata =
+                    serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+                metadata.matches_document_path(&path).then_some(metadata)
+            })
+            .filter(|metadata| {
+                metadata.expires_unix_ms > now_unix_ms
+                    && !metadata.blocks.is_empty()
+                    && !self.was_deleted(metadata.request_id)
+            })
+            .collect::<Vec<_>>();
+        newest_first.sort_by_cached_key(|metadata| {
+            std::cmp::Reverse((metadata.created_unix_ms, metadata.request_id.to_string()))
+        });
+        let mut newest_error = None;
+        for metadata in newest_first {
+            let request_id = metadata.request_id;
             let missing = ScreenshotStoreError::MissingImage {
-                request_id: latest.request_id,
-                created_unix_ms: latest.created_unix_ms,
-                expires_unix_ms: latest.expires_unix_ms,
+                request_id,
+                created_unix_ms: metadata.created_unix_ms,
+                expires_unix_ms: metadata.expires_unix_ms,
             };
-            self.read_crop_image(latest)?.ok_or(missing)?
-        };
-        Self::restore_result(stored).map(Some)
+            let restored = self
+                .read_crop_image(metadata)
+                .and_then(|stored| stored.ok_or(missing))
+                .and_then(Self::restore_result);
+            match restored {
+                Ok(restored) => return Ok(Some(restored)),
+                // The desktop offers to delete the record of a removed picture.
+                Err(error @ ScreenshotStoreError::MissingImage { .. })
+                    if newest_error.is_none() =>
+                {
+                    return Err(error);
+                }
+                Err(error) => {
+                    rust_app_core::diagnostics::log_line(&format!(
+                        "screen_snapshot_open request={request_id} result=skipped error={error}"
+                    ));
+                    newest_error.get_or_insert(error);
+                }
+            }
+        }
+        newest_error.map_or(Ok(None), Err)
     }
 
     pub(crate) fn was_deleted(&self, request_id: RequestId) -> bool {
@@ -779,7 +800,7 @@ fn write_png(path: &Path, crop: &RgbaFrame) -> Result<(), ScreenshotStoreError> 
 }
 
 fn encode_png(file: File, crop: &RgbaFrame) -> Result<(), ScreenshotStoreError> {
-    let writer = BufWriter::new(file);
+    let writer = BufWriter::new(&file);
     let mut encoder = png::Encoder::new(writer, crop.rect.width, crop.rect.height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
@@ -793,6 +814,9 @@ fn encode_png(file: File, crop: &RgbaFrame) -> Result<(), ScreenshotStoreError> 
     writer
         .finish()
         .map_err(|error| ScreenshotStoreError::Png(error.to_string()))?;
+    // The file is published next. After a power loss its name must not point
+    // to pixels that never reached the disk.
+    file.sync_all()?;
     Ok(())
 }
 
@@ -807,7 +831,10 @@ pub(crate) fn save_frame_permanent(
         .write(true)
         .create_new(true)
         .open(&temporary)?;
-    let result = encode_png(file, crop).and_then(|()| {
+    let result = result_or_panic(std::io::Error::other("writing the PNG panicked"), || {
+        encode_png(file, crop)
+    })
+    .and_then(|()| {
         // Two windows may intentionally choose the same destination. Only the
         // replacement needs to be serialized once each complete PNG is ready.
         static REPLACE_LOCK: Mutex<()> = Mutex::new(());
@@ -1558,6 +1585,38 @@ mod tests {
                 expires_unix_ms: 10_000,
             }) if request_id == newer
         ));
+    }
+
+    #[test]
+    fn a_damaged_newest_image_does_not_hide_the_older_captures() {
+        let directory = tempdir().unwrap();
+        let store =
+            ScreenshotStore::open_at(directory.path(), ScreenshotRetention::default()).unwrap();
+        let ids = [100, 200, 300, 400].map(|created| {
+            let id = RequestId::new();
+            store
+                .persist_crop(metadata(id, created, 1_000), &frame(7))
+                .unwrap();
+            id
+        });
+        let image = |id: RequestId| directory.path().join(format!("{id}.png"));
+        let opened = || {
+            store
+                .load_latest_result(500)
+                .map(|result| result.unwrap().document.capture_id())
+        };
+        assert_eq!(opened().unwrap(), ids[3]);
+
+        // A power loss leaves a short file or one that contains only zeros.
+        let bytes = fs::read(image(ids[3])).unwrap();
+        fs::write(image(ids[3]), &bytes[..bytes.len() / 2]).unwrap();
+        assert_eq!(opened().unwrap(), ids[2]);
+        fs::write(image(ids[2]), vec![0; bytes.len()]).unwrap();
+        fs::remove_file(image(ids[1])).unwrap();
+        assert_eq!(opened().unwrap(), ids[0]);
+
+        fs::write(image(ids[0]), b"").unwrap();
+        assert!(matches!(opened(), Err(super::ScreenshotStoreError::Png(_))));
     }
 
     #[test]

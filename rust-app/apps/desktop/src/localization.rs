@@ -1076,7 +1076,7 @@ mod tests {
     }
 
     #[test]
-    fn every_settings_page_reports_the_real_eleven_page_count() {
+    fn every_settings_page_reports_its_place_in_the_navigation() {
         use i_slint_backend_testing::ElementHandle;
         use slint::ComponentHandle;
 
@@ -1086,10 +1086,14 @@ mod tests {
         let settings = crate::SettingsWindow::new().expect("settings surface");
         settings.show().expect("show headless settings surface");
 
-        for page in 0..11 {
+        // Words is page 11 and Files is page 12. They stand beside Dictation.
+        for (place, page) in [0, 1, 11, 12, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            .into_iter()
+            .enumerate()
+        {
             settings.set_active_page(page);
             i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
-            let expected = format!("{:02} / 11", page + 1);
+            let expected = format!("{:02} / 13", place + 1);
             assert!(
                 ElementHandle::find_by_accessible_label(&settings, &expected)
                     .next()
@@ -1105,7 +1109,7 @@ mod tests {
         let sources = [
             "SayFlex total",
             "Unloading only frees working memory. The selected models remain installed. The next time you use a function, SayFlex loads its model automatically and the function continues normally.",
-            "SayFlex may unload idle engines to protect system resources. Active work is never interrupted.",
+            "SayFlex unloads idle engines to protect system resources. With Fast response, the speech model stays loaded. Active work is never interrupted.",
         ];
         for (locale, po) in [
             (
@@ -2040,7 +2044,7 @@ mod tests {
                 is_default: false,
                 locked_reason: "".into(),
                 mode: "text-action".into(),
-                mode_value: entries["Decide from the text"].clone().into(),
+                mode_value: entries["Translate at once"].clone().into(),
                 mode_key: "adaptive".into(),
             }])));
             settings.set_hotkey_capture_index(0);
@@ -2122,14 +2126,14 @@ mod tests {
             is_default: true,
             locked_reason: "".into(),
             mode: "text-action".into(),
-            mode_value: "Decide from the text".into(),
+            mode_value: "Translate at once".into(),
             mode_key: "adaptive".into(),
         }])));
         settings.show().expect("show headless settings surface");
         settings.set_active_page(8);
         i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
 
-        let mode = ElementHandle::find_by_accessible_label(&settings, "Decide from the text")
+        let mode = ElementHandle::find_by_accessible_label(&settings, "Translate at once")
             .next()
             .expect("text action value selector");
         let row = ElementHandle::find_by_element_type_name(&settings, "ListRow")
@@ -2156,7 +2160,8 @@ mod tests {
             settings.show().expect("show headless settings surface");
             let surface = settings.root_element().size();
 
-            for page in 0..11 {
+            settings.set_file_rows(crate::settings_preview::file_rows());
+            for page in 0..13 {
                 settings.set_active_page(page);
                 i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
                 let controls = ElementQuery::from_root(&settings)
@@ -2210,7 +2215,8 @@ mod tests {
             settings.show().expect("show headless settings surface");
             let surface = settings.root_element().size();
 
-            for page in 0..11 {
+            settings.set_file_rows(crate::settings_preview::file_rows());
+            for page in 0..13 {
                 settings.set_active_page(page);
                 i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
                 let labelled = ElementQuery::from_root(&settings)

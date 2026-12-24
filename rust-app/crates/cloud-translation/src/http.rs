@@ -16,8 +16,8 @@ use crate::{
     router::RequestExecutor,
 };
 
-/// An upper bound on any single request. The walk hands down a smaller budget
-/// whenever less of the translation's deadline is left.
+/// The limit of a client that is given no other. Each request of a walk carries
+/// its own budget, which replaces this one and is longer for a long text.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 /// A reply larger than this is not a translation of a sentence or a paragraph.

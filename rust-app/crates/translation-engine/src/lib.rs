@@ -4,6 +4,7 @@ mod engine;
 mod firefox;
 mod language_detection;
 mod protected_values;
+mod rewrite;
 
 pub use catalog::{
     FirefoxDirectionDescriptor, TranslationBackendDescriptor, TranslationCatalog,
@@ -11,8 +12,9 @@ pub use catalog::{
 };
 pub use compact_screen_lexicon::compact_screen_appraisal_candidate;
 pub use engine::{
-    BlockTranslationOutput, TRANSLATION_OPERATION_TIMEOUT, TranslationCancelled, TranslationEngine,
-    TranslationIncomplete, TranslationInputTooLong, TranslationOutput, compact_quoted_spans,
+    BlockTranslationOutput, RewriteRefused, TRANSLATION_OPERATION_TIMEOUT, TranslationCancelled,
+    TranslationEngine, TranslationIncomplete, TranslationInputTooLong, TranslationOutput,
+    TranslationTimedOut, compact_quoted_spans, translation_operation_timeout,
 };
 pub use firefox::{FragmentCompletion, compact_aligned_sentence_ranges, compact_sentence_ranges};
 pub use language_detection::{

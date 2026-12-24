@@ -56,6 +56,11 @@ const INJECTION_UNSAFE: u32 = INPUT_CONTROL
 const INPUT_RELEASE_STABILITY: Duration = Duration::from_millis(30);
 const ASYNC_RECONCILIATION_DELAY: Duration = Duration::from_millis(75);
 const COMMAND_RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A press up to this long starts a recording that goes on without the keys.
+/// Nobody can say a word that fast, so a real hold is never mistaken for one.
+const TAP_LIMIT_US: u64 = 300_000;
+/// Windows waits up to a second before a held key repeats.
+const KEY_REPEAT_GAP_US: u64 = 1_200_000;
 
 static ACTIONS: OnceLock<Sender<QueuedHookAction>> = OnceLock::new();
 static PHYSICAL_INPUT: AtomicU32 = AtomicU32::new(0);
@@ -66,6 +71,12 @@ static LAST_PHYSICAL_CHANGE_US: AtomicU64 = AtomicU64::new(0);
 static LAST_HOOK_EVENT_US: AtomicU64 = AtomicU64::new(0);
 static SELECTION_BUSY: AtomicBool = AtomicBool::new(false);
 static INPUT_PAUSED: AtomicBool = AtomicBool::new(false);
+static TAP_TO_RECORD: AtomicBool = AtomicBool::new(false);
+/// The dictation the dispatcher announced last, with the gesture it belongs to.
+static OPEN_DICTATION: Mutex<Option<(SessionId, u64)>> = Mutex::new(None);
+/// The last gesture whose recording ended without its shortcut. Zero is never
+/// a gesture id.
+static CLOSED_GESTURE: AtomicU64 = AtomicU64::new(0);
 static SCREEN_CAPTURE_MODE: Mutex<ScreenCaptureMode> = Mutex::new(ScreenCaptureMode {
     request_id: None,
     escape_down: false,
@@ -76,6 +87,7 @@ pub const HOTKEY_ID_INSERT_LAST: i32 = 0x5142;
 pub const HOTKEY_ID_TRANSLATE: i32 = 0x5143;
 pub const HOTKEY_ID_PAUSE_RESUME: i32 = 0x5144;
 pub const HOTKEY_ID_SCREEN_TRANSLATE: i32 = 0x5145;
+pub const HOTKEY_ID_REWRITE: i32 = 0x5146;
 const HOTKEY_ID_ALTERNATE_OFFSET: i32 = 0x0100;
 
 #[cfg(debug_assertions)]
@@ -98,6 +110,7 @@ enum EventOrigin {
 enum EndReason {
     TriggerReleased,
     RequiredModifierReleased,
+    PressedAgain,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +169,12 @@ enum GestureState {
     Active {
         gesture_id: u64,
     },
+    /// The shortcut was tapped: recording goes on until the next press.
+    HandsFree {
+        gesture_id: u64,
+        /// The keys of the tap itself are up, so they belong to the user again.
+        keys_released: bool,
+    },
     Draining {
         gesture_id: u64,
     },
@@ -165,6 +184,7 @@ enum GestureState {
 enum GestureStateName {
     Idle,
     Active,
+    HandsFree,
     Draining,
 }
 
@@ -186,6 +206,12 @@ struct HotkeyState {
     next_gesture_id: u64,
     consumed_command_keys: PhysicalKeys,
     bindings: HotkeyBindings,
+    tap_to_record: bool,
+    pressed_at_us: u64,
+    closed_gesture: u64,
+    /// When the dictation key was last swallowed after a recovery. The user may
+    /// still hold it, and its repeats must not be typed into the window.
+    trailing_trigger_us: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -283,6 +309,7 @@ pub unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, data: LP
         previous_hook_event == 0 || now.saturating_sub(previous_hook_event) >= 1_000_000;
     let (recovery_action, mut decision, physical_mask) = HOOK_STATE.with(|state| {
         let mut state = state.borrow_mut();
+        state.refresh();
         let recovery_action = needs_reconciliation
             .then(|| {
                 PhysicalKeys::from_async_except(
@@ -294,7 +321,7 @@ pub unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, data: LP
                 )
             })
             .and_then(|keys| state.reconcile(keys));
-        let decision = state.process_event(input.vkCode as u16, key_down, key_up);
+        let decision = state.process_event(input.vkCode as u16, key_down, key_up, now);
         (recovery_action, decision, state.keys.input_mask())
     });
     LAST_PHYSICAL_CHANGE_US.store(now, Ordering::Release);
@@ -328,6 +355,30 @@ fn classify_event(flags: u32, extra_info: usize) -> EventOrigin {
         EventOrigin::ForeignInjected
     } else {
         EventOrigin::Physical
+    }
+}
+
+/// Whether a short press of the dictation shortcut records until the next press.
+pub fn set_tap_to_record(enabled: bool) {
+    TAP_TO_RECORD.store(enabled, Ordering::Release);
+}
+
+/// The pause the user set before this process was restarted.
+pub fn set_paused(paused: bool) {
+    INPUT_PAUSED.store(paused, Ordering::Release);
+}
+
+/// The desktop no longer records this session. Without this a hands-free
+/// recording that was refused, broke off or reached its time limit would
+/// swallow the next press of the shortcut as its own end.
+pub fn release_dictation(session_id: SessionId) {
+    let open = *OPEN_DICTATION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((open_session, gesture_id)) = open
+        && open_session == session_id
+    {
+        CLOSED_GESTURE.store(gesture_id, Ordering::Release);
     }
 }
 
@@ -656,6 +707,7 @@ const fn hotkey_id(action: HotkeyAction, alternate: bool) -> i32 {
         HotkeyAction::InsertLast => HOTKEY_ID_INSERT_LAST,
         HotkeyAction::Translate => HOTKEY_ID_TRANSLATE,
         HotkeyAction::ScreenTranslate => HOTKEY_ID_SCREEN_TRANSLATE,
+        HotkeyAction::Rewrite => HOTKEY_ID_REWRITE,
         HotkeyAction::PauseResume => HOTKEY_ID_PAUSE_RESUME,
         HotkeyAction::Dictate => unreachable!(),
     };
@@ -692,12 +744,13 @@ const fn uses_side_aware_hook(spec: HotkeySpec) -> bool {
     spec.modifiers.control && spec.modifiers.alt
 }
 
-const fn registered_actions() -> [HotkeyAction; 5] {
+const fn registered_actions() -> [HotkeyAction; 6] {
     [
         HotkeyAction::CorrectLayout,
         HotkeyAction::InsertLast,
         HotkeyAction::Translate,
         HotkeyAction::ScreenTranslate,
+        HotkeyAction::Rewrite,
         HotkeyAction::PauseResume,
     ]
 }
@@ -767,8 +820,52 @@ pub(crate) fn has_unobserved_held_hotkey() -> bool {
     })
 }
 
+/// Whether the dictation keys are up although the hook still counts them as
+/// held. Windows removes a hook that answers too late, and keys released on
+/// the lock screen never reach it: the recording then ran to its time limit
+/// and the shortcut stayed dead.
+pub(crate) fn has_lost_release() -> bool {
+    HOOK_STATE.with(|state| {
+        let state = state.borrow();
+        let spec = state.bindings.dictate.spec;
+        state.gesture.holds_keys()
+            && lost_release(
+                spec,
+                &PhysicalKeys::from_async_except(u16::MAX, &state.keys, [spec.virtual_key]),
+            )
+    })
+}
+
+/// Ends the dictation whose release was lost.
+pub(crate) fn recover_lost_release() {
+    let action = HOOK_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.refresh();
+        state.recover(monotonic_us())
+    });
+    PHYSICAL_INPUT.store(0, Ordering::Release);
+    if let Some(action) = action {
+        let _ = dispatch_hook_action(action);
+    }
+}
+
+/// Only the modifiers are evidence. The hook swallows the trigger key, so
+/// Windows can report it as up while the user holds it.
+fn lost_release(spec: HotkeySpec, physical: &PhysicalKeys) -> bool {
+    let modifiers = spec.modifiers;
+    (modifiers.control || modifiers.alt || modifiers.shift || modifiers.windows)
+        && (!modifiers.control || !physical.control())
+        && (!modifiers.alt || !physical.alt())
+        && (!modifiers.shift || !physical.shift())
+        && (!modifiers.windows || !physical.windows())
+}
+
 fn hook_gesture_active() -> bool {
-    HOOK_STATE.with(|state| !matches!(state.borrow().gesture, GestureState::Idle))
+    HOOK_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.refresh();
+        !matches!(state.gesture, GestureState::Idle)
+    })
 }
 
 fn set_hook_bindings(bindings: HotkeyBindings) -> Result<(), HotkeyApplyError> {
@@ -795,6 +892,10 @@ const fn hook_action_for(action: HotkeyAction, shortcut: HotkeySpec) -> HookActi
             shortcut,
         },
         HotkeyAction::ScreenTranslate => HookAction::ScreenCaptureRequested,
+        HotkeyAction::Rewrite => HookAction::SelectionRequested {
+            intent: TextActionIntent::Rewrite,
+            shortcut,
+        },
         HotkeyAction::PauseResume => HookAction::PauseToggled,
         HotkeyAction::Dictate => unreachable!(),
     }
@@ -821,6 +922,20 @@ fn text_target_failure(
     }
 }
 
+/// What the insertion must find again, as far as the key-press probe could tell.
+fn recorded_focus(probed: Option<uia_selection::FocusedTextOutcome>) -> Option<UiaFocusSnapshot> {
+    match probed? {
+        uia_selection::FocusedTextOutcome::Observed(observation) => observation
+            .runtime_id
+            .as_deref()
+            .map(uia_selection::focus_fingerprint)
+            .map(UiaFocusSnapshot::Element),
+        uia_selection::FocusedTextOutcome::TargetChanged => Some(UiaFocusSnapshot::Changed),
+        uia_selection::FocusedTextOutcome::Protected => Some(UiaFocusSnapshot::Protected),
+        uia_selection::FocusedTextOutcome::Unavailable => None,
+    }
+}
+
 struct ActiveDictation {
     session_id: SessionId,
     target: TargetSnapshot,
@@ -832,10 +947,14 @@ fn dispatch_actions(actions: mpsc::Receiver<QueuedHookAction>, events: Sender<In
     while let Ok(queued) = actions.recv() {
         match queued.action {
             HookAction::DictationStarted { gesture_id } => {
+                // Gestures never overlap. Anything left here belongs to a
+                // hands-free recording that ended without a second press.
+                sessions.clear();
                 let session_id = SessionId::new();
                 let target = match queued.text_target() {
                     Ok(target) => target,
                     Err(error) => {
+                        CLOSED_GESTURE.store(gesture_id, Ordering::Release);
                         let (code, message) = text_target_failure(
                             error,
                             "Dictation is disabled in password or protected fields.",
@@ -857,6 +976,11 @@ fn dispatch_actions(actions: mpsc::Receiver<QueuedHookAction>, events: Sender<In
                         focus_probe: uia_selection::begin_focus_probe(target),
                     },
                 );
+                *OPEN_DICTATION
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some((session_id, gesture_id));
+                crate::last_insertion::forget();
                 if events
                     .send(InputHostEvent::DictationBegin {
                         session_id,
@@ -879,23 +1003,16 @@ fn dispatch_actions(actions: mpsc::Receiver<QueuedHookAction>, events: Sender<In
                     focus_probe,
                 }) = sessions.remove(&gesture_id)
                 {
-                    target.uia_focus = focus_probe
-                        .as_ref()
-                        .and_then(uia_selection::PendingFocusProbe::try_finish)
-                        .and_then(|result| match result {
-                            uia_selection::FocusedTextOutcome::Observed(observation) => observation
-                                .runtime_id
-                                .as_deref()
-                                .map(uia_selection::focus_fingerprint)
-                                .map(UiaFocusSnapshot::Element),
-                            uia_selection::FocusedTextOutcome::TargetChanged => {
-                                Some(UiaFocusSnapshot::Changed)
-                            }
-                            uia_selection::FocusedTextOutcome::Protected => {
-                                Some(UiaFocusSnapshot::Protected)
-                            }
-                            uia_selection::FocusedTextOutcome::Unavailable => None,
-                        });
+                    // Only the element recorded at key press travels with the
+                    // dictation. Whether the window is still in front matters when
+                    // the text is inserted, and the insertion checks it there: one
+                    // sample at key release refused text whenever a notification or
+                    // a menu was in front for that instant.
+                    target.uia_focus = recorded_focus(
+                        focus_probe
+                            .as_ref()
+                            .and_then(uia_selection::PendingFocusProbe::try_finish),
+                    );
                     if events
                         .send(InputHostEvent::DictationEnd { session_id, target })
                         .is_err()
@@ -915,7 +1032,7 @@ fn dispatch_actions(actions: mpsc::Receiver<QueuedHookAction>, events: Sender<In
                         let _ = events.send(InputHostEvent::Failed {
                             session_id: None,
                             request_id: None,
-                            code: code.to_owned(),
+                            code: format!("insert_last_{code}"),
                             message: message.to_owned(),
                         });
                         continue;
@@ -943,6 +1060,7 @@ fn dispatch_actions(actions: mpsc::Receiver<QueuedHookAction>, events: Sender<In
                         );
                         let _ = events.send(InputHostEvent::SelectionCaptureFailed {
                             request_id: RequestId::new(),
+                            nothing_selected: false,
                             message: message.to_owned(),
                         });
                         continue;
@@ -1041,6 +1159,7 @@ elapsed_ms={}",
                     ));
                     let _ = events.send(InputHostEvent::SelectionCaptureFailed {
                         request_id,
+                        nothing_selected: false,
                         message: match error {
                             selection_capture::CaptureError::Protected => {
                                 "Selected text is protected.".to_owned()
@@ -1062,6 +1181,7 @@ physical_mask={:#x}",
                 ));
                 let _ = events.send(InputHostEvent::SelectionCaptureFailed {
                     request_id,
+                    nothing_selected: false,
                     message: "Release the translation shortcut before trying again.".to_owned(),
                 });
                 return;
@@ -1071,7 +1191,16 @@ physical_mask={:#x}",
                 .as_millis()
                 .try_into()
                 .unwrap_or(u64::MAX);
-            match selection_capture::capture_clipboard_after_release(target, uia_ms) {
+            let captured = if intent == TextActionIntent::Rewrite {
+                selection_capture::capture_for_rewrite(
+                    target,
+                    uia_ms,
+                    crate::last_insertion::in_window(target).as_deref(),
+                )
+            } else {
+                selection_capture::capture_clipboard_after_release(target, uia_ms)
+            };
+            match captured {
                 Ok(captured) if !captured.text.trim().is_empty() => {
                     let total_ms = capture_started
                         .elapsed()
@@ -1108,6 +1237,7 @@ result=success chars={} release_wait_ms=Some({}) uia_ms={:?} clipboard_ms={:?} t
                 Ok(_) => {
                     let _ = events.send(InputHostEvent::SelectionCaptureFailed {
                         request_id,
+                        nothing_selected: true,
                         message: "The selection is empty.".to_owned(),
                     });
                 }
@@ -1120,6 +1250,7 @@ result=success chars={} release_wait_ms=Some({}) uia_ms={:?} clipboard_ms={:?} t
                     ));
                     let _ = events.send(InputHostEvent::SelectionCaptureFailed {
                         request_id,
+                        nothing_selected: error.is_empty_selection(),
                         message: error.to_string(),
                     });
                 }
@@ -1129,6 +1260,7 @@ result=success chars={} release_wait_ms=Some({}) uia_ms={:?} clipboard_ms={:?} t
         .inspect_err(|error| {
             let _ = failure_events.send(InputHostEvent::SelectionCaptureFailed {
                 request_id,
+                nothing_selected: false,
                 message: format!("could not start selection capture: {error}"),
             });
         })
@@ -1154,6 +1286,7 @@ fn dispatch_early_uia_selection(
         ));
         let _ = events.send(InputHostEvent::SelectionCaptureFailed {
             request_id,
+            nothing_selected: true,
             message: "The selection is empty.".to_owned(),
         });
         return;
@@ -1411,6 +1544,36 @@ fn monotonic_us() -> u64 {
 }
 
 impl HotkeyState {
+    /// Every key counts as released, although the trigger may still be down.
+    fn recover(&mut self, now_us: u64) -> Option<HookAction> {
+        let trigger_down = self.keys.is_down(self.bindings.dictate.spec.virtual_key);
+        self.trailing_trigger_us = trigger_down.then_some(now_us);
+        self.reconcile(PhysicalKeys::default())
+    }
+
+    /// Whether this is the end of a press that `recover` cut off. A key that
+    /// is held repeats without a longer pause; later it is a new press.
+    fn trails_recovery(
+        &mut self,
+        virtual_key: u16,
+        key_down: bool,
+        key_up: bool,
+        now_us: u64,
+    ) -> bool {
+        let spec = self.bindings.dictate.spec;
+        let Some(last) = self.trailing_trigger_us else {
+            return false;
+        };
+        if virtual_key != spec.virtual_key {
+            return false;
+        }
+        let held = key_down
+            && now_us.saturating_sub(last) <= KEY_REPEAT_GAP_US
+            && !self.keys.required_modifiers_down(spec);
+        self.trailing_trigger_us = held.then_some(now_us);
+        held || key_up
+    }
+
     fn reconcile(&mut self, keys: PhysicalKeys) -> Option<HookAction> {
         self.keys = keys;
         for (consumed, down) in self
@@ -1440,6 +1603,17 @@ impl HotkeyState {
                 };
                 Some(HookAction::DictationEnded { gesture_id, reason })
             }
+            GestureState::HandsFree { gesture_id, .. }
+                if self
+                    .keys
+                    .dictation_chord_released(self.bindings.dictate.spec) =>
+            {
+                self.gesture = GestureState::HandsFree {
+                    gesture_id,
+                    keys_released: true,
+                };
+                None
+            }
             GestureState::Draining { .. }
                 if self
                     .keys
@@ -1452,12 +1626,41 @@ impl HotkeyState {
         }
     }
 
-    fn process_event(&mut self, virtual_key: u16, key_down: bool, key_up: bool) -> HookDecision {
+    /// Takes over what other threads decided since the last key event.
+    fn refresh(&mut self) {
+        self.tap_to_record = TAP_TO_RECORD.load(Ordering::Acquire);
+        self.close(CLOSED_GESTURE.load(Ordering::Acquire));
+    }
+
+    fn close(&mut self, closed_gesture: u64) {
+        self.closed_gesture = closed_gesture;
+        if let GestureState::HandsFree {
+            gesture_id,
+            keys_released,
+        } = self.gesture
+            && gesture_id == closed_gesture
+        {
+            self.gesture = if keys_released {
+                GestureState::Idle
+            } else {
+                GestureState::Draining { gesture_id }
+            };
+        }
+    }
+
+    fn process_event(
+        &mut self,
+        virtual_key: u16,
+        key_down: bool,
+        key_up: bool,
+        now_us: u64,
+    ) -> HookDecision {
         self.process_event_at_pause_state(
             virtual_key,
             key_down,
             key_up,
             INPUT_PAUSED.load(Ordering::Acquire),
+            now_us,
         )
     }
 
@@ -1467,8 +1670,18 @@ impl HotkeyState {
         key_down: bool,
         key_up: bool,
         paused: bool,
+        now_us: u64,
     ) -> HookDecision {
         let state_before = self.gesture.name();
+        if self.trails_recovery(virtual_key, key_down, key_up, now_us) {
+            return HookDecision {
+                suppress: true,
+                action: None,
+                state_before,
+                state_after: state_before,
+                repeated: key_down,
+            };
+        }
         let was_down = self.keys.is_down(virtual_key);
         self.keys.set(virtual_key, key_down, key_up);
         let repeated = key_down && was_down;
@@ -1488,6 +1701,7 @@ impl HotkeyState {
                     let gesture_id = self.next_gesture_id.max(1);
                     self.next_gesture_id = gesture_id.saturating_add(1);
                     self.gesture = GestureState::Active { gesture_id };
+                    self.pressed_at_us = now_us;
                     suppress = true;
                     action = Some(HookAction::DictationStarted { gesture_id });
                 }
@@ -1500,18 +1714,54 @@ impl HotkeyState {
                 let required_modifier_released = key_up
                     && modifier_belongs_to(dictate.spec, virtual_key)
                     && !self.keys.required_modifiers_down(dictate.spec);
-                if trigger_released || required_modifier_released {
+                let keys_released = self.keys.dictation_chord_released(dictate.spec);
+                if (trigger_released || required_modifier_released)
+                    && self.tap_to_record
+                    && gesture_id != self.closed_gesture
+                    && now_us.saturating_sub(self.pressed_at_us) <= TAP_LIMIT_US
+                {
+                    self.gesture = GestureState::HandsFree {
+                        gesture_id,
+                        keys_released,
+                    };
+                } else if trigger_released || required_modifier_released {
                     let reason = if trigger_released {
                         EndReason::TriggerReleased
                     } else {
                         EndReason::RequiredModifierReleased
                     };
-                    self.gesture = if self.keys.dictation_chord_released(dictate.spec) {
+                    self.gesture = if keys_released {
                         GestureState::Idle
                     } else {
                         GestureState::Draining { gesture_id }
                     };
                     action = Some(HookAction::DictationEnded { gesture_id, reason });
+                }
+            }
+            GestureState::HandsFree {
+                gesture_id,
+                keys_released,
+            } => {
+                let is_trigger = virtual_key == dictate.spec.virtual_key;
+                if is_trigger
+                    && key_down
+                    && !repeated
+                    && self.keys.dictation_chord_held(dictate.spec)
+                {
+                    // Also while input is paused: the pause must not leave the
+                    // microphone open with no way to stop it.
+                    self.gesture = GestureState::Draining { gesture_id };
+                    suppress = true;
+                    action = Some(HookAction::DictationEnded {
+                        gesture_id,
+                        reason: EndReason::PressedAgain,
+                    });
+                } else if !keys_released {
+                    suppress = is_trigger;
+                    self.gesture = GestureState::HandsFree {
+                        gesture_id,
+                        keys_released: self.keys.dictation_chord_released(dictate.spec),
+                    };
                 }
             }
             GestureState::Draining { gesture_id: _ } => {
@@ -1524,7 +1774,17 @@ impl HotkeyState {
             }
         }
 
-        if !matches!(self.gesture, GestureState::Idle) || action.is_some() {
+        // During a hands-free recording the keyboard belongs to the user, the
+        // other shortcuts included.
+        let keyboard_is_free = matches!(
+            self.gesture,
+            GestureState::Idle
+                | GestureState::HandsFree {
+                    keys_released: true,
+                    ..
+                }
+        );
+        if !keyboard_is_free || suppress || action.is_some() {
             return HookDecision {
                 suppress,
                 action,
@@ -1570,10 +1830,23 @@ impl HotkeyState {
 }
 
 impl GestureState {
+    /// Whether the hook still waits for the release of the dictation keys.
+    const fn holds_keys(self) -> bool {
+        match self {
+            Self::Idle
+            | Self::HandsFree {
+                keys_released: true,
+                ..
+            } => false,
+            Self::Active { .. } | Self::Draining { .. } | Self::HandsFree { .. } => true,
+        }
+    }
+
     const fn name(self) -> GestureStateName {
         match self {
             Self::Idle => GestureStateName::Idle,
             Self::Active { .. } => GestureStateName::Active,
+            Self::HandsFree { .. } => GestureStateName::HandsFree,
             Self::Draining { .. } => GestureStateName::Draining,
         }
     }
@@ -1935,6 +2208,38 @@ mod tests {
     }
 
     #[test]
+    fn a_dictation_without_a_named_field_stays_open_for_insertion() {
+        use crate::uia_selection::{FocusedTextObservation, FocusedTextOutcome, focus_fingerprint};
+        use rust_protocol::UiaFocusSnapshot;
+
+        let observed = |runtime_id: Option<Vec<i32>>| {
+            Some(FocusedTextOutcome::Observed(FocusedTextObservation {
+                runtime_id,
+                ..Default::default()
+            }))
+        };
+        for (probed, expected) in [
+            (None, None),
+            (Some(FocusedTextOutcome::Unavailable), None),
+            (observed(None), None),
+            (
+                observed(Some(vec![42, 7])),
+                Some(UiaFocusSnapshot::Element(focus_fingerprint(&[42, 7]))),
+            ),
+            (
+                Some(FocusedTextOutcome::TargetChanged),
+                Some(UiaFocusSnapshot::Changed),
+            ),
+            (
+                Some(FocusedTextOutcome::Protected),
+                Some(UiaFocusSnapshot::Protected),
+            ),
+        ] {
+            assert_eq!(super::recorded_focus(probed), expected);
+        }
+    }
+
+    #[test]
     fn queued_text_actions_keep_their_target_when_focus_changes() {
         let original = rust_protocol::TargetSnapshot {
             window_handle: 100,
@@ -2182,17 +2487,177 @@ mod tests {
     #[test]
     fn paused_input_leaves_the_dictation_chord_untouched() {
         let mut state = HotkeyState::default();
-        state.process_event_at_pause_state(VK_LCONTROL, true, false, true);
-        state.process_event_at_pause_state(VK_LMENU, true, false, true);
+        state.process_event_at_pause_state(VK_LCONTROL, true, false, true, 0);
+        state.process_event_at_pause_state(VK_LMENU, true, false, true, 0);
 
-        let decision = state.process_event_at_pause_state(VK_SPACE, true, false, true);
+        let decision = state.process_event_at_pause_state(VK_SPACE, true, false, true, 0);
 
         assert!(!decision.suppress);
         assert!(decision.action.is_none());
     }
 
     fn event(state: &mut HotkeyState, key: u16, down: bool) -> super::HookDecision {
-        state.process_event_at_pause_state(key, down, !down, false)
+        event_at(state, key, down, 0)
+    }
+
+    fn event_at(state: &mut HotkeyState, key: u16, down: bool, now_ms: u64) -> super::HookDecision {
+        state.process_event_at_pause_state(key, down, !down, false, now_ms * 1_000)
+    }
+
+    /// Presses the dictation chord, holds it for `held_ms` and lets go.
+    fn press_dictation(state: &mut HotkeyState, at_ms: u64, held_ms: u64) -> Vec<HookAction> {
+        [
+            (VK_LCONTROL, true, at_ms),
+            (VK_LMENU, true, at_ms),
+            (VK_SPACE, true, at_ms),
+            (VK_SPACE, false, at_ms + held_ms),
+            (VK_LMENU, false, at_ms + held_ms + 10),
+            (VK_LCONTROL, false, at_ms + held_ms + 20),
+        ]
+        .into_iter()
+        .filter_map(|(key, down, now_ms)| event_at(state, key, down, now_ms).action)
+        .collect()
+    }
+
+    fn tapping_state() -> HotkeyState {
+        HotkeyState {
+            tap_to_record: true,
+            ..HotkeyState::default()
+        }
+    }
+
+    #[test]
+    fn a_tap_records_until_the_next_press() {
+        let mut state = tapping_state();
+        let started = press_dictation(&mut state, 0, 120);
+        assert!(matches!(
+            started.as_slice(),
+            [HookAction::DictationStarted { gesture_id: 1 }]
+        ));
+
+        // Ordinary typing in between belongs to the application, Space too.
+        for key in [u16::from(b'A'), VK_SPACE] {
+            for down in [true, false] {
+                let typed = event_at(&mut state, key, down, 4_000);
+                assert!(!typed.suppress);
+                assert!(typed.action.is_none());
+            }
+        }
+
+        let ended = press_dictation(&mut state, 9_000, 900);
+        assert!(matches!(
+            ended.as_slice(),
+            [HookAction::DictationEnded {
+                gesture_id: 1,
+                reason: EndReason::PressedAgain,
+            }]
+        ));
+        assert_eq!(state.gesture, GestureState::Idle);
+    }
+
+    #[test]
+    fn a_hold_still_ends_on_release() {
+        let mut state = tapping_state();
+        let actions = press_dictation(&mut state, 0, 301);
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                HookAction::DictationStarted { gesture_id: 1 },
+                HookAction::DictationEnded {
+                    gesture_id: 1,
+                    reason: EndReason::TriggerReleased,
+                }
+            ]
+        ));
+        assert_eq!(state.gesture, GestureState::Idle);
+    }
+
+    #[test]
+    fn a_tap_ends_at_once_when_only_holding_records() {
+        let mut state = HotkeyState::default();
+        assert_eq!(press_dictation(&mut state, 0, 50).len(), 2);
+        assert_eq!(state.gesture, GestureState::Idle);
+    }
+
+    #[test]
+    fn a_tap_that_drops_the_modifier_first_never_types_the_trigger() {
+        let mut state = tapping_state();
+        event_at(&mut state, VK_LCONTROL, true, 0);
+        event_at(&mut state, VK_LMENU, true, 0);
+        event_at(&mut state, VK_SPACE, true, 0);
+        assert!(
+            event_at(&mut state, VK_LCONTROL, false, 90)
+                .action
+                .is_none()
+        );
+        assert!(event_at(&mut state, VK_SPACE, true, 500).suppress);
+        assert!(event_at(&mut state, VK_SPACE, false, 520).suppress);
+        assert!(!event_at(&mut state, VK_LMENU, false, 530).suppress);
+        assert!(!event_at(&mut state, VK_SPACE, true, 900).suppress);
+    }
+
+    #[test]
+    fn the_second_press_ends_the_recording_while_paused() {
+        let mut state = tapping_state();
+        press_dictation(&mut state, 0, 100);
+        for key in [VK_LCONTROL, VK_LMENU] {
+            state.process_event_at_pause_state(key, true, false, true, 2_000_000);
+        }
+        let end = state.process_event_at_pause_state(VK_SPACE, true, false, true, 2_000_000);
+        assert!(end.suppress);
+        assert!(matches!(
+            end.action,
+            Some(HookAction::DictationEnded { .. })
+        ));
+    }
+
+    #[test]
+    fn a_recording_that_ended_by_itself_leaves_the_next_press_free() {
+        let mut state = tapping_state();
+        press_dictation(&mut state, 0, 100);
+        state.close(1);
+        assert_eq!(state.gesture, GestureState::Idle);
+        assert!(matches!(
+            press_dictation(&mut state, 5_000, 100).as_slice(),
+            [HookAction::DictationStarted { gesture_id: 2 }]
+        ));
+        // A late word about the finished recording leaves the new one alone.
+        state.close(1);
+        assert!(matches!(
+            state.gesture,
+            GestureState::HandsFree { gesture_id: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn a_recording_refused_during_the_tap_never_goes_hands_free() {
+        let mut state = tapping_state();
+        for key in [VK_LCONTROL, VK_LMENU, VK_SPACE] {
+            event_at(&mut state, key, true, 0);
+        }
+        state.close(1);
+        let end = event_at(&mut state, VK_SPACE, false, 80);
+        assert!(matches!(
+            end.action,
+            Some(HookAction::DictationEnded { .. })
+        ));
+    }
+
+    #[test]
+    fn a_hands_free_recording_survives_lost_key_events() {
+        let mut state = tapping_state();
+        for key in [VK_LCONTROL, VK_LMENU, VK_SPACE] {
+            event_at(&mut state, key, true, 0);
+        }
+        event_at(&mut state, VK_SPACE, false, 80);
+        assert!(state.reconcile(PhysicalKeys::default()).is_none());
+        assert_eq!(
+            state.gesture,
+            GestureState::HandsFree {
+                gesture_id: 1,
+                keys_released: true
+            }
+        );
     }
 
     fn gesture_id(action: Option<HookAction>) -> Option<u64> {
@@ -2395,12 +2860,12 @@ mod tests {
     fn pause_blocks_hook_commands_except_the_resume_chord() {
         let mut state = HotkeyState::default();
         let pause_key = state.bindings.pause_resume.spec.virtual_key;
-        state.process_event_at_pause_state(VK_LCONTROL, true, false, true);
-        state.process_event_at_pause_state(VK_LMENU, true, false, true);
-        let blocked = state.process_event_at_pause_state(VK_V, true, false, true);
+        state.process_event_at_pause_state(VK_LCONTROL, true, false, true, 0);
+        state.process_event_at_pause_state(VK_LMENU, true, false, true, 0);
+        let blocked = state.process_event_at_pause_state(VK_V, true, false, true, 0);
         assert!(!blocked.suppress);
         assert!(blocked.action.is_none());
-        let resume = state.process_event_at_pause_state(pause_key, true, false, true);
+        let resume = state.process_event_at_pause_state(pause_key, true, false, true, 0);
         assert!(resume.suppress);
         assert_eq!(resume.action, Some(HookAction::PauseToggled));
     }
@@ -2484,6 +2949,75 @@ mod tests {
             })
         ));
         assert_eq!(state.gesture, GestureState::Idle);
+    }
+
+    #[test]
+    fn a_trigger_held_through_the_recovery_types_nothing() {
+        let mut state = HotkeyState::default();
+        press(&mut state, 0);
+        event_at(&mut state, VK_LCONTROL, false, 500);
+        event_at(&mut state, VK_LMENU, false, 510);
+        assert!(state.recover(900_000).is_none());
+        assert_eq!(state.gesture, GestureState::Idle);
+        for at in [930, 960, 1_400] {
+            assert!(event_at(&mut state, VK_SPACE, true, at).suppress);
+        }
+        assert!(event_at(&mut state, VK_SPACE, false, 1_420).suppress);
+        // The next press is the user's own.
+        assert!(!event_at(&mut state, VK_SPACE, true, 1_500).suppress);
+        assert!(!event_at(&mut state, VK_SPACE, false, 1_520).suppress);
+
+        // A release that really was lost: a later press is a new one.
+        press(&mut state, 2_000);
+        assert!(state.recover(3_000_000).is_some());
+        assert!(!event_at(&mut state, VK_SPACE, true, 9_000).suppress);
+        event_at(&mut state, VK_SPACE, false, 9_010);
+
+        // And the shortcut works at once.
+        press(&mut state, 10_000);
+        assert!(state.recover(10_500_000).is_some());
+        let again = press(&mut state, 10_600);
+        assert!(matches!(
+            again.action,
+            Some(HookAction::DictationStarted { .. })
+        ));
+    }
+
+    fn press(state: &mut HotkeyState, at_ms: u64) -> super::HookDecision {
+        event_at(state, VK_LCONTROL, true, at_ms);
+        event_at(state, VK_LMENU, true, at_ms);
+        event_at(state, VK_SPACE, true, at_ms)
+    }
+
+    #[test]
+    fn a_lost_release_is_recognized_only_when_every_modifier_is_up() {
+        let mut state = HotkeyState::default();
+        let spec = state.bindings.dictate.spec;
+        assert!(!state.gesture.holds_keys());
+        event(&mut state, VK_LCONTROL, true);
+        event(&mut state, VK_LMENU, true);
+        event(&mut state, VK_SPACE, true);
+        assert!(state.gesture.holds_keys());
+
+        // The swallowed trigger reads as up while the chord is still held.
+        let mut held = PhysicalKeys::default();
+        held.set(VK_LCONTROL, true, false);
+        held.set(VK_LMENU, true, false);
+        assert!(!super::lost_release(spec, &held));
+        held.set(VK_LMENU, false, true);
+        assert!(!super::lost_release(spec, &held));
+        held.set(VK_LCONTROL, false, true);
+        assert!(super::lost_release(spec, &held));
+
+        // A shortcut without modifiers leaves no evidence to act on.
+        let mut bare = spec;
+        bare.modifiers = rust_protocol::HotkeyModifiers {
+            control: false,
+            alt: false,
+            shift: false,
+            windows: false,
+        };
+        assert!(!super::lost_release(bare, &PhysicalKeys::default()));
     }
 
     #[test]

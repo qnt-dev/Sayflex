@@ -5,6 +5,7 @@ mod hotkeys;
 mod inject;
 mod insertion;
 mod insertion_adapter;
+mod last_insertion;
 mod selection_capture;
 mod sta_dispatcher;
 mod target;
@@ -149,6 +150,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         diagnostic_line("input_host hook_health_timer=unavailable");
     }
     let mut unobserved_hotkey_ticks = 0_u8;
+    let mut lost_release_ticks = 0_u8;
     let command_events = events.clone();
     let hotkey_events = events.clone();
     let (hotkey_controls, hotkey_requests) = mpsc::channel::<HotkeyControl>();
@@ -169,12 +171,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err(io::Error::last_os_error().into());
         }
         if message.message == WM_TIMER && message.wParam == hook_health_timer.0 {
+            lost_release_ticks = if hotkeys::has_lost_release() {
+                lost_release_ticks + 1
+            } else {
+                0
+            };
+            let release_was_lost = lost_release_ticks == 2;
+            if release_was_lost {
+                lost_release_ticks = 0;
+                diagnostic_line("input_host dictation_keys=released_unobserved");
+                hotkeys::recover_lost_release();
+            }
             unobserved_hotkey_ticks = if hotkeys::has_unobserved_held_hotkey() {
                 unobserved_hotkey_ticks.saturating_add(1)
             } else {
                 0
             };
-            if unobserved_hotkey_ticks == 2 {
+            if unobserved_hotkey_ticks == 2 || release_was_lost {
                 match HookGuard::install(module) {
                     Ok(replacement) => {
                         hook = replacement;
@@ -568,6 +581,13 @@ fn read_commands(
             InputHostCommand::SetInsertionPolicy { avoid_clipboard } => {
                 insertion_adapter::set_avoid_clipboard(avoid_clipboard);
             }
+            InputHostCommand::SetRecordingMode { tap_to_record } => {
+                hotkeys::set_tap_to_record(tap_to_record);
+            }
+            InputHostCommand::SetPaused { paused } => hotkeys::set_paused(paused),
+            InputHostCommand::ReleaseDictation { session_id } => {
+                hotkeys::release_dictation(session_id);
+            }
             InputHostCommand::InsertIntoForeground { transcript } => {
                 match crate::target::capture_text_target() {
                     Some(target) => insertion.insert(
@@ -600,8 +620,9 @@ fn read_commands(
                 request_id,
                 target,
                 text,
+                expected,
             } => {
-                insertion.replace_selection(request_id, target, text);
+                insertion.replace_selection(request_id, target, text, expected);
             }
             InputHostCommand::CancelSelection { .. } => {}
             InputHostCommand::SetScreenCaptureMode { request_id, active } => {

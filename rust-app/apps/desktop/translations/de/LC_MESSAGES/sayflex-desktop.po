@@ -394,8 +394,8 @@ msgstr "Kyrillische Tasten → Lateinisches Layout"
 msgid "Dark panel"
 msgstr "Dunkles Bedienfeld"
 
-msgid "Decide from the text"
-msgstr "Anhand des Textes entscheiden"
+msgid "Translate at once"
+msgstr "Sofort übersetzen"
 
 msgid "Delete every entry from disk?"
 msgstr "Alle Einträge von der Festplatte löschen?"
@@ -886,8 +886,8 @@ msgstr "Einstellung: {value}"
 msgid "prepared"
 msgstr "vorbereitet"
 
-msgid "Prepares results during natural pauses"
-msgstr "Bereitet Ergebnisse während natürlicher Pausen vor"
+msgid "Prepares results as you speak and keeps the model loaded"
+msgstr "Bereitet den Text beim Diktieren vor und hält das Modell geladen"
 
 msgid "Preparing model"
 msgstr "Modell wird vorbereitet"
@@ -1278,8 +1278,8 @@ msgstr "Ins Englische übersetzen"
 msgid "Translated by {provider}."
 msgstr "Übersetzt von {provider}."
 
-msgid "Translates foreign text, offers layout candidates for the rest"
-msgstr "Übersetzt fremdsprachigen Text und schlägt Layout-Optionen für den Rest vor"
+msgid "The selected text is translated without a question"
+msgstr "Der markierte Text wird ohne Rückfrage übersetzt"
 
 msgid "Translating locally…"
 msgstr "Lokale Übersetzung…"
@@ -1751,8 +1751,8 @@ msgstr "Kopieren fehlgeschlagen"
 msgid "SayFlex total"
 msgstr "SayFlex gesamt"
 
-msgid "SayFlex may unload idle engines to protect system resources. Active work is never interrupted."
-msgstr "SayFlex kann inaktive Engines entladen, um Systemressourcen zu schonen. Laufende Vorgänge werden niemals unterbrochen."
+msgid "SayFlex unloads idle engines to protect system resources. With Fast response, the speech model stays loaded. Active work is never interrupted."
+msgstr "SayFlex entlädt inaktive Engines, um Systemressourcen zu schonen. Bei „Schnelle Antwort“ bleibt das Sprachmodell geladen. Laufende Vorgänge werden niemals unterbrochen."
 
 msgid "The saved screen translation could not be restored."
 msgstr "Die gespeicherte Bildschirmübersetzung konnte nicht wiederhergestellt werden."
@@ -2036,4 +2036,328 @@ msgid "Wait for recording, processing and model downloads to finish, then activa
 msgstr "Warte, bis die Aufnahme, die Verarbeitung und die Modell-Downloads abgeschlossen sind. Aktiviere CUDA dann erneut."
 
 msgid "CUDA could not start. SayFlex continues using Vulkan or CPU. Check your GPU compatibility and NVIDIA driver."
-msgstr "CUDA konnte nicht gestartet werden. SayFlex verwendet weiterhin Vulkan oder die CPU. Prüfe, ob deine Grafikkarte kompatibel ist und der NVIDIA-Treiber funktioniert."
+msgstr "CUDA konnte nicht gestartet werden. SayFlex verwendet weiterhin Vulkan oder die CPU. Prüfen Sie, ob Ihre Grafikkarte kompatibel ist und der NVIDIA-Treiber funktioniert."
+
+msgid "Selection translation direction"
+msgstr "Übersetzungsrichtung für markierten Text"
+
+msgid "English → Russian"
+msgstr "Englisch → Russisch"
+
+msgid "RECORDING"
+msgstr "AUFNAHME"
+
+msgid "Hold or tap"
+msgstr "Halten oder antippen"
+
+msgid "Hold only"
+msgstr "Nur halten"
+
+msgid "A short press records until you press the shortcut again"
+msgstr "Ein kurzer Druck nimmt auf, bis Sie das Tastenkürzel erneut drücken"
+
+msgid "Recording stops as soon as you let go"
+msgstr "Die Aufnahme endet, sobald Sie loslassen"
+
+msgid "The microphone is silent"
+msgstr "Das Mikrofon ist stumm"
+
+msgid "Sound settings"
+msgstr "Soundeinstellungen"
+
+msgid "“{microphone}” gives no sound. It may be muted, or Windows may be using the wrong microphone."
+msgstr "„{microphone}“ liefert keinen Ton. Es ist vielleicht stummgeschaltet, oder Windows verwendet das falsche Mikrofon."
+
+msgid "It may be muted, or Windows may be using the wrong microphone."
+msgstr "Es ist vielleicht stummgeschaltet, oder Windows verwendet das falsche Mikrofon."
+
+msgid "Words"
+msgstr "Wörter"
+
+msgid "Dictation words"
+msgstr "Wörter für das Diktat"
+
+msgid "Add names and terms that dictation gets wrong. The program listens for them and corrects them before it inserts the text."
+msgstr "Fügen Sie Namen und Begriffe hinzu, die das Diktat falsch schreibt. Das Programm achtet auf sie und korrigiert sie vor dem Einfügen."
+
+msgid "WRITE IT LIKE THIS"
+msgstr "SO SCHREIBEN"
+
+msgid "INSTEAD OF"
+msgstr "ANSTATT"
+
+msgid "Optional. Separate variants with commas."
+msgstr "Optional. Varianten mit Kommas trennen."
+
+msgid "Add word"
+msgstr "Wort hinzufügen"
+
+msgid "No words yet"
+msgstr "Noch keine Wörter"
+
+msgid "Only the spelling"
+msgstr "Nur die Schreibweise"
+
+msgid "Instead of: {}"
+msgstr "Anstatt: {}"
+
+msgid "This word is already in the list"
+msgstr "Dieses Wort steht schon in der Liste"
+
+msgid "The list is full. Delete a word first."
+msgstr "Die Liste ist voll. Löschen Sie zuerst ein Wort."
+
+msgid "Rewrite dictated text"
+msgstr "Diktat umformulieren"
+
+msgid "Turns the selected text or the last dictation into clear writing"
+msgstr "Macht aus dem markierten Text oder dem letzten Diktat einen klaren Text"
+
+msgid "Rewriting the text"
+msgstr "Text wird umformuliert"
+
+msgid "The first time takes longer, because the model has to load."
+msgstr "Beim ersten Mal dauert es länger, weil das Modell geladen wird."
+
+msgid "The text was not changed"
+msgstr "Der Text wurde nicht geändert"
+
+msgid "This needs a Qwen language model on this computer. Your text is not sent anywhere."
+msgstr "Dafür ist ein Qwen-Sprachmodell auf diesem Computer nötig. Ihr Text wird nirgendwohin gesendet."
+
+msgid "Open Models"
+msgstr "Modelle öffnen"
+
+msgid "The model gave an answer that does not match your text. Try a shorter part."
+msgstr "Die Antwort des Modells passt nicht zu Ihrem Text. Versuchen Sie es mit einem kürzeren Teil."
+
+msgid "The language model did not answer. Try again."
+msgstr "Das Sprachmodell hat nicht geantwortet. Versuchen Sie es erneut."
+
+msgid "The text is already clear."
+msgstr "Der Text ist bereits klar."
+
+msgid "Dictate something first, or select the text."
+msgstr "Diktieren Sie zuerst etwas oder markieren Sie den Text."
+
+msgid "The dictation is not finished yet. Try again when its text appears."
+msgstr "Das Diktat ist noch nicht fertig. Versuchen Sie es, wenn der Text erscheint."
+
+msgid "The selection changed in the meantime, so the text in the field stays as it was."
+msgstr "Die Auswahl hat sich inzwischen geändert, daher bleibt der Text im Feld unverändert."
+
+msgid "This is your last dictation. No selected text was found in this window."
+msgstr "Das ist Ihr letztes Diktat. In diesem Fenster wurde kein markierter Text gefunden."
+
+msgid "The text is rewritten"
+msgstr "Der Text ist umformuliert"
+
+msgid "Delete this word?"
+msgstr "Dieses Wort löschen?"
+
+msgid "No text from the dictation"
+msgstr "Kein Text aus dem Diktat"
+
+msgid "The dictation did not start"
+msgstr "Das Diktat wurde nicht gestartet"
+
+msgid "Windows gave no sound from the microphone. Connect it, or choose another one in the sound settings."
+msgstr "Windows liefert keinen Ton vom Mikrofon. Schließen Sie es an oder wählen Sie in den Soundeinstellungen ein anderes."
+
+msgid "No speech service returned a text. The Providers page shows what is wrong."
+msgstr "Kein Sprachdienst hat einen Text geliefert. Die Seite „Anbieter“ zeigt den Grund."
+
+msgid "The speech model on this computer stopped with an error. Dictate again."
+msgstr "Das Sprachmodell auf diesem Computer wurde mit einem Fehler beendet. Diktieren Sie noch einmal."
+
+msgid "Open Providers"
+msgstr "Anbieter öffnen"
+
+msgid "Finish the current dictation or model download, then change this setting."
+msgstr "Beenden Sie zuerst das laufende Diktat oder den Modell-Download und ändern Sie dann diese Einstellung."
+
+msgid "Filler words"
+msgstr "Füllwörter"
+
+msgid "What dictation leaves out of the finished text"
+msgstr "Was das Diktat aus dem fertigen Text weglässt"
+
+msgid "Keep everything"
+msgstr "Alles behalten"
+
+msgid "The text stays as the model heard it"
+msgstr "Der Text bleibt so, wie das Modell ihn gehört hat"
+
+msgid "Remove hesitations"
+msgstr "Verzögerungslaute entfernen"
+
+msgid "Sounds such as “um” and “uh”"
+msgstr "Laute wie „äh“ und „ähm“"
+
+msgid "Remove filler phrases too"
+msgstr "Auch Füllwörter entfernen"
+
+msgid "Also “you know” or “I mean” between commas"
+msgstr "Auch „sozusagen“ oder „halt“ zwischen Kommas"
+
+msgid "No speech was heard in the recording."
+msgstr "In der Aufnahme war keine Sprache zu hören."
+
+msgid "Choose a recording or a video"
+msgstr "Aufnahme oder Video auswählen"
+
+msgid "Audio and video"
+msgstr "Audio und Video"
+
+msgid "All files"
+msgstr "Alle Dateien"
+
+msgid "Text"
+msgstr "Textdateien"
+
+msgid "Subtitles"
+msgstr "Untertitel"
+
+msgid "The speech model is still loading. Try again in a moment."
+msgstr "Das Sprachmodell wird noch geladen. Versuchen Sie es gleich noch einmal."
+
+msgid "Files need a speech model on this computer. Choose one under Models."
+msgstr "Dateien brauchen ein Sprachmodell auf diesem Computer. Wählen Sie eines unter „Modelle“ aus."
+
+msgid "Windows cannot read this file."
+msgstr "Windows kann diese Datei nicht lesen."
+
+msgid "There is no sound in this file."
+msgstr "Diese Datei enthält keinen Ton."
+
+msgid "No speech was heard in this file."
+msgstr "In dieser Datei war keine Sprache zu hören."
+
+msgid "The file could not be written down. Try again."
+msgstr "Die Datei konnte nicht in Text umgewandelt werden. Versuchen Sie es noch einmal."
+
+msgid "The file has been saved."
+msgstr "Die Datei wurde gespeichert."
+
+msgid "The file could not be saved. Choose another folder."
+msgstr "Die Datei konnte nicht gespeichert werden. Wählen Sie einen anderen Ordner."
+
+msgid "Files"
+msgstr "Dateien"
+
+msgid "Choose a recording or a video, and SayFlex writes down what is said in it. You can dictate meanwhile: the file waits."
+msgstr "Wählen Sie eine Aufnahme oder ein Video aus, und SayFlex schreibt auf, was darin gesagt wird. Sie können dabei diktieren: Die Datei wartet."
+
+msgid "Choose a file"
+msgstr "Datei auswählen"
+
+msgid "Save the text"
+msgstr "Text speichern"
+
+msgid "Save subtitles"
+msgstr "Untertitel speichern"
+
+msgid "No check has run yet since SayFlex started."
+msgstr "Seit dem Start von SayFlex wurde noch nicht geprüft."
+
+msgid "SayFlex checks only when you press the button."
+msgstr "SayFlex prüft nur, wenn Sie die Schaltfläche drücken."
+
+msgid "Asking GitHub…"
+msgstr "GitHub wird gefragt…"
+
+msgid "You have the newest version."
+msgstr "Sie haben die neueste Version."
+
+msgid "GitHub did not answer. Try again later."
+msgstr "GitHub hat nicht geantwortet. Versuchen Sie es später noch einmal."
+
+msgid "SayFlex {version} has been released ({size})."
+msgstr "SayFlex {version} ist erschienen ({size})."
+
+msgid "Downloading SayFlex {version}: {percent}%"
+msgstr "SayFlex {version} wird heruntergeladen: {percent} %"
+
+msgid "SayFlex {version} is downloaded. SayFlex will close, install it and open again."
+msgstr "SayFlex {version} ist heruntergeladen. SayFlex wird geschlossen, installiert sie und öffnet sich wieder."
+
+msgid "The download did not finish. Try again."
+msgstr "Der Download wurde nicht abgeschlossen. Versuchen Sie es noch einmal."
+
+msgid "The installer did not start. Download it again."
+msgstr "Das Installationsprogramm ist nicht gestartet. Laden Sie es noch einmal herunter."
+
+msgid "SayFlex is still working. Try again when it has finished."
+msgstr "SayFlex arbeitet noch. Versuchen Sie es noch einmal, wenn es fertig ist."
+
+msgid "Check for new versions"
+msgstr "Nach neuen Versionen suchen"
+
+msgid "SayFlex asks GitHub when it starts and once a day"
+msgstr "SayFlex fragt GitHub beim Start und einmal am Tag"
+
+msgid "New version"
+msgstr "Neue Version"
+
+msgid "New version…"
+msgstr "Neue Version…"
+
+msgid "What is new"
+msgstr "Was ist neu"
+
+msgid "Check now"
+msgstr "Jetzt prüfen"
+
+msgid "Download"
+msgstr "Herunterladen"
+
+msgid "Install and restart"
+msgstr "Installieren und neu starten"
+
+msgid "English → Russian takes every selected text for English"
+msgstr "Bei „Englisch → Russisch“ gilt jeder markierte Text als Englisch"
+
+msgid "The area holds too much text. The first {count} blocks are translated. Select a smaller area for the rest."
+msgstr "Der Bereich enthält zu viel Text. Die ersten {count} Blöcke sind übersetzt. Wählen Sie für den Rest einen kleineren Bereich."
+
+msgid "Captures that are stored already stay until they expire. “Delete now” removes them."
+msgstr "Bereits gespeicherte Aufnahmen bleiben, bis sie ablaufen. „Jetzt löschen“ entfernt sie."
+
+msgid "The text is too long for one go. Select a shorter part."
+msgstr "Der Text ist für einen Durchgang zu lang. Markieren Sie einen kürzeren Teil."
+
+msgid "A language model is still being downloaded. Try again when it is ready."
+msgstr "Ein Sprachmodell wird noch heruntergeladen. Versuchen Sie es erneut, wenn es bereit ist."
+
+msgid "SayFlex could not read the text in this window."
+msgstr "SayFlex konnte den Text in diesem Fenster nicht lesen."
+
+msgid "The part of SayFlex that types the text stopped and is starting again. Dictate again."
+msgstr "Der Teil von SayFlex, der den Text eingibt, wurde beendet und startet neu. Diktieren Sie noch einmal."
+
+msgid "Something went wrong inside SayFlex. Dictate again."
+msgstr "In SayFlex ist ein Fehler aufgetreten. Diktieren Sie noch einmal."
+
+msgid "SayFlex is installing a new version. Dictate again when it has opened."
+msgstr "SayFlex installiert eine neue Version. Diktieren Sie erneut, wenn das Programm wieder geöffnet ist."
+
+msgid "A model download stopped. Start it again: it continues where it was."
+msgstr "Der Download eines Modells wurde unterbrochen. Starten Sie ihn erneut: Er wird fortgesetzt."
+
+msgid "The file could be read only up to {time}. This is the text until then."
+msgstr "Die Datei konnte nur bis {time} gelesen werden. Das ist der Text bis dahin."
+
+msgid "SayFlex is still busy with the file before. Try again in a moment."
+msgstr "SayFlex ist noch mit der vorherigen Datei beschäftigt. Versuchen Sie es gleich noch einmal."
+
+msgid "Windows cannot open audio and video here. Add the Media Feature Pack under Optional features in the Windows settings."
+msgstr "Windows kann hier keine Audio- und Videodateien öffnen. Fügen Sie in den Windows-Einstellungen unter „Optionale Features“ das Media Feature Pack hinzu."
+
+msgid "Windows did not open the window for choosing files. Try again."
+msgstr "Windows hat das Fenster zur Dateiauswahl nicht geöffnet. Versuchen Sie es erneut."
+
+msgid "The text could not be copied. Try again."
+msgstr "Der Text konnte nicht kopiert werden. Versuchen Sie es erneut."
+
+msgid "Type how the word is written."
+msgstr "Geben Sie ein, wie das Wort geschrieben wird."

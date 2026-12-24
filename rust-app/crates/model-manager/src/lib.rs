@@ -1,3 +1,4 @@
+mod app_update;
 mod artifact_verification;
 mod bundle;
 mod catalog;
@@ -6,6 +7,7 @@ mod http;
 mod installer;
 mod ocr_catalog;
 
+pub use app_update::{AppUpdate, UpdateFeed, remove_used_updates};
 pub use bundle::{BundleArtifact, BundleCompression, BundleDescriptor, BundleInstaller};
 pub use catalog::{BuiltInCatalog, ModelArtifact, ModelCatalog, ModelDescriptor, ModelTier};
 pub use cuda_runtime::{CUDA_DOWNLOAD_BYTES, CUDA_LICENSE_URL, CudaRuntimeManager};

@@ -14,7 +14,7 @@ use std::{
 use crate::{
     clipboard, hotkeys,
     insertion_adapter::{self, DeliveryMode},
-    sta_dispatcher,
+    last_insertion, selection_capture, sta_dispatcher,
 };
 use rust_protocol::{
     InputHostEvent, InsertionDelivery, InsertionMethod, RequestId, SessionId, TargetSnapshot,
@@ -42,6 +42,7 @@ enum InsertionCommand {
         request_id: RequestId,
         target: TargetSnapshot,
         text: String,
+        expected: Option<String>,
     },
     Shutdown,
 }
@@ -180,6 +181,7 @@ impl InsertionService {
                             request_id,
                             target,
                             text,
+                            expected,
                         } => {
                             match replace_selection(
                                 &mut clipboard_host,
@@ -187,14 +189,15 @@ impl InsertionService {
                                 request_id,
                                 target,
                                 &text,
+                                expected.as_deref(),
                             ) {
                                 Ok(()) => {}
-                                Err(error) => {
+                                Err(InsertFailure { code, message }) => {
                                     let _ = events.send(InputHostEvent::Failed {
                                         session_id: None,
-                                        request_id: None,
-                                        code: "replace_selection".to_owned(),
-                                        message: error,
+                                        request_id: Some(request_id),
+                                        code: code.to_owned(),
+                                        message,
                                     });
                                 }
                             }
@@ -275,11 +278,18 @@ impl InsertionService {
             })
     }
 
-    pub fn replace_selection(&self, request_id: RequestId, target: TargetSnapshot, text: String) {
+    pub fn replace_selection(
+        &self,
+        request_id: RequestId,
+        target: TargetSnapshot,
+        text: String,
+        expected: Option<String>,
+    ) {
         let _ = self.commands.send(InsertionCommand::ReplaceSelection {
             request_id,
             target,
             text,
+            expected,
         });
     }
 
@@ -339,6 +349,19 @@ impl InsertionSession {
 struct InsertFailure {
     code: &'static str,
     message: String,
+}
+
+impl From<&insertion_adapter::DeliveryFailure> for InsertFailure {
+    fn from(failure: &insertion_adapter::DeliveryFailure) -> Self {
+        Self {
+            code: failure.recovery_code.unwrap_or(match failure.state {
+                insertion_adapter::DeliveryFailureState::Superseded => "insert_target_changed",
+                insertion_adapter::DeliveryFailureState::Ambiguous => "insert_unconfirmed",
+                insertion_adapter::DeliveryFailureState::NotDelivered => "insert_not_delivered",
+            }),
+            message: format!("{:?}: {}", failure.state, failure.message),
+        }
+    }
 }
 
 fn insert_transcript(
@@ -407,14 +430,7 @@ fn insert_transcript(
                 payload_fingerprint(&session.payload),
                 failure.message,
             ));
-            return Err(InsertFailure {
-                code: failure.recovery_code.unwrap_or(match failure.state {
-                    insertion_adapter::DeliveryFailureState::Superseded => "insert_target_changed",
-                    insertion_adapter::DeliveryFailureState::Ambiguous => "insert_unconfirmed",
-                    insertion_adapter::DeliveryFailureState::NotDelivered => "insert_not_delivered",
-                }),
-                message: format!("{:?}: {}", failure.state, failure.message),
-            });
+            return Err(InsertFailure::from(&failure));
         }
     };
     if let Some(clipboard_receipt) = receipt.clipboard_receipt {
@@ -429,6 +445,7 @@ fn insert_transcript(
             clipboard_receipt.settled_owner_process_id,
         ));
     }
+    last_insertion::remember(session.target, &session.payload);
     send_completed(
         events,
         session.session_id,
@@ -447,9 +464,25 @@ fn replace_selection(
     request_id: RequestId,
     target_snapshot: TargetSnapshot,
     text: &str,
-) -> Result<(), String> {
+    expected: Option<&str>,
+) -> Result<(), InsertFailure> {
     if !hotkeys::wait_until_injection_safe(INJECTION_IDLE_TIMEOUT) {
-        return Err("physical modifier keys did not become idle".to_owned());
+        return Err(InsertFailure {
+            code: "insert_modifiers_busy",
+            message: "physical modifier keys did not become idle".to_owned(),
+        });
+    }
+    if let Some(expected) = expected
+        && !selection_capture::still_selected(target_snapshot, expected)
+    {
+        crate::diagnostic_line(&format!(
+            "insertion action=replace_selection result=selection_changed request={request_id} target_pid={}",
+            target_snapshot.process_id
+        ));
+        return Err(InsertFailure {
+            code: "replace_selection_changed",
+            message: "the selection changed before the text was ready".to_owned(),
+        });
     }
     let receipt = insertion_adapter::deliver(
         clipboard_host,
@@ -463,8 +496,12 @@ fn replace_selection(
                 "insertion action=replace_selection state={:?} request={request_id} target_pid={} method={:?} error={}",
                 failure.state, target_snapshot.process_id, failure.method, failure.message,
             ));
-        format!("{:?}: {}", failure.state, failure.message)
+        InsertFailure::from(&failure)
     })?;
+    if expected.is_some() {
+        // The rewritten text took the place of the dictation.
+        last_insertion::remember(target_snapshot, text);
+    }
     if let Some(clipboard_receipt) = receipt.clipboard_receipt {
         crate::diagnostic_line(&format!(
             "clipboard_transaction action=settle request={request_id} result={:?} original_sequence={} replacement_sequence={} settled_sequence={}",

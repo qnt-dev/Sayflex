@@ -318,6 +318,7 @@ mod tests {
             upload_bytes: 128_000,
             translate_to_english: false,
             language: LanguageHint::new("ru-RU"),
+            vocabulary: None,
         }
     }
 

@@ -158,7 +158,7 @@ fn firefox_fixture_live_cpu() -> Result<()> {
         unused_runtime_root.path().to_owned(),
     );
     let started = Instant::now();
-    let deadline = started + STRUCTURED_OPERATION_TIMEOUT;
+    let deadline = started + TRANSLATION_OPERATION_TIMEOUT;
     let active = || Instant::now() < deadline;
     let mut report = json!({
         "diagnostic_only": true,
@@ -176,7 +176,7 @@ fn firefox_fixture_live_cpu() -> Result<()> {
         "source_language": source,
         "target_language": target,
         "selected_block_ids": blocks.iter().map(|block| block.block_id.as_str()).collect::<Vec<_>>(),
-        "operation_limit_ms": STRUCTURED_OPERATION_TIMEOUT.as_millis(),
+        "operation_limit_ms": TRANSLATION_OPERATION_TIMEOUT.as_millis(),
         "deadline_interrupts_inside_synchronous_decode": false,
         "all_selected_rows_finished": false,
         "structurally_valid_rows": 0,

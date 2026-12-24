@@ -24,11 +24,14 @@ SayFlex stores its data in `%LOCALAPPDATA%\SayFlex`:
   application name). SayFlex does not query the browser for its current URL.
   The default retention period is 24 hours. Turning history off prevents new
   entries. Use History to delete existing captures, or let them expire.
+- **Files you transcribe** are read where they are. SayFlex keeps neither a
+  copy nor the text: the text stays in the window until the next file or until
+  SayFlex closes. Files are always transcribed on this computer.
 - **Service keys** you enter for optional online providers (`credentials.dat`,
   `translation-credentials.dat`), encrypted with Windows DPAPI for your user
   account.
 - **Downloaded models and runtimes** (`models`, `translation-models`,
-  `runtimes`).
+  `runtimes`) and, until it is installed, a new version (`updates`).
 - **Diagnostic logs** (`logs`). Logs record timings, window classes, process
   names and error codes. They do not contain dictated or translated text,
   window titles, or keys; an insertion is identified by its length and a
@@ -42,11 +45,22 @@ SayFlex connects to the internet only in these cases, and only over HTTPS:
 |---|---|---|
 | You download a speech model | huggingface.co | a file request |
 | You download a translation package | Mozilla's Firefox Translations storage, huggingface.co | a file request |
-| You choose a contextual translation model | github.com (llama.cpp release) | a file request |
+| You choose a contextual translation model | github.com (llama.cpp release), release-assets.githubusercontent.com | a file request |
+| SayFlex starts, and once a day after that. Switch this off under Settings → About | api.github.com | a request for the newest version number |
+| You press **Check now** or **Download** for a new version of SayFlex | api.github.com, github.com, release-assets.githubusercontent.com | a file request |
 | You press **Accept and download** for NVIDIA acceleration | developer.download.nvidia.com | a file request |
 | You enable an online speech or translation provider and enter its key | the provider you chose | the audio or text of that request, as that provider's terms describe |
 
-Every downloaded file is checked against a pinned SHA-256 value before use.
+GitHub and huggingface.co can pass a download on to another address of theirs,
+for example another name under githubusercontent.com.
+
+Like every connection, these requests show the server your IP address. They
+also carry the version of SayFlex.
+
+Every downloaded model and runtime is checked against a pinned SHA-256 value
+before use. The installer of a new version is checked against the SHA-256 value
+that GitHub publishes with it. It starts only when you press **Install and
+restart**.
 SayFlex sends no telemetry, analytics or crash reports.
 
 ### NVIDIA components
@@ -63,16 +77,21 @@ and never installs a driver or the CUDA Toolkit.
 
 ## The clipboard
 
-To insert dictated text into applications that do not accept it directly,
-SayFlex by default places the text on the clipboard for the duration of one
-paste and then restores what was there before. The text is marked so that
-Windows clipboard history and cloud clipboard do not keep it. Programs that
-watch the clipboard can still read it during that moment: clipboard managers,
-and the clipboard synchronization of remote sessions such as Remote Desktop and
-WSLg. If that is not acceptable, choose **Type the text** under Settings →
-Dictation → Insertion: SayFlex then types the text key by key and does not use
-the clipboard for dictation. Typing is slower, and editors with automatic
-completion may change what is typed.
+SayFlex types a dictation into the active field. It does not place dictated
+text on the clipboard by itself. The clipboard is used in these cases:
+
+- You press **Insert** in a notice. SayFlex places the text on the clipboard for
+  one paste and then restores what was there before. Choose **Type the text**
+  under Settings → Dictation → Insertion to have it typed instead.
+- You press **Copy**. The text stays on the clipboard as usual.
+- You use a shortcut for selected text, and the application does not offer the
+  selection in another way. SayFlex then copies the selection and restores the
+  clipboard.
+
+The text of a paste is marked so that Windows clipboard history and cloud
+clipboard do not keep it. Programs that watch the clipboard can still read it
+during that moment: clipboard managers, and the clipboard synchronization of
+remote sessions such as Remote Desktop and WSLg.
 
 ## Removing SayFlex and your data
 

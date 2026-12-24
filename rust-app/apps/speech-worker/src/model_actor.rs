@@ -238,7 +238,7 @@ pub fn start(
                                 session_id: None,
                                 code: "model_busy".to_owned(),
                                 message:
-                                    "Finish the active dictation before removing its local model."
+                                    "Finish the active transcription before removing its local model."
                                         .to_owned(),
                                 retryable: true,
                             });

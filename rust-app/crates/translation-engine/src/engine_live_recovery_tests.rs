@@ -296,7 +296,7 @@ impl CpuHarness {
             "fixture": fixture.path,
             "block_ids": fixture.blocks.iter().map(|block|block.block_id.as_str()).collect::<Vec<_>>(),
             "model_bytes": self.model_bytes, "available_ram_before_start": self.available_ram,
-            "cpu_threads": 4, "gpu_layers": 0, "production_operation_limit_ms": STRUCTURED_OPERATION_TIMEOUT.as_millis(),
+            "cpu_threads": 4, "gpu_layers": 0, "production_operation_limit_ms": TRANSLATION_OPERATION_TIMEOUT.as_millis(),
             "elapsed_ms": elapsed.as_millis(), "partial_events": events,
             "corrective_requests": corrections,
             "blocks": result.as_ref().ok(), "error": result.as_ref().err().map(|error|format!("{error:#}")),
@@ -370,7 +370,7 @@ fn guided_recovery_live_cpu() -> Result<()> {
     }).transpose()?;
     let mut harness = CpuHarness::start("guided-recovery")?;
     let started = Instant::now();
-    let deadline = started + STRUCTURED_OPERATION_TIMEOUT;
+    let deadline = started + TRANSLATION_OPERATION_TIMEOUT;
     let active = || Instant::now() < deadline;
     let initial = if let Some(prior) = prior {
         prior
@@ -385,7 +385,7 @@ fn guided_recovery_live_cpu() -> Result<()> {
         let Some(ResidentRuntime::Llama(runtime)) = harness.engine.runtime.as_mut() else {
             unreachable!()
         };
-        runtime.translate_structured(messages, &active)?
+        runtime.translate_structured(messages, None, &active)?
     };
     fs::write(harness.report_path.with_extension("initial.json"), &initial)?;
     assert!(
@@ -437,8 +437,7 @@ fn guided_recovery_live_cpu() -> Result<()> {
                 ),
             }));
             fs::write(&corrections_path, serde_json::to_vec_pretty(&corrections)?)?;
-            let response =
-                runtime.translate_structured_correction(messages, feedback.attempt, &active);
+            let response = runtime.translate_structured(messages, Some(feedback.attempt), &active);
             let correction = corrections.last_mut().expect("request evidence was saved");
             correction["response_elapsed_ms"] = json!(started.elapsed().as_millis());
             correction["raw_response"] = json!(response.as_ref().ok());
@@ -514,7 +513,7 @@ fn translate_prompt_probe(
     // options. No alternate production entry point or runtime hook.
     let request = ChatRequest {
         model: "local",
-        messages: [
+        messages: vec![
             ChatMessage {
                 role: "system",
                 content: probe.system.clone(),
@@ -623,7 +622,7 @@ fn corrective_prompt_probes_live_cpu() -> Result<()> {
     let mut harness = CpuHarness::start("corrective-probes")?;
     let report_path = harness.report_path.clone();
     let started = Instant::now();
-    let deadline = started + STRUCTURED_OPERATION_TIMEOUT;
+    let deadline = started + TRANSLATION_OPERATION_TIMEOUT;
     let active = || Instant::now() < deadline;
     let mut report = json!({
         "diagnostic_only": true,
@@ -633,7 +632,7 @@ fn corrective_prompt_probes_live_cpu() -> Result<()> {
         "model_bytes": harness.model_bytes,
         "available_ram_before_start": harness.available_ram,
         "cpu_threads": 4, "gpu_layers": 0,
-        "production_operation_limit_ms": STRUCTURED_OPERATION_TIMEOUT.as_millis(),
+        "production_operation_limit_ms": TRANSLATION_OPERATION_TIMEOUT.as_millis(),
         "server_log": harness.log_path,
         "requested_probe_count": probes.len(),
         "valid_response_count": 0,

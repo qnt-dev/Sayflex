@@ -565,3 +565,106 @@ fn speech_and_ocr_keep_their_instance_gate() {
         }
     }
 }
+
+fn test_state() -> super::AppState {
+    super::AppState::new(
+        "whisper".into(),
+        rust_protocol::SpeechOutputMode::OriginalLanguage,
+        super::SpeechBackend::Cpu,
+        &super::SavedSettings::default(),
+    )
+}
+
+#[test]
+fn a_lost_speech_process_leaves_no_dictation_that_waits_for_it() {
+    use std::time::Instant;
+
+    use rust_app_core::SessionPhase;
+    use rust_protocol::{SessionId, TargetSnapshot};
+
+    let mut app = test_state();
+    let waiting = SessionId::new();
+    app.registry.begin(waiting, 1).unwrap();
+    app.registry.end(waiting).unwrap();
+    app.release_started.insert(waiting, Instant::now());
+    app.targets.insert(waiting, TargetSnapshot::default());
+    app.pending_insert_last = Some(super::PendingInsertLast {
+        session_id: Some(waiting),
+        target: TargetSnapshot::default(),
+    });
+    let recording = SessionId::new();
+    app.registry.begin(recording, 2).unwrap();
+    app.indicator_session = Some(recording);
+    app.speech_ready = true;
+    app.speech_unloading = true;
+    assert!(app.speech_worker_is_in_use());
+
+    assert_eq!(app.end_active_dictation(), Some(recording));
+    assert_eq!(app.end_active_dictation(), None);
+    app.forget_speech_worker();
+
+    assert_eq!(app.registry.phase(waiting), Some(SessionPhase::Failed));
+    assert_eq!(app.registry.phase(recording), Some(SessionPhase::Failed));
+    assert!(app.targets.is_empty() && app.release_started.is_empty());
+    assert!(app.pending_insert_last.is_none());
+    assert!(!app.speech_ready);
+    // The next dictation must not be refused because of the old one.
+    assert!(!app.speech_worker_is_in_use());
+    assert!(app.registry.begin(SessionId::new(), 3).is_ok());
+}
+
+#[test]
+fn the_speech_engine_is_not_changed_during_work() {
+    use rust_protocol::SessionId;
+
+    let mut app = test_state();
+    assert!(!app.speech_worker_is_in_use());
+    let session = SessionId::new();
+    app.registry.begin(session, 1).unwrap();
+    assert!(app.speech_worker_is_in_use());
+    app.registry.fail(session).unwrap();
+    assert!(!app.speech_worker_is_in_use());
+    app.speech_unloading = true;
+    assert!(app.speech_worker_is_in_use());
+}
+
+#[test]
+fn a_failed_dictation_is_explained_unless_nobody_spoke() {
+    use super::{
+        dictation_notice::{Remedy, failure},
+        localization::UiText,
+    };
+
+    assert!(failure("no_speech").is_none());
+    assert!(matches!(
+        failure("recording_begin"),
+        Some((UiText::DictationNoMicrophone, Some(Remedy::SoundSettings)))
+    ));
+    assert!(matches!(
+        failure("transcription_failed"),
+        Some((UiText::DictationServiceFailed, Some(Remedy::Providers)))
+    ));
+    assert!(matches!(
+        failure("transcription"),
+        Some((UiText::DictationModelFailed, Some(Remedy::Models)))
+    ));
+}
+
+#[test]
+fn the_filler_choice_survives_a_restart() {
+    use rust_protocol::FillerCleanup;
+
+    use super::settings_document::{SavedSettings, parse_settings};
+
+    assert_eq!(
+        parse_settings(b"{}").filler_cleanup,
+        FillerCleanup::default()
+    );
+    let mut app = test_state();
+    app.filler_cleanup = FillerCleanup::Phrases;
+    let document = serde_json::to_vec(&SavedSettings::from_state(&app)).unwrap();
+    assert_eq!(
+        parse_settings(&document).filler_cleanup,
+        FillerCleanup::Phrases
+    );
+}

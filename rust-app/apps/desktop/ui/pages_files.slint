@@ -1,0 +1,162 @@
+// The Files page: a recording or a video becomes text.
+
+import { ListView } from "std-widgets.slint";
+import { Sheet } from "sheet.slint";
+import { FileTranscriptRow } from "rows.slint";
+import { RowAction, FieldNote, ScrollRail } from "controls.slint";
+import { ListHead } from "parts.slint";
+
+export component FilesPage inherits VerticalLayout {
+    in property <length> rail-overhang: 0px;
+    in-out property <length> scroll-y: 0px;
+    in-out property <length> scroll-content-height: 0px;
+    out property <length> scroll-shown-height: list.visible-height;
+
+    in property <[FileTranscriptRow]> rows;
+    // The file that is being heard or was heard last.
+    in property <string> name;
+    in property <bool> running: false;
+    // Below zero: the file does not say how long it is.
+    in property <float> progress: 0;
+    in property <string> progress-text;
+    in property <string> note;
+    in property <bool> note-problem: false;
+    callback choose();
+    callback cancel();
+    callback copy-text();
+    callback save-text();
+    callback save-subtitles();
+
+    spacing: 0px;
+
+    ListHead {
+        index: "04 / 13";
+        title: @tr("Files");
+        lede: @tr("Choose a recording or a video, and SayFlex writes down what is said in it. You can dictate meanwhile: the file waits.");
+        claim: @tr("On this device");
+    }
+
+    HorizontalLayout {
+        height: 26px;
+        spacing: 10px;
+        alignment: start;
+        // One button for both, so the keyboard stays on it.
+        RowAction {
+            label: root.running ? @tr("Cancel") : @tr("Choose a file");
+            primary: !root.running;
+            clicked => {
+                if root.running {
+                    root.cancel();
+                } else {
+                    root.choose();
+                }
+            }
+        }
+        if !root.running && root.rows.length > 0 : RowAction {
+            label: @tr("Copy");
+            clicked => { root.copy-text(); }
+        }
+        if !root.running && root.rows.length > 0 : RowAction {
+            label: @tr("Save the text");
+            clicked => { root.save-text(); }
+        }
+        if !root.running && root.rows.length > 0 : RowAction {
+            label: @tr("Save subtitles");
+            clicked => { root.save-subtitles(); }
+        }
+    }
+
+    if root.name != "" : HorizontalLayout {
+        padding-top: 16px;
+        spacing: 14px;
+        Text {
+            min-width: 0px;
+            horizontal-stretch: 1;
+            text: root.name;
+            color: Sheet.ink;
+            font-size: Sheet.body-size;
+            font-weight: 650;
+            overflow: elide;
+        }
+        Text {
+            text: root.progress-text;
+            color: Sheet.muted;
+            font-size: Sheet.detail-size;
+            font-family: "Consolas";
+            vertical-alignment: center;
+        }
+    }
+
+    if root.running : VerticalLayout {
+        padding-top: 9px;
+        Rectangle {
+            accessible-role: progress-indicator;
+            accessible-label: root.name;
+            accessible-value: root.progress < 0 ? root.progress-text : round(root.progress * 100) + "%";
+            accessible-value-minimum: 0;
+            accessible-value-maximum: 100;
+            height: 3px;
+            background: Sheet.hairline;
+            Rectangle {
+                x: 0;
+                width: parent.width * clamp(root.progress, 0, 1);
+                height: parent.height;
+                background: Sheet.signal;
+            }
+        }
+    }
+
+    if root.note != "" : VerticalLayout {
+        padding-top: 12px;
+        FieldNote {
+            problem: root.note-problem;
+            text: root.note;
+        }
+    }
+
+    Rectangle { height: 14px; }
+
+    Rectangle {
+        vertical-stretch: 1;
+
+        list := ListView {
+            width: 100%;
+            height: 100%;
+            viewport-y <=> root.scroll-y;
+            viewport-height <=> root.scroll-content-height;
+            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+
+            for row in root.rows : HorizontalLayout {
+                width: list.width;
+                padding-top: 7px;
+                padding-bottom: 7px;
+                spacing: 16px;
+                Text {
+                    width: 62px;
+                    text: row.time;
+                    color: Sheet.muted;
+                    font-size: Sheet.detail-size;
+                    font-family: "Consolas";
+                }
+                Text {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    text: row.text;
+                    color: Sheet.ink;
+                    font-size: Sheet.body-size;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        ScrollRail {
+            x: parent.width + root.rail-overhang - 5px;
+            y: 0;
+            track: list.height;
+            content: list.viewport-height;
+            shown: list.height;
+            offset: -list.viewport-y;
+            scrolled(next) => { list.viewport-y = -next; }
+        }
+    }
+}

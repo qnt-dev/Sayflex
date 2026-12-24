@@ -19,7 +19,7 @@ SpeechServiceUnavailable|Speech service · unavailable
 ShownWhileRecording|{name} · shown while recording
 Applying|Applying
 WaitingForWindows|Waiting for Windows
-DecideFromText|Decide from the text
+TranslateAtOnce|Translate at once
 AlwaysAsk|Always ask
 PausedShortcuts|Paused · shortcuts configured: {count}
 ApplyingShortcuts|Waiting for Windows to accept the new shortcuts
@@ -393,3 +393,70 @@ InsertFailedProtectedField|This is a password field or a window without a text f
 TranslationCheckNumbers|Check the numbers, dates and links: the translation may differ from the original.
 OverviewLoadsOnFirstDictation|The speech model loads when you start dictating.
 OverviewDownloadInModels|Details and cancel are in Models.
+HoldOrTap|Hold or tap
+HoldOnly|Hold only
+SilentMicrophone|“{microphone}” gives no sound. It may be muted, or Windows may be using the wrong microphone.
+SilentUnnamedMicrophone|It may be muted, or Windows may be using the wrong microphone.
+WordAlreadyListed|This word is already in the list
+WordListFull|The list is full. Delete a word first.
+RewriteAction|Rewrite dictated text
+RewriteActionDetail|Turns the selected text or the last dictation into clear writing
+RewriteInProgress|Rewriting the text
+RewriteFirstTimeIsSlower|The first time takes longer, because the model has to load.
+RewriteNotDone|The text was not changed
+RewriteNeedsModel|This needs a Qwen language model on this computer. Your text is not sent anywhere.
+OpenModels|Open Models
+RewriteRefused|The model gave an answer that does not match your text. Try a shorter part.
+RewriteFailed|The language model did not answer. Try again.
+RewriteAlreadyClear|The text is already clear.
+RewriteNothingToRewrite|Dictate something first, or select the text.
+RewriteDictationUnfinished|The dictation is not finished yet. Try again when its text appears.
+RewriteSelectionChanged|The selection changed in the meantime, so the text in the field stays as it was.
+RewriteOfLastDictation|This is your last dictation. No selected text was found in this window.
+DictationFailed|No text from the dictation
+DictationNotStarted|The dictation did not start
+DictationNoMicrophone|Windows gave no sound from the microphone. Connect it, or choose another one in the sound settings.
+DictationServiceFailed|No speech service returned a text. The Providers page shows what is wrong.
+DictationModelFailed|The speech model on this computer stopped with an error. Dictate again.
+OpenSoundSettings|Sound settings
+OpenProviders|Open Providers
+FinishDictationFirst|Finish the current dictation or model download, then change this setting.
+NoSpeechHeard|No speech was heard in the recording.
+ChooseMediaFile|Choose a recording or a video
+MediaFiles|Audio and video
+AllFiles|All files
+TextFiles|Text
+SubtitleFiles|Subtitles
+FileModelIsLoading|The speech model is still loading. Try again in a moment.
+FileNeedsModel|Files need a speech model on this computer. Choose one under Models.
+FileUnreadable|Windows cannot read this file.
+FileHasNoSound|There is no sound in this file.
+FileHasNoSpeech|No speech was heard in this file.
+FileFailed|The file could not be written down. Try again.
+FileTextSaved|The file has been saved.
+FileTextNotSaved|The file could not be saved. Choose another folder.
+UpdatesAreChecked|No check has run yet since SayFlex started.
+UpdatesOnRequest|SayFlex checks only when you press the button.
+UpdateChecking|Asking GitHub…
+UpdateNone|You have the newest version.
+UpdateCheckFailed|GitHub did not answer. Try again later.
+UpdateAvailable|SayFlex {version} has been released ({size}).
+UpdateDownloading|Downloading SayFlex {version}: {percent}%
+UpdateReady|SayFlex {version} is downloaded. SayFlex will close, install it and open again.
+UpdateDownloadFailed|The download did not finish. Try again.
+UpdateInstallFailed|The installer did not start. Download it again.
+UpdateWaitsForWork|SayFlex is still working. Try again when it has finished.
+ScreenTooDense|The area holds too much text. The first {count} blocks are translated. Select a smaller area for the rest.
+RewriteTooLong|The text is too long for one go. Select a shorter part.
+RewriteModelIsDownloading|A language model is still being downloaded. Try again when it is ready.
+RewriteUnreadable|SayFlex could not read the text in this window.
+DictationInputLost|The part of SayFlex that types the text stopped and is starting again. Dictate again.
+DictationInternalError|Something went wrong inside SayFlex. Dictate again.
+UpdateIsInstalling|SayFlex is installing a new version. Dictate again when it has opened.
+ModelDownloadInterrupted|A model download stopped. Start it again: it continues where it was.
+FileStoppedEarly|The file could be read only up to {time}. This is the text until then.
+FileStillBusy|SayFlex is still busy with the file before. Try again in a moment.
+FileNeedsMediaFeatures|Windows cannot open audio and video here. Add the Media Feature Pack under Optional features in the Windows settings.
+FileDialogFailed|Windows did not open the window for choosing files. Try again.
+FileTextNotCopied|The text could not be copied. Try again.
+WordNeedsText|Type how the word is written.

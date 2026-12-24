@@ -277,9 +277,14 @@ pub(crate) fn requested_page() -> i32 {
         })
         .unwrap_or(0)
         // 10 is History again, with nothing in it — the state most people see
-        // first, and the one easiest to leave undrawn.
-        .clamp(0, 10);
-    if asked == 10 { HISTORY_PAGE } else { asked }
+        // first, and the one easiest to leave undrawn. That took the number of
+        // About, so About is 13, and 14 with a downloaded update.
+        .clamp(0, 14);
+    match asked {
+        10 => HISTORY_PAGE,
+        13 | 14 => crate::updates_view::ABOUT_PAGE,
+        page => page,
+    }
 }
 
 /// Where History sits in the navigation.
@@ -329,6 +334,9 @@ pub(crate) fn run_settings_preview() -> Result<(), Box<dyn Error>> {
     fill_providers(&settings);
     fill_visuals(&settings);
     fill_history(&settings);
+    fill_words(&settings);
+    fill_files(&settings);
+    fill_update(&settings, preview_locale);
     fill_hotkeys(&settings);
     fill_resources(&settings);
     if compare_scroll {
@@ -482,7 +490,7 @@ fn wire(settings: &SettingsWindow) {
                 if value == "palette" {
                     "Always ask"
                 } else {
-                    "Decide from the text"
+                    "Translate at once"
                 }
                 .into(),
             );
@@ -700,7 +708,7 @@ fn fill_translation(settings: &SettingsWindow) {
     settings.set_translation_enabled(true);
     settings.set_translation_warm(true);
     settings.set_translation_delivery_label("Show a preview".into());
-    settings.set_text_action_mode_label("Decide from the text".into());
+    settings.set_text_action_mode_label("Translate at once".into());
 }
 
 /// One of each thing a model row can be doing, including the two that only
@@ -1042,6 +1050,69 @@ fn fill_history(settings: &SettingsWindow) {
     settings.set_history_rows(ModelRc::new(VecModel::from(rows)));
 }
 
+fn fill_words(settings: &SettingsWindow) {
+    let words = [
+        ("SayFlex", "сей флекс, сэйфлекс, say flex"),
+        ("Qwen", "квен"),
+        ("Наталья Викторовна", ""),
+        ("скоро вернусь", "брб"),
+    ];
+    let words = words
+        .into_iter()
+        .filter_map(|(written, heard)| rust_app_core::dictation_words::normalized(written, heard))
+        .collect::<Vec<_>>();
+    settings.set_word_rows(crate::words_view::rows(&words));
+}
+
+pub(crate) fn file_rows() -> ModelRc<crate::FileTranscriptRow> {
+    let passages = [
+        (
+            0,
+            "Доброе утро. Сегодня у нас три вопроса: бюджет, новый офис и отпуска.",
+        ),
+        (
+            9_400,
+            "Бюджет вырос на одиннадцать процентов по сравнению с прошлым годом. Большая часть ушла на оборудование и обучение, и нам ещё предстоит решить, кто оплатит вторую серверную.",
+        ),
+        (
+            24_000,
+            "Предлагаю отложить решение до января. К этому времени поставщики пришлют окончательные предложения.",
+        ),
+    ];
+    let segments: Vec<_> = (0..12)
+        .flat_map(|round| {
+            passages.map(|(start, text)| rust_protocol::FileSegment {
+                start_ms: round * 33_000 + start,
+                end_ms: round * 33_000 + start + 8_000,
+                text: text.to_owned(),
+            })
+        })
+        .collect();
+    crate::files_view::rows(&segments)
+}
+
+fn fill_files(settings: &SettingsWindow) {
+    settings.set_file_name("Планёрка 24 декабря.m4a".into());
+    settings.set_file_progress_text("6:36".into());
+    settings.set_file_rows(file_rows());
+}
+
+fn fill_update(settings: &SettingsWindow, locale: crate::localization::UiLocale) {
+    use crate::localization::{UiText, render};
+
+    let ready = std::env::args().any(|argument| argument == "--settings-preview=14");
+    let (state, text) = if ready {
+        ("ready", UiText::UpdateReady)
+    } else {
+        ("available", UiText::UpdateAvailable)
+    };
+    settings.set_updates_supported(true);
+    settings.set_update_known(true);
+    settings.set_update_state(state.into());
+    settings
+        .set_update_text(render(locale, text, &[("version", "0.9.0"), ("size", "195 MB")]).into());
+}
+
 fn fill_hotkeys(settings: &SettingsWindow) {
     settings.set_hotkeys_summary("Shortcuts active: 5 of 5".into());
     settings.set_hotkey_rows(ModelRc::new(VecModel::from(vec![
@@ -1057,9 +1128,9 @@ fn fill_hotkeys(settings: &SettingsWindow) {
             toggle_enabled: true,
             is_default: true,
             locked_reason: "".into(),
-            mode: "".into(),
-            mode_value: "".into(),
-            mode_key: "".into(),
+            mode: "recording".into(),
+            mode_value: "Hold or tap".into(),
+            mode_key: "tap".into(),
         },
         HotkeyRow {
             action: "insert_last".into(),
@@ -1106,7 +1177,7 @@ fn fill_hotkeys(settings: &SettingsWindow) {
             is_default: true,
             locked_reason: "".into(),
             mode: "text-action".into(),
-            mode_value: "Decide from the text".into(),
+            mode_value: "Translate at once".into(),
             mode_key: "adaptive".into(),
         },
         HotkeyRow {

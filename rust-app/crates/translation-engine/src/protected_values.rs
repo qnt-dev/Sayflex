@@ -437,6 +437,14 @@ pub(crate) fn protected_values(text: &str) -> Vec<ProtectedValue> {
     sorted_values(scan(text))
 }
 
+/// Links, paths, code and file names, as they are written in the text.
+pub(crate) fn protected_literals(text: &str) -> Vec<&str> {
+    rust_app_core::text_values::technical_literal_spans(text)
+        .into_iter()
+        .map(|(start, end)| &text[start..end])
+        .collect()
+}
+
 fn sorted_values(spans: Vec<(usize, usize, ProtectedValue)>) -> Vec<ProtectedValue> {
     let mut values = spans
         .into_iter()

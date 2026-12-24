@@ -19,7 +19,7 @@ impl RetryView {
         runtime: &RuntimeUi,
     ) -> Result<(), String> {
         pin_screen_result(slot, true)?;
-        reflow_screen_result_view(slot.handle(), 2, runtime);
+        reflow_screen_result_view(slot.handle(), Some(2), runtime);
         slot.window.set_screen_selected_block(2);
         slot.window
             .window()

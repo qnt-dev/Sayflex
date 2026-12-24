@@ -95,6 +95,8 @@ impl LlamaRuntimeManager {
                 total_bytes: RUNTIME_DOWNLOAD_BYTES,
             });
             if !archive_matches(&temporary)? {
+                // Known to be wrong. A retry would find it complete and fail again.
+                fs::remove_file(&temporary)?;
                 bail!("downloaded llama.cpp runtime failed SHA-256 verification");
             }
             replace_file(&temporary, &archive)?;
@@ -376,6 +378,30 @@ mod tests {
         .unwrap();
 
         assert!(manager.is_installed());
+    }
+
+    #[test]
+    fn an_archive_with_wrong_bytes_is_not_kept_for_the_next_attempt() {
+        struct WrongArchive;
+        impl super::ArtifactFetcher for WrongArchive {
+            fn fetch(
+                &self,
+                _: &str,
+                destination: &std::path::Path,
+                _: u64,
+                _: &mut dyn FnMut(super::DownloadProgress),
+            ) -> Result<(), rust_model_manager::ModelInstallError> {
+                assert!(!destination.exists());
+                Ok(std::fs::write(destination, b"wrong")?)
+            }
+        }
+        let root = tempdir().unwrap();
+        let manager = LlamaRuntimeManager::new(root.path().to_owned());
+        for _ in 0..2 {
+            let error = manager.ensure_installed(&WrongArchive, |_| {}).unwrap_err();
+            assert!(error.to_string().contains("SHA-256"), "{error:#}");
+        }
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
     #[test]

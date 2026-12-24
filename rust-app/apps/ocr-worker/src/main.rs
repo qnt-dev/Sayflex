@@ -4,6 +4,7 @@ use std::{
     env,
     io::{self, BufRead, BufReader, BufWriter, Write},
     ops::Range,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
@@ -344,22 +345,27 @@ impl WorkerRuntime {
             "ocr_job request={request_id} generation={generation} stage=started dimensions={width}x{height}"
         );
         let started = Instant::now();
-        let image = if cancellation.is_cancelled() {
-            Err(OcrError::Cancelled)
-        } else {
-            decode_rgba_request(width, height, stride, rgba_base64.as_str())
-        };
-        drop(rgba_base64);
-        let result = image.and_then(|image| {
-            if cancellation.is_cancelled() {
-                return Err(OcrError::Cancelled);
-            }
-            self.inner
-                .engine
-                .as_ref()
-                .ok_or(OcrError::ModelUnavailable)?
-                .recognize(&image, &language_policy, &cancellation)
-        });
+        // One bad image must not end the only inference thread: the process
+        // would stay alive and never answer again.
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let image = if cancellation.is_cancelled() {
+                Err(OcrError::Cancelled)
+            } else {
+                decode_rgba_request(width, height, stride, rgba_base64.as_str())
+            };
+            drop(rgba_base64);
+            image.and_then(|image| {
+                if cancellation.is_cancelled() {
+                    return Err(OcrError::Cancelled);
+                }
+                self.inner
+                    .engine
+                    .as_ref()
+                    .ok_or(OcrError::ModelUnavailable)?
+                    .recognize(&image, &language_policy, &cancellation)
+            })
+        }))
+        .unwrap_or(Err(OcrError::Engine));
 
         let current = self.finish_if_current(request_id, generation);
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -572,6 +578,9 @@ fn install_ocr_models() -> Result<()> {
         return Err(anyhow!(
             "the OCR bundle path does not match its catalog identity"
         ));
+    }
+    if let Err(error) = installer.remove_abandoned_downloads([bundle.id.as_str()]) {
+        eprintln!("ocr_model_install abandoned_downloads=kept error={error}");
     }
     let fetcher = rust_model_manager::HttpFetcher::new("ocr-models")?;
     let mut last_phase = None;
@@ -887,6 +896,51 @@ mod tests {
             }
         );
         assert!(!format!("{event:?}").contains("private-screen-pixels"));
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn a_panic_during_recognition_fails_one_request_and_keeps_serving() {
+        struct PanickingOnceAdapter(AtomicUsize);
+
+        impl InferenceAdapter for PanickingOnceAdapter {
+            fn recognize(
+                &self,
+                image: &RgbaImage,
+                language_policy: &OcrLanguagePolicy,
+                cancellation: &CancellationToken,
+            ) -> Result<OcrDocument, OcrError> {
+                assert_ne!(
+                    self.0.fetch_add(1, Ordering::SeqCst),
+                    0,
+                    "expected test panic"
+                );
+                FixtureAdapter.recognize(image, language_policy, cancellation)
+            }
+        }
+
+        let (writer, events) = EventWriter::test_channel();
+        let engine =
+            rust_ocr_engine::OcrEngine::new(Arc::new(PanickingOnceAdapter(AtomicUsize::new(0))));
+        let runtime = WorkerRuntime::new(Some(engine), writer);
+        let pixels = base64::engine::general_purpose::STANDARD.encode([1_u8, 2, 3, 255]);
+        let failed = RequestId::new();
+        runtime.handle(request(failed, &pixels));
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            OcrWorkerEvent::Failed {
+                request_id: failed,
+                kind: OcrFailureKind::Engine,
+                message: "The local OCR engine failed.".to_owned(),
+            }
+        );
+
+        let next = RequestId::new();
+        runtime.handle(request(next, &pixels));
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            OcrWorkerEvent::Recognized { request_id, .. } if request_id == next
+        ));
         runtime.shutdown();
     }
 

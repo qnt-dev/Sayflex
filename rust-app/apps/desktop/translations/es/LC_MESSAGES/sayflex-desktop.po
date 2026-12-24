@@ -394,8 +394,8 @@ msgstr "Teclas cirílicas → Disposición latina"
 msgid "Dark panel"
 msgstr "Panel oscuro"
 
-msgid "Decide from the text"
-msgstr "Decidir a partir del texto"
+msgid "Translate at once"
+msgstr "Traducir al instante"
 
 msgid "Delete every entry from disk?"
 msgstr "¿Eliminar todas las entradas del disco?"
@@ -886,8 +886,8 @@ msgstr "preferencia: {value}"
 msgid "prepared"
 msgstr "preparado"
 
-msgid "Prepares results during natural pauses"
-msgstr "Prepara los resultados durante las pausas naturales"
+msgid "Prepares results as you speak and keeps the model loaded"
+msgstr "Prepara el texto mientras dictas y mantiene el modelo cargado"
 
 msgid "Preparing model"
 msgstr "Preparando el modelo"
@@ -1278,8 +1278,8 @@ msgstr "Traducir al inglés"
 msgid "Translated by {provider}."
 msgstr "Traducido por {provider}."
 
-msgid "Translates foreign text, offers layout candidates for the rest"
-msgstr "Traduce texto en otro idioma y ofrece opciones de maquetación para el resto"
+msgid "The selected text is translated without a question"
+msgstr "El texto seleccionado se traduce sin preguntar"
 
 msgid "Translating locally…"
 msgstr "Traduciendo localmente…"
@@ -1751,8 +1751,8 @@ msgstr "Error al copiar"
 msgid "SayFlex total"
 msgstr "Total de SayFlex"
 
-msgid "SayFlex may unload idle engines to protect system resources. Active work is never interrupted."
-msgstr "SayFlex puede descargar los motores inactivos para proteger los recursos del sistema. El trabajo activo nunca se interrumpe."
+msgid "SayFlex unloads idle engines to protect system resources. With Fast response, the speech model stays loaded. Active work is never interrupted."
+msgstr "SayFlex descarga los motores inactivos para proteger los recursos del sistema. Con «Respuesta rápida», el modelo de voz permanece cargado. El trabajo activo nunca se interrumpe."
 
 msgid "The saved screen translation could not be restored."
 msgstr "No se pudo restaurar la traducción de pantalla guardada."
@@ -2037,3 +2037,327 @@ msgstr "Espera a que terminen la grabación, el procesamiento y la descarga de m
 
 msgid "CUDA could not start. SayFlex continues using Vulkan or CPU. Check your GPU compatibility and NVIDIA driver."
 msgstr "No se pudo iniciar CUDA. SayFlex sigue usando Vulkan o la CPU. Comprueba la compatibilidad de tu tarjeta gráfica y el controlador de NVIDIA."
+
+msgid "Selection translation direction"
+msgstr "Dirección de traducción de la selección"
+
+msgid "English → Russian"
+msgstr "Inglés → ruso"
+
+msgid "RECORDING"
+msgstr "GRABACIÓN"
+
+msgid "Hold or tap"
+msgstr "Mantener o pulsar"
+
+msgid "Hold only"
+msgstr "Solo mantener"
+
+msgid "A short press records until you press the shortcut again"
+msgstr "Una pulsación corta graba hasta que vuelvas a pulsar el atajo"
+
+msgid "Recording stops as soon as you let go"
+msgstr "La grabación termina en cuanto sueltas las teclas"
+
+msgid "The microphone is silent"
+msgstr "El micrófono no emite sonido"
+
+msgid "Sound settings"
+msgstr "Ajustes de sonido"
+
+msgid "“{microphone}” gives no sound. It may be muted, or Windows may be using the wrong microphone."
+msgstr "«{microphone}» no transmite sonido. Puede estar silenciado o Windows puede estar usando otro micrófono."
+
+msgid "It may be muted, or Windows may be using the wrong microphone."
+msgstr "Puede estar silenciado o Windows puede estar usando otro micrófono."
+
+msgid "Words"
+msgstr "Palabras"
+
+msgid "Dictation words"
+msgstr "Palabras para el dictado"
+
+msgid "Add names and terms that dictation gets wrong. The program listens for them and corrects them before it inserts the text."
+msgstr "Añada nombres y términos que el dictado escribe mal. El programa los tendrá en cuenta y los corregirá antes de insertar el texto."
+
+msgid "WRITE IT LIKE THIS"
+msgstr "ESCRIBIR ASÍ"
+
+msgid "INSTEAD OF"
+msgstr "EN LUGAR DE"
+
+msgid "Optional. Separate variants with commas."
+msgstr "Opcional. Separe las variantes con comas."
+
+msgid "Add word"
+msgstr "Añadir palabra"
+
+msgid "No words yet"
+msgstr "Todavía no hay palabras"
+
+msgid "Only the spelling"
+msgstr "Solo la grafía"
+
+msgid "Instead of: {}"
+msgstr "En lugar de: {}"
+
+msgid "This word is already in the list"
+msgstr "Esta palabra ya está en la lista"
+
+msgid "The list is full. Delete a word first."
+msgstr "La lista está llena. Elimine antes una palabra."
+
+msgid "Rewrite dictated text"
+msgstr "Reescribir lo dictado"
+
+msgid "Turns the selected text or the last dictation into clear writing"
+msgstr "Convierte el texto seleccionado o el último dictado en un texto claro"
+
+msgid "Rewriting the text"
+msgstr "Reescribiendo el texto"
+
+msgid "The first time takes longer, because the model has to load."
+msgstr "La primera vez tarda más, porque el modelo tiene que cargarse."
+
+msgid "The text was not changed"
+msgstr "El texto no se modificó"
+
+msgid "This needs a Qwen language model on this computer. Your text is not sent anywhere."
+msgstr "Se necesita un modelo de lenguaje Qwen en este equipo. Tu texto no se envía a ningún sitio."
+
+msgid "Open Models"
+msgstr "Abrir modelos"
+
+msgid "The model gave an answer that does not match your text. Try a shorter part."
+msgstr "La respuesta del modelo no corresponde a tu texto. Prueba con una parte más corta."
+
+msgid "The language model did not answer. Try again."
+msgstr "El modelo de lenguaje no respondió. Inténtalo de nuevo."
+
+msgid "The text is already clear."
+msgstr "El texto ya está claro."
+
+msgid "Dictate something first, or select the text."
+msgstr "Primero dicta algo o selecciona el texto."
+
+msgid "The dictation is not finished yet. Try again when its text appears."
+msgstr "El dictado aún no ha terminado. Inténtalo cuando aparezca el texto."
+
+msgid "The selection changed in the meantime, so the text in the field stays as it was."
+msgstr "La selección cambió mientras tanto, así que el texto del campo queda como estaba."
+
+msgid "This is your last dictation. No selected text was found in this window."
+msgstr "Este es tu último dictado. No se encontró texto seleccionado en esta ventana."
+
+msgid "The text is rewritten"
+msgstr "El texto está reescrito"
+
+msgid "Delete this word?"
+msgstr "¿Eliminar esta palabra?"
+
+msgid "No text from the dictation"
+msgstr "El dictado no dio texto"
+
+msgid "The dictation did not start"
+msgstr "El dictado no empezó"
+
+msgid "Windows gave no sound from the microphone. Connect it, or choose another one in the sound settings."
+msgstr "Windows no recibió sonido del micrófono. Conéctelo o elija otro en la configuración de sonido."
+
+msgid "No speech service returned a text. The Providers page shows what is wrong."
+msgstr "Ningún servicio de voz devolvió texto. La página Proveedores muestra el motivo."
+
+msgid "The speech model on this computer stopped with an error. Dictate again."
+msgstr "El modelo de voz de este equipo se detuvo con un error. Vuelva a dictar."
+
+msgid "Open Providers"
+msgstr "Abrir Proveedores"
+
+msgid "Finish the current dictation or model download, then change this setting."
+msgstr "Termine el dictado o la descarga del modelo en curso y luego cambie este ajuste."
+
+msgid "Filler words"
+msgstr "Muletillas"
+
+msgid "What dictation leaves out of the finished text"
+msgstr "Lo que el dictado omite del texto final"
+
+msgid "Keep everything"
+msgstr "Conservar todo"
+
+msgid "The text stays as the model heard it"
+msgstr "El texto queda como lo oyó el modelo"
+
+msgid "Remove hesitations"
+msgstr "Quitar titubeos"
+
+msgid "Sounds such as “um” and “uh”"
+msgstr "Sonidos como «eh» y «em»"
+
+msgid "Remove filler phrases too"
+msgstr "Quitar también muletillas"
+
+msgid "Also “you know” or “I mean” between commas"
+msgstr "También «o sea» o «digamos» entre comas"
+
+msgid "No speech was heard in the recording."
+msgstr "No se oyó voz en la grabación."
+
+msgid "Choose a recording or a video"
+msgstr "Elija una grabación o un vídeo"
+
+msgid "Audio and video"
+msgstr "Audio y vídeo"
+
+msgid "All files"
+msgstr "Todos los archivos"
+
+msgid "Text"
+msgstr "Texto"
+
+msgid "Subtitles"
+msgstr "Subtítulos"
+
+msgid "The speech model is still loading. Try again in a moment."
+msgstr "El modelo de voz aún se está cargando. Inténtelo de nuevo en un momento."
+
+msgid "Files need a speech model on this computer. Choose one under Models."
+msgstr "Los archivos necesitan un modelo de voz en este equipo. Elija uno en Modelos."
+
+msgid "Windows cannot read this file."
+msgstr "Windows no puede leer este archivo."
+
+msgid "There is no sound in this file."
+msgstr "Este archivo no tiene sonido."
+
+msgid "No speech was heard in this file."
+msgstr "No se oyó voz en este archivo."
+
+msgid "The file could not be written down. Try again."
+msgstr "No se pudo pasar el archivo a texto. Inténtelo de nuevo."
+
+msgid "The file has been saved."
+msgstr "El archivo se ha guardado."
+
+msgid "The file could not be saved. Choose another folder."
+msgstr "No se pudo guardar el archivo. Elija otra carpeta."
+
+msgid "Files"
+msgstr "Archivos"
+
+msgid "Choose a recording or a video, and SayFlex writes down what is said in it. You can dictate meanwhile: the file waits."
+msgstr "Elija una grabación o un vídeo y SayFlex escribirá lo que se dice. Mientras tanto puede dictar: el archivo espera."
+
+msgid "Choose a file"
+msgstr "Elegir un archivo"
+
+msgid "Save the text"
+msgstr "Guardar el texto"
+
+msgid "Save subtitles"
+msgstr "Guardar subtítulos"
+
+msgid "No check has run yet since SayFlex started."
+msgstr "Aún no se ha comprobado desde que se inició SayFlex."
+
+msgid "SayFlex checks only when you press the button."
+msgstr "SayFlex solo lo comprueba cuando pulsa el botón."
+
+msgid "Asking GitHub…"
+msgstr "Consultando GitHub…"
+
+msgid "You have the newest version."
+msgstr "Tiene la versión más reciente."
+
+msgid "GitHub did not answer. Try again later."
+msgstr "GitHub no respondió. Inténtelo más tarde."
+
+msgid "SayFlex {version} has been released ({size})."
+msgstr "Se ha publicado SayFlex {version} ({size})."
+
+msgid "Downloading SayFlex {version}: {percent}%"
+msgstr "Descargando SayFlex {version}: {percent} %"
+
+msgid "SayFlex {version} is downloaded. SayFlex will close, install it and open again."
+msgstr "SayFlex {version} está descargado. SayFlex se cerrará, lo instalará y volverá a abrirse."
+
+msgid "The download did not finish. Try again."
+msgstr "La descarga no terminó. Inténtelo de nuevo."
+
+msgid "The installer did not start. Download it again."
+msgstr "El instalador no se inició. Descárguelo de nuevo."
+
+msgid "SayFlex is still working. Try again when it has finished."
+msgstr "SayFlex todavía está trabajando. Inténtelo de nuevo cuando termine."
+
+msgid "Check for new versions"
+msgstr "Buscar versiones nuevas"
+
+msgid "SayFlex asks GitHub when it starts and once a day"
+msgstr "SayFlex consulta GitHub al iniciarse y una vez al día"
+
+msgid "New version"
+msgstr "Versión nueva"
+
+msgid "New version…"
+msgstr "Versión nueva…"
+
+msgid "What is new"
+msgstr "Novedades"
+
+msgid "Check now"
+msgstr "Comprobar ahora"
+
+msgid "Download"
+msgstr "Descargar"
+
+msgid "Install and restart"
+msgstr "Instalar y reiniciar"
+
+msgid "English → Russian takes every selected text for English"
+msgstr "«Inglés → ruso» considera inglés cualquier texto seleccionado"
+
+msgid "The area holds too much text. The first {count} blocks are translated. Select a smaller area for the rest."
+msgstr "El área contiene demasiado texto. Se han traducido los primeros {count} bloques. Seleccione un área más pequeña para el resto."
+
+msgid "Captures that are stored already stay until they expire. “Delete now” removes them."
+msgstr "Las capturas ya guardadas se conservan hasta que caducan. «Eliminar ahora» las borra."
+
+msgid "The text is too long for one go. Select a shorter part."
+msgstr "El texto es demasiado largo para una sola vez. Seleccione una parte más corta."
+
+msgid "A language model is still being downloaded. Try again when it is ready."
+msgstr "Todavía se está descargando un modelo de lenguaje. Inténtelo de nuevo cuando esté listo."
+
+msgid "SayFlex could not read the text in this window."
+msgstr "SayFlex no pudo leer el texto de esta ventana."
+
+msgid "The part of SayFlex that types the text stopped and is starting again. Dictate again."
+msgstr "La parte de SayFlex que escribe el texto se detuvo y se está reiniciando. Dicte de nuevo."
+
+msgid "Something went wrong inside SayFlex. Dictate again."
+msgstr "Algo falló dentro de SayFlex. Dicte de nuevo."
+
+msgid "SayFlex is installing a new version. Dictate again when it has opened."
+msgstr "SayFlex está instalando una versión nueva. Dicte de nuevo cuando se haya abierto."
+
+msgid "A model download stopped. Start it again: it continues where it was."
+msgstr "La descarga de un modelo se detuvo. Iníciela de nuevo: continuará donde estaba."
+
+msgid "The file could be read only up to {time}. This is the text until then."
+msgstr "El archivo solo se pudo leer hasta {time}. Este es el texto hasta ese punto."
+
+msgid "SayFlex is still busy with the file before. Try again in a moment."
+msgstr "SayFlex sigue ocupado con el archivo anterior. Inténtelo de nuevo en un momento."
+
+msgid "Windows cannot open audio and video here. Add the Media Feature Pack under Optional features in the Windows settings."
+msgstr "Windows no puede abrir audio ni vídeo en este equipo. Agregue Media Feature Pack en Características opcionales, en la configuración de Windows."
+
+msgid "Windows did not open the window for choosing files. Try again."
+msgstr "Windows no abrió la ventana para elegir archivos. Inténtelo de nuevo."
+
+msgid "The text could not be copied. Try again."
+msgstr "No se pudo copiar el texto. Inténtelo de nuevo."
+
+msgid "Type how the word is written."
+msgstr "Escriba cómo se escribe la palabra."

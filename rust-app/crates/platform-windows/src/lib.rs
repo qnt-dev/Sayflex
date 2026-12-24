@@ -16,6 +16,8 @@ mod gpu_adapters;
 mod job;
 pub use gpu_adapters::{has_dedicated_gpu, nvidia_adapter_name};
 #[cfg(windows)]
+pub mod media_audio;
+#[cfg(windows)]
 mod overlay;
 #[cfg(windows)]
 mod popup_dismiss;
@@ -36,7 +38,7 @@ mod single_instance;
 mod window_snapshot;
 
 #[cfg(windows)]
-pub use file_dialog::choose_png_save_path;
+pub use file_dialog::{open_file_dialog, save_file_dialog};
 #[cfg(windows)]
 pub use job::WorkerJob;
 #[cfg(windows)]
@@ -82,6 +84,17 @@ pub use window_snapshot::{WindowIdentity, WindowInventory, WindowSnapshot, Windo
 
 #[cfg(windows)]
 pub fn open_https_url(url: &str) -> io::Result<()> {
+    open_in_shell(url)
+}
+
+/// The Windows page where the input device, its level and its mute switch are.
+#[cfg(windows)]
+pub fn open_sound_settings() -> io::Result<()> {
+    open_in_shell("ms-settings:sound")
+}
+
+#[cfg(windows)]
+fn open_in_shell(target: &str) -> io::Result<()> {
     use std::{iter, ptr};
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 
@@ -89,7 +102,10 @@ pub fn open_https_url(url: &str) -> io::Result<()> {
         .encode_utf16()
         .chain(iter::once(0))
         .collect::<Vec<_>>();
-    let target = url.encode_utf16().chain(iter::once(0)).collect::<Vec<_>>();
+    let target = target
+        .encode_utf16()
+        .chain(iter::once(0))
+        .collect::<Vec<_>>();
     // SAFETY: both strings are NUL-terminated for the duration of the call;
     // null optional arguments ask the Windows shell to use its defaults.
     let result = unsafe {
@@ -104,7 +120,7 @@ pub fn open_https_url(url: &str) -> io::Result<()> {
     } as isize;
     if result <= 32 {
         return Err(io::Error::other(format!(
-            "Windows shell refused the support page (code {result})"
+            "Windows shell refused to open the page (code {result})"
         )));
     }
     Ok(())

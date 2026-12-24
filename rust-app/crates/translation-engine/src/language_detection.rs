@@ -541,43 +541,45 @@ fn latin_function_word_language_with_candidate(
     // Count distinct words so repeated labels cannot manufacture evidence.
     // Ordinarily require two independent words and a clear lead. One unique
     // word can corroborate an otherwise weak detector candidate after masking.
-    // Shared auxiliary forms belong to both vocabularies.
+    // A form that several languages write alike belongs to every one of them,
+    // even where it is a different word: English "do" and "will", Polish "to",
+    // Spanish "come". A missing entry turns the shared form into false evidence.
     const FUNCTION_WORDS: [(TranslationLanguage, &str); 9] = [
         (
             TranslationLanguage::English,
-            "and are as at be been but by for from had has have he her his if in into is it its my not of on or our she that the their them they this to up us was we were what when where which who will with you your",
+            "also am an and are as at be been but by come die do for from had has have he her him his if in into is it its man me my no not of on or our she so that the their them then they this to too up us was we were what when where which who will with you your",
         ),
         (
             TranslationLanguage::French,
-            "au aux avec ce ces cette dans de des du elle en est et eux il ils je la le les leur leurs lui mais mes mon ne nos notre nous on ou par pas pour que qui sa sans se ses son sont sous sur ta tes ton tu un une vos votre vous",
+            "as au aux avec ce ces cette dans de des du elle en est et eux il ils je la le les leur leurs lui mais me mes moi mon ne non nos notre nous on ou par pas pour que qui sa sans se ses si son sont sous sur ta te tes toi ton tu un une vos votre vous",
         ),
         (
             TranslationLanguage::German,
-            "aber als am an auch auf aus bei das dem den der des die durch ein eine einem einen einer eines er es für hat ich im in ist mit nach nicht oder sein sie sind sich über um und vom von vor war was wenn wer wie wir zu zum zur",
+            "aber als also am an auch auf aus bei bin da das dem den der des die du durch ein eine einem einen einer eines er es für hat ich im in ist kann man mich mir mit nach nicht oder sein sich sie sind so um und vom von vor war was wenn wer wie will wir zu zum zur über",
         ),
         (
             TranslationLanguage::Spanish,
-            "al como con cual cuando de del desde donde el ella ellos en entre era es esta está este esto ha has hasta hay he la las le les lo los me mi no nos o para pero por que quien se sin sobre son su sus te tu un una uno usted y ya",
+            "al ayer come como con cual cuando de del desde donde dos el ella ellos en entre era es esta este esto está ha has hasta hay he hoy la las le les lo los me mi mis muy ni no nos o otra otro para pero por que quien se si sin sobre son su sus sí te tu tus un una uno usted y ya",
         ),
         (
             TranslationLanguage::PortugueseBrazil,
-            "ao aos com como da das de do dos ela ele eles em entre era essa esse esta está eu foi há isso isto já lhe mais mas meu minha na nas no nos nós não os ou para pela pelo por qual que quem se sem seu sua são também tem um uma você",
+            "amanhã ao aos com come como da das de do dos ela ele eles em entre era essa esse esta este está eu foi hoje há isso isto já lhe mais mas me meu meus minha minhas muito na nas no nos não nós ontem os ou outra outro para pela pelo por qual que quem se sem seu seus si sobre sua suas são também te tem um uma você",
         ),
         (
             TranslationLanguage::Italian,
-            "al alla alle allo anche che chi ci come con da dal dalla dei del della delle dello di dove ed era gli ha il in io la le li lo lui ma mi nel nella non noi per quale quando questo se sei si siamo sono su sul sulla tra tu un una uno vi voi",
+            "al alla alle allo anche che chi ci come con da dal dalla dei del della delle dello di do dove ed era gli ha il in io la le li lo lui ma me mi mia mio nel nella no noi non per quale quando questo se sei si siamo so sono su sua sul sulla suo te ti tra tu un una uno vi voi",
         ),
         (
             TranslationLanguage::Polish,
-            "aby ale albo ani bez będzie będą bo by być co czy czego dla do dopóki gdy gdyby gdzie ich jego jej jeśli jeżeli kiedy kto który która które lub ma mają mam między może musi na nad nam nas nie nim oraz po pod ponieważ przed przez przy się są tak tam ten tego tej też tylko was więc za ze że żeby",
+            "aby albo ale ani bez bo by być będzie będą ci co czego czy dla do dopóki gdy gdyby gdzie ich ja jak jego jej jest jeśli jeżeli kiedy kto która które który lub ma mają mam mi między może mu musi my na nad nam nas nie nim od on ona oraz po pod ponieważ przed przez przy się są tak tam tego tej ten też to tu tylko was więc za ze że żeby",
         ),
         (
             TranslationLanguage::Czech,
-            "aby až ale ani ano bez bude budou by bych bychom byste co což do ho je jeho jejich jen ještě jsem jsi jsme jste jsou kde kdy když kdo který která které má mám máte může musí na nad nebo než ne není nejsou nesmí od po pod pro protože před přes při se si tak také tam ten to tu vás ve však za zda že",
+            "aby ale ani ano až bez bude budou by bych bychom byste co což do ho jak je jeho jejich jen ještě jsem jsi jsme jsou jste kde kdo kdy když která které který mi mu musí my má mám máte mě může na nad ne nebo nejsou není nesmí než od on ona po pod pro protože před přes při se si tak také tam ten to tu tě ve vás však za zda že",
         ),
         (
             TranslationLanguage::Turkish,
-            "ama ancak artık belki ben beri bile bir bize biz bu buna bunlar bunu burada çok da daha de değil diye eğer en fakat hem için ile ise kadar ki kim mı mi mu mü nasıl ne neden nerede nereye olsa onun orada öyle pek sonra şu ve veya ya yani yine yok zaten",
+            "ama ancak artık belki ben beri bile bir biz bize bu buna bunlar bunu burada da daha de değil diye en eğer fakat hem her ile ise için kadar ki kim mi mu mü mı nasıl ne neden nerede nereye olsa on onun orada pek sen sonra var ve veya ya yani yine yok zaten çok öyle şu",
         ),
     ];
     let prose = unquoted_language_evidence(text).to_lowercase();
@@ -600,7 +602,34 @@ fn latin_function_word_language_with_candidate(
     let runner_up = scores[1].1;
     let corroborated =
         detector_candidate == Some(language) && words.len() >= 3 && score == 1 && runner_up == 0;
-    if !corroborated && (score < 2 || score < runner_up + 2) {
+    // A competing score made entirely of shared words is not independent
+    // evidence. This matters for headlines with just two prepositions. The lead
+    // must then rest on a word no other language has: "to do" alone is English,
+    // Czech and Polish at once.
+    let shared_only = score == runner_up + 1 && score >= 2 && words.len() >= 4 && {
+        let is_in =
+            |vocabulary: &str, word: &str| vocabulary.split_whitespace().any(|entry| entry == word);
+        let vocabulary = FUNCTION_WORDS
+            .iter()
+            .find_map(|&(candidate, vocabulary)| (candidate == language).then_some(vocabulary))
+            .expect("the leading language has a vocabulary");
+        let competitors = || {
+            FUNCTION_WORDS
+                .iter()
+                .filter(|(candidate, _)| *candidate != language)
+                .map(|(_, vocabulary)| *vocabulary)
+        };
+        let has_own_word = words.iter().any(|word| {
+            is_in(vocabulary, word) && !competitors().any(|competing| is_in(competing, word))
+        });
+        has_own_word
+            && competitors().all(|competing| {
+                words
+                    .iter()
+                    .all(|word| !is_in(competing, word) || is_in(vocabulary, word))
+            })
+    };
+    if !corroborated && !shared_only && (score < 2 || score < runner_up + 2) {
         return None;
     }
 
@@ -769,6 +798,10 @@ mod tests {
             ("Eu não moro na casa do João.", PortugueseBrazil),
             ("Ne touchez pas à la porte.", French),
             ("For you to keep it.", English),
+            (
+                "Pet raccoon mauls 4-month-old girl to death at Florida daycare",
+                English,
+            ),
         ] {
             assert_eq!(
                 super::latin_function_word_language(text),
@@ -787,6 +820,41 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn words_written_alike_in_several_languages_decide_nothing_alone() {
+        use TranslationLanguage::{
+            Czech, English, French, German, Italian, Polish, PortugueseBrazil, Spanish,
+        };
+
+        for (text, expected) in [
+            ("10 things to do before breakfast", English),
+            ("Nothing to do by myself today", English),
+            ("What to do in case of fire", English),
+            ("Two men die in fire at a warehouse", English),
+            ("Trump will in Davos Grönland kaufen", German),
+            ("Mann will in Berlin Haus kaufen", German),
+            ("Preciso de ajuda, me liga amanhã", PortugueseBrazil),
+            ("Falamos sobre este tema ontem", PortugueseBrazil),
+            ("Hablamos sobre este tema ayer", Spanish),
+            ("María come con su familia", Spanish),
+            ("La voiture de Paul me plaît", French),
+            ("Me lo dice mio padre", Italian),
+            ("To jest dom na sprzedaż", Polish),
+            ("To je dům na prodej", Czech),
+        ] {
+            assert_eq!(detect_language(text), expected, "{text}");
+            assert!(
+                super::reliable_latin_language(text).is_none_or(|language| language == expected),
+                "{text}"
+            );
+        }
+        // Not enough evidence is acceptable here, a confident wrong answer is not.
+        assert_eq!(
+            super::reliable_latin_language("How to do yoga by yourself"),
+            None
+        );
     }
 
     #[test]

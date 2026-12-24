@@ -195,7 +195,7 @@ pub fn plan_request(
                 format!("https://api.deepgram.com/v1/listen?model={model}&smart_format=true");
             if let Some(language) = request.language.as_ref() {
                 url.push_str("&language=");
-                url.push_str(language.tag());
+                url.push_str(deepgram_language(language));
             } else {
                 url.push_str("&detect_language=true");
             }
@@ -212,6 +212,20 @@ pub fn plan_request(
             })
         }
         _ => Err(PlanError::Unsupported),
+    }
+}
+
+/// Deepgram lists a region only for a few languages. The others are named by
+/// the bare code, so `ru-RU` has to become `ru`.
+fn deepgram_language(language: &crate::capability::LanguageHint) -> &str {
+    const REGIONAL: [&str; 14] = [
+        "en-US", "en-AU", "en-GB", "en-IN", "en-NZ", "fr-CA", "de-CH", "pt-BR", "pt-PT", "es-419",
+        "zh-CN", "zh-TW", "zh-HK", "nl-BE",
+    ];
+    if REGIONAL.contains(&language.tag()) {
+        language.tag()
+    } else {
+        language.primary()
     }
 }
 
@@ -237,6 +251,9 @@ fn openai_compatible(
     // improves both accuracy and latency.
     if let Some(language) = request.language.as_ref() {
         fields.push(("language".to_owned(), language.primary().to_owned()));
+    }
+    if let Some(vocabulary) = request.vocabulary.as_ref() {
+        fields.push(("prompt".to_owned(), vocabulary.clone()));
     }
     let route = if request.translate_to_english {
         "audio/translations"
@@ -357,6 +374,7 @@ mod tests {
             upload_bytes: 128_000,
             translate_to_english: false,
             language: LanguageHint::new("ru-RU"),
+            vocabulary: None,
         }
     }
 
@@ -462,7 +480,7 @@ mod tests {
             plan.headers[0],
             ("Authorization".to_owned(), "Token dg_key".to_owned())
         );
-        assert!(plan.url.contains("language=ru-RU"));
+        assert!(plan.url.ends_with("&language=ru"), "{}", plan.url);
         assert!(!plan.url.contains("detect_language=true"));
     }
 
@@ -606,8 +624,16 @@ mod tests {
     fn deepgram_uses_the_explicit_language_instead_of_detection() {
         let plan = plan_request(&entry(ProviderId::DEEPGRAM), "key", vec![], &request()).unwrap();
 
-        assert!(plan.url.contains("&language=ru-RU"), "{}", plan.url);
+        assert!(plan.url.ends_with("&language=ru"), "{}", plan.url);
         assert!(!plan.url.contains("detect_language=true"), "{}", plan.url);
+
+        // Only the regions the service lists travel with the language.
+        let tag = |tag| {
+            let language = LanguageHint::new(tag).unwrap();
+            super::deepgram_language(&language).to_owned()
+        };
+        assert_eq!(tag("pt-BR"), "pt-BR");
+        assert_eq!(tag("es-MX"), "es");
     }
 
     #[test]
@@ -682,5 +708,29 @@ mod tests {
         );
 
         assert!(matches!(result, Err(ProviderFailure::Rejected(_))));
+    }
+
+    #[test]
+    fn taught_names_travel_only_as_the_documented_spelling_prompt() {
+        let named = TranscriptionRequest {
+            vocabulary: Some("SayFlex, Qwen.".to_owned()),
+            ..request()
+        };
+        let prompt = |request: &TranscriptionRequest| {
+            let plan = plan_request(&entry(ProviderId::GROQ), "key", vec![], request).unwrap();
+            let RequestBody::Form { fields, .. } = plan.body else {
+                panic!("a form");
+            };
+            fields
+                .into_iter()
+                .find_map(|(name, value)| (name == "prompt").then_some(value))
+        };
+        assert_eq!(prompt(&named).as_deref(), Some("SayFlex, Qwen."));
+        assert_eq!(prompt(&request()), None);
+        // The other services take no hint here and must get the same request.
+        assert_eq!(
+            plan_request(&entry(ProviderId::DEEPGRAM), "key", vec![], &named),
+            plan_request(&entry(ProviderId::DEEPGRAM), "key", vec![], &request()),
+        );
     }
 }

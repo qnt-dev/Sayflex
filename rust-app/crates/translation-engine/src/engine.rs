@@ -27,8 +27,9 @@ use uuid::Uuid;
 use crate::{
     TranslationBackendDescriptor, TranslationPackDescriptor,
     firefox::{FirefoxRuntime, FragmentCompletion},
-    language_detection::{detect_language, language_script},
+    language_detection::{detect_language, language_script, same_script},
     protected_values::{ProtectedValue, protected_values, protected_values_match},
+    rewrite,
 };
 
 const MAX_INPUT_CHARACTERS: usize = 32_000;
@@ -39,8 +40,12 @@ const MAX_SOURCE_TOKENS_PER_REQUEST: usize = 1_200;
 // ordinary short selections.
 const MAX_UTF8_BYTES_WITHOUT_TOKENIZE: usize = 1_000;
 const _: () = assert!(MAX_UTF8_BYTES_WITHOUT_TOKENIZE < MAX_SOURCE_TOKENS_PER_REQUEST);
-const STRUCTURED_OPERATION_TIMEOUT: Duration = Duration::from_secs(120);
-pub const TRANSLATION_OPERATION_TIMEOUT: Duration = STRUCTURED_OPERATION_TIMEOUT;
+/// Time limit of an ordinary translation request.
+pub const TRANSLATION_OPERATION_TIMEOUT: Duration = Duration::from_secs(120);
+/// Texts up to this length keep the ordinary limit.
+const CHARACTERS_WITHIN_ORDINARY_TIMEOUT: usize = 4_000;
+/// The ordinary limit spread over the text that it covers.
+const TIMEOUT_PER_EXTRA_CHARACTER: Duration = Duration::from_millis(30);
 const SERVER_START_TIMEOUT: Duration = Duration::from_secs(90);
 /// Attempts allowed when the server exits during startup, which is how losing
 /// the race for the drawn port presents itself. Each lost race costs seconds,
@@ -107,19 +112,38 @@ pub struct TranslationProgress {
 #[error("translation was cancelled")]
 pub struct TranslationCancelled;
 
+/// Time limit of one local request for `characters` of source text.
+#[must_use]
+pub fn translation_operation_timeout(characters: usize) -> Duration {
+    let extra = characters
+        .min(MAX_INPUT_CHARACTERS)
+        .saturating_sub(CHARACTERS_WITHIN_ORDINARY_TIMEOUT);
+    TRANSLATION_OPERATION_TIMEOUT + TIMEOUT_PER_EXTRA_CHARACTER * extra as u32
+}
+
 fn check_operation(deadline: Instant, should_continue: &dyn Fn() -> bool) -> Result<()> {
     if !should_continue() {
         return Err(TranslationCancelled.into());
     }
     if Instant::now() >= deadline {
-        bail!("translation exceeded its operation deadline");
+        return Err(TranslationTimedOut.into());
     }
     Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]
+#[error("translation exceeded its operation deadline")]
+pub struct TranslationTimedOut;
+
+#[derive(Debug, thiserror::Error)]
 #[error("local translation was not completed before the output token limit")]
 pub struct TranslationIncomplete;
+
+/// The model answered with something that is not a rewrite of the text: another
+/// language, an answer to it, or a link that was never dictated.
+#[derive(Debug, thiserror::Error)]
+#[error("the rewritten text does not match the dictated one")]
+pub struct RewriteRefused;
 
 #[derive(Debug, thiserror::Error)]
 #[error("text exceeds the {MAX_INPUT_CHARACTERS}-character local translation limit")]
@@ -227,7 +251,7 @@ impl TranslationEngine {
             text,
             source_language,
             target_language,
-            Instant::now() + TRANSLATION_OPERATION_TIMEOUT,
+            Instant::now() + translation_operation_timeout(text.chars().count()),
             should_continue,
             on_partial,
         )
@@ -294,26 +318,18 @@ impl TranslationEngine {
             // A model may rewrite "18:30" as "6:30 p.m." or drop a digit.
             // Translate again with each value replaced by a marker the model
             // copies verbatim, then put the original values back.
-            let retried = match mask_protected_values(&model_input) {
-                Some(masked) => {
-                    let retry = self.translate_planned_text(
-                        &masked.text,
+            let (retried, requests) =
+                retry_with_masked_values(&model_input, &should_continue, |masked| {
+                    self.translate_planned_text(
+                        masked,
                         source,
                         target,
                         deadline,
                         &operation_active,
                         &mut |_, _| operation_active(),
-                    );
-                    check_operation(deadline, &should_continue)?;
-                    let retry = retry?;
-                    backend_request_count =
-                        backend_request_count.saturating_add(retry.backend_request_count);
-                    masked
-                        .restore(&retry.text)
-                        .filter(|restored| protected_values_match(&model_input, restored))
-                }
-                None => None,
-            };
+                    )
+                })?;
+            backend_request_count = backend_request_count.saturating_add(requests);
             match retried {
                 Some(restored) => normalized = restored,
                 None => protected_values_changed = true,
@@ -329,6 +345,52 @@ impl TranslationEngine {
             chunk_count: translated.chunk_count,
             protected_values_changed,
         })
+    }
+
+    /// Rewrites dictated text as clear writing in the same language.
+    ///
+    /// Only a contextual model can do this. Paragraph breaks and the white
+    /// space around the text stay as they are.
+    pub fn rewrite(
+        &mut self,
+        text: &str,
+        deadline: Instant,
+        should_continue: impl Fn() -> bool,
+    ) -> Result<String> {
+        if text.trim().is_empty() {
+            bail!("text is empty");
+        }
+        if text.chars().count() > MAX_INPUT_CHARACTERS {
+            return Err(TranslationInputTooLong.into());
+        }
+        if !self.pack.backend.requires_llama_runtime() {
+            bail!("this translation model cannot rewrite text");
+        }
+        let input = normalize_line_endings(text);
+        let operation_active = || should_continue() && Instant::now() < deadline;
+        let mut restarted = false;
+        loop {
+            self.ensure_runtime_bounded(deadline, &should_continue)?;
+            let Some(ResidentRuntime::Llama(runtime)) = self.runtime.as_mut() else {
+                bail!("translation runtime kind does not match its catalog backend");
+            };
+            let result = runtime.rewrite(&input, &operation_active);
+            check_operation(deadline, &should_continue)?;
+            match result {
+                // A crashed llama.cpp backend is restarted once, as for a translation.
+                Err(_) if !restarted && !runtime.is_running() => {
+                    restarted = true;
+                    self.runtime = None;
+                }
+                // The text goes back into a field that counts line breaks its
+                // own way.
+                Ok(rewritten) if text.contains("\r\n") => {
+                    return Ok(rewritten.replace('\n', "\r\n"));
+                }
+                Ok(rewritten) if text.contains('\r') => return Ok(rewritten.replace('\n', "\r")),
+                result => return result,
+            }
+        }
     }
 
     fn translate_planned_text(
@@ -378,13 +440,17 @@ impl TranslationEngine {
         should_continue: &impl Fn() -> bool,
         on_block: impl FnMut(&TranslatedScreenBlock) -> bool,
     ) -> Result<BlockTranslationOutput> {
+        let characters = blocks
+            .iter()
+            .map(|block| block.source_text.chars().count())
+            .sum();
         self.translate_blocks_streaming_until(
             blocks,
             context,
             glossary,
             source_language,
             target_language,
-            Instant::now() + TRANSLATION_OPERATION_TIMEOUT,
+            Instant::now() + translation_operation_timeout(characters),
             should_continue,
             on_block,
         )
@@ -423,159 +489,39 @@ impl TranslationEngine {
 
         if self.pack.backend.requires_llama_runtime() {
             self.ensure_runtime_bounded(deadline, should_continue)?;
+            let document = StructuredDocument::new(context, glossary, source, target);
             let mut published = Vec::new();
             for restart in 0..=1 {
-                let attempt = (|| -> Result<BlockTranslationOutput> {
-                    let operation_active = || should_continue() && Instant::now() < deadline;
-                    let planned_ranges = match self.runtime.as_ref() {
-                        Some(ResidentRuntime::Llama(runtime)) => {
-                            greedy_structured_ranges(blocks, |candidate| {
-                                if !should_continue() {
-                                    return Err(TranslationCancelled.into());
-                                }
-                                if Instant::now() >= deadline {
-                                    bail!(
-                                        "structured screen translation exceeded its operation deadline"
-                                    );
-                                }
-                                let messages = structured_translation_messages(
-                                    candidate, context, glossary, source, target,
-                                )?;
-                                runtime.structured_request_fits(&messages, &operation_active)
-                            })
-                        }
-                        _ => bail!("translation runtime kind does not match its catalog backend"),
-                    };
-                    let ranges = match planned_ranges {
-                        Err(error)
-                            if error.downcast_ref::<TranslationCancelled>().is_some()
-                                && should_continue()
-                                && Instant::now() >= deadline =>
-                        {
-                            bail!("structured screen translation exceeded its operation deadline")
-                        }
-                        other => other?,
-                    };
-                    let mut translated = Vec::with_capacity(blocks.len());
-                    for range in ranges {
-                        let group = &blocks[range];
-                        let group_started = Instant::now();
-                        let messages = structured_translation_messages(
-                            group, context, glossary, source, target,
-                        )?;
-                        let response = match self.runtime.as_mut() {
-                            Some(ResidentRuntime::Llama(runtime)) => {
-                                runtime.translate_structured(messages, &operation_active)
+                let attempt = match self.runtime.as_mut() {
+                    Some(ResidentRuntime::Llama(runtime)) => document.translate(
+                        &mut LlamaScreenModel {
+                            runtime,
+                            deadline,
+                            should_continue,
+                        },
+                        blocks,
+                        &mut |block| {
+                            if !should_continue() || !on_block(block) {
+                                return false;
                             }
-                            _ => bail!(
-                                "translation runtime kind changed during structured translation"
-                            ),
-                        };
-                        let response = match response {
-                            Ok(response) => response,
-                            Err(error)
-                                if error.downcast_ref::<TranslationCancelled>().is_some()
-                                    && should_continue()
-                                    && Instant::now() >= deadline =>
-                            {
-                                bail!(
-                                    "structured screen translation exceeded its operation deadline"
-                                )
-                            }
-                            Err(error) => return Err(error),
-                        };
-                        eprintln!(
-                            "screen_translation_group_response rows={} elapsed_ms={}",
-                            group.len(),
-                            group_started.elapsed().as_millis()
-                        );
-                        let group_output = recover_structured_response_streaming(
-                            &response,
-                            group,
-                            target,
-                            |block, feedback| {
-                                // Each corrective call shares the original operation
-                                // deadline; transport failures never start another repair.
-                                if !should_continue() {
-                                    return Err(TranslationCancelled.into());
-                                }
-                                if Instant::now() >= deadline {
-                                    bail!(
-                                        "structured screen translation exceeded its operation deadline"
-                                    );
-                                }
-                                let Some(ResidentRuntime::Llama(runtime)) = self.runtime.as_mut()
-                                else {
-                                    bail!(
-                                        "translation runtime kind changed during structured recovery"
-                                    );
-                                };
-                                let result = (|| {
-                                    let messages = budgeted_recovery_messages(
-                                        feedback,
-                                        |feedback| {
-                                            structured_recovery_messages(
-                                                block, context, glossary, source, target, feedback,
-                                            )
-                                        },
-                                        |messages| {
-                                            runtime.structured_request_fits(
-                                                messages,
-                                                &operation_active,
-                                            )
-                                        },
-                                    )?;
-                                    let alignment_sent =
-                                        recovery_request_uses_alignment(&messages)?;
-                                    runtime
-                                        .translate_structured_correction(
-                                            messages,
-                                            feedback.attempt,
-                                            &operation_active,
-                                        )
-                                        .map(|text| StructuredRecoveryResponse {
-                                            text,
-                                            alignment_sent,
-                                        })
-                                })();
-                                match result {
-                                    Ok(response) => Ok(response),
-                                    Err(error)
-                                        if error
-                                            .downcast_ref::<TranslationCancelled>()
-                                            .is_some()
-                                            && should_continue()
-                                            && Instant::now() >= deadline =>
-                                    {
-                                        bail!(
-                                            "structured screen translation exceeded its operation deadline"
-                                        )
-                                    }
-                                    Err(error) => Err(error),
-                                }
-                            },
-                            |block| {
-                                if !should_continue() || !on_block(block) {
-                                    return false;
-                                }
-                                published.push(block.clone());
-                                true
-                            },
-                        )?;
-                        translated.extend(group_output);
-                    }
-                    if !should_continue() {
-                        return Err(TranslationCancelled.into());
-                    }
-                    Ok(BlockTranslationOutput {
-                        blocks: translated,
-                        source_language: source,
-                        target_language: target,
-                        capabilities: TranslationBackendCapabilities::structured(),
-                    })
-                })();
+                            published.push(block.clone());
+                            true
+                        },
+                    ),
+                    _ => bail!("translation runtime kind does not match its catalog backend"),
+                };
+                if !should_continue() {
+                    return Err(TranslationCancelled.into());
+                }
                 match attempt {
-                    Ok(output) => return Ok(output),
+                    Ok(blocks) => {
+                        return Ok(BlockTranslationOutput {
+                            blocks,
+                            source_language: source,
+                            target_language: target,
+                            capabilities: TranslationBackendCapabilities::structured(),
+                        });
+                    }
                     Err(error)
                         if restart == 0
                             && published.is_empty()
@@ -710,15 +656,19 @@ impl TranslationEngine {
         on_partial: &mut impl FnMut(&str, TranslationProgress) -> bool,
     ) -> Result<PlannedTranslation> {
         self.ensure_runtime_bounded(deadline, should_continue)?;
+        let in_time = || should_continue() && Instant::now() < deadline;
         let first_attempt = match self.runtime.as_mut() {
             Some(ResidentRuntime::Llama(runtime)) => {
-                translate_planned(runtime, text, source, target, should_continue, on_partial)
+                translate_planned(runtime, text, source, target, &in_time, on_partial)
             }
             _ => bail!("translation runtime kind does not match its catalog backend"),
         };
         match first_attempt {
             Ok(translated) => Ok(translated),
             Err(first_error) => {
+                // A slow computer is no crashed backend: starting over would
+                // only end at the same place again.
+                check_operation(deadline, should_continue)?;
                 if first_error.downcast_ref::<TranslationCancelled>().is_some()
                     || first_error
                         .downcast_ref::<TranslationIncomplete>()
@@ -734,7 +684,12 @@ impl TranslationEngine {
                 let Some(ResidentRuntime::Llama(runtime)) = self.runtime.as_mut() else {
                     bail!("translation runtime kind changed during restart");
                 };
-                translate_planned(runtime, text, source, target, should_continue, on_partial)
+                let second_attempt =
+                    translate_planned(runtime, text, source, target, &in_time, on_partial);
+                if second_attempt.is_err() {
+                    check_operation(deadline, should_continue)?;
+                }
+                second_attempt
                     .with_context(|| format!("translation retry failed after: {first_error:#}"))
             }
         }
@@ -1049,7 +1004,8 @@ impl LlamaRuntime {
             // current-thread runtime is polled again on the next request.
             .pool_max_idle_per_host(0)
             .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(120))
+            // No limit for a whole answer: every caller ends its request when
+            // the time of the operation is over, and that grows with the text.
             .build()
             .context("could not create the cancellable local translation client")?;
         let async_runtime = tokio::runtime::Builder::new_current_thread()
@@ -1160,7 +1116,7 @@ impl LlamaRuntime {
         }
         let request = ChatRequest {
             model: "local",
-            messages: [
+            messages: vec![
                 ChatMessage {
                     role: "system",
                     content: translation_instruction(),
@@ -1211,36 +1167,80 @@ impl LlamaRuntime {
     fn translate_structured(
         &mut self,
         messages: (String, String),
-        should_continue: &impl Fn() -> bool,
-    ) -> Result<String> {
-        self.translate_structured_with_options(messages, None, should_continue)
-    }
-
-    fn translate_structured_correction(
-        &mut self,
-        messages: (String, String),
-        attempt: u8,
-        should_continue: &impl Fn() -> bool,
-    ) -> Result<String> {
-        self.translate_structured_with_options(messages, Some(attempt), should_continue)
-    }
-
-    fn translate_structured_with_options(
-        &mut self,
-        messages: (String, String),
         correction_attempt: Option<u8>,
+        should_continue: &impl Fn() -> bool,
+    ) -> Result<String> {
+        self.complete_chat(
+            &structured_chat_request(messages, self.max_output_tokens, correction_attempt),
+            should_continue,
+        )
+    }
+
+    fn rewrite(&mut self, text: &str, should_continue: &impl Fn() -> bool) -> Result<String> {
+        // A short paragraph shows its language less clearly than the whole text.
+        let whole_text = rewrite::certain_language(text);
+        let plan = plan_translation_chunks(self, text, should_continue)?;
+        let mut output = String::with_capacity(text.len());
+        // A small model tends to join paragraphs, so each one is its own request.
+        for chunk in plan
+            .chunks
+            .iter()
+            .flat_map(|chunk| chunk.split_inclusive("\n\n"))
+            .flat_map(|paragraph| {
+                let is_list = rewrite::is_list(paragraph);
+                let end = if is_list { "\n" } else { "\n\n" };
+                paragraph
+                    .split_inclusive(end)
+                    .map(move |chunk| (is_list, chunk))
+            })
+        {
+            let (is_list, chunk) = chunk;
+            let mut body = chunk.trim();
+            if is_list {
+                body = &body[rewrite::list_marker(body).len()..];
+            }
+            if body.is_empty() {
+                output.push_str(chunk);
+                continue;
+            }
+            let language = rewrite::certain_language(body).or_else(|| {
+                whole_text.filter(|language| same_script(*language, detect_language(body)))
+            });
+            let request = ChatRequest {
+                messages: rewrite::messages(body, language)
+                    .into_iter()
+                    .map(|(role, content)| ChatMessage { role, content })
+                    .collect(),
+                ..structured_chat_request(Default::default(), self.max_output_tokens, None)
+            };
+            let rewritten =
+                rewrite::unwrapped(body, &self.complete_chat(&request, should_continue)?);
+            if !rewrite::acceptable(body, &rewritten) {
+                return Err(RewriteRefused.into());
+            }
+            let end = chunk.trim_end().len();
+            output.push_str(&chunk[..end - body.len()]);
+            output.push_str(&rewritten);
+            output.push_str(&chunk[end..]);
+        }
+        Ok(output)
+    }
+
+    /// Sends one chat request that `should_continue` can end at any moment.
+    fn complete_chat(
+        &mut self,
+        request: &ChatRequest,
         should_continue: &impl Fn() -> bool,
     ) -> Result<String> {
         if !self.is_running() {
             bail!("llama.cpp translation runtime is not running");
         }
-        let request = structured_chat_request(messages, self.max_output_tokens, correction_attempt);
         let request = self
             .async_client
             .post(format!("{}/v1/chat/completions", self.endpoint))
             .header(AUTHORIZATION, &self.authorization)
             .header(CONTENT_TYPE, "application/json")
-            .json(&request);
+            .json(request);
         self.async_runtime.block_on(async {
             let response = tokio::select! {
                 response = request.send() => response
@@ -1385,7 +1385,7 @@ impl LlamaRuntime {
         let started = Instant::now();
         let request = ChatRequest {
             model: "local",
-            messages: [
+            messages: vec![
                 ChatMessage {
                     role: "system",
                     content: translation_instruction(),
@@ -1504,7 +1504,7 @@ impl Drop for LlamaRuntime {
 #[derive(Serialize)]
 struct ChatRequest {
     model: &'static str,
-    messages: [ChatMessage; 2],
+    messages: Vec<ChatMessage>,
     temperature: f32,
     max_tokens: u32,
     seed: u32,
@@ -1519,7 +1519,7 @@ fn structured_chat_request(
 ) -> ChatRequest {
     ChatRequest {
         model: "local",
-        messages: [
+        messages: vec![
             ChatMessage {
                 role: "system",
                 content: messages.0,
@@ -1674,13 +1674,27 @@ fn validate_finish_reason(finish_reason: Option<&str>) -> Result<()> {
     }
 }
 
+// Geometry, OCR confidence and glossary bookkeeping cost several times more
+// tokens than the text itself and tell the model nothing about its meaning.
 #[derive(Serialize)]
 struct StructuredTranslationEnvelope<'a> {
     source_language: &'a str,
     target_language: &'a str,
-    blocks: &'a [ScreenTextBlock],
+    blocks: Vec<StructuredSourceBlock<'a>>,
     context: &'a SourceContext,
-    glossary: &'a [GlossaryEntry],
+    glossary: Vec<StructuredGlossaryTerm<'a>>,
+}
+
+#[derive(Serialize)]
+struct StructuredSourceBlock<'a> {
+    block_id: &'a ScreenBlockId,
+    source_text: &'a str,
+}
+
+#[derive(Serialize)]
+struct StructuredGlossaryTerm<'a> {
+    source_phrase: &'a str,
+    approved_translation: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -1873,6 +1887,13 @@ fn bounded_recovery_candidate(candidate: &str) -> Option<String> {
     (candidate.len() <= MAX_RECOVERY_CANDIDATE_BYTES).then(|| candidate.to_owned())
 }
 
+fn normalized_phrase(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 fn structured_translation_messages(
     blocks: &[ScreenTextBlock],
     context: &SourceContext,
@@ -1888,12 +1909,33 @@ fn structured_translation_messages(
         "Return every input block_id exactly once and no other IDs. Preserve numbers, URLs, placeholders, trademark and copyright marks exactly."
     )
     .to_owned();
+    let texts = blocks
+        .iter()
+        .map(|block| normalized_phrase(&block.source_text))
+        .collect::<Vec<_>>();
     let user = serde_json::to_string(&StructuredTranslationEnvelope {
         source_language: source.code(),
         target_language: target.code(),
-        blocks,
+        blocks: blocks
+            .iter()
+            .map(|block| StructuredSourceBlock {
+                block_id: &block.block_id,
+                source_text: &block.source_text,
+            })
+            .collect(),
         context,
-        glossary,
+        // The entries were chosen for the whole capture.
+        glossary: glossary
+            .iter()
+            .filter(|entry| {
+                let phrase = normalized_phrase(&entry.source_phrase);
+                texts.iter().any(|text| text.contains(&phrase))
+            })
+            .map(|entry| StructuredGlossaryTerm {
+                source_phrase: &entry.source_phrase,
+                approved_translation: &entry.approved_translation,
+            })
+            .collect(),
     })
     .context("could not serialize structured translation request")?;
     Ok((system, user))
@@ -1995,6 +2037,10 @@ fn structured_recovery_messages(
     ))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("structured screen recovery exceeds the request budget")]
+struct RecoveryBudgetExceeded;
+
 fn budgeted_recovery_messages(
     feedback: &StructuredRecoveryFeedback,
     mut build: impl FnMut(&StructuredRecoveryFeedback) -> Result<(String, String)>,
@@ -2015,7 +2061,7 @@ fn budgeted_recovery_messages(
             return Ok(messages);
         }
     }
-    bail!("structured screen recovery exceeds the request budget")
+    Err(RecoveryBudgetExceeded.into())
 }
 
 fn validate_limited_screen_block(
@@ -2082,7 +2128,10 @@ fn greedy_structured_ranges(
         let group_limit = (start + 4).min(blocks.len());
         let first_end = start + 1;
         if !fits(&blocks[start..first_end])? {
-            bail!("one screen translation block exceeds the structured request budget");
+            // Too long even alone: `StructuredDocument` divides its text.
+            ranges.push(start..first_end);
+            start = first_end;
+            continue;
         }
         if first_end == group_limit || fits(&blocks[start..group_limit])? {
             ranges.push(start..group_limit);
@@ -2109,6 +2158,358 @@ fn greedy_structured_ranges(
         start = end;
     }
     Ok(ranges)
+}
+
+/// A contextual model behind the structured screen protocol.
+trait StructuredModel {
+    fn request_fits(&self, messages: &(String, String)) -> Result<bool>;
+
+    /// `correction` is the number of the corrective attempt.
+    fn complete(&mut self, messages: (String, String), correction: Option<u8>) -> Result<String>;
+}
+
+struct LlamaScreenModel<'a, F> {
+    runtime: &'a mut LlamaRuntime,
+    deadline: Instant,
+    should_continue: &'a F,
+}
+
+impl<F: Fn() -> bool> LlamaScreenModel<'_, F> {
+    fn is_active(&self) -> bool {
+        (self.should_continue)() && Instant::now() < self.deadline
+    }
+
+    /// The runtime reports a passed deadline as a cancellation. Only the user
+    /// cancels a request, so tell the two apart.
+    fn outcome<T>(&self, result: Result<T>) -> Result<T> {
+        match result {
+            Err(error) if error.is::<TranslationCancelled>() => {
+                check_operation(self.deadline, self.should_continue)?;
+                Err(error)
+            }
+            result => result,
+        }
+    }
+}
+
+impl<F: Fn() -> bool> StructuredModel for LlamaScreenModel<'_, F> {
+    fn request_fits(&self, messages: &(String, String)) -> Result<bool> {
+        check_operation(self.deadline, self.should_continue)?;
+        self.outcome(
+            self.runtime
+                .structured_request_fits(messages, &|| self.is_active()),
+        )
+    }
+
+    fn complete(&mut self, messages: (String, String), correction: Option<u8>) -> Result<String> {
+        check_operation(self.deadline, self.should_continue)?;
+        let (deadline, should_continue) = (self.deadline, self.should_continue);
+        let result = self
+            .runtime
+            .translate_structured(messages, correction, &|| {
+                should_continue() && Instant::now() < deadline
+            });
+        self.outcome(result)
+    }
+}
+
+/// Window titles are free text of any length. A longer value must not take the
+/// room of the text to translate.
+const MAX_REQUEST_CONTEXT_FIELD_CHARACTERS: usize = 200;
+/// No request has room for more nearby text than its whole budget at the usual
+/// four bytes per token.
+const MAX_REQUEST_NEARBY_BYTES: usize = MAX_SOURCE_TOKENS_PER_REQUEST * 4;
+/// A shorter excerpt adds no meaning.
+const MIN_REQUEST_NEARBY_BYTES: usize = 128;
+/// A block this short is never divided further.
+const MIN_DIVISIBLE_BLOCK_CHARACTERS: usize = 64;
+
+/// One screen capture for a contextual model with a small request budget.
+struct StructuredDocument<'a> {
+    /// Everything but the nearby text, which each request fits separately.
+    context: SourceContext,
+    nearby_text: &'a str,
+    glossary: &'a [GlossaryEntry],
+    source: TranslationLanguage,
+    target: TranslationLanguage,
+}
+
+impl<'a> StructuredDocument<'a> {
+    fn new(
+        context: &'a SourceContext,
+        glossary: &'a [GlossaryEntry],
+        source: TranslationLanguage,
+        target: TranslationLanguage,
+    ) -> Self {
+        let bounded = |value: &Option<String>| {
+            value.as_ref().map(|value| {
+                value
+                    .chars()
+                    .take(MAX_REQUEST_CONTEXT_FIELD_CHARACTERS)
+                    .collect()
+            })
+        };
+        Self {
+            context: SourceContext {
+                application_id: bounded(&context.application_id),
+                executable_name: bounded(&context.executable_name),
+                window_title: bounded(&context.window_title),
+                site_url: bounded(&context.site_url),
+                document_name: bounded(&context.document_name),
+                nearby_text: None,
+                domain: bounded(&context.domain),
+                partial: context.partial,
+            },
+            nearby_text: context.nearby_text.as_deref().unwrap_or_default(),
+            glossary,
+            source,
+            target,
+        }
+    }
+
+    fn translate(
+        &self,
+        model: &mut impl StructuredModel,
+        blocks: &[ScreenTextBlock],
+        on_block: &mut dyn FnMut(&TranslatedScreenBlock) -> bool,
+    ) -> Result<Vec<TranslatedScreenBlock>> {
+        let ranges = greedy_structured_ranges(blocks, |candidate| {
+            model.request_fits(&self.messages(candidate, &self.context)?)
+        })?;
+        let mut translated = Vec::with_capacity(blocks.len());
+        for range in ranges {
+            translated.extend(self.translate_group(
+                model,
+                &blocks[range],
+                MAX_INCOMPLETE_SPLIT_DEPTH,
+                on_block,
+            )?);
+        }
+        Ok(translated)
+    }
+
+    /// Translates blocks in one request, or in smaller ones when the request or
+    /// its answer turns out to be too long.
+    fn translate_group(
+        &self,
+        model: &mut impl StructuredModel,
+        group: &[ScreenTextBlock],
+        splits_left: u8,
+        on_block: &mut dyn FnMut(&TranslatedScreenBlock) -> bool,
+    ) -> Result<Vec<TranslatedScreenBlock>> {
+        let started = Instant::now();
+        let context = self.fitting_context(group, |context| {
+            model.request_fits(&self.messages(group, context)?)
+        })?;
+        let request_fits = context.is_some();
+        let response = match context {
+            Some(context) => match model.complete(self.messages(group, &context)?, None) {
+                Err(error) if error.is::<TranslationIncomplete>() => None,
+                response => Some(response?),
+            },
+            None => None,
+        };
+        let Some(response) = response else {
+            let [block] = group else {
+                let (first, second) = group.split_at(group.len() / 2);
+                let mut translated = self.translate_group(model, first, splits_left, on_block)?;
+                translated.extend(self.translate_group(model, second, splits_left, on_block)?);
+                return Ok(translated);
+            };
+            // A model can run on without end on any text, so only a bounded
+            // number of divisions follows an unfinished answer.
+            let splits_left = if request_fits {
+                splits_left.checked_sub(1)
+            } else {
+                Some(splits_left)
+            };
+            return Ok(vec![match splits_left {
+                Some(splits_left) => self.translate_divided(model, block, splits_left, on_block)?,
+                None => limited_screen_block(block),
+            }]);
+        };
+        eprintln!(
+            "screen_translation_group_response rows={} elapsed_ms={}",
+            group.len(),
+            started.elapsed().as_millis()
+        );
+        recover_structured_response_streaming(
+            &response,
+            group,
+            self.target,
+            |block, feedback| {
+                // Transport failures never start another repair.
+                let messages = |context: &SourceContext, feedback: &StructuredRecoveryFeedback| {
+                    structured_recovery_messages(
+                        block,
+                        context,
+                        self.glossary,
+                        self.source,
+                        self.target,
+                        feedback,
+                    )
+                };
+                // The rejected candidate explains the correction, so the nearby
+                // text gives up its room first.
+                let context = self
+                    .fitting_context(std::slice::from_ref(block), |context| {
+                        model.request_fits(&messages(context, feedback)?)
+                    })?
+                    .unwrap_or_else(|| self.context.clone());
+                let messages = budgeted_recovery_messages(
+                    feedback,
+                    |feedback| messages(&context, feedback),
+                    |messages| model.request_fits(messages),
+                )?;
+                let alignment_sent = recovery_request_uses_alignment(&messages)?;
+                model
+                    .complete(messages, Some(feedback.attempt))
+                    .map(|text| StructuredRecoveryResponse {
+                        text,
+                        alignment_sent,
+                    })
+            },
+            on_block,
+        )
+    }
+
+    /// Translates a block that is too long for one request piece by piece and
+    /// returns it as the one block that it is on the screen.
+    fn translate_divided(
+        &self,
+        model: &mut impl StructuredModel,
+        block: &ScreenTextBlock,
+        splits_left: u8,
+        on_block: &mut dyn FnMut(&TranslatedScreenBlock) -> bool,
+    ) -> Result<TranslatedScreenBlock> {
+        let characters = block.source_text.chars().count();
+        if characters < MIN_DIVISIBLE_BLOCK_CHARACTERS {
+            return Ok(limited_screen_block(block));
+        }
+        let mut text = String::with_capacity(block.source_text.len());
+        for piece in split_at_natural_boundaries(&block.source_text, characters.div_ceil(2)) {
+            let body = piece.trim();
+            if !body.is_empty() {
+                let part = ScreenTextBlock {
+                    source_text: body.to_owned(),
+                    ..block.clone()
+                };
+                let translated = self
+                    .translate_group(model, std::slice::from_ref(&part), splits_left, &mut |_| {
+                        true
+                    })?
+                    .remove(0);
+                if translated.completion != BlockCompletion::Completed {
+                    return Ok(translated);
+                }
+                text.push_str(&piece[..piece.len() - piece.trim_start().len()]);
+                text.push_str(translated.translated_text.trim());
+            }
+            text.push_str(piece_separator(&piece, self.target));
+        }
+        let text = text.trim().to_owned();
+        if let Err(error) = validate_structured_text(block, &text, self.target) {
+            return Ok(TranslatedScreenBlock {
+                block_id: block.block_id.clone(),
+                translated_text: String::new(),
+                completion: BlockCompletion::Failed,
+                failure_message: Some(format!("translation validation failed ({error})")),
+            });
+        }
+        let translated = TranslatedScreenBlock {
+            block_id: block.block_id.clone(),
+            translated_text: text,
+            completion: BlockCompletion::Completed,
+            failure_message: None,
+        };
+        if !on_block(&translated) {
+            return Err(TranslationCancelled.into());
+        }
+        Ok(translated)
+    }
+
+    fn messages(
+        &self,
+        group: &[ScreenTextBlock],
+        context: &SourceContext,
+    ) -> Result<(String, String)> {
+        structured_translation_messages(group, context, self.glossary, self.source, self.target)
+    }
+
+    /// The context with as much of the text around the group as the request has
+    /// room for. `None` means that the group does not fit even without it.
+    fn fitting_context(
+        &self,
+        group: &[ScreenTextBlock],
+        fits: impl Fn(&SourceContext) -> Result<bool>,
+    ) -> Result<Option<SourceContext>> {
+        let position = group
+            .first()
+            .and_then(|block| self.nearby_text.find(block.source_text.trim()))
+            .unwrap_or(0);
+        let mut bytes = self.nearby_text.len().min(MAX_REQUEST_NEARBY_BYTES);
+        loop {
+            let nearby = excerpt_around(self.nearby_text, position, bytes);
+            let context = SourceContext {
+                nearby_text: (!nearby.is_empty()).then(|| nearby.to_owned()),
+                ..self.context.clone()
+            };
+            if fits(&context)? {
+                return Ok(Some(context));
+            }
+            if nearby.is_empty() {
+                return Ok(None);
+            }
+            bytes /= 2;
+            if bytes < MIN_REQUEST_NEARBY_BYTES {
+                bytes = 0;
+            }
+        }
+    }
+}
+
+fn limited_screen_block(block: &ScreenTextBlock) -> TranslatedScreenBlock {
+    TranslatedScreenBlock {
+        block_id: block.block_id.clone(),
+        translated_text: String::new(),
+        completion: BlockCompletion::LimitReached,
+        failure_message: Some(TranslationIncomplete.to_string()),
+    }
+}
+
+/// At most `bytes` bytes of the text around `position`.
+fn excerpt_around(text: &str, position: usize, bytes: usize) -> &str {
+    let mut start = position.saturating_sub(bytes / 2);
+    let mut end = start.saturating_add(bytes);
+    if end >= text.len() {
+        end = text.len();
+        start = end.saturating_sub(bytes);
+    }
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    while end > start && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[start..end.max(start)]
+}
+
+/// The white space that ends a piece of divided text. Chinese and Japanese end
+/// a sentence without one, but most target languages need it.
+fn piece_separator(piece: &str, target: TranslationLanguage) -> &str {
+    let separator = &piece[piece.trim_end().len()..];
+    if separator.is_empty()
+        && piece.ends_with(['。', '！', '？', '；'])
+        && !matches!(
+            target,
+            TranslationLanguage::ChineseSimplified
+                | TranslationLanguage::ChineseTraditional
+                | TranslationLanguage::Japanese
+        )
+    {
+        return " ";
+    }
+    separator
 }
 
 fn validate_structured_text(
@@ -2290,6 +2691,7 @@ fn recover_structured_response_streaming(
         }
         let feedback = &mut feedbacks[index];
         let mut restorable_candidate = None;
+        let mut limit_reached = false;
         for attempt in 1..=2 {
             feedback.attempt = attempt;
             if feedback.reason == StructuredValidationFailure::MixedScriptToken {
@@ -2299,9 +2701,21 @@ fn recover_structured_response_streaming(
                 "screen_translation_recovery attempt={attempt} validation={}",
                 feedback.reason
             );
-            let response = retry_one(block, feedback).with_context(|| {
-                format!("structured translation recovery failed after: {initial_error:#}")
-            })?;
+            let response = match retry_one(block, feedback) {
+                Err(error)
+                    if error.is::<RecoveryBudgetExceeded>()
+                        || error.is::<TranslationIncomplete>() =>
+                {
+                    eprintln!(
+                        "screen_translation_recovery attempt={attempt} completed=false limit_reached=true"
+                    );
+                    limit_reached = true;
+                    break;
+                }
+                response => response.with_context(|| {
+                    format!("structured translation recovery failed after: {initial_error:#}")
+                })?,
+            };
             let validation = validate_structured_response(
                 &response.text,
                 std::slice::from_ref(block),
@@ -2372,6 +2786,9 @@ fn recover_structured_response_streaming(
             }
             eprintln!("screen_translation_recovery source_words_restored=true");
             recovered[index] = Some(output);
+        }
+        if recovered[index].is_none() && limit_reached {
+            recovered[index] = Some(limited_screen_block(block));
         }
         if recovered[index].is_none() {
             recovered[index] = Some(TranslatedScreenBlock {
@@ -2515,6 +2932,38 @@ fn mask_protected_values(text: &str) -> Option<MaskedText> {
         text: masked,
         values,
     })
+}
+
+/// Repeats a finished translation that changed protected values, this time with
+/// markers in their place.
+///
+/// Returns the corrected text, if any, and the number of backend requests.
+/// Only a cancelled request is an error: the caller already has a translation,
+/// and a failed or late second pass must not discard it.
+fn retry_with_masked_values(
+    source: &str,
+    should_continue: &dyn Fn() -> bool,
+    translate: impl FnOnce(&str) -> Result<PlannedTranslation>,
+) -> Result<(Option<String>, u32)> {
+    let Some(masked) = mask_protected_values(source) else {
+        return Ok((None, 0));
+    };
+    let retry = translate(&masked.text);
+    if !should_continue() {
+        return Err(TranslationCancelled.into());
+    }
+    match retry {
+        Ok(retry) => Ok((
+            masked
+                .restore(&retry.text)
+                .filter(|restored| protected_values_match(source, restored)),
+            retry.backend_request_count,
+        )),
+        Err(_) => {
+            eprintln!("translation_protected_values retry=failed kept=first_translation");
+            Ok((None, 0))
+        }
+    }
 }
 
 /// Keep only established standalone abbreviations and short model identifiers.
@@ -6336,6 +6785,320 @@ mod tests {
             "monotonic capacity probing should be logarithmic, got {} calls",
             probes.get()
         );
+    }
+
+    /// Translates "word" and copies everything else. The budget counts the
+    /// bytes of the user message.
+    struct FakeScreenModel {
+        budget: usize,
+        requests: std::cell::RefCell<Vec<serde_json::Value>>,
+    }
+
+    impl FakeScreenModel {
+        fn new(budget: usize) -> Self {
+            Self {
+                budget,
+                requests: std::cell::RefCell::default(),
+            }
+        }
+    }
+
+    impl super::StructuredModel for FakeScreenModel {
+        fn request_fits(&self, messages: &(String, String)) -> anyhow::Result<bool> {
+            Ok(messages.1.len() <= self.budget)
+        }
+
+        fn complete(
+            &mut self,
+            messages: (String, String),
+            correction: Option<u8>,
+        ) -> anyhow::Result<String> {
+            assert!(messages.1.len() <= self.budget, "an oversized request");
+            let request: serde_json::Value = serde_json::from_str(&messages.1)?;
+            let blocks = request["blocks"].as_array().unwrap().clone();
+            self.requests.borrow_mut().push(request);
+            let mut translations = Vec::new();
+            for block in blocks {
+                let source = block["source_text"].as_str().unwrap();
+                if source.contains("endless") {
+                    return Err(super::TranslationIncomplete.into());
+                }
+                let mut text = source.replace("word", "слово");
+                if source.contains("invalid") && correction.is_none() {
+                    text.push_str(" 99");
+                }
+                translations.push(serde_json::json!({
+                    "block_id": block["block_id"],
+                    "translated_text": text,
+                }));
+            }
+            Ok(serde_json::json!({ "translations": translations }).to_string())
+        }
+    }
+
+    fn screen_blocks(texts: &[String]) -> (Vec<ScreenTextBlock>, SourceContext) {
+        let rect = PhysicalRect {
+            x: 1_234,
+            y: 1_234,
+            width: 1_234,
+            height: 1_234,
+        };
+        let blocks = texts
+            .iter()
+            .enumerate()
+            .map(|(index, text)| ScreenTextBlock {
+                block_id: ScreenBlockId::from(format!("screen-block-{index:04}")),
+                source_text: text.clone(),
+                bounds: rect,
+                quad: None,
+                fragment_quads: Vec::new(),
+                fragments: vec![rect; 8],
+                confidence_milli: 900,
+                ocr_readings_disagree: false,
+            })
+            .collect();
+        let context = SourceContext {
+            window_title: Some("title ".repeat(2_000)),
+            nearby_text: Some(texts.join("\n")),
+            ..SourceContext::default()
+        };
+        (blocks, context)
+    }
+
+    fn translate_fake_screen(
+        model: &mut FakeScreenModel,
+        blocks: &[ScreenTextBlock],
+        context: &SourceContext,
+        glossary: &[GlossaryEntry],
+    ) -> (Vec<rust_protocol::TranslatedScreenBlock>, Vec<String>) {
+        let mut published = Vec::new();
+        let output = super::StructuredDocument::new(
+            context,
+            glossary,
+            TranslationLanguage::English,
+            TranslationLanguage::Russian,
+        )
+        .translate(model, blocks, &mut |block| {
+            published.push(block.block_id.as_str().to_owned());
+            true
+        })
+        .unwrap();
+        assert_eq!(
+            output
+                .iter()
+                .map(|block| &block.block_id)
+                .collect::<Vec<_>>(),
+            blocks
+                .iter()
+                .map(|block| &block.block_id)
+                .collect::<Vec<_>>()
+        );
+        (output, published)
+    }
+
+    #[test]
+    fn dense_capture_is_translated_with_the_nearby_text_that_fits() {
+        let texts = (0..60)
+            .map(|index| format!("Row {index} has a word and then one more word in it"))
+            .collect::<Vec<_>>();
+        let (blocks, context) = screen_blocks(&texts);
+        let glossary = ["Row 7 has", "a word", "absent"].map(|phrase| GlossaryEntry {
+            entry_id: GlossaryEntryId::from(phrase),
+            source_phrase: phrase.to_owned(),
+            approved_translation: format!("term {phrase}"),
+            source_language: TranslationLanguage::English,
+            target_language: TranslationLanguage::Russian,
+            examples: vec!["private example".to_owned()],
+            context: context.clone(),
+            origin: GlossaryOrigin::Confirmed,
+            created_unix_ms: 1,
+            updated_unix_ms: 1,
+        });
+        assert!(context.nearby_text.as_ref().unwrap().len() > 2_000);
+        let mut model = FakeScreenModel::new(2_000);
+
+        let (output, published) = translate_fake_screen(&mut model, &blocks, &context, &glossary);
+
+        for (source, translated) in texts.iter().zip(&output) {
+            assert_eq!(translated.completion, BlockCompletion::Completed);
+            assert_eq!(translated.translated_text, source.replace("word", "слово"));
+        }
+        assert_eq!(published.len(), blocks.len());
+        let requests = model.requests.borrow();
+        assert_eq!(requests.len(), 15, "four rows still share one request");
+        for (index, request) in requests.iter().enumerate() {
+            assert_eq!(
+                request["blocks"][0],
+                serde_json::json!({
+                    "block_id": format!("screen-block-{:04}", index * 4),
+                    "source_text": texts[index * 4],
+                })
+            );
+            let nearby = request["context"]["nearby_text"].as_str().unwrap();
+            assert!(nearby.contains(&texts[index * 4]), "{nearby}");
+            let terms = request["glossary"].as_array().unwrap();
+            assert_eq!(terms.len(), if index == 1 { 2 } else { 1 });
+            assert_eq!(
+                terms.last().unwrap(),
+                &serde_json::json!({
+                    "source_phrase": "a word",
+                    "approved_translation": "term a word",
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_block_longer_than_one_request_is_divided_and_returned_as_one_block() {
+        let long = (0..80)
+            .map(|index| format!("Sentence {index} has a word."))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let texts = ["First word".to_owned(), long, "Last word".to_owned()];
+        let (blocks, context) = screen_blocks(&texts);
+        assert!(texts[1].len() > 1_000);
+        let mut model = FakeScreenModel::new(1_000);
+
+        let (output, published) = translate_fake_screen(&mut model, &blocks, &context, &[]);
+
+        for (source, translated) in texts.iter().zip(&output) {
+            assert_eq!(translated.completion, BlockCompletion::Completed);
+            assert_eq!(translated.translated_text, source.replace("word", "слово"));
+        }
+        assert_eq!(
+            published,
+            [
+                "screen-block-0000",
+                "screen-block-0001",
+                "screen-block-0002"
+            ]
+        );
+        assert!(model.requests.borrow().len() > 3);
+    }
+
+    #[test]
+    fn a_block_without_a_finished_answer_does_not_stop_the_rest_of_the_capture() {
+        let unbroken = "x".repeat(5_000);
+        let texts = [
+            "First word".to_owned(),
+            "An endless word that the model never finishes, however it is divided. ".repeat(3)
+                + "endless",
+            "Second word".to_owned(),
+            "Third word".to_owned(),
+            unbroken,
+            "Last word".to_owned(),
+        ];
+        let (blocks, context) = screen_blocks(&texts);
+        let mut model = FakeScreenModel::new(1_000);
+
+        let (output, published) = translate_fake_screen(&mut model, &blocks, &context, &[]);
+
+        for index in [0, 2, 3, 5] {
+            assert_eq!(output[index].completion, BlockCompletion::Completed);
+        }
+        assert_eq!(output[1].completion, BlockCompletion::LimitReached);
+        assert!(output[1].translated_text.is_empty());
+        assert_eq!(output[4].completion, BlockCompletion::Completed);
+        assert_eq!(output[4].translated_text, texts[4]);
+        assert!(!published.contains(&"screen-block-0001".to_owned()));
+        assert_eq!(published.len(), 5);
+    }
+
+    #[test]
+    fn a_correction_that_does_not_fit_fails_only_its_own_block() {
+        let texts = [
+            format!("An invalid word {}", "and more text ".repeat(12)),
+            "Last word".to_owned(),
+        ];
+        let (blocks, context) = screen_blocks(&texts);
+        let document = super::StructuredDocument::new(
+            &context,
+            &[],
+            TranslationLanguage::English,
+            TranslationLanguage::Russian,
+        );
+        let request = document.messages(&blocks[..1], &document.context).unwrap();
+        // The first request of the long row fits, its correction does not.
+        let mut model = FakeScreenModel::new(request.1.len());
+
+        let (output, published) = translate_fake_screen(&mut model, &blocks, &context, &[]);
+
+        assert_eq!(output[0].completion, BlockCompletion::LimitReached);
+        assert_eq!(output[1].completion, BlockCompletion::Completed);
+        assert_eq!(published, ["screen-block-0001"]);
+    }
+
+    #[test]
+    fn nearby_excerpts_never_cut_a_character() {
+        let text = "Привет, мир и всё остальное";
+        for position in 0..text.len() {
+            for bytes in 0..=text.len() {
+                assert!(super::excerpt_around(text, position, bytes).len() <= bytes);
+            }
+        }
+        assert_eq!(super::excerpt_around(text, 0, text.len()), text);
+    }
+
+    #[test]
+    fn divided_text_keeps_the_white_space_that_the_target_language_needs() {
+        use TranslationLanguage::{English, Japanese};
+        assert_eq!(super::piece_separator("One. ", English), " ");
+        assert_eq!(super::piece_separator("一。", English), " ");
+        assert_eq!(super::piece_separator("一。", Japanese), "");
+        assert_eq!(super::piece_separator("https://exam", English), "");
+    }
+
+    #[test]
+    fn a_failed_masked_retry_keeps_the_finished_translation_unless_cancelled() {
+        let planned = |text: &str| super::PlannedTranslation {
+            text: text.to_owned(),
+            first_token_duration_ms: 1,
+            backend_request_count: 2,
+            tokenize_duration_ms: 0,
+            chunk_count: 1,
+        };
+        let source = "Meet at 18:30";
+        for failure in [
+            anyhow::anyhow!("the backend stopped"),
+            super::TranslationIncomplete.into(),
+            // The runtime reports a passed deadline this way.
+            super::TranslationCancelled.into(),
+        ] {
+            assert_eq!(
+                super::retry_with_masked_values(source, &|| true, |_| Err(failure)).unwrap(),
+                (None, 0)
+            );
+        }
+        assert_eq!(
+            super::retry_with_masked_values(source, &|| true, |masked| {
+                assert_eq!(masked, "Meet at [1]");
+                Ok(planned("Встреча в [1]"))
+            })
+            .unwrap(),
+            (Some("Встреча в 18:30".to_owned()), 2)
+        );
+        assert_eq!(
+            super::retry_with_masked_values(source, &|| true, |_| Ok(planned("Встреча"))).unwrap(),
+            (None, 2)
+        );
+        assert!(
+            super::retry_with_masked_values(source, &|| false, |_| Ok(planned("Встреча в [1]")))
+                .unwrap_err()
+                .is::<super::TranslationCancelled>()
+        );
+    }
+
+    #[test]
+    fn the_time_limit_grows_only_for_long_texts() {
+        let limit = super::translation_operation_timeout;
+        assert_eq!(limit(0), super::TRANSLATION_OPERATION_TIMEOUT);
+        assert_eq!(limit(4_000), super::TRANSLATION_OPERATION_TIMEOUT);
+        assert_eq!(limit(14_000), super::Duration::from_secs(420));
+        assert_eq!(
+            limit(super::MAX_INPUT_CHARACTERS),
+            super::Duration::from_secs(960)
+        );
+        assert_eq!(limit(usize::MAX), super::Duration::from_secs(960));
     }
 
     #[test]

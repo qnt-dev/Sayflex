@@ -6,14 +6,14 @@ import { Theme } from "overlay_theme.slint";
 // them apart is what lets each be judged on its own terms.
 import { SettingsWindow } from "settings.slint";
 import { SupportWindow } from "support.slint";
-import { ModelRow, ProviderRow, HistoryRow, GlossaryRow, HotkeyRow, ResourceRow } from "rows.slint";
+import { ModelRow, ProviderRow, HistoryRow, GlossaryRow, WordRow, FileTranscriptRow, HotkeyRow, ResourceRow } from "rows.slint";
 import { Fact } from "parts.slint";
 import { MenuOption, RowAction } from "controls.slint";
 import { Sheet } from "sheet.slint";
 import { RecordingVisual, SlateLine } from "recording_visual.slint";
 import { ScreenBlockOverlay, ScreenConnectorOverlay, ScreenRouteCapabilities, ScreenOcrRowClip, ScreenSplitBoundary, ScreenImageExportWindow, ScreenTranslationPreviewWindow, ScreenTranslationWindow } from "screen_translation.slint";
 
-export { Theme, SettingsWindow, SupportWindow, ModelRow, ProviderRow, HistoryRow, GlossaryRow, HotkeyRow, ResourceRow, Fact, MenuOption, SlateLine, ScreenBlockOverlay, ScreenConnectorOverlay, ScreenRouteCapabilities, ScreenOcrRowClip, ScreenSplitBoundary, ScreenImageExportWindow, ScreenTranslationPreviewWindow, ScreenTranslationWindow }
+export { Theme, SettingsWindow, SupportWindow, ModelRow, ProviderRow, HistoryRow, GlossaryRow, WordRow, FileTranscriptRow, HotkeyRow, ResourceRow, Fact, MenuOption, SlateLine, ScreenBlockOverlay, ScreenConnectorOverlay, ScreenRouteCapabilities, ScreenOcrRowClip, ScreenSplitBoundary, ScreenImageExportWindow, ScreenTranslationPreviewWindow, ScreenTranslationWindow }
 
 export struct TranslationPair {
     source: string,
@@ -498,8 +498,120 @@ export component ActionPalette inherits Window {
     }
 }
 
-// Shown when a dictation could not be inserted. It never takes the keyboard
-// focus: the user can click into the field they want and then press Insert.
+// A short message over other applications. It never takes the keyboard focus.
+component NoticeCard inherits Rectangle {
+    in property <string> title;
+    in property <string> reason;
+    in property <string> preview;
+    in property <length> preview-height: 44px;
+    in property <string> mark: "×";
+    in property <color> mark-color: #ee7775;
+    in property <length> mark-size: 23px;
+    in property <bool> prepared: false;
+
+    border-radius: 12px;
+    background: #17181a;
+    drop-shadow-offset-y: 4px;
+    drop-shadow-blur: 10px;
+    drop-shadow-color: #00000066;
+    opacity: root.prepared ? 1 : 0;
+
+    VerticalLayout {
+        padding: 20px;
+        spacing: 6px;
+
+        HorizontalLayout {
+            height: 23px;
+            vertical-stretch: 0;
+            spacing: 10px;
+
+            Text {
+                width: 14px;
+                text: root.mark;
+                color: root.mark-color;
+                font-size: root.mark-size;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            Text {
+                text: root.title;
+                color: Theme.text;
+                font-size: 18px;
+                font-weight: 720;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+        }
+
+        Text {
+            min-height: 17px;
+            max-height: 38px;
+            vertical-stretch: 0;
+            text: root.reason;
+            color: Theme.text-muted;
+            font-size: 13px;
+            wrap: word-wrap;
+            overflow: elide;
+            vertical-alignment: top;
+            accessible-role: text;
+        }
+
+        if root.preview != "": HorizontalLayout {
+            height: root.preview-height;
+            vertical-stretch: 0;
+            spacing: 12px;
+
+            Rectangle {
+                width: 2px;
+                border-radius: 1px;
+                background: #77797c;
+            }
+            Text {
+                max-width: 420px;
+                text: root.preview;
+                color: Theme.text;
+                font-size: 16px;
+                wrap: word-wrap;
+                overflow: elide;
+                vertical-alignment: top;
+                accessible-role: text;
+            }
+        }
+
+        Rectangle { vertical-stretch: 1; }
+
+        HorizontalLayout {
+            height: 34px;
+            vertical-stretch: 0;
+            spacing: 10px;
+            alignment: start;
+
+            @children
+        }
+    }
+}
+
+component NoticePrimaryButton inherits ActionButton {
+    width: max(102px, self.natural-width);
+    border-width: 0px;
+    accent: true;
+    accent-fill: #efeff0;
+    accent-hover: #ffffff;
+    accent-pressed: #d3d4d6;
+}
+
+component NoticeCloseButton inherits ActionButton {
+    width: max(79px, self.natural-width);
+    label: @tr("Close");
+    border-width: 0px;
+    label-color: Theme.text-muted;
+    fill: transparent;
+    hover-fill: #28292b;
+    pressed-fill: #222325;
+}
+
+// Shown when a dictation could not be inserted. The user can click into the
+// field they want and then press Insert.
 export component InsertionNotice inherits Window {
     title: @tr("Text was not inserted");
     icon: @image-url("../assets/tray-icon.svg");
@@ -520,118 +632,180 @@ export component InsertionNotice inherits Window {
 
     hover := TouchArea { }
 
-    Rectangle {
+    NoticeCard {
+        // Room for the shadow.
         x: 11px;
         y: 9px;
         width: parent.width - 22px;
         height: parent.height - 30px;
-        border-radius: 12px;
-        background: #17181a;
-        drop-shadow-offset-y: 4px;
-        drop-shadow-blur: 10px;
-        drop-shadow-color: #00000066;
-        opacity: root.prepared ? 1 : 0;
+        title: root.title;
+        reason: root.reason;
+        preview: root.preview;
+        prepared: root.prepared;
 
-        VerticalLayout {
-            padding: 20px;
-            spacing: 6px;
+        NoticePrimaryButton {
+            label: @tr("Insert");
+            clicked => { root.insert(); }
+        }
+        ActionButton {
+            width: max(116px, self.natural-width);
+            label: @tr("Copy");
+            border-width: 0px;
+            fill: #2a2b2e;
+            hover-fill: #38393c;
+            pressed-fill: #222325;
+            clicked => { root.copy(); }
+        }
+        NoticeCloseButton {
+            clicked => { root.dismiss(); }
+        }
+    }
+}
 
-            HorizontalLayout {
-                height: 23px;
-                vertical-stretch: 0;
-                spacing: 10px;
+// Shown while a recording gets no sound at all, and after one that got none.
+export component MicrophoneNotice inherits Window {
+    title: @tr("The microphone is silent");
+    icon: @image-url("../assets/tray-icon.svg");
+    width: 580px;
+    height: 182px;
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    default-font-family: "Segoe UI Variable Text";
 
-                Text {
-                    width: 14px;
-                    text: "×";
-                    color: #ee7775;
-                    font-size: 23px;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-                Text {
-                    text: @tr("Text was not inserted");
-                    color: Theme.text;
-                    font-size: 18px;
-                    font-weight: 720;
-                    overflow: elide;
-                    vertical-alignment: center;
-                }
-            }
+    in property <string> reason;
+    in-out property <bool> prepared: false;
+    out property <bool> hovered: hover.has-hover;
+    callback open-settings();
+    callback dismiss();
 
-            Text {
-                min-height: 17px;
-                max-height: 38px;
-                vertical-stretch: 0;
-                text: root.reason;
-                color: Theme.text-muted;
-                font-size: 13px;
-                wrap: word-wrap;
-                overflow: elide;
-                vertical-alignment: top;
-                accessible-role: text;
-            }
+    hover := TouchArea { }
 
-            if root.preview != "": HorizontalLayout {
-                height: 44px;
-                vertical-stretch: 0;
-                spacing: 12px;
+    NoticeCard {
+        // Room for the shadow.
+        x: 11px;
+        y: 9px;
+        width: parent.width - 22px;
+        height: parent.height - 30px;
+        title: root.title;
+        reason: root.reason;
+        prepared: root.prepared;
 
-                Rectangle {
-                    width: 2px;
-                    border-radius: 1px;
-                    background: #77797c;
-                }
-                Text {
-                    max-width: 420px;
-                    text: root.preview;
-                    color: Theme.text;
-                    font-size: 16px;
-                    wrap: word-wrap;
-                    overflow: elide;
-                    vertical-alignment: top;
-                    accessible-role: text;
-                }
-            }
+        NoticePrimaryButton {
+            label: @tr("Sound settings");
+            clicked => { root.open-settings(); }
+        }
+        NoticeCloseButton {
+            clicked => { root.dismiss(); }
+        }
+    }
+}
 
-            Rectangle { vertical-stretch: 1; }
+// A sentence about an operation that runs or ended without a result.
+export component MessageNotice inherits Window {
+    title: root.heading;
+    icon: @image-url("../assets/tray-icon.svg");
+    width: 580px;
+    height: 182px;
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    default-font-family: "Segoe UI Variable Text";
 
-            HorizontalLayout {
-                height: 34px;
-                vertical-stretch: 0;
-                spacing: 10px;
-                alignment: start;
+    in property <string> heading;
+    in property <string> reason;
+    in property <bool> working: false;
+    in property <string> primary-label;
+    in-out property <bool> prepared: false;
+    out property <bool> hovered: hover.has-hover;
+    callback primary();
+    callback dismiss();
 
-                ActionButton {
-                    width: max(102px, self.natural-width);
-                    label: @tr("Insert");
-                    border-width: 0px;
-                    accent: true;
-                    accent-fill: #efeff0;
-                    accent-hover: #ffffff;
-                    accent-pressed: #d3d4d6;
-                    clicked => { root.insert(); }
-                }
-                ActionButton {
-                    width: max(116px, self.natural-width);
-                    label: @tr("Copy");
-                    border-width: 0px;
-                    fill: #2a2b2e;
-                    hover-fill: #38393c;
-                    pressed-fill: #222325;
-                    clicked => { root.copy(); }
-                }
-                ActionButton {
-                    width: max(79px, self.natural-width);
-                    label: @tr("Close");
-                    border-width: 0px;
-                    label-color: Theme.text-muted;
-                    fill: transparent;
-                    hover-fill: #28292b;
-                    pressed-fill: #222325;
-                    clicked => { root.dismiss(); }
-                }
-            }
+    hover := TouchArea { }
+
+    NoticeCard {
+        // Room for the shadow.
+        x: 11px;
+        y: 9px;
+        width: parent.width - 22px;
+        height: parent.height - 30px;
+        title: root.heading;
+        reason: root.reason;
+        mark: root.working ? "…" : "×";
+        mark-color: root.working ? Theme.text-muted : #ee7775;
+        prepared: root.prepared;
+
+        if root.primary-label != "": NoticePrimaryButton {
+            label: root.primary-label;
+            clicked => { root.primary(); }
+        }
+        if root.primary-label != "": NoticeCloseButton {
+            clicked => { root.dismiss(); }
+        }
+        // Alone in the row, so it needs an edge of its own.
+        if root.primary-label == "": ActionButton {
+            width: max(102px, self.natural-width);
+            label: root.working ? @tr("Cancel") : @tr("Close");
+            border-width: 0px;
+            fill: #2a2b2e;
+            hover-fill: #38393c;
+            pressed-fill: #222325;
+            clicked => { root.dismiss(); }
+        }
+    }
+}
+
+// The rewritten text when it could not go straight into the field.
+export component RewriteNotice inherits Window {
+    title: @tr("The text is rewritten");
+    icon: @image-url("../assets/tray-icon.svg");
+    width: 580px;
+    height: 330px;
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    default-font-family: "Segoe UI Variable Text";
+
+    in property <string> reason;
+    in property <string> preview;
+    in-out property <bool> prepared: false;
+    out property <bool> hovered: hover.has-hover;
+    callback insert();
+    callback copy();
+    callback dismiss();
+
+    hover := TouchArea { }
+
+    NoticeCard {
+        // Room for the shadow.
+        x: 11px;
+        y: 9px;
+        width: parent.width - 22px;
+        height: parent.height - 30px;
+        title: root.title;
+        reason: root.reason;
+        preview: root.preview;
+        preview-height: 142px;
+        mark: "✓";
+        mark-size: 16px;
+        mark-color: #7fc99a;
+        prepared: root.prepared;
+
+        NoticePrimaryButton {
+            label: @tr("Insert");
+            clicked => { root.insert(); }
+        }
+        ActionButton {
+            width: max(116px, self.natural-width);
+            label: @tr("Copy");
+            border-width: 0px;
+            fill: #2a2b2e;
+            hover-fill: #38393c;
+            pressed-fill: #222325;
+            clicked => { root.copy(); }
+        }
+        NoticeCloseButton {
+            clicked => { root.dismiss(); }
         }
     }
 }
@@ -1853,7 +2027,9 @@ export component AppTray inherits SystemTrayIcon {
     callback open-settings();
     callback open-translator();
     callback copy-last();
+    callback open-update();
     callback quit-requested();
+    in property <bool> update-known: false;
 
     clicked => {
         root.open-settings();
@@ -1879,6 +2055,12 @@ export component AppTray inherits SystemTrayIcon {
             }
         }
         MenuSeparator {}
+        if root.update-known : MenuItem {
+            title: @tr("New version…");
+            activated => {
+                root.open-update();
+            }
+        }
         MenuItem {
             title: @tr("Quit");
             activated => {

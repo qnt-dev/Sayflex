@@ -15,13 +15,24 @@ use crate::{
     request::{PlanError, RequestPlan, plan_batch_request},
 };
 
-/// The whole walk, however many providers it touches.
+/// The whole walk for a short text, however many providers it touches.
 pub const TOTAL_DEADLINE: Duration = Duration::from_secs(12);
-/// No single service holds up the rest of the list for longer than this.
+/// No single service holds up the rest of the list for longer than this on a
+/// short text.
 pub const PER_PROVIDER_LIMIT: Duration = Duration::from_secs(6);
+/// Texts up to this length keep the limits above.
+const SHORT_TEXT_CHARACTERS: usize = 2_000;
+const MAX_EXTRA_PROVIDER_TIME: Duration = Duration::from_secs(20);
 /// Below this there is no point starting another request; the answer would
 /// arrive after the deadline it was meant to beat.
 const MINIMUM_BUDGET: Duration = Duration::from_millis(700);
+
+/// Time that a service needs beyond the short-text limit.
+fn extra_provider_time(characters: usize) -> Duration {
+    // Allow half a second per thousand extra characters.
+    let extra_ms = characters.saturating_sub(SHORT_TEXT_CHARACTERS) as u64 / 2;
+    Duration::from_millis(extra_ms).min(MAX_EXTRA_PROVIDER_TIME)
+}
 
 /// Somewhere to ask whether the user has given up waiting.
 pub trait CancelSignal {
@@ -211,7 +222,10 @@ impl Router {
         let mut results = vec![None; texts.len()];
         let mut pending = (0..texts.len()).collect::<Vec<_>>();
         let mut attempts = vec![Vec::new(); texts.len()];
-        let deadline = started + TOTAL_DEADLINE;
+        let extra = extra_provider_time(texts.iter().map(|text| text.chars().count()).sum());
+        let per_provider_limit = PER_PROVIDER_LIMIT + extra;
+        // Keep room for a second full attempt while bounding the whole walk.
+        let deadline = started + TOTAL_DEADLINE + extra * 2;
         let mut use_local = false;
 
         for id in candidates {
@@ -247,7 +261,8 @@ impl Router {
                 }
             };
 
-            let Some(budget) = remaining_budget(Instant::now(), deadline) else {
+            let Some(budget) = remaining_budget(Instant::now(), deadline, per_provider_limit)
+            else {
                 for &index in &pending {
                     attempts[index].push(Attempt {
                         provider: id.clone(),
@@ -364,9 +379,13 @@ fn redact(failure: ProviderFailure, secret: &str) -> ProviderFailure {
     }
 }
 
-fn remaining_budget(now: Instant, deadline: Instant) -> Option<Duration> {
+fn remaining_budget(
+    now: Instant,
+    deadline: Instant,
+    per_provider_limit: Duration,
+) -> Option<Duration> {
     let left = deadline.checked_duration_since(now)?;
-    (left >= MINIMUM_BUDGET).then(|| left.min(PER_PROVIDER_LIMIT))
+    (left >= MINIMUM_BUDGET).then(|| left.min(per_provider_limit))
 }
 
 #[cfg(test)]
@@ -842,6 +861,51 @@ mod tests {
 
         assert!(matches!(outcome, RouteOutcome::Cancelled { .. }));
         assert!(executor.seen.borrow().is_empty());
+    }
+
+    #[test]
+    fn only_a_long_text_gives_a_provider_more_time() {
+        struct Budgets(RefCell<Vec<Duration>>);
+        impl RequestExecutor for Budgets {
+            fn execute(
+                &self,
+                _: &RequestPlan,
+                budget: Duration,
+            ) -> Result<String, ProviderFailure> {
+                self.0.borrow_mut().push(budget);
+                Err(ProviderFailure::Timeout("fixture".into()))
+            }
+        }
+
+        let budgets = |characters: usize, elapsed: Duration| {
+            let executor = Budgets(RefCell::default());
+            Router::new(chain(&[ProviderId::DEEPL, ProviderId::AZURE])).translate(
+                Translation {
+                    text: &"я".repeat(characters),
+                    source: None,
+                    target: "en",
+                },
+                Instant::now() - elapsed,
+                &key,
+                &executor,
+                &|| false,
+            );
+            executor.0.into_inner()
+        };
+
+        let short = super::PER_PROVIDER_LIMIT;
+        assert_eq!(budgets(10, Duration::ZERO), [short; 2]);
+        assert_eq!(budgets(2_000, Duration::ZERO), [short; 2]);
+        assert!(budgets(2_000, super::TOTAL_DEADLINE).is_empty());
+
+        let long = Duration::from_secs(21);
+        assert_eq!(budgets(32_000, Duration::ZERO), [long; 2]);
+        assert_eq!(budgets(32_000, super::TOTAL_DEADLINE), [long; 2]);
+        assert!(budgets(32_000, super::TOTAL_DEADLINE + Duration::from_secs(30)).is_empty());
+        assert_eq!(
+            super::extra_provider_time(usize::MAX),
+            super::MAX_EXTRA_PROVIDER_TIME
+        );
     }
 
     #[test]

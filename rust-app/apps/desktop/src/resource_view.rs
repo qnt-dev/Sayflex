@@ -339,7 +339,8 @@ fn resource_residencies(
             .iter()
             .any(|model| model.catalog_id == *catalog_id)
     });
-    let speech_busy = state.indicator_session.is_some() || speech_installing;
+    let speech_busy =
+        state.indicator_session.is_some() || speech_installing || state.files.is_active();
     let translation_busy = !state.pending_translations.is_empty()
         || state.pending_text_action.is_some()
         || !state.pending_selection_captures.is_empty()
@@ -366,7 +367,14 @@ fn resource_residencies(
                 loaded: state.speech_loaded_model_id.is_some(),
                 busy: speech_busy,
                 releasing: state.speech_unloading,
-                protected: false,
+                protected: state.fast_release_previews
+                    && matches!(
+                        state.speech_backend_active,
+                        Some(
+                            crate::speech_backend::SpeechBackend::Cuda
+                                | crate::speech_backend::SpeechBackend::Vulkan
+                        )
+                    ),
             },
         ),
         (

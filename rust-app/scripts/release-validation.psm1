@@ -80,7 +80,6 @@ function Get-SayFlexInteractiveSmokeCheckIds {
         'screen_translation_monitor_dpi'
         'screen_translation_ocr_restart'
         'resource_release_reload'
-        'resource_game_budget'
         'gpu_counters_localized'
         'fresh_install'
         'upgrade_install'

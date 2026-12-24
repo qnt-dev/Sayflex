@@ -4,7 +4,10 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 #[cfg(windows)]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc, Mutex, PoisonError,
+    atomic::{AtomicU64, Ordering},
+};
 
 #[cfg(windows)]
 mod display_layout;
@@ -394,10 +397,13 @@ pub fn capture_with_fallback(
                 .map(|capture| capture.with_backend(CaptureBackendKind::Fallback))
         }
         Ok(capture) => Ok(capture.with_backend(CaptureBackendKind::Primary)),
-        Err(CaptureError::TemporaryUnavailable(_)) => fallback
+        // Windows refuses these on purpose; another method must not go around it.
+        Err(error @ (CaptureError::SecureDesktop | CaptureError::ProtectedContent)) => Err(error),
+        // A removed device, a driver reset or mirrored outputs stop only
+        // Desktop Duplication.
+        Err(_) => fallback
             .capture()
             .map(|capture| capture.with_backend(CaptureBackendKind::Fallback)),
-        Err(error) => Err(error),
     }
 }
 
@@ -407,23 +413,57 @@ pub use dxgi::DxgiDesktopCaptureBackend;
 pub use gdi::GdiDesktopCaptureBackend;
 
 #[cfg(windows)]
+const AVOID_HUNG_DXGI_FOR: Duration = Duration::from_secs(10 * 60);
+
+#[cfg(windows)]
 #[derive(Debug, Default)]
 pub struct WindowsDesktopCaptureBackend {
-    dxgi: DxgiDesktopCaptureBackend,
+    dxgi: Mutex<Arc<DxgiDesktopCaptureBackend>>,
+    /// Desktop Duplication hung. Until then the other method is asked at once.
+    dxgi_avoided_until: Mutex<Option<Instant>>,
     gdi: GdiDesktopCaptureBackend,
 }
 
 #[cfg(windows)]
 impl WindowsDesktopCaptureBackend {
+    /// Never waits for a running capture: that one replaces the frames itself.
     pub fn expire_reuse_frames(&self) {
-        self.dxgi.expire_cached_frames(Instant::now());
+        self.dxgi().expire_cached_frames(Instant::now());
+    }
+
+    /// Call this when a capture did not return in time. A display driver may
+    /// hold it, and its session, forever. The next captures do without that
+    /// driver, and a later one gets a new session.
+    pub fn abandon_stuck_capture(&self) {
+        *self
+            .dxgi_avoided_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now() + AVOID_HUNG_DXGI_FOR);
+        *self.dxgi.lock().unwrap_or_else(PoisonError::into_inner) = Arc::default();
+    }
+
+    fn avoids_dxgi(&self, now: Instant) -> bool {
+        self.dxgi_avoided_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|until| now < until)
+    }
+
+    fn dxgi(&self) -> Arc<DxgiDesktopCaptureBackend> {
+        Arc::clone(&self.dxgi.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
 #[cfg(windows)]
 impl DesktopCaptureBackend for WindowsDesktopCaptureBackend {
     fn capture(&self) -> Result<DesktopCapture, CaptureError> {
-        capture_with_fallback(&self.dxgi, &self.gdi)
+        if self.avoids_dxgi(Instant::now()) {
+            return self
+                .gdi
+                .capture()
+                .map(|capture| capture.with_backend(CaptureBackendKind::Fallback));
+        }
+        capture_with_fallback(&*self.dxgi(), &self.gdi)
     }
 }
 

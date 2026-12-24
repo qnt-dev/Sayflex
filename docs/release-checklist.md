@@ -52,11 +52,11 @@ into a pass.
 | Check id | Witnessed result |
 | --- | --- |
 | `dictation_editor` | Dictation reaches an editor once. |
-| `dictation_browser` | Dictation reaches a browser field once. |
+| `dictation_browser` | A long dictation reaches an editable browser field as one complete insertion. Repeat with a distinct marker already on the clipboard and a temporarily slow target. The field receives only the dictated text, once. |
 | `dictation_terminal` | Dictation reaches the supported terminal path once. |
 | `clipboard_delayed_image_firefox` | After a real insertion, Firefox remains responsive and receives the exact pre-existing image after the witnessed delay. |
 | `clipboard_delayed_image_telegram` | After a real insertion, Telegram remains responsive and receives the exact pre-existing image after the witnessed delay. |
-| `translation_popup` | Selected-text success or terminal error opens at the selection anchor. |
+| `translation_popup` | Selected-text success or terminal error opens at the selection anchor. In Telegram Desktop, select part of a disposable message and use the configured selected-text shortcut. Verify the translation and clipboard restoration. In Chrome, translate an English headline with a hyphenated age in automatic and fixed English-to-Russian modes. Verify a Russian result in both modes. |
 | `translation_orig` | ORIG displays the original text correctly. |
 | `translation_dual` | DUAL displays the paired original and translation. |
 | `translation_pin_resize` | A pinned popup remains usable after resize. |
@@ -84,8 +84,7 @@ into a pass.
 | `screen_translation_retention` | Reopen a retained capture and verify expiration or deletion removes its temporary image. Text history and glossary entries remain available. |
 | `screen_translation_monitor_dpi` | Capture text with the installed app at two different Windows display scales. At each scale, verify the selected region matches the capture and the translated text aligns with its source. Record each observed percentage once in `scale_percentages`, for example `[100, 125]`. If the first capture passes and a second scale is unavailable, record `BLOCKED` and the observed percentage. |
 | `screen_translation_ocr_restart` | After the OCR worker stops, a subsequent capture starts its replacement and obtains a result. An old request cannot change the new result. |
-| `resource_release_reload` | Release idle worker resources and complete the next request after the required worker or model reloads. Active work is preserved. |
-| `resource_game_budget` | While a game is active, observe SayFlex applying the configured game resource limits. |
+| `resource_release_reload` | Complete the next request after each required worker or model reload. On a GPU, verify that Fast response keeps the speech model loaded through the idle period. In the lower-resource mode, compare a short dictation after eviction with one while the model is loaded. In Fast response, also record the release-to-insertion time for a long dictation with extended speech between pauses and verify the final spoken words appear. |
 | `gpu_counters_localized` | On a localized Windows installation, observe available GPU counters and verify an unavailable counter is identified as unavailable. |
 | `fresh_install` | First run waits for explicit Continue and respects the model-download choice. |
 | `upgrade_install` | Existing settings, models, provider order, and shortcuts survive upgrade. |

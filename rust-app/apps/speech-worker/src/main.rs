@@ -3,6 +3,7 @@ mod audio;
 #[path = "../build_metadata.rs"]
 mod build_metadata;
 mod engine;
+mod file_transcription;
 mod history;
 mod history_actor;
 mod inference;
@@ -28,6 +29,7 @@ use engine::{DecodeControl, WhisperEngine};
 use history_actor::HistoryCommand;
 use inference::InferenceHandle;
 use model_actor::{EnsureMode, ModelCommand, catalog_summaries};
+use rust_app_core::dictation_words::{WordReplacements, normalized_list, recognition_hint};
 use rust_model_manager::{BuiltInCatalog, ModelCatalog, ModelInstaller};
 use rust_protocol::{
     PROTOCOL_VERSION, SessionId, SpeechOutputMode, SpeechWorkerCommand, SpeechWorkerEvent,
@@ -83,6 +85,9 @@ fn main() -> Result<()> {
     if env::args().nth(1).as_deref() == Some("--transcribe-wav") {
         return transcribe_wav_diagnostic();
     }
+    if env::args().nth(1).as_deref() == Some("--transcribe-file") {
+        return transcribe_file_diagnostic();
+    }
     let protocol_smoke = env::args().any(|argument| argument == "--protocol-smoke");
     if protocol_smoke {
         require_smoke_opt_in("SAYFLEX_RUN_PROTOCOL_SMOKE")?;
@@ -127,6 +132,36 @@ fn require_smoke_opt_in(variable: &str) -> Result<()> {
     anyhow::bail!("{variable}=1 is required for this diagnostic mode")
 }
 
+/// `--transcribe-file <audio or video> <model>`: the whole path of a file,
+/// without the application.
+fn transcribe_file_diagnostic() -> Result<()> {
+    let mut arguments = env::args().skip(2);
+    let media = arguments
+        .next()
+        .context("--transcribe-file requires a media file")?;
+    let model = arguments
+        .next()
+        .context("--transcribe-file requires a model path")?;
+    let (events, results) = mpsc::channel();
+    let store = env::temp_dir().join(format!("sayflex-diagnostic-{}.json", std::process::id()));
+    let history = history_actor::start(store, events.clone())?;
+    let inference = InferenceHandle::start(events.clone(), history.commands())?;
+    inference.load_model("diagnostic".into(), model.into(), false);
+    let files = file_transcription::FileTranscriber::new(events, history.commands(), inference);
+    files.start(rust_protocol::RequestId::new(), media.into());
+    for event in results {
+        println!("{}", serde_json::to_string(&event)?);
+        if matches!(
+            event,
+            SpeechWorkerEvent::FileTranscribed { .. }
+                | SpeechWorkerEvent::FileTranscriptionFailed { .. }
+        ) {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn transcribe_wav_diagnostic() -> Result<()> {
     let mut arguments = env::args().skip(2);
     let wav_path = arguments
@@ -145,6 +180,8 @@ fn transcribe_wav_diagnostic() -> Result<()> {
             );
         }
     };
+    let vocabulary =
+        arguments.find_map(|argument| argument.strip_prefix("--words=").map(str::to_owned));
     let mut reader = hound::WavReader::open(&wav_path)?;
     let specification = reader.spec();
     let channels = usize::from(specification.channels.max(1));
@@ -171,6 +208,7 @@ fn transcribe_wav_diagnostic() -> Result<()> {
         duration_ms,
     };
     let mut engine = WhisperEngine::new();
+    engine.set_vocabulary(vocabulary);
     engine.prepare(Path::new(&model_path))?;
     let started = Instant::now();
     let result = engine.transcribe(&recording, output_mode, DecodeControl::default())?;
@@ -245,6 +283,11 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
         history.clone(),
         inference.clone(),
     )?;
+    let files = file_transcription::FileTranscriber::new(
+        events.clone(),
+        history.clone(),
+        inference.clone(),
+    );
     let mut output_mode = SpeechOutputMode::OriginalLanguage;
     let mut fast_release_previews = fast_release_enabled(true);
     let mut selected_model_id = catalog.default_model.clone();
@@ -361,7 +404,7 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
                 let result = if capturing_session.is_none() {
                     recorder.begin(session_id)
                 } else {
-                    Err(anyhow::anyhow!("another recording is already active"))
+                    Err(anyhow::anyhow!(audio::RECORDING_IS_ACTIVE))
                 };
                 match result {
                     Ok(()) => {
@@ -376,10 +419,19 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
                         let _ = events.send(SpeechWorkerEvent::Listening { session_id });
                     }
                     Err(error) => {
+                        // The event carries only the outermost message; the
+                        // Windows error behind it belongs in the log.
+                        eprintln!("could not begin recording: {error:#}");
+                        let message = error.to_string();
+                        let code = if message == audio::RECORDING_IS_ACTIVE {
+                            "recording_busy"
+                        } else {
+                            "recording_begin"
+                        };
                         let _ = events.send(SpeechWorkerEvent::Failed {
                             session_id: Some(session_id),
-                            code: "recording_begin".to_owned(),
-                            message: error.to_string(),
+                            code: code.to_owned(),
+                            message,
                             retryable: true,
                         });
                     }
@@ -441,8 +493,9 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
                     let _ = events.send(SpeechWorkerEvent::Failed {
                         session_id: None,
                         code: "model_busy".to_owned(),
-                        message: "Finish the active dictation before releasing its local model."
-                            .to_owned(),
+                        message:
+                            "Finish the active transcription before releasing its local model."
+                                .to_owned(),
                         retryable: true,
                     });
                 } else {
@@ -545,6 +598,24 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
             SpeechWorkerCommand::SetFastReleasePreviews { enabled } => {
                 fast_release_previews = fast_release_enabled(enabled);
             }
+            SpeechWorkerCommand::SetDictationWords { words } => {
+                let words = normalized_list(&words);
+                let hint = recognition_hint(&words);
+                inference.set_vocabulary(hint.clone());
+                transcription.send(TranscriptionCommand::SetVocabulary(hint));
+                let _ = history.send(HistoryCommand::SetReplacements(WordReplacements::new(
+                    &words,
+                )));
+            }
+            SpeechWorkerCommand::TranscribeFile { request_id, path } => {
+                files.start(request_id, path.into());
+            }
+            SpeechWorkerCommand::CancelFileTranscription { request_id } => {
+                files.cancel(request_id);
+            }
+            SpeechWorkerCommand::SetFillerCleanup { level } => {
+                let _ = history.send(HistoryCommand::SetFillerCleanup(level));
+            }
             SpeechWorkerCommand::GetHistory { limit } => {
                 let _ = history.send(HistoryCommand::Latest { limit });
             }
@@ -558,6 +629,7 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
         }
     }
 
+    files.shutdown();
     models.shutdown();
     transcription.send(TranscriptionCommand::Shutdown);
     speculation.shutdown();

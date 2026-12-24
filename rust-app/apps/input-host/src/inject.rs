@@ -8,13 +8,14 @@ use windows_sys::Win32::{
         Input::KeyboardAndMouse::{
             HKL, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
             KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC_EX,
-            MapVirtualKeyExW, SendInput, VK_C, VK_CONTROL, VK_INSERT, VK_LCONTROL, VK_LMENU,
-            VK_SHIFT, VK_V,
+            MapVirtualKeyExW, SendInput, VK_C, VK_CONTROL, VK_INSERT, VK_LCONTROL, VK_LEFT,
+            VK_LMENU, VK_RIGHT, VK_SHIFT, VK_V,
         },
         WindowsAndMessaging::{
             ES_PASSWORD, ES_READONLY, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW,
             GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, SMTO_ABORTIFHUNG,
-            SMTO_BLOCK, SMTO_ERRORONEXIT, SendMessageTimeoutW, WM_COPY, WM_NULL,
+            SMTO_BLOCK, SMTO_ERRORONEXIT, SendMessageTimeoutW, WM_COPY, WM_GETTEXT,
+            WM_GETTEXTLENGTH, WM_NULL,
         },
     },
 };
@@ -50,16 +51,15 @@ pub enum InjectionError {
         expected: u32,
         win32: u32,
     },
-    #[error("typing stopped after {units_sent} of {total_units} UTF-16 units: {cause}")]
-    TypingInterrupted {
-        units_sent: u32,
-        total_units: u32,
-        #[source]
-        cause: Box<InjectionError>,
-    },
+    #[error("another window came to the front while the text was being typed")]
+    ForegroundLost,
 }
 
+const EM_GETSEL: u32 = 0x00b0;
+const EM_SETSEL: u32 = 0x00b1;
 const EM_REPLACESEL: u32 = 0x00c2;
+/// A classic edit field with more text than this is left to the other routes.
+const NATIVE_SEARCH_LIMIT: usize = 200_000;
 
 /// Inserts text through the synchronous Win32 edit-control contract without
 /// touching the system clipboard. Returns `Ok(false)` when the focused target
@@ -134,6 +134,162 @@ pub fn insert_native_edit(
         });
     }
     Ok(true)
+}
+
+/// What a search for the last dictation in a classic edit field found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeSearch {
+    /// Not a classic editable field, or the user has selected something in it.
+    Unsupported,
+    NotFound,
+    Selected,
+}
+
+/// Selects `wanted` in the focused Edit or RichEdit control. Many of them have
+/// no searchable accessibility text, but all of them answer window messages.
+pub fn select_in_native_edit(
+    target: TargetSnapshot,
+    wanted: &str,
+) -> Result<NativeSearch, InjectionError> {
+    let Some(focus) = crate::target::checked_text_focus(target)? else {
+        return Ok(NativeSearch::Unsupported);
+    };
+    let mut process_id = 0;
+    unsafe {
+        GetWindowThreadProcessId(focus, &mut process_id);
+    }
+    let mut class_name = [0_u16; 128];
+    let copied = unsafe { GetClassNameW(focus, class_name.as_mut_ptr(), class_name.len() as i32) };
+    if process_id != target.process_id || copied <= 0 {
+        return Ok(NativeSearch::Unsupported);
+    }
+    let class_name = String::from_utf16_lossy(&class_name[..copied as usize]);
+    let style = unsafe { GetWindowLongPtrW(focus, GWL_STYLE) };
+    if !matches!(native_edit_supported(&class_name, style), Ok(true)) {
+        return Ok(NativeSearch::Unsupported);
+    }
+    // Every message here is below WM_USER, so Windows carries the pointers
+    // across the process boundary. The buffers outlive the synchronous calls.
+    let ask = |message, first: usize, second: isize| {
+        let mut answer = 0_usize;
+        let delivered = unsafe {
+            SendMessageTimeoutW(
+                focus,
+                message,
+                first,
+                second,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                250,
+                &mut answer,
+            )
+        };
+        (delivered != 0)
+            .then_some(answer)
+            .ok_or(InjectionError::TargetUnavailable)
+    };
+    let selection = || {
+        let (mut start, mut end) = (0_u32, 0_u32);
+        ask(
+            EM_GETSEL,
+            std::ptr::from_mut(&mut start) as usize,
+            std::ptr::from_mut(&mut end) as isize,
+        )
+        .map(|_| (start, end))
+    };
+    let (start, caret) = selection()?;
+    let length = ask(WM_GETTEXTLENGTH, 0, 0)?;
+    if start != caret || length > NATIVE_SEARCH_LIMIT {
+        return Ok(NativeSearch::Unsupported);
+    }
+    let mut text = vec![0_u16; length + 1];
+    let read = ask(WM_GETTEXT, text.len(), text.as_mut_ptr() as isize)?;
+    text.truncate(read);
+    // A RichEdit counts a line break as one position and an Edit as two.
+    let line_break = if class_name.to_ascii_lowercase().contains("richedit") {
+        "\r"
+    } else {
+        "\r\n"
+    };
+    let Some((start, end)) = last_occurrence(&text, wanted, line_break, caret as usize) else {
+        return Ok(NativeSearch::NotFound);
+    };
+    ask(EM_SETSEL, start, end as isize)?;
+    if selection()? == (start as u32, end as u32) {
+        Ok(NativeSearch::Selected)
+    } else {
+        ask(EM_SETSEL, caret as usize, caret as isize)?;
+        Ok(NativeSearch::NotFound)
+    }
+}
+
+/// Whether `text` stands alone between these two characters: a short dictation
+/// also occurs inside other words.
+pub(crate) fn stands_alone(before: Option<char>, text: &str, after: Option<char>) -> bool {
+    let joins = |left: Option<char>, right: Option<char>| {
+        left.is_some_and(char::is_alphanumeric) && right.is_some_and(char::is_alphanumeric)
+    };
+    !joins(before, text.chars().next()) && !joins(text.chars().next_back(), after)
+}
+
+/// The positions of `wanted` in the text of a classic edit field: the text that
+/// ends at the caret, where dictated text goes, or else the only one there is.
+/// Several others could be any text of the user.
+fn last_occurrence(
+    text: &[u16],
+    wanted: &str,
+    line_break: &str,
+    caret: usize,
+) -> Option<(usize, usize)> {
+    let positions = |text: &str| {
+        text.replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\n', line_break)
+            .encode_utf16()
+            .collect::<Vec<_>>()
+    };
+    let text = positions(&String::from_utf16_lossy(text));
+    let wanted = positions(wanted);
+    if wanted.is_empty() {
+        return None;
+    }
+    let character = |units: &[u16], last: bool| {
+        let text = String::from_utf16_lossy(units);
+        if last {
+            text.chars().next_back()
+        } else {
+            text.chars().next()
+        }
+    };
+    let alone = |start: usize| {
+        let (before, after) = (&text[..start], &text[start + wanted.len()..]);
+        stands_alone(
+            character(&before[before.len().saturating_sub(2)..], true),
+            &String::from_utf16_lossy(&wanted),
+            character(&after[..after.len().min(2)], false),
+        )
+    };
+    let found = text
+        .windows(wanted.len())
+        .enumerate()
+        .filter(|(start, part)| *part == wanted.as_slice() && alone(*start))
+        .map(|(start, _)| (start, start + wanted.len()))
+        .collect::<Vec<_>>();
+    let caret = caret.min(text.len());
+    let at_caret = |&(_, end): &(usize, usize)| {
+        end <= caret
+            && String::from_utf16_lossy(&text[end..caret])
+                .chars()
+                .all(char::is_whitespace)
+    };
+    found
+        .iter()
+        .rev()
+        .copied()
+        .find(at_caret)
+        .or(match found.as_slice() {
+            [only] => Some(*only),
+            _ => None,
+        })
 }
 
 pub(crate) fn is_native_edit_class(class_name: &str) -> bool {
@@ -217,6 +373,37 @@ pub fn paste_shortcut(
     }
 }
 
+/// Extends the selection to the left by `characters`, as Shift+Left does.
+pub fn select_left(target: TargetSnapshot, characters: usize) -> Result<(), InjectionError> {
+    let layout = foreground_shortcut_layout(target)?;
+    ensure_injection_safe()?;
+    let release_shift = scan_code_key(layout, VK_SHIFT, true)?;
+    let step = [
+        scan_code_key(layout, VK_LEFT, false)?,
+        scan_code_key(layout, VK_LEFT, true)?,
+    ];
+    let mut inputs = Vec::with_capacity(characters * step.len() + 2);
+    inputs.push(scan_code_key(layout, VK_SHIFT, false)?);
+    for _ in 0..characters {
+        inputs.extend(step);
+    }
+    inputs.push(release_shift);
+    let _ = crate::target::checked_text_focus(target)?;
+    send(&inputs).inspect_err(|_| release_owned_keys_best_effort(&[step[1], release_shift]))
+}
+
+/// Puts the caret at the end of the selection.
+pub fn collapse_selection(target: TargetSnapshot) -> Result<(), InjectionError> {
+    let layout = foreground_shortcut_layout(target)?;
+    ensure_injection_safe()?;
+    let inputs = [
+        scan_code_key(layout, VK_RIGHT, false)?,
+        scan_code_key(layout, VK_RIGHT, true)?,
+    ];
+    let _ = crate::target::checked_text_focus(target)?;
+    send(&inputs).inspect_err(|_| release_owned_keys_best_effort(&inputs[1..]))
+}
+
 fn send_prepared_paste(
     inputs: &[INPUT],
     dispatch_allowed: impl FnOnce() -> bool,
@@ -254,19 +441,23 @@ pub fn check_paste_target_responsive(
     } else {
         focused
     };
-    let mut ignored = 0;
-    let responded = unsafe {
-        SendMessageTimeoutW(
-            window as usize as HWND,
-            WM_NULL,
-            0,
-            0,
-            SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
-            250,
-            &mut ignored,
-        )
+    let answers = || {
+        let mut ignored = 0;
+        let responded = unsafe {
+            SendMessageTimeoutW(
+                window as usize as HWND,
+                WM_NULL,
+                0,
+                0,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                250,
+                &mut ignored,
+            )
+        };
+        responded != 0
     };
-    if responded == 0 {
+    // A program that is busy for a moment gets a second chance.
+    if !answers() && !answers() {
         return Err(InjectionError::TargetUnavailable);
     }
     verify_paste_focus(target, focused)?;
@@ -343,24 +534,23 @@ pub fn foreground_window_handle() -> u64 {
     actual as usize as u64
 }
 
-/// Characters typed per `SendInput` call. The target window is checked
-/// between batches, so a switch to another window stops the typing.
-const TYPED_BATCH: usize = 24;
+/// Windows drops what exceeds roughly 5,000 characters in one `SendInput`
+/// call. A usual dictation stays far below and still arrives at once.
+const TYPING_CHUNK_UNITS: usize = 2_000;
 
-/// Types one line as Unicode keystrokes without activating the target's Enter
-/// shortcut. Multi-line text remains available to copy or insert through an
-/// adapter that supports replacing a native text selection.
+/// Submits one line as a single input sequence, or as a few long ones when it
+/// exceeds what Windows takes at once. The complete sequence is built before
+/// its final focus check and contains no Enter or clipboard shortcut.
 pub fn type_text(
     target: TargetSnapshot,
     expected_focus: u64,
     text: &str,
     terminal_input: bool,
-    mut verify_uia_focus: impl FnMut() -> Result<(), InjectionError>,
+    verify_uia_focus: impl FnOnce() -> Result<(), InjectionError>,
 ) -> Result<(), InjectionError> {
     let units = unicode_typing_units(text, terminal_input)?;
     ensure_injection_safe()?;
-    let focused = ensure_target_not_protected(target)?;
-    verify_known_focus(expected_focus, focused)?;
+    let focused = check_paste_target_responsive(target, expected_focus)?;
     type_unicode_units(
         &units,
         || {
@@ -368,46 +558,55 @@ pub fn type_text(
             ensure_injection_safe()?;
             verify_paste_focus(target, focused)
         },
+        || is_foreground(target),
         send,
     )
 }
 
 fn type_unicode_units(
-    mut units: &[u16],
-    mut check_focus: impl FnMut() -> Result<(), InjectionError>,
-    mut send_batch: impl FnMut(&[INPUT]) -> Result<(), InjectionError>,
+    units: &[u16],
+    check_focus: impl FnOnce() -> Result<(), InjectionError>,
+    mut still_in_front: impl FnMut() -> bool,
+    mut send_inputs: impl FnMut(&[INPUT]) -> Result<(), InjectionError>,
 ) -> Result<(), InjectionError> {
-    let expected = units.len() as u32;
-    let mut typed = 0;
-    while !units.is_empty() {
-        let mut batch_len = units.len().min(TYPED_BATCH);
-        // Keep both units of a supplementary character in the same dispatch.
-        if batch_len < units.len() && (0xd800..=0xdbff).contains(&units[batch_len - 1]) {
-            batch_len -= 1;
-        }
-        let (batch, remaining) = units.split_at(batch_len);
-        let dispatch = check_focus().and_then(|()| {
-            let inputs = batch
+    if units.is_empty() {
+        return Ok(());
+    }
+    let chunks = typing_chunks(units, TYPING_CHUNK_UNITS)
+        .map(|chunk| {
+            chunk
                 .iter()
                 .flat_map(|unit| [unicode_key(*unit, false), unicode_key(*unit, true)])
-                .collect::<Vec<_>>();
-            send_batch(&inputs)
-        });
-        if let Err(error) = dispatch {
-            return Err(if typed == 0 {
-                error
-            } else {
-                InjectionError::TypingInterrupted {
-                    units_sent: typed,
-                    total_units: expected,
-                    cause: Box::new(error),
-                }
-            });
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    check_focus()?;
+    for inputs in &chunks {
+        send_inputs(inputs)?;
+        // Keys go to whatever is in front. If that changed, part of the text
+        // may be missing, and the user must hear about it.
+        if !still_in_front() {
+            return Err(InjectionError::ForegroundLost);
         }
-        typed += batch.len() as u32;
-        units = remaining;
     }
     Ok(())
+}
+
+/// Never parts the two halves of one character.
+fn typing_chunks(units: &[u16], limit: usize) -> impl Iterator<Item = &[u16]> {
+    let mut rest = units;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let mut end = rest.len().min(limit);
+        if end < rest.len() && (0xD800..0xDC00).contains(&rest[end - 1]) {
+            end -= 1;
+        }
+        let (chunk, tail) = rest.split_at(end);
+        rest = tail;
+        Some(chunk)
+    })
 }
 
 fn unicode_typing_units(text: &str, terminal_input: bool) -> Result<Vec<u16>, InjectionError> {
@@ -615,6 +814,32 @@ mod tests {
     }
 
     #[test]
+    fn a_long_text_is_split_between_characters_and_nothing_is_lost() {
+        let units = "😀".repeat(5).encode_utf16().collect::<Vec<_>>();
+        let chunks = super::typing_chunks(&units, 3).collect::<Vec<_>>();
+        assert!(chunks.iter().all(|chunk| String::from_utf16(chunk).is_ok()));
+        assert_eq!(chunks.concat(), units);
+        assert_eq!(super::typing_chunks(&units, 100).count(), 1);
+    }
+
+    #[test]
+    fn typing_stops_and_reports_when_another_window_comes_to_the_front() {
+        let units = vec![u16::from(b'a'); super::TYPING_CHUNK_UNITS * 2];
+        let sent = std::cell::Cell::new(0);
+        let result = super::type_unicode_units(
+            &units,
+            || Ok(()),
+            || false,
+            |inputs| {
+                sent.set(sent.get() + inputs.len() / 2);
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(InjectionError::ForegroundLost)));
+        assert_eq!(sent.get(), super::TYPING_CHUNK_UNITS);
+    }
+
+    #[test]
     fn an_authorized_paste_preserves_the_partial_send_result() {
         let inputs = [
             unicode_key(b'v'.into(), false),
@@ -696,51 +921,25 @@ mod tests {
     }
 
     #[test]
-    fn unicode_typing_rechecks_focus_between_batches() {
-        use std::cell::Cell;
-
-        let checks = Cell::new(0);
-        let mut batches = Vec::new();
-        let units =
-            super::unicode_typing_units(&"a".repeat(super::TYPED_BATCH + 1), false).unwrap();
+    fn unicode_typing_dispatches_nothing_if_focus_changes() {
+        let units = super::unicode_typing_units(&"a".repeat(687), false).unwrap();
         let result = super::type_unicode_units(
             &units,
-            || {
-                checks.set(checks.get() + 1);
-                if checks.get() == 1 {
-                    Ok(())
-                } else {
-                    Err(InjectionError::TargetChanged)
-                }
-            },
-            |inputs| {
-                batches.push(inputs.len());
-                Ok(())
-            },
+            || Err(InjectionError::TargetChanged),
+            || true,
+            |_| panic!("a changed target must receive no events"),
         );
-
-        assert_eq!(checks.get(), 2);
-        assert_eq!(batches, [super::TYPED_BATCH * 2]);
-        assert!(matches!(
-            result,
-            Err(InjectionError::TypingInterrupted { units_sent, total_units, cause })
-                if units_sent == super::TYPED_BATCH as u32
-                    && total_units == units.len() as u32
-                    && matches!(*cause, InjectionError::TargetChanged)
-        ));
+        assert!(matches!(result, Err(InjectionError::TargetChanged)));
     }
 
     #[test]
-    fn unicode_typing_keeps_a_surrogate_pair_in_one_batch() {
+    fn long_unicode_input_including_a_surrogate_pair_uses_one_dispatch() {
         let mut batches = Vec::new();
-        let units = super::unicode_typing_units(
-            &format!("{}🙂", "a".repeat(super::TYPED_BATCH - 1)),
-            false,
-        )
-        .unwrap();
+        let units = super::unicode_typing_units(&format!("{}🙂", "a".repeat(687)), false).unwrap();
         super::type_unicode_units(
             &units,
             || Ok(()),
+            || true,
             |inputs| {
                 batches.push(inputs.len());
                 Ok(())
@@ -748,7 +947,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(batches, [(super::TYPED_BATCH - 1) * 2, 4]);
+        assert_eq!(batches, [units.len() * 2]);
     }
 
     #[test]
@@ -764,6 +963,33 @@ mod tests {
             native_edit_supported("Chrome_RenderWidgetHostHWND", 0),
             Ok(false)
         ));
+    }
+
+    #[test]
+    fn a_dictation_is_found_at_the_positions_of_the_edit_field() {
+        let find = |text: &str, wanted, line_break, caret| {
+            super::last_occurrence(
+                &text.encode_utf16().collect::<Vec<_>>(),
+                wanted,
+                line_break,
+                caret,
+            )
+        };
+        // The one that ends at the caret, or the only one.
+        assert_eq!(find("да, нет, да", "да", "\r\n", 2), Some((0, 2)));
+        assert_eq!(find("да, нет, да", "да", "\r\n", 11), Some((9, 11)));
+        assert_eq!(find("да, нет, да \r\n", "да", "\r\n", 14), Some((9, 11)));
+        assert_eq!(find("да, нет, да", "да", "\r\n", 5), None);
+        assert_eq!(find("нет, да, нет", "да", "\r\n", 1), Some((5, 7)));
+        // Never a part of another word.
+        assert_eq!(find("когда", "да", "\r\n", 5), None);
+        assert_eq!(find("дата", "да", "\r\n", 2), None);
+        assert_eq!(find("когда да", "да", "\r\n", 0), Some((6, 8)));
+        assert_eq!(find("😀 да", "да", "\r\n", 0), Some((3, 5)));
+        // Line breaks take two positions in an Edit and one in a RichEdit.
+        assert_eq!(find("a\r\nb\r\nc", "b\nc", "\r\n", 7), Some((3, 7)));
+        assert_eq!(find("a\r\nb\r\nc", "b\nc", "\r", 5), Some((2, 5)));
+        assert_eq!(find("другое", "да", "\r\n", 6), None);
     }
 
     #[test]

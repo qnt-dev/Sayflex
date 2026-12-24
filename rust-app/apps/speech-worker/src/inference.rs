@@ -22,21 +22,48 @@ use crate::{
 };
 
 const MAX_PREVIEW_COMPLETION_TAIL_MS: u64 = 1_200;
+/// Shorter previews rarely hold a segment that can be kept.
+const REUSABLE_PREVIEW_MS: u64 = 6_000;
+const SETTLED_SILENCE_MS: u64 = 170;
+const UNSETTLED_EDGE_MS: u64 = 1_200;
+const SEGMENT_LEAD_IN_MS: u64 = 200;
 const MIN_SPECULATIVE_AUDIO_MS: u64 = 650;
 
 #[derive(Debug, Clone, Copy)]
 struct PreviewCandidate {
     session_id: SessionId,
+    source_start_sample: usize,
     source_sample_count: usize,
     sample_rate_hz: u32,
     generation: u64,
     fast_release: bool,
 }
 
+impl PreviewCandidate {
+    /// A short preview is nearly always one segment, and the last segment is
+    /// decoded again anyway. Waiting for it only delays the text.
+    fn may_complete_a_segment(&self) -> bool {
+        let samples = self
+            .source_sample_count
+            .saturating_sub(self.source_start_sample) as u64;
+        samples * 1_000 / u64::from(self.sample_rate_hz.max(1)) >= REUSABLE_PREVIEW_MS
+    }
+}
+
 struct PreviewResult {
     session_id: SessionId,
     output_mode: SpeechOutputMode,
     transcript: EngineTranscript,
+}
+
+/// What became of one passage of a file.
+pub(crate) enum FilePart {
+    Heard(EngineTranscript),
+    NoSpeech,
+    /// A dictation needed the model, or the file was cancelled.
+    Interrupted,
+    NoModel,
+    Failed(String),
 }
 
 enum InferenceCommand {
@@ -46,6 +73,8 @@ enum InferenceCommand {
         selected: bool,
     },
     SetLanguage(DictationLanguage),
+    /// Spellings the recognizer should expect, or none.
+    SetVocabulary(Option<String>),
     /// Recreates a model that was released from memory by the Resources page.
     /// It is queued before preview/finalize work for the new session.
     PrepareIfNeeded,
@@ -61,6 +90,13 @@ enum InferenceCommand {
         release_started: Instant,
         abort: DecodeAbort,
         publication: SessionPublicationGuard,
+    },
+    /// One passage of a file.
+    File {
+        recording: RecordedAudio,
+        output_mode: SpeechOutputMode,
+        abort: DecodeAbort,
+        reply: SyncSender<FilePart>,
     },
     /// Releases the local model and its backend allocations. Cloud-only mode
     /// must not keep VRAM or RAM occupied by an engine it cannot route to.
@@ -84,6 +120,7 @@ pub struct InferenceHandle {
     cancellations: SessionCancellationSet,
     stopping: Arc<AtomicBool>,
     finalizing_session: Arc<Mutex<Option<SessionId>>>,
+    file_active: Arc<AtomicBool>,
 }
 
 impl InferenceHandle {
@@ -126,6 +163,7 @@ impl InferenceHandle {
             cancellations,
             stopping: Arc::new(AtomicBool::new(false)),
             finalizing_session,
+            file_active: Arc::default(),
         })
     }
 
@@ -192,7 +230,44 @@ impl InferenceHandle {
     }
 
     pub fn has_active_work(&self) -> bool {
+        self.dictation_is_active() || self.file_active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn dictation_is_active(&self) -> bool {
         self.has_active_session() || recover_lock(&self.finalizing_session).is_some()
+    }
+
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_file_active(&self, active: bool) {
+        self.file_active.store(active, Ordering::Release);
+    }
+
+    /// Waits for its turn and for the result.
+    pub(crate) fn transcribe_file_part(
+        &self,
+        recording: RecordedAudio,
+        output_mode: SpeechOutputMode,
+        cancelled: &Arc<AtomicBool>,
+    ) -> FilePart {
+        let (reply, answer) = mpsc::sync_channel(1);
+        self.prepare_if_needed();
+        let sent = self.commands.send(InferenceCommand::File {
+            recording,
+            output_mode,
+            abort: DecodeAbort::File {
+                cancelled: Arc::clone(cancelled),
+                dictation: self.clone(),
+                interrupted: Arc::default(),
+            },
+            reply,
+        });
+        match sent.ok().and_then(|()| answer.recv().ok()) {
+            Some(part) => part,
+            None => FilePart::Failed("the speech engine stopped".into()),
+        }
     }
 
     pub fn set_language(&self, language: DictationLanguage) {
@@ -201,6 +276,15 @@ impl InferenceHandle {
         self.reset_segmented_session();
         if let Err(error) = self.commands.send(InferenceCommand::SetLanguage(language)) {
             eprintln!("could not queue speech language change: {error}");
+        }
+    }
+
+    pub fn set_vocabulary(&self, vocabulary: Option<String>) {
+        if let Err(error) = self
+            .commands
+            .send(InferenceCommand::SetVocabulary(vocabulary))
+        {
+            eprintln!("could not queue dictation words: {error}");
         }
     }
 
@@ -279,6 +363,7 @@ impl InferenceHandle {
         let generation = self.generation.load(Ordering::Acquire);
         let candidate = PreviewCandidate {
             session_id: recording.session_id,
+            source_start_sample: recording.source_start_sample,
             source_sample_count: recording.source_total_samples,
             sample_rate_hz: recording.sample_rate_hz,
             generation,
@@ -316,6 +401,7 @@ impl InferenceHandle {
             // may have no stable segment to reuse. Committed prefixes survive
             // generation cancellation.
             candidate.fast_release
+                && candidate.may_complete_a_segment()
                 && candidate.session_id == recording.session_id
                 && candidate.generation == self.generation.load(Ordering::Acquire)
                 && candidate.sample_rate_hz == recording.sample_rate_hz
@@ -470,6 +556,7 @@ fn inference_loop(
                 selected_language = language;
                 engine.set_language(language.locale());
             }
+            InferenceCommand::SetVocabulary(vocabulary) => engine.set_vocabulary(vocabulary),
             InferenceCommand::Preview {
                 recording,
                 output_mode,
@@ -488,6 +575,12 @@ fn inference_loop(
                                 == recording.source_start_sample
                     })
                     .map(|preview| preview.transcript.clone());
+                if recording.source_start_sample > 0 && existing_prefix.is_none() {
+                    // The model or the language was reset meanwhile. Committing
+                    // this preview would drop everything said before it.
+                    stable_source_sample_count.store(0, Ordering::Release);
+                    continue;
+                }
                 let prompt = existing_prefix
                     .as_ref()
                     .map(|prefix| context_prompt(&prefix.text));
@@ -503,6 +596,7 @@ fn inference_loop(
                             current: Arc::clone(&generation),
                             expected: preview_generation,
                         }),
+                        language: None,
                         progress: None,
                     },
                 );
@@ -511,9 +605,11 @@ fn inference_loop(
                 }
                 match result {
                     Ok(preview) => {
-                        if let Some(transcript) =
-                            advance_stable_prefix(existing_prefix.as_ref(), &preview)
-                        {
+                        if let Some(transcript) = advance_stable_prefix(
+                            existing_prefix.as_ref(),
+                            &preview,
+                            &SegmentEdge::of(&recording),
+                        ) {
                             stable_source_sample_count
                                 .store(transcript.source_sample_count, Ordering::Release);
                             stable_prefix = Some(PreviewResult {
@@ -616,10 +712,18 @@ fn inference_loop(
                         );
                     }
                     Err(error) => {
+                        // A key press too short to hold a word is no failure.
+                        let code = if error.is::<crate::vad::NoSpeech>()
+                            || recording.duration_ms < crate::audio::MIN_AUDIO_MS
+                        {
+                            "no_speech"
+                        } else {
+                            "transcription"
+                        };
                         if !publish_terminal_if_current(&publication, || {
                             let _ = events.send(SpeechWorkerEvent::Failed {
                                 session_id: Some(session_id),
-                                code: "transcription".to_owned(),
+                                code: code.to_owned(),
                                 message: format!("{error:#}"),
                                 retryable: true,
                             });
@@ -632,6 +736,40 @@ fn inference_loop(
                     publication.complete();
                 }
                 clear_finalizing_session(&finalizing_session, session_id);
+            }
+            InferenceCommand::File {
+                recording,
+                output_mode,
+                abort,
+                reply,
+            } => {
+                let part = if loaded_catalog_id.is_none() {
+                    FilePart::NoModel
+                } else if abort.was_cancelled() {
+                    FilePart::Interrupted
+                } else {
+                    let result = engine.transcribe_with_prompt(
+                        &recording,
+                        output_mode,
+                        None,
+                        None,
+                        DecodeControl {
+                            abort: Some(abort.clone()),
+                            // A file may be in a language this user does not
+                            // speak, whatever is set for dictations.
+                            language: Some("auto"),
+                            progress: None,
+                        },
+                    );
+                    match result {
+                        // An aborted pass may still return its first words.
+                        _ if abort.was_cancelled() => FilePart::Interrupted,
+                        Ok(transcript) => FilePart::Heard(transcript),
+                        Err(error) if error.is::<crate::vad::NoSpeech>() => FilePart::NoSpeech,
+                        Err(error) => FilePart::Failed(format!("{error:#}")),
+                    }
+                };
+                let _ = reply.send(part);
             }
             InferenceCommand::Unload {
                 only_catalog_id,
@@ -689,26 +827,63 @@ fn clear_finalizing_session(
     }
 }
 
+/// Where a preview may be cut.
+struct SegmentEdge {
+    /// Segments that end later than this are decoded again.
+    trusted_until: usize,
+    /// How far before a segment its first sound may lie.
+    lead_in: usize,
+}
+
+impl SegmentEdge {
+    fn of(recording: &RecordedAudio) -> Self {
+        let samples = |milliseconds: u64| {
+            (u64::from(recording.sample_rate_hz) * milliseconds / 1_000) as usize
+        };
+        // A window cut in the middle of speech makes its last words, and their
+        // times, less certain than words followed by silence.
+        let ends_in_speech = !has_trailing_silence(recording, SETTLED_SILENCE_MS);
+        Self {
+            trusted_until: if ends_in_speech {
+                recording
+                    .source_total_samples
+                    .saturating_sub(samples(UNSETTLED_EDGE_MS))
+            } else {
+                recording.source_total_samples
+            },
+            lead_in: samples(SEGMENT_LEAD_IN_MS),
+        }
+    }
+}
+
 fn advance_stable_prefix(
     existing: Option<&EngineTranscript>,
     preview: &EngineTranscript,
+    edge: &SegmentEdge,
 ) -> Option<EngineTranscript> {
     // A streaming Whisper hypothesis is allowed to revise its final segment.
     // Commit only segments that precede it, then decode that final segment again
     // after key release with the complete acoustic context.
     let provisional = preview.segments.last()?;
-    let boundary = provisional.source_start_sample;
     let completed = preview
         .segments
         .iter()
         .take(preview.segments.len().saturating_sub(1))
-        .filter(|segment| {
-            segment.source_start_sample < boundary && segment.source_end_sample <= boundary
+        .take_while(|segment| {
+            segment.source_start_sample < provisional.source_start_sample
+                && segment.source_end_sample <= provisional.source_start_sample
+                && segment.source_end_sample <= edge.trusted_until
         })
         .collect::<Vec<_>>();
-    if completed.is_empty() {
+    let Some(last_completed) = completed.last() else {
         return existing.cloned();
-    }
+    };
+    // The next segment may begin a little before its time stamp. Take the
+    // pause before it along, but nothing that was already written down.
+    let boundary = preview.segments[completed.len()]
+        .source_start_sample
+        .saturating_sub(edge.lead_in)
+        .max(last_completed.source_end_sample);
 
     let completed_text = completed.iter().fold(String::new(), |text, segment| {
         join_transcript_text(&text, &segment.text)
@@ -901,7 +1076,7 @@ fn quiet_tail_after(recording: &RecordedAudio, source_sample_count: usize) -> bo
         && !tail_contains_speech(recording, source_sample_count)
 }
 
-fn tail_contains_speech(recording: &RecordedAudio, source_sample_count: usize) -> bool {
+pub(crate) fn tail_contains_speech(recording: &RecordedAudio, source_sample_count: usize) -> bool {
     if source_sample_count < recording.source_start_sample
         || source_sample_count >= recording.source_total_samples
     {
@@ -953,7 +1128,7 @@ mod tests {
     use rust_protocol::{SessionId, SpeechOutputMode, SpeechWorkerEvent};
 
     use super::{
-        InferenceCommand, InferenceHandle, advance_stable_prefix, context_prompt,
+        InferenceCommand, InferenceHandle, SegmentEdge, advance_stable_prefix, context_prompt,
         finish_segmented_tail, has_trailing_silence, join_transcript_text,
         publish_terminal_if_current, quiet_tail_after, retained_reload_target,
     };
@@ -989,6 +1164,7 @@ mod tests {
                 cancellations: SessionCancellationSet::default(),
                 stopping: Arc::new(AtomicBool::new(false)),
                 finalizing_session: Arc::new(Mutex::new(None)),
+                file_active: Arc::default(),
             },
             queued,
         )
@@ -1024,12 +1200,16 @@ mod tests {
 
     #[test]
     fn release_preempts_efficient_preview_but_allows_fast_preview_with_quiet_tail() {
-        for fast_release in [false, true] {
+        // A one-second preview holds nothing that could be reused, so waiting
+        // for it would only delay the text.
+        for (fast_release, seconds, waits) in [(false, 7, false), (true, 7, true), (true, 1, false)]
+        {
             let (inference, queued) = inference_without_actor();
-            let mut final_audio = vec![0.08; 16_000];
+            let spoken = 16_000 * seconds;
+            let mut final_audio = vec![0.08; spoken];
             final_audio.extend(vec![0.0; 4_000]);
             let final_audio = recording(final_audio, 16_000);
-            let mut preview = recording(final_audio.samples[..16_000].to_vec(), 16_000);
+            let mut preview = recording(final_audio.samples[..spoken].to_vec(), 16_000);
             preview.session_id = final_audio.session_id;
 
             inference.begin_session(final_audio.session_id);
@@ -1050,7 +1230,7 @@ mod tests {
             ));
             assert_eq!(
                 inference.generation.load(Ordering::Acquire) == generation,
-                fast_release
+                waits
             );
             assert_eq!(inference.stable_source_sample_count(), 8_000);
         }
@@ -1220,6 +1400,61 @@ mod tests {
         assert_eq!(result.text, "Готовая фраза. Да.");
     }
 
+    const SETTLED: SegmentEdge = SegmentEdge {
+        trusted_until: usize::MAX,
+        lead_in: 0,
+    };
+
+    #[test]
+    fn a_segment_at_the_cut_edge_of_a_window_is_decoded_again() {
+        let preview = transcript(
+            "Раз. Два. Три.",
+            192_000,
+            vec![
+                segment("Раз.", 0, 80_000),
+                segment("Два.", 80_000, 180_000),
+                segment("Три.", 180_000, 192_000),
+            ],
+        );
+        let mut samples = vec![0.08_f32; 192_000];
+        let speaking = SegmentEdge::of(&recording(samples.clone(), 16_000));
+        let stable = advance_stable_prefix(None, &preview, &speaking).unwrap();
+        assert_eq!(stable.text, "Раз.");
+        assert_eq!(stable.source_sample_count, 80_000);
+
+        samples[184_000..].fill(0.0);
+        let paused = SegmentEdge::of(&recording(samples, 16_000));
+        let stable = advance_stable_prefix(None, &preview, &paused).unwrap();
+        assert_eq!(stable.text, "Раз. Два.");
+        assert_eq!(stable.source_sample_count, 180_000);
+    }
+
+    #[test]
+    fn the_next_part_starts_in_the_pause_before_it() {
+        let preview = |gap_start| {
+            transcript(
+                "Раз. Два.",
+                64_000,
+                vec![
+                    segment("Раз.", 0, gap_start),
+                    segment("Два.", 32_000, 64_000),
+                ],
+            )
+        };
+        let edge = SegmentEdge {
+            trusted_until: usize::MAX,
+            lead_in: 3_200,
+        };
+        let start = |gap_start| {
+            advance_stable_prefix(None, &preview(gap_start), &edge)
+                .unwrap()
+                .source_sample_count
+        };
+        assert_eq!(start(16_000), 28_800);
+        // Never back into the words that are already written down.
+        assert_eq!(start(31_000), 31_000);
+    }
+
     #[test]
     fn preview_never_commits_its_final_segment() {
         let preview = transcript(
@@ -1231,7 +1466,8 @@ mod tests {
             ],
         );
 
-        let stable = advance_stable_prefix(None, &preview).expect("first segment is stable");
+        let stable =
+            advance_stable_prefix(None, &preview, &SETTLED).expect("first segment is stable");
         assert_eq!(stable.text, "Первое предложение.");
         assert_eq!(stable.source_sample_count, 16_000);
     }
@@ -1244,7 +1480,7 @@ mod tests {
             vec![segment("Окончание ещё может измениться.", 0, 16_000)],
         );
 
-        assert!(advance_stable_prefix(None, &preview).is_none());
+        assert!(advance_stable_prefix(None, &preview, &SETTLED).is_none());
     }
 
     #[test]
@@ -1259,8 +1495,8 @@ mod tests {
             ],
         );
 
-        let stable =
-            advance_stable_prefix(Some(&existing), &preview).expect("prefix should advance");
+        let stable = advance_stable_prefix(Some(&existing), &preview, &SETTLED)
+            .expect("prefix should advance");
         assert_eq!(stable.text, "Уже проверено. Новая стабильная часть.");
         assert_eq!(stable.source_sample_count, 32_000);
     }

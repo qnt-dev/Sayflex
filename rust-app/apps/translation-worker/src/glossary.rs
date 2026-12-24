@@ -289,6 +289,9 @@ fn normalized_draft(mut draft: GlossaryEntryDraft) -> Result<GlossaryEntryDraft,
         }
     }
     validate_context(&draft.context)?;
+    // The rest of the capture can hold anything that was on the screen, and an
+    // entry does not need it.
+    draft.context.nearby_text = None;
     Ok(draft)
 }
 
@@ -506,9 +509,7 @@ fn merge_context(existing: &SourceContext, incoming: SourceContext) -> SourceCon
         document_name: incoming
             .document_name
             .or_else(|| existing.document_name.clone()),
-        nearby_text: incoming
-            .nearby_text
-            .or_else(|| existing.nearby_text.clone()),
+        nearby_text: None,
         domain: incoming.domain.or_else(|| existing.domain.clone()),
         partial: incoming.partial && existing.partial,
     }
@@ -605,9 +606,13 @@ fn load_with_recovery(path: &Path) -> Result<Vec<GlossaryEntry>, GlossaryError> 
     candidates.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
     for (candidate, _) in candidates {
         match read_candidate(&candidate) {
-            Ok(entries) => {
+            Ok(mut entries) => {
+                let had_nearby_text = remove_nearby_text(&mut entries);
                 if candidate != path {
                     write_atomically(path, &entries)?;
+                } else if had_nearby_text && let Err(error) = write_atomically(path, &entries) {
+                    // The next saved entry or the next start removes it.
+                    eprintln!("translation_glossary_cleanup result=failed error={error}");
                 }
                 return Ok(entries);
             }
@@ -617,6 +622,15 @@ fn load_with_recovery(path: &Path) -> Result<Vec<GlossaryEntry>, GlossaryError> 
         }
     }
     Ok(Vec::new())
+}
+
+/// Entries saved by earlier versions hold the text around the phrase.
+fn remove_nearby_text(entries: &mut [GlossaryEntry]) -> bool {
+    let mut removed = false;
+    for entry in entries {
+        removed |= entry.context.nearby_text.take().is_some();
+    }
+    removed
 }
 
 fn read_candidate(path: &Path) -> Result<Vec<GlossaryEntry>, GlossaryError> {
@@ -863,6 +877,35 @@ mod tests {
         let entries = reopened.list(None, 10);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].approved_translation, "время восстановления");
+    }
+
+    #[test]
+    fn the_text_around_a_phrase_is_neither_saved_nor_kept_from_old_files() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("translation-glossary.json");
+        let on_disk = || fs::read_to_string(&path).unwrap();
+        let mut around = draft(Some("dota2"), "перезарядка", "Example");
+        around.context.nearby_text = Some("private capture".to_owned());
+        let mut store = GlossaryStore::load(path.clone()).unwrap();
+
+        let saved = store.save(around.clone(), 1).unwrap();
+        assert_eq!(saved.context.nearby_text, None);
+        assert_eq!(saved.context.domain.as_deref(), Some("dota2"));
+        let updated = store.update(&saved.entry_id, around, 2).unwrap();
+        assert_eq!(updated.context.nearby_text, None);
+        assert!(!on_disk().contains("private capture"));
+
+        let mut old = store.list(None, 10);
+        old[0].context.nearby_text = Some("private capture".to_owned());
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let reopened = GlossaryStore::load(path.clone()).unwrap();
+        assert_eq!(reopened.list(None, 10), [updated]);
+        assert!(!on_disk().contains("private capture"));
+        assert_eq!(
+            GlossaryStore::load(path.clone()).unwrap().list(None, 10),
+            reopened.list(None, 10)
+        );
     }
 
     #[test]

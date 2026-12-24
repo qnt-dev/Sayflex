@@ -12,6 +12,7 @@ use crate::{
     ScreenBlockOverlay, ScreenConnectorOverlay, ScreenImageExportWindow, ScreenTranslationWindow,
     screen_result::ScreenResultSnapshot,
     screen_result_view::{apply_snapshot, has_exported_translation},
+    screen_translation::result_or_panic,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +103,15 @@ pub(crate) fn render_translated_frame(
 /// Runs on a fresh export thread. An empty placement can be explained before
 /// opening the file chooser. A successful raster is ready to write as-is.
 pub(crate) fn render_translated_frame_if_visible(
+    snapshot: &ScreenResultSnapshot,
+    displayed_projection: Option<ImageProjection>,
+) -> Result<Option<TranslatedImage>, String> {
+    result_or_panic("Drawing the translated image failed unexpectedly", || {
+        draw_translated_frame(snapshot, displayed_projection)
+    })
+}
+
+fn draw_translated_frame(
     snapshot: &ScreenResultSnapshot,
     displayed_projection: Option<ImageProjection>,
 ) -> Result<Option<TranslatedImage>, String> {

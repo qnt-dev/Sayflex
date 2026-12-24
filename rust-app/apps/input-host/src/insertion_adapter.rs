@@ -89,8 +89,8 @@ pub(crate) fn deliver(
     // Only the same top-level window counts as the target coming back. A
     // different window of the same program may be a different conversation,
     // so it is never accepted here.
-    let initial_focus =
-        ensure_insertion_allowed_with_grace(target_snapshot, 0).map_err(|error| {
+    let (target_snapshot, initial_focus) =
+        initial_insertion_focus(target_snapshot, mode).map_err(|error| {
             let mut failure = injection_failure(InsertionMethod::NativeEditMessage, error);
             failure.stage = "precheck";
             failure
@@ -151,7 +151,7 @@ pub(crate) fn deliver(
     }
 
     if use_unicode {
-        // Keep the first known UIA field bound to all batches. A target that
+        // Keep the first known UIA field bound to the dispatch. A target that
         // offered no identity at precheck still has its native focus guard.
         return inject::type_text(
             target_snapshot,
@@ -222,8 +222,9 @@ pub(crate) fn deliver(
         || {
             // Refresh the witness and protection after the clipboard snapshot.
             // Probe the destination last, since reading UIA can itself take time.
-            let refreshed_focus = ensure_insertion_allowed_with_grace(target_snapshot, paste_focus)
-                .map_err(clipboard_precheck_error)?;
+            let refreshed_focus =
+                ensure_insertion_allowed_with_grace(target_snapshot, paste_focus, FocusRead::Text)
+                    .map_err(clipboard_precheck_error)?;
             if refreshed_focus.native != paste_focus {
                 return Err(clipboard::ClipboardError::TargetChanged);
             }
@@ -354,9 +355,10 @@ fn observed_focused_text_result(
 fn ensure_insertion_allowed_with_grace(
     target: TargetSnapshot,
     mut known_focus: u64,
+    read: FocusRead,
 ) -> Result<InsertionFocus, inject::InjectionError> {
     ensure_with_grace(
-        || check_insertion_focus(target, &mut known_focus),
+        || check_insertion_focus(target, &mut known_focus, read),
         || inject::is_foreground(target),
         FOREGROUND_RETURN_GRACE,
         FOREGROUND_RETURN_POLL,
@@ -415,7 +417,14 @@ pub(crate) fn ensure_insertion_allowed(
     target: TargetSnapshot,
 ) -> Result<uia_selection::FocusedTextObservation, inject::InjectionError> {
     let mut known_focus = 0;
-    check_insertion_focus(target, &mut known_focus).map(|focus| focus.uia)
+    check_insertion_focus(target, &mut known_focus, FocusRead::Text).map(|focus| focus.uia)
+}
+
+/// How much of the focused field a check has to read.
+#[derive(Clone, Copy)]
+enum FocusRead {
+    Identity,
+    Text,
 }
 
 struct InsertionFocus {
@@ -423,12 +432,62 @@ struct InsertionFocus {
     uia: uia_selection::FocusedTextObservation,
 }
 
+fn initial_insertion_focus(
+    target_snapshot: TargetSnapshot,
+    mode: DeliveryMode,
+) -> Result<(TargetSnapshot, InsertionFocus), inject::InjectionError> {
+    // The text itself is read later, and only by the route that compares it.
+    // A long document took part of the time the identity needs.
+    let initial = ensure_insertion_allowed_with_grace(target_snapshot, 0, FocusRead::Identity);
+    match initial {
+        Ok(focus) => Ok((target_snapshot, focus)),
+        Err(inject::InjectionError::TargetChanged)
+            if matches!(mode, DeliveryMode::Automatic)
+                && inject::is_foreground(target_snapshot)
+                && target::is_browser_target(target_snapshot) =>
+        {
+            let current = target::capture_target();
+            let refreshed = refresh_browser_child(target_snapshot, current)?;
+            // The browser may replace its host window while the editor's
+            // accessibility identity stays the same. Require that original
+            // identity again before using the refreshed child for dispatch.
+            let focus = check_insertion_focus(refreshed, &mut 0, FocusRead::Identity)?;
+            crate::diagnostic_line("insertion focus=browser_rechecked editor=verified");
+            Ok((refreshed, focus))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn refresh_browser_child(
+    original: TargetSnapshot,
+    current: TargetSnapshot,
+) -> Result<TargetSnapshot, inject::InjectionError> {
+    if original.window_handle != current.window_handle
+        || original.process_id != current.process_id
+        || original.thread_id != current.thread_id
+        || !matches!(original.uia_focus, Some(UiaFocusSnapshot::Element(_)))
+        || original.focused_window_handle.is_none()
+        || current.focused_window_handle.is_none()
+    {
+        return Err(inject::InjectionError::TargetChanged);
+    }
+    Ok(TargetSnapshot {
+        focused_window_handle: current.focused_window_handle,
+        ..original
+    })
+}
+
 fn check_insertion_focus(
     target: TargetSnapshot,
     known_focus: &mut u64,
+    read: FocusRead,
 ) -> Result<InsertionFocus, inject::InjectionError> {
     let expected = match target.uia_focus {
-        Some(UiaFocusSnapshot::Changed) => return Err(inject::InjectionError::TargetChanged),
+        Some(UiaFocusSnapshot::Changed) => {
+            crate::diagnostic_line("insertion focus=recording_target_invalidated");
+            return Err(inject::InjectionError::TargetChanged);
+        }
         Some(UiaFocusSnapshot::Protected) => return Err(inject::InjectionError::Protected),
         Some(UiaFocusSnapshot::Element(fingerprint)) => Some(fingerprint),
         None => None,
@@ -436,7 +495,10 @@ fn check_insertion_focus(
     let focus = ensure_insertion_allowed_using(
         known_focus,
         || inject::ensure_target_not_protected(target),
-        || uia_selection::focused_text(target),
+        || match read {
+            FocusRead::Identity => uia_selection::focused_identity(target),
+            FocusRead::Text => uia_selection::focused_text(target),
+        },
     )?;
     verify_recorded_uia_focus(expected, focus.uia.runtime_id.as_deref())?;
     Ok(focus)
@@ -451,6 +513,7 @@ fn verify_recorded_uia_focus(
     };
     let observed = observed.ok_or(inject::InjectionError::TargetUnavailable)?;
     if uia_selection::focus_fingerprint(observed) != expected {
+        crate::diagnostic_line("insertion focus=recorded_editor_mismatch");
         return Err(inject::InjectionError::TargetChanged);
     }
     Ok(())
@@ -468,6 +531,7 @@ fn ensure_insertion_allowed_using(
     let observed = observed_focused_text_result(observe())?;
     let after = native_focus()?;
     if before != after {
+        crate::diagnostic_line("insertion focus=native_child_changed_during_probe");
         return Err(inject::InjectionError::TargetChanged);
     }
     Ok(InsertionFocus {
@@ -491,8 +555,9 @@ fn injection_failure(method: InsertionMethod, error: inject::InjectionError) -> 
             inject::InjectionError::TargetChanged | inject::InjectionError::ClipboardSuperseded => {
                 DeliveryFailureState::Superseded
             }
-            inject::InjectionError::Partial { .. }
-            | inject::InjectionError::TypingInterrupted { .. } => DeliveryFailureState::Ambiguous,
+            inject::InjectionError::Partial { .. } | inject::InjectionError::ForegroundLost => {
+                DeliveryFailureState::Ambiguous
+            }
         },
         recovery_code: matches!(error, inject::InjectionError::MultilineTyping)
             .then_some("insert_multiline_requires_copy"),
@@ -808,13 +873,72 @@ mod tests {
     }
 
     #[test]
+    fn browser_retry_refreshes_only_the_child_and_keeps_the_recorded_editor() {
+        use rust_protocol::{TargetSnapshot, UiaFocusSnapshot};
+
+        let editor = [42, 17, 1];
+        let fingerprint = crate::uia_selection::focus_fingerprint(&editor);
+        let recorded = TargetSnapshot {
+            window_handle: 1,
+            process_id: 2,
+            thread_id: 3,
+            focused_window_handle: Some(4),
+            uia_focus: Some(UiaFocusSnapshot::Element(fingerprint)),
+            ..Default::default()
+        };
+        let current = TargetSnapshot {
+            focused_window_handle: Some(5),
+            uia_focus: None,
+            ..recorded
+        };
+        let refreshed = super::refresh_browser_child(recorded, current).unwrap();
+        assert_eq!(refreshed.focused_window_handle, Some(5));
+        assert_eq!(refreshed.uia_focus, recorded.uia_focus);
+        assert!(super::verify_recorded_uia_focus(Some(fingerprint), Some(&editor)).is_ok());
+        assert!(super::verify_recorded_uia_focus(Some(fingerprint), Some(&[42, 17, 2])).is_err());
+
+        for other in [
+            TargetSnapshot {
+                window_handle: 6,
+                ..current
+            },
+            TargetSnapshot {
+                process_id: 6,
+                ..current
+            },
+            TargetSnapshot {
+                thread_id: 6,
+                ..current
+            },
+        ] {
+            assert!(super::refresh_browser_child(recorded, other).is_err());
+        }
+        for uia_focus in [
+            None,
+            Some(UiaFocusSnapshot::Changed),
+            Some(UiaFocusSnapshot::Protected),
+        ] {
+            assert!(
+                super::refresh_browser_child(
+                    TargetSnapshot {
+                        uia_focus,
+                        ..recorded
+                    },
+                    current
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn an_initial_uia_denial_is_kept_until_insertion() {
         let changed = rust_protocol::TargetSnapshot {
             uia_focus: Some(rust_protocol::UiaFocusSnapshot::Changed),
             ..Default::default()
         };
         assert!(matches!(
-            super::check_insertion_focus(changed, &mut 0),
+            super::check_insertion_focus(changed, &mut 0, super::FocusRead::Text),
             Err(InjectionError::TargetChanged)
         ));
         let protected = rust_protocol::TargetSnapshot {
@@ -822,7 +946,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            super::check_insertion_focus(protected, &mut 0),
+            super::check_insertion_focus(protected, &mut 0, super::FocusRead::Text),
             Err(InjectionError::Protected)
         ));
     }

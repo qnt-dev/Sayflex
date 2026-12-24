@@ -41,10 +41,11 @@ use rust_protocol::{
     TranslationWorkerCommand, TranslationWorkerEvent,
 };
 use rust_translation_engine::{
-    TRANSLATION_OPERATION_TIMEOUT, TranslationCancelled, TranslationCatalog, TranslationEngine,
+    RewriteRefused, TranslationCancelled, TranslationCatalog, TranslationEngine, TranslationOutput,
     TranslationPackDescriptor, detect_language_with_policy, detect_screen_prose_language,
     latin_function_word_language, reliable_latin_language, same_script,
     screen_has_english_interface_labels, screen_text_already_in_target,
+    translation_operation_timeout,
 };
 
 use crate::providers::{Providers, Routed};
@@ -875,6 +876,56 @@ impl WorkerState {
         )?))
     }
 
+    /// The installed contextual model for rewriting: the one selected for
+    /// translation, so two models never share the memory, otherwise the largest.
+    fn rewrite_pack(&self) -> Option<&TranslationPackDescriptor> {
+        let usable = |pack: &&TranslationPackDescriptor| {
+            pack.backend.requires_llama_runtime() && self.model_installed(&pack.id)
+        };
+        if !self.runtime.is_installed() {
+            return None;
+        }
+        self.selected_catalog_id
+            .as_deref()
+            .and_then(|id| self.catalog.by_id(id))
+            .filter(usable)
+            .or_else(|| {
+                self.catalog
+                    .packs
+                    .iter()
+                    .filter(usable)
+                    .max_by_key(|pack| pack.as_bundle().total_bytes())
+            })
+    }
+
+    /// Uses the same place as the translation engine. An idle model is released
+    /// from there, and the next translation loads its own model again.
+    fn rewrite_engine(&mut self, writer: &EventWriter) -> Result<&mut TranslationEngine> {
+        let Some(catalog_id) = self.rewrite_pack().map(|pack| pack.id.clone()) else {
+            return Err(request_failure(
+                TranslationFailureKind::LocalModelMissing,
+                "no installed model can rewrite text",
+                Vec::new(),
+            ));
+        };
+        if self
+            .engine
+            .as_ref()
+            .is_none_or(|engine| engine.catalog_id() != catalog_id)
+        {
+            self.load_engine(writer, &catalog_id, false)?;
+            writer.send(&TranslationWorkerEvent::LocalModelState {
+                catalog_id: Some(catalog_id),
+                loaded: true,
+                idle_release: false,
+                compact_pivot_loaded: None,
+            })?;
+        }
+        self.engine
+            .as_mut()
+            .ok_or_else(|| anyhow!("translation engine failed to initialize"))
+    }
+
     fn ensure_engine(
         &mut self,
         writer: &EventWriter,
@@ -1141,8 +1192,12 @@ fn handle_command(
                     target_language,
                     language_policy,
                     glossary: Some(glossary.clone()),
+                    history: history.clone(),
                 },
             )?;
+        }
+        TranslationWorkerCommand::Rewrite { request_id, text } => {
+            coordinator.submit(state, writer.clone(), Asked::Rewrite { request_id, text })?
         }
         TranslationWorkerCommand::TranslateBlocks {
             request_id,
@@ -1325,6 +1380,10 @@ fn run_install(
         } => {
             state.keep_warm = keep_warm;
             state.clear_compact_pivot(writer)?;
+            let offered = state.catalog.packs.iter().map(|pack| pack.id.as_str());
+            if let Err(error) = state.installer.remove_abandoned_downloads(offered) {
+                eprintln!("translation_model_cleanup result=failed error={error}");
+            }
             state.local_model_enabled = prepare_local_model;
             let selection = state.initial_selection(selected_catalog_id.as_deref(), selected_tier);
             state.selected_catalog_id = selection.as_ref().map(|(id, _)| id.clone());
@@ -1460,16 +1519,16 @@ fn run_install(
                     "switch off the local translation provider before removing its selected model"
                 );
             }
+            // Rewriting may have loaded a model that is not the selected one.
+            if state
+                .engine
+                .as_ref()
+                .is_some_and(|engine| engine.catalog_id() == pack.id)
+            {
+                state.engine_last_used = None;
+                release_engine(&mut state.engine, writer, false)?;
+            }
             if state.selected_catalog_id.as_deref() == Some(pack.id.as_str()) {
-                let had_engine = state.engine.take().is_some();
-                if had_engine {
-                    writer.send(&TranslationWorkerEvent::LocalModelState {
-                        catalog_id: Some(pack.id.clone()),
-                        loaded: false,
-                        idle_release: false,
-                        compact_pivot_loaded: None,
-                    })?;
-                }
                 state.selected_catalog_id = None;
                 state.selected_tier = None;
             }
@@ -1534,11 +1593,10 @@ fn run_install(
         InstallCommand::SetLocalEnabled { enabled } => {
             if state.local_model_enabled == enabled {
                 writer.send(&TranslationWorkerEvent::LocalModelState {
-                    catalog_id: if state.engine.is_some() {
-                        state.selected_catalog_id.clone()
-                    } else {
-                        None
-                    },
+                    catalog_id: state
+                        .engine
+                        .as_ref()
+                        .map(|engine| engine.catalog_id().to_owned()),
                     loaded: state.engine.is_some(),
                     idle_release: false,
                     compact_pivot_loaded: None,
@@ -1548,12 +1606,11 @@ fn run_install(
             state.local_model_enabled = enabled;
             if !enabled {
                 state.clear_compact_pivot(writer)?;
-                let had_engine = state.engine.take().is_some();
-                let unloaded = if had_engine {
-                    state.selected_catalog_id.clone()
-                } else {
-                    None
-                };
+                state.engine_last_used = None;
+                let unloaded = state
+                    .engine
+                    .take()
+                    .map(|engine| engine.catalog_id().to_owned());
                 writer.send(&TranslationWorkerEvent::LocalModelState {
                     catalog_id: unloaded,
                     loaded: false,
@@ -1646,6 +1703,8 @@ enum Asked {
         target_language: Option<TranslationLanguage>,
         language_policy: TranslationLanguagePolicy,
         glossary: Option<GlossaryActor>,
+        /// The actor of `WorkerState`, for results that must not wait for it.
+        history: TranslationHistoryActor,
     },
     Blocks {
         request_id: RequestId,
@@ -1657,12 +1716,18 @@ enum Asked {
         language_policy: TranslationLanguagePolicy,
         glossary: GlossaryActor,
     },
+    Rewrite {
+        request_id: RequestId,
+        text: String,
+    },
 }
 
 impl Asked {
     fn request_id(&self) -> RequestId {
         match self {
-            Self::Text { request_id, .. } | Self::Blocks { request_id, .. } => *request_id,
+            Self::Text { request_id, .. }
+            | Self::Blocks { request_id, .. }
+            | Self::Rewrite { request_id, .. } => *request_id,
         }
     }
 }
@@ -1849,6 +1914,7 @@ fn translate_request(
             target_language,
             language_policy,
             glossary,
+            history,
         } => translate_text_request(
             state,
             providers,
@@ -1859,6 +1925,7 @@ fn translate_request(
             target_language,
             language_policy,
             glossary.as_ref(),
+            &history,
             is_current,
         ),
         Asked::Blocks {
@@ -1884,7 +1951,62 @@ fn translate_request(
             &glossary,
             is_current,
         ),
+        Asked::Rewrite { request_id, text } => {
+            rewrite_request(state, writer, request_id, &text, is_current)
+        }
     }
+}
+
+/// Rewrites dictated text with a contextual model on this computer.
+///
+/// It has nothing to do with the translation route: the services never see the
+/// text, and it works with local translation switched off, because the user
+/// asked for this one text by pressing the shortcut.
+fn rewrite_request(
+    state: &Mutex<WorkerState>,
+    writer: &EventWriter,
+    request_id: RequestId,
+    text: &str,
+    is_current: impl Fn() -> bool,
+) -> Result<()> {
+    let started = Instant::now();
+    if text.trim().is_empty() {
+        return Err(request_failure(
+            TranslationFailureKind::NoText,
+            "there is no text to rewrite",
+            Vec::new(),
+        ));
+    }
+    let rewritten = with_request_engine(state, writer, |state| {
+        if !is_current() {
+            return Err(TranslationCancelled.into());
+        }
+        // A translation may have had the model until now.
+        let deadline = Instant::now() + translation_operation_timeout(text.chars().count());
+        let engine = state.rewrite_engine(writer)?;
+        engine.rewrite(text, deadline, &is_current)
+    })
+    .map_err(|error| {
+        if error.is::<RewriteRefused>() {
+            request_failure(
+                TranslationFailureKind::Rejected,
+                format!("{error:#}"),
+                Vec::new(),
+            )
+        } else if error.is::<TranslationRequestFailure>() {
+            error
+        } else {
+            local_engine_failure(error, TranslationFailureKind::Internal, Vec::new())
+        }
+    })?;
+    if !is_current() {
+        return Err(TranslationCancelled.into());
+    }
+    writer.send(&TranslationWorkerEvent::Rewritten {
+        request_id,
+        text: rewritten,
+        processing_duration_ms: elapsed_ms(started),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1898,6 +2020,7 @@ fn translate_text_request(
     target_language: Option<TranslationLanguage>,
     language_policy: TranslationLanguagePolicy,
     glossary: Option<&GlossaryActor>,
+    history: &TranslationHistoryActor,
     is_current: impl Fn() -> bool,
 ) -> Result<()> {
     let started = Instant::now();
@@ -1961,7 +2084,7 @@ fn translate_text_request(
             return Err(TranslationCancelled.into());
         }
         return finish(
-            &mut recover_lock(state),
+            history,
             writer,
             TranslationResult {
                 request_id,
@@ -1995,17 +2118,17 @@ fn translate_text_request(
         source_language
     };
     let routed = providers.map(|snapshot| {
-        snapshot.translate(
-            selection_mask
-                .as_ref()
-                .map_or(text.as_str(), |mask| &mask.input),
-            provider_source.map(|language| language.code()),
-            target.code(),
-            &is_current,
-        )
+        route_selection(&text, selection_mask.as_ref(), |input| {
+            snapshot.translate(
+                input,
+                provider_source.map(|language| language.code()),
+                target.code(),
+                &is_current,
+            )
+        })
     });
     let mut provider_attempts = Vec::new();
-    if let Some(routed) = routed {
+    if let Some((routed, discarded_answers)) = routed {
         match routed {
             Routed::Translated {
                 provider,
@@ -2016,23 +2139,14 @@ fn translate_text_request(
                     .len()
                     .saturating_add(1)
                     .try_into()
-                    .unwrap_or(u32::MAX);
-                let translated = match &selection_mask {
-                    Some(mask) => mask.restore_text(translated).ok_or_else(|| {
-                        request_failure(
-                            TranslationFailureKind::Internal,
-                            "the translation did not preserve the approved glossary term",
-                            attempts.clone(),
-                        )
-                    })?,
-                    None => translated,
-                };
+                    .unwrap_or(u32::MAX)
+                    .saturating_add(discarded_answers);
                 let protected_values_changed =
                     !rust_translation_engine::protected_values_match(&text, &translated);
-                // The state is taken only to record the result, not for the
-                // walk that produced it.
+                // Never waits for the worker's state: a model download can
+                // hold it for minutes.
                 return finish(
-                    &mut recover_lock(state),
+                    history,
                     writer,
                     TranslationResult {
                         request_id,
@@ -2083,9 +2197,9 @@ fn translate_text_request(
         } else {
             selection_glossary_mask(glossary, &text, source, target)
         };
-        let model_input = mask.as_ref().map_or(text.as_str(), |mask| &mask.input);
-        let deadline = started + TRANSLATION_OPERATION_TIMEOUT;
-        let engine = state
+        // A rewrite may have had the model until now.
+        let deadline = Instant::now() + translation_operation_timeout(text.chars().count());
+        let mut engine = state
             .request_engine(writer, source, target, deadline, &is_current)
             .map_err(|error| {
                 local_engine_failure(error, local_failure_kind.clone(), provider_attempts.clone())
@@ -2096,10 +2210,10 @@ fn translate_text_request(
         };
         let mut last_partial_at = None;
         let mut last_partial_text = String::new();
-        let mut output = match engine {
-            RequestEngine::ViaEnglish(pivot) => pivot.translate(model_input, deadline, &is_current),
+        let output = translate_selection(&text, mask.as_ref(), |input| match &mut engine {
+            RequestEngine::ViaEnglish(pivot) => pivot.translate(input, deadline, &is_current),
             RequestEngine::Direct(engine) => engine.translate_streaming_until(
-                model_input,
+                input,
                 Some(source),
                 Some(target),
                 deadline,
@@ -2139,7 +2253,7 @@ fn translate_text_request(
                     true
                 },
             ),
-        }
+        })
         .map_err(|error| {
             local_engine_failure(
                 error,
@@ -2149,15 +2263,6 @@ fn translate_text_request(
         })?;
         if !is_current() {
             return Err(TranslationCancelled.into());
-        }
-        if let Some(mask) = mask {
-            output.text = mask.restore_text(output.text).ok_or_else(|| {
-                request_failure(
-                    TranslationFailureKind::Internal,
-                    "the translation did not preserve the approved glossary term",
-                    provider_attempts.clone(),
-                )
-            })?;
         }
         let result = TranslationResult {
             request_id,
@@ -2175,8 +2280,82 @@ fn translate_text_request(
             chunk_count: output.chunk_count,
             protected_values_changed: output.protected_values_changed,
         };
-        finish(state, writer, result, &is_current)
+        finish(&state.history, writer, result, &is_current)
     })
+}
+
+/// Asks the providers for one selection with its approved terms masked. When the
+/// answer lost a mark, asks once more for the plain text: a translation without
+/// the approved wording is better than none.
+///
+/// Also returns the number of answers that were thrown away.
+fn route_selection(
+    text: &str,
+    mask: Option<&compact_glossary::MaskedTerm>,
+    mut route: impl FnMut(&str) -> Routed,
+) -> (Routed, u32) {
+    let Some(mask) = mask else {
+        return (route(text), 0);
+    };
+    let (provider, translated, mut earlier) = match route(&mask.input) {
+        Routed::Translated {
+            provider,
+            text,
+            attempts,
+        } => (provider, text, attempts),
+        other => return (other, 0),
+    };
+    if let Some(text) = mask.restore_text(translated) {
+        return (
+            Routed::Translated {
+                provider,
+                text,
+                attempts: earlier,
+            },
+            0,
+        );
+    }
+    eprintln!("selection_glossary route=provider result=values_changed retry=unmasked");
+    let mut routed = route(text);
+    if let Routed::Translated { attempts, .. } | Routed::UseLocalEngine { attempts } = &mut routed {
+        earlier.append(attempts);
+        *attempts = earlier;
+    }
+    (routed, 1)
+}
+
+/// The same for the local engine.
+fn translate_selection(
+    text: &str,
+    mask: Option<&compact_glossary::MaskedTerm>,
+    mut translate: impl FnMut(&str) -> Result<TranslationOutput>,
+) -> Result<TranslationOutput> {
+    let Some(mask) = mask else {
+        return translate(text);
+    };
+    let requests = match translate(&mask.input) {
+        Ok(mut output) => {
+            if let Some(restored) = mask.restore_text(std::mem::take(&mut output.text)) {
+                output.text = restored;
+                return Ok(output);
+            }
+            output.backend_request_count
+        }
+        // The route via English checks the marks after its first leg.
+        Err(error)
+            if matches!(
+                error.downcast_ref(),
+                Some(block_translation::BlockContentError::ProtectedValuesChanged)
+            ) =>
+        {
+            0
+        }
+        Err(error) => return Err(error),
+    };
+    eprintln!("selection_glossary route=local result=values_changed retry=unmasked");
+    let mut output = translate(text)?;
+    output.backend_request_count = output.backend_request_count.saturating_add(requests);
+    Ok(output)
 }
 
 fn selection_glossary_mask(
@@ -2404,7 +2583,7 @@ fn translate_blocks_request(
                     .filter(|entry| guidance_ids.insert(entry.entry_id.clone())),
             );
         }
-        let local_deadline = Instant::now() + TRANSLATION_OPERATION_TIMEOUT;
+        let local_deadline = Instant::now() + screen_operation_timeout(&model_blocks);
         let engine = state
             .request_engine(writer, source, target, local_deadline, &is_current)
             .map_err(|error| local_engine_failure(error, failure_kind, Vec::new()))?;
@@ -2469,6 +2648,15 @@ fn translate_blocks_request(
     })
 }
 
+fn screen_operation_timeout<'a>(blocks: impl IntoIterator<Item = &'a ScreenTextBlock>) -> Duration {
+    translation_operation_timeout(
+        blocks
+            .into_iter()
+            .map(|block| block.source_text.chars().count())
+            .sum(),
+    )
+}
+
 fn translate_compact_screen_plan(
     state: &mut WorkerState,
     writer: &EventWriter,
@@ -2514,7 +2702,8 @@ fn translate_compact_screen_plan(
         }
     }
     if !pending.is_empty() {
-        let deadline = Instant::now() + TRANSLATION_OPERATION_TIMEOUT;
+        let deadline =
+            Instant::now() + screen_operation_timeout(pending.iter().map(|(block, _)| block));
         let mut engine = state
             .request_engine(
                 writer,
@@ -2809,7 +2998,9 @@ fn local_engine_failure(
         })
         .into();
     }
-    let kind = if error.is::<compact_pivot::PivotDeadline>() {
+    let kind = if error.is::<compact_pivot::PivotDeadline>()
+        || error.is::<rust_translation_engine::TranslationTimedOut>()
+    {
         TranslationFailureKind::Timeout
     } else if let Some(content) = error.downcast_ref::<block_translation::BlockContentError>() {
         match content {
@@ -2873,11 +3064,13 @@ fn with_request_engine<T>(
     let result = match attempt {
         Ok(result) => result,
         Err(panic) => {
-            // The request thread unwinds while the process still owns this cache.
+            // The process keeps serving requests, but not with an engine that a
+            // panic may have left half way through a change.
             state.compact_pivot = None;
             if pivot_was_loaded {
                 let _ = state.report_compact_pivot(writer, false);
             }
+            let _ = release_engine(&mut state.engine, writer, false);
             resume_unwind(panic);
         }
     };
@@ -3293,7 +3486,7 @@ mod screen_progress_tests {
         let russian = TranslationLanguage::Russian;
         let (events, received) = mpsc::channel();
         let writer = EventWriter { events };
-        let deadline = Instant::now() + TRANSLATION_OPERATION_TIMEOUT;
+        let deadline = Instant::now() + Duration::from_secs(60);
 
         for id in ["firefox-es-en-v3", "firefox-ru-en-v3.1"] {
             let error = worker
@@ -5292,10 +5485,10 @@ fn release_engine(
     })
 }
 
-/// Commits a current text result while holding worker state, after any wait for
-/// model work. History and completion belong to the same decision.
+/// Commits a current text result after any wait for model work. History and
+/// completion belong to the same decision.
 fn finish(
-    state: &mut WorkerState,
+    history: &TranslationHistoryActor,
     writer: &EventWriter,
     result: TranslationResult,
     is_current: &impl Fn() -> bool,
@@ -5304,16 +5497,14 @@ fn finish(
         return Err(TranslationCancelled.into());
     }
     let created_unix_ms = unix_ms();
-    state.history.append(TranslationHistoryEntry {
+    history.append(TranslationHistoryEntry {
         result: result.clone(),
         created_unix_ms,
     });
-    let result = writer.send(&TranslationWorkerEvent::Completed {
+    writer.send(&TranslationWorkerEvent::Completed {
         result,
         created_unix_ms,
-    });
-    let cleanup = release_engine_unless_warm(state.keep_warm, &mut state.engine, writer);
-    result.and(cleanup)
+    })
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
@@ -5391,6 +5582,178 @@ mod selection_tests {
     #[test]
     fn leaves_translation_unselected_when_no_model_is_installed() {
         assert_eq!(choose_initial_tier(None, false, false, false), None);
+    }
+}
+
+#[cfg(test)]
+mod selection_glossary_tests {
+    use rust_protocol::{
+        GlossaryEntryDraft, GlossaryOrigin, SourceContext, TranslationAttemptReport,
+        TranslationFailureKind, TranslationLanguage,
+    };
+    use rust_translation_engine::TranslationOutput;
+
+    use super::{
+        Routed, block_translation::BlockContentError, compact_glossary::MaskedTerm,
+        route_selection, translate_selection,
+    };
+
+    const SOURCE: &str = "The software uses 25 MB";
+    const PLAIN: &str = "Программа использует 25 МБ";
+
+    fn mask() -> MaskedTerm {
+        let directory = tempfile::tempdir().unwrap();
+        let entry = super::glossary::GlossaryStore::empty(
+            directory.path().join("translation-glossary.json"),
+        )
+        .save(
+            GlossaryEntryDraft {
+                source_phrase: "software".into(),
+                approved_translation: "ПО".into(),
+                source_language: TranslationLanguage::English,
+                target_language: TranslationLanguage::Russian,
+                example: "The software".into(),
+                context: SourceContext::default(),
+                origin: GlossaryOrigin::Confirmed,
+            },
+            1,
+        )
+        .unwrap();
+        super::compact_glossary::mask_selection(SOURCE, &[entry]).unwrap()
+    }
+
+    fn output(text: &str) -> TranslationOutput {
+        TranslationOutput {
+            text: text.into(),
+            source_language: TranslationLanguage::English,
+            target_language: TranslationLanguage::Russian,
+            first_token_duration_ms: 0,
+            tokenize_duration_ms: 0,
+            backend_request_count: 1,
+            chunk_count: 1,
+            protected_values_changed: false,
+        }
+    }
+
+    fn attempt(provider_id: &str) -> TranslationAttemptReport {
+        TranslationAttemptReport {
+            provider_id: provider_id.into(),
+            kind: TranslationFailureKind::Timeout,
+            retry_after_ms: None,
+            detail: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_dense_screen_gets_more_time_than_a_short_one() {
+        let block = |characters: usize| rust_protocol::ScreenTextBlock {
+            block_id: "a".into(),
+            source_text: "я".repeat(characters),
+            bounds: rust_protocol::PhysicalRect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            quad: None,
+            fragment_quads: Vec::new(),
+            fragments: Vec::new(),
+            confidence_milli: 900,
+            ocr_readings_disagree: false,
+        };
+        let short = super::screen_operation_timeout(&[block(100), block(100)]);
+        assert_eq!(short, super::translation_operation_timeout(0));
+        // The rows count together, in characters.
+        let dense = vec![block(1_000); 8];
+        assert_eq!(
+            super::screen_operation_timeout(&dense),
+            super::translation_operation_timeout(8_000)
+        );
+        assert!(super::screen_operation_timeout(&dense) > short);
+    }
+
+    #[test]
+    fn a_kept_mark_needs_one_request() {
+        let mask = mask();
+        let mut asked = Vec::new();
+        let local = translate_selection(SOURCE, Some(&mask), |input| {
+            asked.push(input.to_owned());
+            Ok(output("{0} использует 25 MB"))
+        })
+        .unwrap();
+        assert_eq!(local.text, "ПО использует 25 MB");
+        assert_eq!(local.backend_request_count, 1);
+        assert_eq!(asked, ["The {0} uses 25 MB"]);
+
+        let (routed, discarded) = route_selection(SOURCE, Some(&mask), |_| Routed::Translated {
+            provider: "deepl".into(),
+            text: "{0} использует 25 MB".into(),
+            attempts: Vec::new(),
+        });
+        assert!(matches!(routed, Routed::Translated { text, .. } if text == "ПО использует 25 MB"));
+        assert_eq!(discarded, 0);
+    }
+
+    #[test]
+    fn a_local_translation_that_lost_the_mark_is_repeated_once_without_it() {
+        let mask = mask();
+        for lost_in_first_leg in [false, true] {
+            let mut asked = Vec::new();
+            let translated = translate_selection(SOURCE, Some(&mask), |input| {
+                asked.push(input.to_owned());
+                match (asked.len(), lost_in_first_leg) {
+                    (1, true) => Err(BlockContentError::ProtectedValuesChanged.into()),
+                    _ => Ok(output(PLAIN)),
+                }
+            })
+            .unwrap();
+            assert_eq!(translated.text, PLAIN);
+            assert_eq!(
+                translated.backend_request_count,
+                if lost_in_first_leg { 1 } else { 2 }
+            );
+            assert_eq!(asked, ["The {0} uses 25 MB", SOURCE]);
+        }
+
+        let mut calls = 0;
+        let failed = translate_selection(SOURCE, Some(&mask), |_| {
+            calls += 1;
+            Err(rust_translation_engine::TranslationCancelled.into())
+        });
+        assert!(failed.is_err());
+        assert_eq!(calls, 1, "other failures are not repeated");
+    }
+
+    #[test]
+    fn a_provider_translation_that_lost_the_mark_is_repeated_once_without_it() {
+        let mask = mask();
+        for local_next in [false, true] {
+            let mut asked = Vec::new();
+            let (routed, discarded) = route_selection(SOURCE, Some(&mask), |input| {
+                asked.push(input.to_owned());
+                if asked.len() == 2 && local_next {
+                    return Routed::UseLocalEngine {
+                        attempts: vec![attempt("second")],
+                    };
+                }
+                Routed::Translated {
+                    provider: "deepl".into(),
+                    text: PLAIN.into(),
+                    attempts: vec![attempt(if asked.len() == 1 { "first" } else { "second" })],
+                }
+            });
+            let attempts = match routed {
+                Routed::Translated { text, attempts, .. } if !local_next => {
+                    assert_eq!(text, PLAIN);
+                    attempts
+                }
+                Routed::UseLocalEngine { attempts } if local_next => attempts,
+                _ => panic!("unexpected route"),
+            };
+            assert_eq!(attempts, [attempt("first"), attempt("second")]);
+            assert_eq!(discarded, 1);
+            assert_eq!(asked, ["The {0} uses 25 MB", SOURCE]);
+        }
     }
 }
 
@@ -6080,6 +6443,41 @@ mod local_model_policy_tests {
     }
 
     #[test]
+    fn a_start_deletes_the_partial_download_of_a_model_that_is_no_longer_offered() {
+        let root = tempfile::tempdir().unwrap();
+        let (history, history_thread) =
+            super::TranslationHistoryActor::start(root.path().join("history.json")).unwrap();
+        let mut state = super::WorkerState::new(history.clone()).unwrap();
+        let models = root.path().join("models");
+        state.installer = rust_model_manager::BundleInstaller::new(models.clone());
+        let offered = models.join(format!(".{}.download", state.catalog.packs[0].id));
+        let retired = models.join(".retired-model.download");
+        for partial in [&offered, &retired] {
+            std::fs::create_dir_all(partial).unwrap();
+        }
+        let (events, _received) = std::sync::mpsc::channel();
+
+        super::run_install(
+            InstallCommand::Initialize {
+                selected_catalog_id: None,
+                selected_tier: None,
+                keep_warm: false,
+                prepare_local_model: false,
+                skip_local_prepare: true,
+            },
+            &mut state,
+            &super::EventWriter { events },
+            0,
+        )
+        .unwrap();
+
+        assert!(offered.exists());
+        assert!(!retired.exists());
+        history.shutdown();
+        history_thread.join().unwrap();
+    }
+
+    #[test]
     fn cancellation_never_erases_disable_or_confirmed_removal() {
         assert!(matches!(
             command_after_queued_cancellation(
@@ -6419,6 +6817,7 @@ mod keep_warm_release_tests {
                 target_language: Some(rust_protocol::TranslationLanguage::Russian),
                 language_policy: rust_protocol::TranslationLanguagePolicy::default(),
                 glossary: None,
+                history: history.clone(),
             },
             || true,
         );
@@ -6482,7 +6881,7 @@ mod keep_warm_release_tests {
     }
 
     #[test]
-    fn a_request_panic_drops_the_pivot_before_unwinding_the_actor() {
+    fn a_request_panic_drops_every_engine_before_unwinding() {
         let root = tempfile::tempdir().unwrap();
         let (history, history_thread) =
             super::TranslationHistoryActor::start(root.path().join("history.json")).unwrap();
@@ -6510,8 +6909,12 @@ mod keep_warm_release_tests {
         {
             let state = super::recover_lock(&state);
             assert!(state.compact_pivot.is_none());
-            assert!(state.engine.is_some());
+            assert!(state.engine.is_none());
         }
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TranslationWorkerEvent::LocalModelState { loaded: false, .. })
+        ));
         assert!(received.try_recv().is_err());
         history.shutdown();
         history_thread.join().unwrap();
@@ -6553,11 +6956,8 @@ mod keep_warm_release_tests {
     }
 
     #[test]
-    fn glossary_completion_cancelled_while_waiting_for_the_model_lock_is_not_published() {
-        use std::{
-            cell::Cell,
-            sync::atomic::{AtomicBool, Ordering},
-        };
+    fn a_finished_result_does_not_wait_for_a_download_and_a_cancelled_one_is_not_published() {
+        use std::cell::Cell;
 
         let root = tempfile::tempdir().unwrap();
         let glossary_path = root.path().join("glossary.json");
@@ -6583,48 +6983,54 @@ mod keep_warm_release_tests {
         ));
         let (events, received) = mpsc::channel();
         let writer = EventWriter { events };
-        let cancelled = AtomicBool::new(false);
-        let (before_lock, reached) = mpsc::channel();
-        let result = std::thread::scope(|scope| {
-            let held = state.lock().unwrap();
-            let run = scope.spawn(|| {
-                let checks = Cell::new(0);
-                super::translate_text_request(
-                    &state,
-                    None,
-                    &writer,
-                    rust_protocol::RequestId::new(),
-                    "cooldown".into(),
-                    Some(TranslationLanguage::English),
-                    Some(TranslationLanguage::Russian),
-                    rust_protocol::TranslationLanguagePolicy::default(),
-                    Some(&glossary),
-                    || {
-                        let current = !cancelled.load(Ordering::Acquire);
-                        if checks.replace(checks.get() + 1) == 1 {
-                            before_lock.send(()).unwrap();
-                        }
-                        current
-                    },
-                )
-            });
-            reached.recv_timeout(Duration::from_secs(5)).unwrap();
-            cancelled.store(true, Ordering::Release);
-            drop(held);
-            run.join().unwrap()
+        let translate = |is_current: &dyn Fn() -> bool| {
+            super::translate_text_request(
+                &state,
+                None,
+                &writer,
+                rust_protocol::RequestId::new(),
+                "cooldown".into(),
+                Some(TranslationLanguage::English),
+                Some(TranslationLanguage::Russian),
+                rust_protocol::TranslationLanguagePolicy::default(),
+                Some(&glossary),
+                &history,
+                is_current,
+            )
+        };
+        // A model installation holds this for as long as its download takes.
+        // Waiting for it here would never end.
+        let held = state.lock().unwrap();
+
+        let checks = Cell::new(0);
+        let cancelled = translate(&|| {
+            checks.set(checks.get() + 1);
+            checks.get() <= 2
         });
-        history.recent(1, writer);
-        let event = received.recv_timeout(Duration::from_secs(5));
+        assert!(cancelled.unwrap_err().is::<super::TranslationCancelled>());
+        assert_eq!(checks.get(), 3, "cancelled only when it was complete");
+        history.recent(1, writer.clone());
+        assert!(matches!(
+            received.recv_timeout(Duration::from_secs(5)),
+            Ok(TranslationWorkerEvent::History { entries }) if entries.is_empty()
+        ));
+
+        translate(&|| true).unwrap();
+        assert!(matches!(
+            received.recv_timeout(Duration::from_secs(5)),
+            Ok(TranslationWorkerEvent::Completed { result, .. })
+                if result.translated_text == "время перезарядки"
+        ));
+        history.recent(1, writer.clone());
+        assert!(matches!(
+            received.recv_timeout(Duration::from_secs(5)),
+            Ok(TranslationWorkerEvent::History { entries }) if entries.len() == 1
+        ));
+        drop(held);
         glossary.shutdown();
         history.shutdown();
         glossary_thread.join().unwrap();
         history_thread.join().unwrap();
-
-        assert!(result.unwrap_err().is::<super::TranslationCancelled>());
-        assert!(matches!(
-            event,
-            Ok(TranslationWorkerEvent::History { entries }) if entries.is_empty()
-        ));
     }
 
     #[test]
@@ -6637,30 +7043,30 @@ mod keep_warm_release_tests {
         state.engine = Some(engine());
         let (events, received) = mpsc::channel();
         drop(received);
-        let result = super::finish(
-            &mut state,
-            &EventWriter { events },
-            rust_protocol::TranslationResult {
-                request_id: rust_protocol::RequestId::new(),
-                source_text: "Hello".into(),
-                translated_text: "Привет".into(),
-                source_language: rust_protocol::TranslationLanguage::English,
-                target_language: rust_protocol::TranslationLanguage::Russian,
-                tier: None,
-                provider: Some("fixture".into()),
-                attempts: Vec::new(),
-                processing_duration_ms: 1,
-                first_token_duration_ms: 0,
-                backend_request_count: 1,
-                tokenize_duration_ms: 0,
-                chunk_count: 1,
-                protected_values_changed: false,
-            },
-            &|| true,
-        );
+        let state = super::Mutex::new(state);
+        let writer = EventWriter { events };
+        let translated = rust_protocol::TranslationResult {
+            request_id: rust_protocol::RequestId::new(),
+            source_text: "Hello".into(),
+            translated_text: "Привет".into(),
+            source_language: rust_protocol::TranslationLanguage::English,
+            target_language: rust_protocol::TranslationLanguage::Russian,
+            tier: None,
+            provider: Some("fixture".into()),
+            attempts: Vec::new(),
+            processing_duration_ms: 1,
+            first_token_duration_ms: 0,
+            backend_request_count: 1,
+            tokenize_duration_ms: 0,
+            chunk_count: 1,
+            protected_values_changed: false,
+        };
+        let result = super::with_request_engine(&state, &writer, |state| {
+            super::finish(&state.history, &writer, translated, &|| true)
+        });
         history.shutdown();
         history_thread.join().unwrap();
         assert!(result.is_err());
-        assert!(state.engine.is_none());
+        assert!(super::recover_lock(&state).engine.is_none());
     }
 }

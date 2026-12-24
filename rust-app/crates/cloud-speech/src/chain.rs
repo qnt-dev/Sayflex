@@ -68,11 +68,10 @@ impl Ledger {
         self.states.remove(id);
     }
 
-    /// Clears the refusal recorded for a key the user has just replaced.
-    pub fn clear_credential_refusal(&mut self, id: &ProviderId) {
-        if let Some(state) = self.states.get_mut(id) {
-            state.refused_credential = None;
-        }
+    /// Starts afresh with a key the user has just replaced: neither the
+    /// refusal nor the spent allowance of the old one says anything about it.
+    pub fn credential_replaced(&mut self, id: &ProviderId) {
+        self.states.remove(id);
     }
 
     fn availability(&self, id: &ProviderId, now: Instant) -> Option<Unavailable> {
@@ -243,20 +242,26 @@ impl Chain {
     }
 
     /// The providers to try, in order, for one recording.
+    ///
+    /// When every configured provider is cooling down, they are tried anyway:
+    /// the service may have recovered, and the recording would otherwise be
+    /// dropped without a single request.
     pub fn candidates(
         &self,
         ledger: &Ledger,
         now: Instant,
         has_credential: impl Fn(&ProviderId) -> bool,
     ) -> Vec<ProviderId> {
-        self.entries
-            .iter()
-            .filter(|entry| {
-                self.unavailable_reason(entry, ledger, now, &has_credential)
-                    .is_none()
-            })
-            .map(|entry| entry.id.clone())
-            .collect()
+        let mut ready = Vec::new();
+        let mut cooling = Vec::new();
+        for entry in &self.entries {
+            match self.unavailable_reason(entry, ledger, now, &has_credential) {
+                None => ready.push(entry.id.clone()),
+                Some(Unavailable::CoolingDown { .. }) => cooling.push(entry.id.clone()),
+                Some(_) => {}
+            }
+        }
+        if ready.is_empty() { cooling } else { ready }
     }
 
     fn unavailable_reason(
@@ -401,12 +406,60 @@ mod tests {
             "waiting does not fix a wrong key"
         );
 
-        ledger.clear_credential_refusal(&groq);
+        ledger.credential_replaced(&groq);
         assert_eq!(
             chain
                 .candidates(&ledger, much_later, everything_has_a_key)
                 .len(),
             2
+        );
+    }
+
+    #[test]
+    fn the_only_provider_is_tried_again_while_it_cools_down() {
+        let chain = chain_of(&[(ProviderId::GROQ, true)]);
+        let mut ledger = Ledger::default();
+        let now = Instant::now();
+        let groq = ProviderId::new(ProviderId::GROQ);
+        ledger.record_failure(&groq, &ProviderFailure::Unavailable("timeout".into()), now);
+
+        assert_eq!(
+            chain.candidates(&ledger, now, everything_has_a_key),
+            std::slice::from_ref(&groq)
+        );
+        assert!(matches!(
+            chain.status(&ledger, now, everything_has_a_key)[0].unavailable,
+            Some(Unavailable::CoolingDown { .. })
+        ));
+
+        ledger.record_failure(&groq, &ProviderFailure::Credential("bad key".into()), now);
+        assert!(
+            chain
+                .candidates(&ledger, now, everything_has_a_key)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_new_key_does_not_inherit_the_spent_allowance_of_the_old_one() {
+        let chain = chain_of(&[(ProviderId::GROQ, true), (ProviderId::LOCAL, true)]);
+        let mut ledger = Ledger::default();
+        let now = Instant::now();
+        let groq = ProviderId::new(ProviderId::GROQ);
+        ledger.record_failure(
+            &groq,
+            &ProviderFailure::QuotaExhausted { retry_after: None },
+            now,
+        );
+        assert_eq!(
+            chain.candidates(&ledger, now, everything_has_a_key),
+            [ProviderId::local()]
+        );
+
+        ledger.credential_replaced(&groq);
+        assert_eq!(
+            chain.candidates(&ledger, now, everything_has_a_key),
+            [groq, ProviderId::local()]
         );
     }
 

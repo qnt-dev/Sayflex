@@ -48,9 +48,16 @@ crates.io, plus the scoped SayFlex changes documented below.
   encoding is unchanged.
   Reference: <https://github.com/google/sentencepiece/blob/master/src/sentencepiece_processor.cc>.
 
+- SayFlex change (2026-12-24): a sentence longer than the 127-token window is
+  no longer cut at a raw token boundary. `segment::wrap_sentence` cuts after a
+  clause, else between words, and inside a word only when that word alone
+  exceeds the window. `segment::join_wrapped` restores the source space between
+  translated pieces, except between Chinese or Japanese output. Sentences within
+  the window are unchanged. Tests in `src/segment.rs` need no model.
+
 To update, download the newly selected crate version, verify its crates.io
 checksum, replace this directory with that exact source, then reapply and review
-the documented completion, Windows build, exact-AVX2, decoder bootstrap and
-SentencePiece byte-decoding changes before updating
+the documented completion, Windows build, exact-AVX2, decoder bootstrap,
+SentencePiece byte-decoding and long-sentence wrapping changes before updating
 the workspace patch and lock file. Run the vendored library tests and the SayFlex
 translation-engine tests.

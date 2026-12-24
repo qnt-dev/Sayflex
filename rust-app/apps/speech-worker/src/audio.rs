@@ -22,6 +22,7 @@ use crate::WorkerInput;
 const AUDIO_RING_SECONDS: usize = 8;
 const CAPTURE_RESERVE_SECONDS: usize = 15;
 const MAX_CAPTURE_SECONDS: usize = 5 * 60;
+pub(crate) const RECORDING_IS_ACTIVE: &str = "another recording is already active";
 pub(crate) const MIN_AUDIO_MS: u64 = 180;
 const LEVEL_INTERVAL: Duration = Duration::from_millis(32);
 const CAPTURE_DRAIN_INTERVAL: Duration = Duration::from_millis(10);
@@ -33,6 +34,13 @@ const POST_RELEASE_AUDIO_MS: u64 = 60;
 const SAFE_PRE_RELEASE_SILENCE_MS: u64 = 100;
 const POST_RELEASE_TIMEOUT: Duration = Duration::from_millis(140);
 const AUDIBLE_SAMPLE_FLOOR: f32 = 0.0005;
+/// A pause before the first word is shorter than this, a muted microphone
+/// stays silent for the whole recording.
+const SILENT_MICROPHONE_AFTER_MS: u64 = 3_000;
+/// A finished recording shorter than this says nothing about the microphone.
+const SILENT_RECORDING_MIN_MS: u64 = 700;
+/// Longest wait for a replaced stream to let go of its audio client.
+const STREAM_RELEASE_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
 pub struct RecordedAudio {
@@ -41,8 +49,7 @@ pub struct RecordedAudio {
     pub sample_rate_hz: u32,
     /// Absolute source position represented by `samples[0]`.
     pub source_start_sample: usize,
-    /// Absolute source position immediately after the final sample available
-    /// when this recording or preview snapshot was created.
+    /// Absolute end of this recording or of the source prefix in a preview.
     pub source_total_samples: usize,
     /// Duration of the complete recording at snapshot time, not merely the
     /// duration of `samples`.
@@ -89,6 +96,8 @@ impl AudioSnapshotSource {
         session_id: SessionId,
         source_start_sample: usize,
         max_segment_duration_ms: u64,
+        cap_to_window: bool,
+        already_previewed_through: Option<usize>,
     ) -> Option<RecordedAudio> {
         let (reply, response) = mpsc::sync_channel(1);
         let commands = self.commands.read().ok()?.clone()?;
@@ -97,6 +106,8 @@ impl AudioSnapshotSource {
                 session_id,
                 source_start_sample,
                 max_segment_duration_ms,
+                cap_to_window,
+                already_previewed_through,
                 reply,
             })
             .ok()?;
@@ -114,6 +125,44 @@ struct ActiveCapture {
     last_level_report: Instant,
     peak_since_report: f32,
     callback_progress: Option<CallbackProgress>,
+    silence: SilenceWatch,
+}
+
+/// Notices a microphone that is open but delivers nothing: muted by a switch,
+/// turned down to zero, or simply not the one the user speaks into.
+#[derive(Default)]
+struct SilenceWatch {
+    heard: bool,
+    reported: bool,
+}
+
+impl SilenceWatch {
+    /// `Some(true)` when the microphone turns out to be silent, `Some(false)`
+    /// when it recovers after that.
+    fn observe(&mut self, peak: f32, captured_ms: u64) -> Option<bool> {
+        if self.heard {
+            return None;
+        }
+        if peak >= AUDIBLE_SAMPLE_FLOOR {
+            self.heard = true;
+            return self.reported.then_some(false);
+        }
+        if self.reported || captured_ms < SILENT_MICROPHONE_AFTER_MS {
+            return None;
+        }
+        self.reported = true;
+        Some(true)
+    }
+
+    /// The last look at a recording that ends now.
+    fn finish(&mut self, peak: f32, captured_ms: u64) -> Option<bool> {
+        let silent = !self.heard
+            && !self.reported
+            && peak < AUDIBLE_SAMPLE_FLOOR
+            && captured_ms >= SILENT_RECORDING_MIN_MS;
+        self.reported |= silent;
+        silent.then_some(true)
+    }
 }
 
 struct CallbackProgress {
@@ -132,6 +181,10 @@ impl CallbackProgress {
 }
 
 impl ActiveCapture {
+    fn captured_ms(&self, sample_rate_hz: u32) -> u64 {
+        self.samples.len() as u64 * 1_000 / u64::from(sample_rate_hz.max(1))
+    }
+
     fn finish(self, sample_rate_hz: u32) -> RecordedAudio {
         let source_total_samples = self.samples.len();
         let duration_ms = source_total_samples as u64 * 1000 / u64::from(sample_rate_hz.max(1));
@@ -273,6 +326,8 @@ enum CaptureCommand {
         session_id: SessionId,
         source_start_sample: usize,
         max_segment_duration_ms: u64,
+        cap_to_window: bool,
+        already_previewed_through: Option<usize>,
         reply: mpsc::SyncSender<Option<RecordedAudio>>,
     },
     Shutdown,
@@ -291,6 +346,8 @@ struct CapturePipeline {
     counters: Arc<CaptureCounters>,
     sample_rate_hz: u32,
     device_id: String,
+    /// Disconnects once the consumer thread has dropped its share of `stream`.
+    released: Option<Receiver<()>>,
 }
 
 impl AudioRecorder {
@@ -321,14 +378,24 @@ impl AudioRecorder {
     /// remains technically alive. Checking at the start of a dictation keeps
     /// the idle path free and adds no work to the real-time callback.
     fn refresh_default_device(&mut self) -> Result<()> {
+        // A faulted stream still owns the audio client of the endpoint Windows
+        // took away. Let go of it before asking for a new one: while it was kept,
+        // every later dictation failed until SayFlex was restarted.
+        if self
+            .pipeline
+            .as_ref()
+            .is_some_and(|pipeline| pipeline.counters.faulted.load(Ordering::Acquire))
+        {
+            self.release_pipeline()?;
+        }
         let host = cpal::default_host();
         let device = host
             .default_input_device()
             .context("no default microphone is available")?;
-        let default_id = device
+        let endpoint_id = device
             .id()
-            .context("could not identify the default microphone")?
-            .to_string();
+            .context("could not identify the default microphone")?;
+        let default_id = endpoint_id.to_string();
         if self.pipeline.as_ref().is_some_and(|pipeline| {
             !capture_pipeline_needs_replacement(
                 &pipeline.device_id,
@@ -338,12 +405,24 @@ impl AudioRecorder {
         }) {
             return Ok(());
         }
+        self.release_pipeline()?;
 
-        let replacement = CapturePipeline::open_device(
-            device,
-            default_id,
-            self.events.clone(),
-            self.worker_inputs.clone(),
+        let open = |device| {
+            CapturePipeline::open_device(
+                device,
+                default_id.clone(),
+                self.events.clone(),
+                self.worker_inputs.clone(),
+            )
+        };
+        let replacement = open_with_fallback(
+            || open(device),
+            || {
+                open(
+                    host.device_by_id(&endpoint_id)
+                        .context("the default microphone disappeared while opening it")?,
+                )
+            },
         )?;
         *self
             .snapshot_commands
@@ -351,6 +430,18 @@ impl AudioRecorder {
             .map_err(|_| anyhow::anyhow!("microphone snapshot route is unavailable"))? =
             Some(replacement.commands.clone());
         self.pipeline = Some(replacement);
+        Ok(())
+    }
+
+    fn release_pipeline(&mut self) -> Result<()> {
+        let Some(pipeline) = self.pipeline.take() else {
+            return Ok(());
+        };
+        *self
+            .snapshot_commands
+            .write()
+            .map_err(|_| anyhow::anyhow!("microphone snapshot route is unavailable"))? = None;
+        pipeline.release();
         Ok(())
     }
 
@@ -387,6 +478,10 @@ impl CapturePipeline {
             .default_input_config()
             .context("could not read the default microphone format")?;
         let sample_rate_hz = supported.sample_rate();
+        let microphone = device
+            .description()
+            .map(|description| description.name().to_owned())
+            .unwrap_or_default();
         let channels = usize::from(supported.channels().max(1));
         let sample_format = supported.sample_format();
         let config: StreamConfig = supported.into();
@@ -418,9 +513,11 @@ impl CapturePipeline {
         let (commands, command_receiver) = mpsc::channel();
         let consumer_counters = Arc::clone(&counters);
         let consumer_stream = Arc::clone(&stream);
+        let (release_guard, released) = mpsc::channel();
         thread::Builder::new()
             .name("speech-audio-consumer".to_owned())
             .spawn(move || {
+                let _release_guard: Sender<()> = release_guard;
                 capture_loop(
                     consumer,
                     command_receiver,
@@ -428,7 +525,10 @@ impl CapturePipeline {
                     consumer_counters,
                     consumer_stream,
                     worker_inputs,
-                    sample_rate_hz,
+                    &CaptureSource {
+                        sample_rate_hz,
+                        microphone,
+                    },
                 );
             })?;
         Ok(Self {
@@ -437,7 +537,22 @@ impl CapturePipeline {
             counters,
             sample_rate_hz,
             device_id,
+            released: Some(released),
         })
+    }
+
+    /// Closes the stream and waits until its audio client is really gone.
+    ///
+    /// The consumer thread shares ownership of the stream, so dropping the
+    /// pipeline alone would let the old client outlive the call.
+    fn release(mut self) {
+        let released = self.released.take();
+        drop(self);
+        if let Some(released) = released
+            && released.recv_timeout(STREAM_RELEASE_TIMEOUT) == Err(mpsc::RecvTimeoutError::Timeout)
+        {
+            eprintln!("the previous microphone stream is still closing");
+        }
     }
 
     fn begin(&self, session_id: SessionId) -> Result<()> {
@@ -568,6 +683,10 @@ where
                     .store(callback_end, Ordering::Release);
             },
             move |error| {
+                if !ends_the_stream(error.kind()) {
+                    eprintln!("microphone stream continues after a notice: {error}");
+                    return;
+                }
                 if !error_counters.faulted.swap(true, Ordering::AcqRel) {
                     eprintln!("microphone stream failed: {error}");
                 }
@@ -575,6 +694,32 @@ where
             None,
         )
         .context("could not create microphone stream")
+}
+
+/// CPAL reports notices through the error callback too. After a change of the
+/// default microphone the stream goes on, and the next dictation opens the new
+/// one. A stream that does go quiet is caught by the stall guard.
+const fn ends_the_stream(kind: cpal::ErrorKind) -> bool {
+    !matches!(
+        kind,
+        cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied
+    )
+}
+
+/// Opens the default microphone, or the same endpoint directly when Windows
+/// refuses the default-device route.
+///
+/// CPAL activates the default device and a specific endpoint through different
+/// Windows calls. After a device loss the first one can keep failing for the
+/// life of the process although the microphone itself is available.
+fn open_with_fallback<T>(
+    default_route: impl FnOnce() -> Result<T>,
+    endpoint_route: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    default_route().or_else(|error| {
+        eprintln!("default microphone route failed, opening its endpoint directly: {error:#}");
+        endpoint_route()
+    })
 }
 
 fn capture_pipeline_needs_replacement(
@@ -595,6 +740,12 @@ fn post_release_target_sample(released_at: u64, last_audible: u64, sample_rate_h
         .saturating_add(u64::from(sample_rate_hz).saturating_mul(POST_RELEASE_AUDIO_MS) / 1_000)
 }
 
+/// The open microphone as the capture thread knows it.
+struct CaptureSource {
+    sample_rate_hz: u32,
+    microphone: String,
+}
+
 fn capture_loop(
     mut consumer: Consumer<f32>,
     commands: Receiver<CaptureCommand>,
@@ -602,8 +753,10 @@ fn capture_loop(
     counters: Arc<CaptureCounters>,
     stream: Arc<Mutex<Stream>>,
     worker_inputs: Sender<WorkerInput>,
-    sample_rate_hz: u32,
+    source: &CaptureSource,
 ) {
+    let sample_rate_hz = source.sample_rate_hz;
+    let microphone = source.microphone.as_str();
     let mut active: Option<ActiveCapture> = None;
     let mut automatically_finished = None;
     let pause_capture = |session_id| {
@@ -623,7 +776,13 @@ fn capture_loop(
                 .recv()
                 .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
         };
-        let finished = match drain_audio(&mut consumer, &mut active, &events, sample_rate_hz) {
+        let finished = match drain_audio(
+            &mut consumer,
+            &mut active,
+            &events,
+            sample_rate_hz,
+            microphone,
+        ) {
             CaptureDrainOutcome::LimitReached { recording } => {
                 pause_capture(recording.session_id);
                 Some((recording, RecordingStop::Limit))
@@ -669,7 +828,7 @@ fn capture_loop(
                 drain_discard(&mut consumer);
                 counters.dropped_samples.store(0, Ordering::Release);
                 if active.is_some() {
-                    let _ = reply.send(Err("another recording is already active".to_owned()));
+                    let _ = reply.send(Err(RECORDING_IS_ACTIVE.to_owned()));
                     continue;
                 }
                 automatically_finished = None;
@@ -680,6 +839,7 @@ fn capture_loop(
                     last_level_report: Instant::now() - LEVEL_INTERVAL,
                     peak_since_report: 0.0,
                     callback_progress: None,
+                    silence: SilenceWatch::default(),
                 });
                 let _ = reply.send(Ok(()));
             }
@@ -699,6 +859,16 @@ fn capture_loop(
                     // The worker loop will consume the recording already in its inbox.
                     Ok(None)
                 } else {
+                    if let Some(capture) = active
+                        .as_mut()
+                        .filter(|capture| capture.session_id == session_id)
+                    {
+                        let captured_ms = capture.captured_ms(sample_rate_hz);
+                        let signal = capture
+                            .silence
+                            .finish(capture.peak_since_report, captured_ms);
+                        report_microphone_signal(&events, session_id, signal, microphone);
+                    }
                     let result = finish_capture(&mut active, session_id, sample_rate_hz);
                     report_dropped_samples(&counters, session_id);
                     result.map(Some)
@@ -719,6 +889,8 @@ fn capture_loop(
                 session_id,
                 source_start_sample,
                 max_segment_duration_ms,
+                cap_to_window,
+                already_previewed_through,
                 reply,
             }) => {
                 let snapshot = active
@@ -730,6 +902,8 @@ fn capture_loop(
                             sample_rate_hz,
                             source_start_sample,
                             max_segment_duration_ms,
+                            cap_to_window,
+                            already_previewed_through,
                         )
                     });
                 let _ = reply.send(snapshot);
@@ -768,6 +942,7 @@ fn drain_audio(
     active: &mut Option<ActiveCapture>,
     events: &Sender<SpeechWorkerEvent>,
     sample_rate_hz: u32,
+    microphone: &str,
 ) -> CaptureDrainOutcome {
     let Some(capture) = active.as_mut() else {
         drain_discard(consumer);
@@ -794,8 +969,26 @@ fn drain_audio(
             peak,
             spectrum,
         });
+        let captured_ms = capture.captured_ms(sample_rate_hz);
+        let signal = capture.silence.observe(peak, captured_ms);
+        report_microphone_signal(events, capture.session_id, signal, microphone);
     }
     CaptureDrainOutcome::Active
+}
+
+fn report_microphone_signal(
+    events: &Sender<SpeechWorkerEvent>,
+    session_id: SessionId,
+    signal: Option<bool>,
+    microphone: &str,
+) {
+    if let Some(silent) = signal {
+        let _ = events.send(SpeechWorkerEvent::MicrophoneSignal {
+            session_id,
+            silent,
+            microphone: microphone.to_owned(),
+        });
+    }
 }
 
 fn report_dropped_samples(counters: &CaptureCounters, session_id: SessionId) {
@@ -831,20 +1024,27 @@ fn snapshot_audio(
     sample_rate_hz: u32,
     source_start_sample: usize,
     max_segment_duration_ms: u64,
+    cap_to_window: bool,
+    already_previewed_through: Option<usize>,
 ) -> Option<RecordedAudio> {
     if source_start_sample > capture.samples.len() {
         return None;
     }
-    let segment_samples = capture.samples.len() - source_start_sample;
-    let segment_duration_ms = segment_samples as u64 * 1000 / u64::from(sample_rate_hz.max(1));
-    if segment_duration_ms > max_segment_duration_ms {
+    let max_samples = (u64::from(sample_rate_hz).saturating_mul(max_segment_duration_ms) / 1000)
+        .try_into()
+        .unwrap_or(usize::MAX);
+    let window_end = source_start_sample.saturating_add(max_samples);
+    if capture.samples.len() > window_end && !cap_to_window {
         return None;
     }
-    let source_total_samples = capture.samples.len();
-    let duration_ms = source_total_samples as u64 * 1000 / u64::from(sample_rate_hz.max(1));
+    let source_total_samples = capture.samples.len().min(window_end);
+    if already_previewed_through.is_some_and(|end| source_total_samples <= end) {
+        return None;
+    }
+    let duration_ms = capture.samples.len() as u64 * 1000 / u64::from(sample_rate_hz.max(1));
     Some(RecordedAudio {
         session_id: capture.session_id,
-        samples: capture.samples[source_start_sample..].to_vec(),
+        samples: capture.samples[source_start_sample..source_total_samples].to_vec(),
         sample_rate_hz,
         source_start_sample,
         source_total_samples,
@@ -948,7 +1148,7 @@ mod tests {
 
     use super::{
         ActiveCapture, AudioRecorder, CaptureDrainOutcome, RecordedAudio, SPECTRUM_WINDOW_SAMPLES,
-        SpectrumAnalyzer, capture_pipeline_needs_replacement, drain_audio,
+        SilenceWatch, SpectrumAnalyzer, capture_pipeline_needs_replacement, drain_audio,
         post_release_target_sample, resample_bandlimited, snapshot_audio, spectrum_band_frequency,
     };
     use rust_protocol::AUDIO_SPECTRUM_BANDS;
@@ -968,9 +1168,71 @@ mod tests {
         assert!(
             recorder
                 .snapshot_source()
-                .snapshot_from(SessionId::new(), 0, 1000)
+                .snapshot_from(SessionId::new(), 0, 1000, false, None)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn the_endpoint_is_opened_directly_only_after_the_default_route_failed() {
+        let opened = super::open_with_fallback(
+            || Ok("default"),
+            || panic!("a working default route needs no fallback"),
+        );
+        assert_eq!(opened.unwrap(), "default");
+
+        let recovered =
+            super::open_with_fallback(|| Err(anyhow::anyhow!("route lost")), || Ok("endpoint"));
+        assert_eq!(recovered.unwrap(), "endpoint");
+
+        let missing = super::open_with_fallback::<()>(
+            || Err(anyhow::anyhow!("route lost")),
+            || Err(anyhow::anyhow!("endpoint lost")),
+        );
+        assert_eq!(missing.unwrap_err().to_string(), "endpoint lost");
+    }
+
+    /// Opens the real default microphone without starting it, so no audio is
+    /// captured. Run with `--ignored` on a machine that has a microphone.
+    #[test]
+    #[ignore = "needs a microphone"]
+    fn a_faulted_stream_is_released_before_the_microphone_is_reopened() {
+        use cpal::traits::{DeviceTrait, HostTrait};
+        use std::sync::{Arc, atomic::Ordering};
+
+        let (events, _received_events) = mpsc::channel();
+        let (inputs, _received_inputs) = mpsc::channel();
+        let mut recorder = AudioRecorder::new(events.clone(), inputs.clone());
+        recorder.refresh_default_device().unwrap();
+        let first = recorder.pipeline.as_ref().unwrap();
+        let old_stream = Arc::downgrade(&first.stream);
+        let device_id = first.device_id.clone();
+
+        recorder.refresh_default_device().unwrap();
+        assert!(old_stream.upgrade().is_some(), "a healthy stream is reused");
+
+        let first = recorder.pipeline.as_ref().unwrap();
+        first.counters.faulted.store(true, Ordering::Release);
+        recorder.release_pipeline().unwrap();
+        assert!(old_stream.upgrade().is_none(), "the lost client is gone");
+        assert!(recorder.snapshot_commands.read().unwrap().is_none());
+
+        recorder.refresh_default_device().unwrap();
+        assert_eq!(recorder.pipeline.as_ref().unwrap().device_id, device_id);
+        assert!(recorder.snapshot_commands.read().unwrap().is_some());
+
+        let host = cpal::default_host();
+        let endpoint_id = host.default_input_device().unwrap().id().unwrap();
+        let endpoint = host.device_by_id(&endpoint_id).unwrap();
+        super::CapturePipeline::open_device(endpoint, device_id, events, inputs).unwrap();
+    }
+
+    #[test]
+    fn a_changed_default_microphone_does_not_cut_the_recording() {
+        assert!(!super::ends_the_stream(cpal::ErrorKind::DeviceChanged));
+        assert!(!super::ends_the_stream(cpal::ErrorKind::Xrun));
+        assert!(super::ends_the_stream(cpal::ErrorKind::DeviceNotAvailable));
+        assert!(super::ends_the_stream(cpal::ErrorKind::StreamInvalidated));
     }
 
     #[test]
@@ -1028,10 +1290,11 @@ mod tests {
             last_level_report: std::time::Instant::now(),
             peak_since_report: 0.0,
             callback_progress: None,
+            silence: SilenceWatch::default(),
         });
         let (events, _received_events) = mpsc::channel();
 
-        let outcome = drain_audio(&mut consumer, &mut active, &events, 1);
+        let outcome = drain_audio(&mut consumer, &mut active, &events, 1, "");
 
         assert!(matches!(
             outcome,
@@ -1061,6 +1324,7 @@ mod tests {
                 last_level_report: std::time::Instant::now(),
                 peak_since_report: 0.0,
                 callback_progress: None,
+                silence: SilenceWatch::default(),
             };
             let recording = super::finish_interrupted_capture(capture, &mut consumer, 1, || {
                 // Both samples arrive after the ordinary drain, before pause returns.
@@ -1143,6 +1407,35 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_microphone_is_reported_once_and_taken_back_when_it_recovers() {
+        let mut watch = SilenceWatch::default();
+        assert_eq!(watch.observe(0.0, 2_900), None);
+        assert_eq!(watch.observe(0.0001, 3_000), Some(true));
+        assert_eq!(watch.observe(0.0, 9_000), None);
+        assert_eq!(watch.finish(0.0, 9_100), None);
+
+        assert_eq!(watch.observe(0.2, 9_200), Some(false));
+        assert_eq!(watch.observe(0.0, 20_000), None);
+        assert_eq!(watch.finish(0.0, 20_000), None);
+    }
+
+    #[test]
+    fn a_microphone_that_was_heard_may_be_silent_for_the_rest_of_the_recording() {
+        let mut watch = SilenceWatch::default();
+        assert_eq!(watch.observe(0.01, 40), None);
+        assert_eq!(watch.observe(0.0, 60_000), None);
+        assert_eq!(watch.finish(0.0, 60_000), None);
+    }
+
+    #[test]
+    fn a_short_recording_without_any_sound_is_reported_at_its_end() {
+        assert_eq!(SilenceWatch::default().finish(0.0, 1_200), Some(true));
+        assert_eq!(SilenceWatch::default().finish(0.0, 400), None);
+        // The last samples may be the first audible ones.
+        assert_eq!(SilenceWatch::default().finish(0.1, 1_200), None);
+    }
+
+    #[test]
     fn an_oversized_speculative_tail_is_rejected_before_snapshot_allocation() {
         let capture = ActiveCapture {
             session_id: SessionId::new(),
@@ -1151,11 +1444,21 @@ mod tests {
             last_level_report: std::time::Instant::now(),
             peak_since_report: 0.0,
             callback_progress: None,
+            silence: SilenceWatch::default(),
         };
 
-        assert!(snapshot_audio(&capture, 1_000, 5_000, 12_000).is_none());
-        let bounded = snapshot_audio(&capture, 1_000, 8_000, 12_000).expect("bounded tail");
+        assert!(snapshot_audio(&capture, 1_000, 5_000, 12_000, false, None).is_none());
+        let bounded =
+            snapshot_audio(&capture, 1_000, 8_000, 12_000, false, None).expect("bounded tail");
         assert_eq!(bounded.samples.len(), 12_000);
+
+        let first =
+            snapshot_audio(&capture, 1_000, 5_000, 12_000, true, None).expect("bounded prefix");
+        assert_eq!(first.source_start_sample, 5_000);
+        assert_eq!(first.source_total_samples, 17_000);
+        assert_eq!(first.samples.len(), 12_000);
+        assert_eq!(first.duration_ms, 20_000);
+        assert!(snapshot_audio(&capture, 1_000, 5_000, 12_000, true, Some(17_000)).is_none());
     }
 
     #[test]

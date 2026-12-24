@@ -22,7 +22,7 @@
 /// The model's trained source context window in tokens (marian `max-length-break`,
 /// default 128). Not stored in the `.bin` model (`Config` carries only
 /// architecture dims), so it is a constant. A sentence whose source tokenization
-/// fits the window is translated whole; a longer one is hard-wrapped to fit.
+/// fits the window is translated whole; a longer one is wrapped to fit.
 pub const CONTEXT_WINDOW: usize = 128;
 
 /// Maximum source *content* tokens per translated unit: the window minus one slot
@@ -93,6 +93,116 @@ pub fn reassemble(src: &str, spans: &[Span], outputs: &[String]) -> String {
     }
     // Trailing outer whitespace.
     out.push_str(&src[spans[spans.len() - 1].end..]);
+    out
+}
+
+/// Chinese and Japanese characters and punctuation, which take no space between
+/// words. Korean does.
+fn is_unspaced_script(c: char) -> bool {
+    matches!(c, '\u{3000}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'
+        | '\u{ff00}'..='\u{ff9f}' | '\u{20000}'..='\u{3ffff}')
+}
+
+/// Split one `sentence` that is longer than the window into spans of at most
+/// [`MAX_SOURCE_TOKENS`] tokens. A cut goes after a clause, else between words;
+/// it falls inside a word only when that word alone is longer than the window.
+pub(crate) fn wrap_sentence(sentence: &str, token_count: impl Fn(&str) -> usize) -> Vec<Span> {
+    let mut spans = Vec::new();
+    let mut start = 0;
+    while start < sentence.len() {
+        let rest = &sentence[start..];
+        let limit = longest_fitting_prefix(rest, &token_count);
+        let end = start
+            + if limit == rest.len() {
+                limit
+            } else {
+                wrap_point(rest, limit)
+            };
+        spans.extend(trimmed_span(sentence, start, end));
+        start = end;
+    }
+    spans
+}
+
+/// Byte length of the longest prefix of `text` within the window, never zero.
+fn longest_fitting_prefix(text: &str, token_count: &impl Fn(&str) -> usize) -> usize {
+    let ends = |characters: usize| {
+        text.char_indices()
+            .nth(characters)
+            .map_or(text.len(), |(index, _)| index)
+    };
+    // Every probe tokenizes its text again, so approach the limit from below
+    // instead of halving an input that may be hundreds of windows long.
+    let (mut fitting, mut exceeding) = (1, MAX_SOURCE_TOKENS);
+    while token_count(&text[..ends(exceeding)]) <= MAX_SOURCE_TOKENS {
+        if ends(exceeding) == text.len() {
+            return text.len();
+        }
+        fitting = exceeding;
+        exceeding *= 2;
+    }
+    while exceeding - fitting > 1 {
+        let middle = fitting + (exceeding - fitting) / 2;
+        if token_count(&text[..ends(middle)]) <= MAX_SOURCE_TOKENS {
+            fitting = middle;
+        } else {
+            exceeding = middle;
+        }
+    }
+    ends(fitting)
+}
+
+/// The best place to cut `text` within its first `limit` bytes.
+fn wrap_point(text: &str, limit: usize) -> usize {
+    let (mut clause, mut word) = (0, 0);
+    let mut chars = text.char_indices().peekable();
+    let mut last = None;
+    while let Some((index, c)) = chars.next() {
+        let end = index + c.len_utf8();
+        if end > limit {
+            break;
+        }
+        last = Some(c);
+        let before_space = chars.peek().is_some_and(|&(_, next)| next.is_whitespace());
+        if matches!(c, '，' | '、' | '；' | '：')
+            || (before_space && matches!(c, ',' | ';' | ':' | '،' | '؛'))
+        {
+            clause = end;
+        }
+        if before_space && !c.is_whitespace() {
+            word = end;
+        }
+    }
+    // A short piece loses its context, so an early clause does not win over a
+    // later word. An early word still wins over a cut inside the next one.
+    if clause > limit / 2 {
+        clause
+    } else if word > limit / 2 || (word > 0 && !last.is_some_and(is_unspaced_script)) {
+        word
+    } else {
+        limit
+    }
+}
+
+/// Rejoin the translated pieces of one wrapped sentence. The source tells where
+/// two words meet, the output script tells whether they need a space.
+pub(crate) fn join_wrapped(sentence: &str, spans: &[Span], outputs: &[String]) -> String {
+    debug_assert_eq!(spans.len(), outputs.len());
+    let unspaced = |c: Option<char>| c.is_some_and(is_unspaced_script);
+    let mut out = String::new();
+    for (i, piece) in outputs.iter().enumerate() {
+        if i > 0 && !out.is_empty() && !piece.is_empty() {
+            let gap = &sentence[spans[i - 1].end..spans[i].start];
+            let inside_word =
+                gap.is_empty() && !unspaced(spans[i - 1].of(sentence).chars().next_back());
+            let unspaced_output =
+                unspaced(out.chars().next_back()) && unspaced(piece.chars().next());
+            if !inside_word && !unspaced_output {
+                out.push_str(if gap.is_empty() { " " } else { gap });
+            }
+        }
+        out.push_str(piece);
+    }
     out
 }
 
@@ -290,6 +400,88 @@ mod tests {
     #[test]
     fn reassemble_empty_returns_source() {
         assert_eq!(reassemble("   ", &[], &[]), "   ");
+    }
+
+    /// Counts a token per character, so a window holds 127 of them.
+    fn wrapped(src: &str) -> Vec<String> {
+        let spans = wrap_sentence(src, |text| text.chars().count());
+        let pieces = texts(src, &spans);
+        assert!(pieces
+            .iter()
+            .all(|piece| piece.chars().count() <= MAX_SOURCE_TOKENS));
+        assert_eq!(
+            pieces.concat().replace(' ', ""),
+            src.replace(' ', ""),
+            "no source text is lost"
+        );
+        assert_eq!(join_wrapped(src, &spans, &pieces), src);
+        pieces
+    }
+
+    #[test]
+    fn long_sentences_wrap_between_words() {
+        let words = (0..90).map(|i| format!("word{i}")).collect::<Vec<_>>();
+        let pieces = wrapped(&words.join(" "));
+        assert!(pieces.len() > 3);
+        assert_eq!(
+            pieces
+                .iter()
+                .flat_map(|piece| piece.split(' '))
+                .collect::<Vec<_>>(),
+            words
+        );
+    }
+
+    #[test]
+    fn long_sentences_prefer_to_wrap_after_a_clause() {
+        let clause = "one more clause of a list, ".repeat(20);
+        let pieces = wrapped(clause.trim());
+        assert!(pieces.iter().all(|piece| piece.ends_with(',')));
+
+        // An early comma would leave a piece without context.
+        let early = format!("Now, {}", "plain words follow ".repeat(20));
+        assert!(wrapped(early.trim())[0].len() > MAX_SOURCE_TOKENS / 2);
+    }
+
+    #[test]
+    fn a_sentence_within_the_window_stays_whole() {
+        let sentence = "a, ".repeat(42) + "a";
+        assert_eq!(sentence.len(), MAX_SOURCE_TOKENS);
+        assert_eq!(wrapped(&sentence), [sentence]);
+    }
+
+    #[test]
+    fn a_word_longer_than_the_window_is_cut_without_a_space() {
+        let url = format!("https://example.com/{}", "path".repeat(60));
+        let pieces = wrapped(&format!("See {url} now"));
+        assert_eq!(pieces[0], "See");
+        assert!(pieces[1].starts_with("https://") && pieces.len() == 4);
+    }
+
+    #[test]
+    fn unspaced_scripts_wrap_at_a_clause_or_any_character() {
+        let clauses = "今天天气很好，".repeat(40);
+        assert!(wrapped(&clauses).iter().all(|piece| piece.ends_with('，')));
+        let unbroken = "天".repeat(300);
+        assert_eq!(wrapped(&unbroken).len(), 3);
+    }
+
+    #[test]
+    fn wrapped_pieces_are_joined_as_the_output_script_needs() {
+        let join = |src: &str, outputs: [&str; 2]| {
+            let middle = src.find('|').unwrap();
+            let src = src.replace('|', "");
+            let spans = [
+                trimmed_span(&src, 0, middle).unwrap(),
+                trimmed_span(&src, middle, src.len()).unwrap(),
+            ];
+            join_wrapped(&src, &spans, &outputs.map(str::to_string))
+        };
+        assert_eq!(join("one |two", ["один", "два"]), "один два");
+        assert_eq!(join("one |two", ["一", "二"]), "一二");
+        assert_eq!(join("一，|二", ["one,", "two"]), "one, two");
+        assert_eq!(join("https://a|b", ["https://a", "b"]), "https://ab");
+        assert_eq!(join("one |two", ["", "два"]), "два");
     }
 
     #[cfg(feature = "icu-segmenter")]

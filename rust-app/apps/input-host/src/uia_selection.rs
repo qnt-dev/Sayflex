@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rust_protocol::{ScreenRect, TargetSnapshot};
+use rust_protocol::{ScreenRect, TargetSnapshot, UiaFocusSnapshot};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use windows::{
@@ -23,11 +23,14 @@ use windows::{
         },
         UI::Accessibility::{
             CUIAutomation8, IUIAutomation2, IUIAutomationElement, IUIAutomationTextEditPattern,
-            IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationTreeWalker,
-            IUIAutomationValuePattern, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID,
-            UIA_CheckBoxControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
-            UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_TextControlTypeId,
-            UIA_TextEditPatternId, UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValuePatternId,
+            IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationTextRange,
+            IUIAutomationTreeWalker, IUIAutomationValuePattern, TextPatternRangeEndpoint,
+            TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character,
+            UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_CheckBoxControlTypeId,
+            UIA_DocumentControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+            UIA_MenuItemControlTypeId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
+            UIA_TextControlTypeId, UIA_TextEditPatternId, UIA_TextPattern2Id, UIA_TextPatternId,
+            UIA_ValuePatternId, UIA_WindowControlTypeId,
         },
     },
     core::{BSTR, Interface},
@@ -39,10 +42,13 @@ use crate::inject;
 const MAX_SELECTION_CHARACTERS: i32 = 1_048_576;
 const MAX_PARENT_DEPTH: usize = 12;
 const MAX_RUNTIME_ID_LENGTH: usize = 64;
+/// Spaces and line ends that may stand between a dictation and the caret.
+const MAX_GAP_BEFORE_CARET: i32 = 64;
 const CONNECTION_TIMEOUT_MS: u32 = 120;
 const TRANSACTION_TIMEOUT_MS: u32 = 220;
 const ACTOR_RESPONSE_TIMEOUT: Duration = Duration::from_millis(450);
 const FOCUS_PROBE_FRESHNESS: Duration = Duration::from_millis(150);
+const FOCUS_SETTLE_POLL: Duration = Duration::from_millis(10);
 
 static ACTOR: OnceLock<Result<UiAutomationActor, String>> = OnceLock::new();
 static TEXT_ACTOR: OnceLock<Result<TextAutomationActor, String>> = OnceLock::new();
@@ -96,7 +102,21 @@ pub fn prewarm() -> Result<(), SelectionError> {
 pub fn begin_selected_text(target: TargetSnapshot) -> Result<PendingSelection, SelectionError> {
     let actor = ACTOR.get_or_init(UiAutomationActor::start);
     match actor {
-        Ok(actor) => actor.begin_selected_text(target),
+        Ok(actor) => actor.begin(target, None),
+        Err(error) => Err(SelectionError::ActorUnavailable(error.clone())),
+    }
+}
+
+/// Selects the last place in the focused editable field that holds exactly
+/// `text`. The answer is the selection afterwards. An empty text means that the
+/// field was searched and does not hold it.
+pub fn begin_selecting_text(
+    target: TargetSnapshot,
+    text: String,
+) -> Result<PendingSelection, SelectionError> {
+    let actor = ACTOR.get_or_init(UiAutomationActor::start);
+    match actor {
+        Ok(actor) => actor.begin(target, Some(text)),
         Err(error) => Err(SelectionError::ActorUnavailable(error.clone())),
     }
 }
@@ -224,6 +244,8 @@ struct UiAutomationActor {
 
 struct SelectionRequest {
     target: TargetSnapshot,
+    /// Text to select first. `None` only reads the current selection.
+    select: Option<String>,
     response: Sender<TimedSelectionResponse>,
 }
 
@@ -262,10 +284,11 @@ impl TextRequestKind {
         target: TargetSnapshot,
     ) -> Result<FocusedTextOutcome, SelectionError> {
         match self {
-            Self::FullText => client.focused_text(target, true, true),
+            Self::FullText => client.focused_text(target, true, None),
             Self::FocusProbe {
-                check_editability, ..
-            } => client.focused_identity(target, check_editability),
+                deadline,
+                check_editability,
+            } => client.focused_identity(target, (!check_editability).then_some(deadline)),
         }
     }
 }
@@ -403,13 +426,18 @@ impl UiAutomationActor {
         Ok(Self { requests })
     }
 
-    fn begin_selected_text(
+    fn begin(
         &self,
         target: TargetSnapshot,
+        select: Option<String>,
     ) -> Result<PendingSelection, SelectionError> {
         let (response, receiver) = mpsc::channel();
         self.requests
-            .send(SelectionRequest { target, response })
+            .send(SelectionRequest {
+                target,
+                select,
+                response,
+            })
             .map_err(|error| SelectionError::ActorUnavailable(error.to_string()))?;
         Ok(PendingSelection {
             response: receiver,
@@ -440,11 +468,15 @@ fn run_actor(receiver: Receiver<SelectionRequest>, ready: mpsc::SyncSender<Resul
 
     for request in receiver {
         let started = Instant::now();
+        let answer = |client: &UiAutomationClient| match &request.select {
+            Some(text) => client.select_text(request.target, text),
+            None => client.selected_text(request.target),
+        };
         let current = match client.as_ref() {
-            Some(client) => client.selected_text(request.target),
+            Some(client) => answer(client),
             None => match UiAutomationClient::new() {
                 Ok(new_client) => {
-                    let result = new_client.selected_text(request.target);
+                    let result = answer(&new_client);
                     client = Some(new_client);
                     result
                 }
@@ -498,6 +530,46 @@ impl UiAutomationClient {
         Ok(Self { automation, walker })
     }
 
+    fn select_text(
+        &self,
+        target: TargetSnapshot,
+        text: &str,
+    ) -> Result<SelectionOutcome, SelectionError> {
+        for focused in focused_elements(&self.automation, target) {
+            match unsafe { focused.CurrentIsPassword() } {
+                Ok(value) if value.as_bool() => return Ok(SelectionOutcome::Protected),
+                Ok(_) => {}
+                Err(_) => continue,
+            }
+            // Only the field that has the focus is searched. Its parents hold
+            // text that the user did not write.
+            let (known_non_editable, terminal) = focus_editability(&focused, target);
+            if known_non_editable || terminal {
+                return Ok(SelectionOutcome::Unavailable);
+            }
+            let Some(pattern) = text_pattern(&focused) else {
+                continue;
+            };
+            if !inject::is_foreground(target) {
+                return Ok(SelectionOutcome::Unavailable);
+            }
+            let Some(found) = (unsafe { find_dictation(&pattern, text) }) else {
+                return Ok(SelectionOutcome::Text {
+                    text: String::new(),
+                    selection_rect: None,
+                });
+            };
+            unsafe { found.Select() }
+                .map_err(|error| automation_error("TextRange.Select", error))?;
+            let (text, selection_rect) = text_from_element(&focused)?.unwrap_or_default();
+            return Ok(SelectionOutcome::Text {
+                text,
+                selection_rect,
+            });
+        }
+        Ok(SelectionOutcome::Unavailable)
+    }
+
     fn selected_text(&self, target: TargetSnapshot) -> Result<SelectionOutcome, SelectionError> {
         if !inject::is_foreground(target) {
             return Ok(SelectionOutcome::Unavailable);
@@ -548,25 +620,67 @@ impl UiAutomationClient {
     fn focused_identity(
         &self,
         target: TargetSnapshot,
-        check_editability: bool,
+        recording_deadline: Option<Instant>,
     ) -> Result<FocusedTextOutcome, SelectionError> {
         if let Some(outcome) = probe_target_problem(target) {
             return Ok(outcome);
         }
-        let observed = self.focused_text(target, false, check_editability);
+        let observed = self.focused_text(target, false, recording_deadline);
         if matches!(observed, Ok(FocusedTextOutcome::Protected)) {
             return observed;
         }
         probe_target_problem(target).map_or(observed, Ok)
     }
 
+    /// Reads the focused element, giving the application a moment to report the
+    /// control itself.
+    ///
+    /// Chromium and Firefox build their accessibility tree only after the first
+    /// query. Until then the whole window, or a page without a field, is named
+    /// as focused. In a measurement Chrome replaced it with the text field
+    /// within 20 ms on a small page and not within 6 s on a very large one.
+    fn settled_focus(
+        &self,
+        target: TargetSnapshot,
+        recording_deadline: Option<Instant>,
+    ) -> (Option<IUIAutomationElement>, FocusKind) {
+        let started = Instant::now();
+        let until = recording_deadline.unwrap_or(started + FOCUS_PROBE_FRESHNESS);
+        let identity_needed = recording_deadline.is_some()
+            || matches!(target.uia_focus, Some(UiaFocusSnapshot::Element(_)));
+        let mut first_kind = None;
+        loop {
+            let focused = unsafe { self.automation.GetFocusedElement() }.ok();
+            let kind = focused.as_ref().map_or(FocusKind::Control, element_kind);
+            let first_kind = *first_kind.get_or_insert(kind);
+            if !kind.is_worth_waiting(identity_needed)
+                || Instant::now() + FOCUS_SETTLE_POLL >= until
+                || !inject::is_foreground(target)
+            {
+                if first_kind.is_worth_waiting(identity_needed) {
+                    crate::diagnostic_line(&format!(
+                        "uia_focus first={first_kind:?} settled={kind:?} waited_ms={}",
+                        started.elapsed().as_millis()
+                    ));
+                }
+                return (focused, kind);
+            }
+            thread::sleep(FOCUS_SETTLE_POLL);
+        }
+    }
+
+    /// `recording_deadline` marks the probe taken at key press. It only needs an
+    /// identity, while every other caller is about to insert and also asks
+    /// whether the focused control accepts text.
     fn focused_text(
         &self,
         target: TargetSnapshot,
         include_text: bool,
-        check_editability: bool,
+        recording_deadline: Option<Instant>,
     ) -> Result<FocusedTextOutcome, SelectionError> {
-        let before = unsafe { self.automation.GetFocusedElement() }.ok();
+        let (before, kind) = self.settled_focus(target, recording_deadline);
+        // The window is no evidence about the control inside it.
+        let check_editability = recording_deadline.is_none() && kind != FocusKind::Window;
         let mut observed =
             self.focused_text_current(target, before.as_ref(), include_text, check_editability);
         if matches!(observed, Ok(FocusedTextOutcome::Protected)) {
@@ -583,13 +697,15 @@ impl UiAutomationClient {
                 unsafe { self.automation.CompareElements(before, after) }.ok()
             })
             .map(|same| same.as_bool());
-        // Keep only an ID from an element that stayed focused for this observation.
-        let runtime_id = if !protected && same_element == Some(true) {
+        // Keep only an ID from a control that stayed focused for this observation.
+        // A window or a page would not match the text field reported later.
+        let is_control = kind == FocusKind::Control;
+        let runtime_id = if !protected && is_control && same_element == Some(true) {
             after.as_ref().and_then(focused_runtime_id)
         } else {
             None
         };
-        let changed = !inject::is_foreground(target) || same_element == Some(false);
+        let changed = !inject::is_foreground(target) || (is_control && same_element == Some(false));
         if same_element != Some(true)
             && let Ok(FocusedTextOutcome::Observed(observation)) = &mut observed
         {
@@ -721,12 +837,10 @@ fn window_focused_element(
     }
 }
 
-fn text_from_element(
-    element: &IUIAutomationElement,
-) -> Result<Option<(String, Option<ScreenRect>)>, SelectionError> {
+fn text_pattern(element: &IUIAutomationElement) -> Option<IUIAutomationTextPattern> {
     // Some providers expose only a derived text interface. Query each native
     // pattern object and let COM perform the interface conversion.
-    let pattern = unsafe { element.GetCurrentPattern(UIA_TextPatternId) }
+    unsafe { element.GetCurrentPattern(UIA_TextPatternId) }
         .and_then(|pattern| pattern.cast::<IUIAutomationTextPattern>())
         .or_else(|_| unsafe {
             element
@@ -739,10 +853,97 @@ fn text_from_element(
                 .GetCurrentPattern(UIA_TextEditPatternId)?
                 .cast::<IUIAutomationTextEditPattern>()?
                 .cast::<IUIAutomationTextPattern>()
-        });
-    let pattern = match pattern {
-        Ok(pattern) => pattern,
-        Err(_) => return Ok(None),
+        })
+        .ok()
+}
+
+/// The text that ends at the caret, where dictated text goes, or else the only
+/// one in the field. Several others could be any text of the user.
+unsafe fn find_dictation(
+    pattern: &IUIAutomationTextPattern,
+    text: &str,
+) -> Option<IUIAutomationTextRange> {
+    const BORDER: i32 = 2;
+    let wanted = BSTR::from(text);
+    // A provider that finds nothing answers with a null range.
+    let find = |range: &IUIAutomationTextRange, backward| unsafe {
+        range.FindText(&wanted, backward, false).ok()
+    };
+    let between = |from: &IUIAutomationTextRange,
+                   from_end: TextPatternRangeEndpoint,
+                   to: &IUIAutomationTextRange,
+                   to_end: TextPatternRangeEndpoint,
+                   limit| unsafe {
+        let gap = from.Clone().ok()?;
+        gap.MoveEndpointByRange(TextPatternRangeEndpoint_Start, from, from_end)
+            .ok()?;
+        gap.MoveEndpointByRange(TextPatternRangeEndpoint_End, to, to_end)
+            .ok()?;
+        Some(gap.GetText(limit).ok()?.to_string())
+    };
+    let alone = |found: &IUIAutomationTextRange| unsafe {
+        let border = |end, step: i32| {
+            let side = found.Clone().ok()?;
+            let (keep, moved) = if step < 0 {
+                (TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start)
+            } else {
+                (TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End)
+            };
+            side.MoveEndpointByRange(keep, found, end).ok()?;
+            side.MoveEndpointByRange(moved, found, end).ok()?;
+            side.MoveEndpointByUnit(moved, TextUnit_Character, step)
+                .ok()?;
+            Some(side.GetText(BORDER).ok()?.to_string())
+        };
+        let before = border(TextPatternRangeEndpoint_Start, -1);
+        let after = border(TextPatternRangeEndpoint_End, 1);
+        before.zip(after).is_some_and(|(before, after)| {
+            inject::stands_alone(before.chars().next_back(), text, after.chars().next())
+        })
+    };
+    let document = unsafe { pattern.DocumentRange().ok()? };
+    let at_caret = || unsafe {
+        let caret = pattern.GetSelection().ok()?.GetElement(0).ok()?;
+        let before = document.Clone().ok()?;
+        before
+            .MoveEndpointByRange(
+                TextPatternRangeEndpoint_End,
+                &caret,
+                TextPatternRangeEndpoint_Start,
+            )
+            .ok()?;
+        let found = find(&before, true)?;
+        let rest = between(
+            &found,
+            TextPatternRangeEndpoint_End,
+            &caret,
+            TextPatternRangeEndpoint_Start,
+            MAX_GAP_BEFORE_CARET + 1,
+        )?;
+        (rest.encode_utf16().count() <= MAX_GAP_BEFORE_CARET as usize
+            && rest.chars().all(char::is_whitespace)
+            && alone(&found))
+        .then_some(found)
+    };
+    let only_one = || unsafe {
+        let (first, last) = (find(&document, false)?, find(&document, true)?);
+        let same = first
+            .CompareEndpoints(
+                TextPatternRangeEndpoint_Start,
+                &last,
+                TextPatternRangeEndpoint_Start,
+            )
+            .is_ok_and(|distance| distance == 0);
+        (same && alone(&last)).then_some(last)
+    };
+    at_caret().or_else(only_one)
+}
+
+fn text_from_element(
+    element: &IUIAutomationElement,
+) -> Result<Option<(String, Option<ScreenRect>)>, SelectionError> {
+    let Some(pattern) = text_pattern(element) else {
+        return Ok(None);
     };
     let ranges = unsafe { pattern.GetSelection() }
         .map_err(|error| automation_error("GetSelection", error))?;
@@ -829,18 +1030,81 @@ fn text_range_anchor(
     }
 }
 
-fn focus_editability(element: &IUIAutomationElement, target: TargetSnapshot) -> (bool, bool) {
-    let control_type = unsafe { element.CurrentControlType() }.ok();
-    let value_is_read_only = unsafe { element.GetCurrentPattern(UIA_ValuePatternId) }
+/// How precisely an application named the focused element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusKind {
+    Control,
+    /// The window stands in for a control that is not known yet.
+    Window,
+    /// A page or document as a whole, with no text field reported inside it.
+    ReadOnlyDocument,
+}
+
+impl FocusKind {
+    /// Waiting costs time on every insertion into programs that never name a
+    /// control, so it is limited to observations that would refuse the text.
+    fn is_worth_waiting(self, identity_needed: bool) -> bool {
+        match self {
+            Self::Control => false,
+            Self::Window => identity_needed,
+            Self::ReadOnlyDocument => true,
+        }
+    }
+}
+
+fn element_kind(element: &IUIAutomationElement) -> FocusKind {
+    focus_kind(
+        unsafe { element.CurrentControlType() }.ok(),
+        || value_is_read_only(element),
+        || {
+            unsafe { element.GetCurrentPattern(UIA_TextPatternId) }
+                .and_then(|pattern| pattern.cast::<IUIAutomationTextPattern>())
+                .is_ok()
+        },
+    )
+}
+
+fn focus_kind(
+    control_type: Option<UIA_CONTROLTYPE_ID>,
+    value_is_read_only: impl FnOnce() -> Option<bool>,
+    has_text_pattern: impl FnOnce() -> bool,
+) -> FocusKind {
+    let Some(control_type) = control_type else {
+        return FocusKind::Control;
+    };
+    if [UIA_PaneControlTypeId, UIA_WindowControlTypeId].contains(&control_type) {
+        // A custom editor may use a generic role but still offers its text.
+        if value_is_read_only() != Some(false) && !has_text_pattern() {
+            return FocusKind::Window;
+        }
+    } else if control_type == UIA_DocumentControlTypeId && value_is_read_only() == Some(true) {
+        return FocusKind::ReadOnlyDocument;
+    }
+    FocusKind::Control
+}
+
+fn value_is_read_only(element: &IUIAutomationElement) -> Option<bool> {
+    unsafe { element.GetCurrentPattern(UIA_ValuePatternId) }
         .and_then(|pattern| pattern.cast::<IUIAutomationValuePattern>())
         .and_then(|pattern| unsafe { pattern.CurrentIsReadOnly() })
         .ok()
-        .map(|read_only| read_only.as_bool());
+        .map(|read_only| read_only.as_bool())
+}
+
+fn focus_editability(element: &IUIAutomationElement, target: TargetSnapshot) -> (bool, bool) {
+    let control_type = unsafe { element.CurrentControlType() }.ok();
+    let value_is_read_only = value_is_read_only(element);
     let windows_terminal_input = control_type == Some(UIA_TextControlTypeId)
         && value_is_read_only != Some(true)
         && is_windows_terminal_input(element, target);
     let known_non_editable =
         reports_non_editable(control_type, value_is_read_only, windows_terminal_input);
+    if known_non_editable {
+        crate::diagnostic_line(&format!(
+            "uia_focus editable=false control_type={:?} value_read_only={value_is_read_only:?}",
+            control_type.map(|kind| kind.0)
+        ));
+    }
     (known_non_editable, windows_terminal_input)
 }
 
@@ -922,23 +1186,8 @@ fn full_text_from_element(
         return Ok(Some(String::from_utf16_lossy(&value)));
     }
 
-    let pattern = unsafe { element.GetCurrentPattern(UIA_TextPatternId) }
-        .and_then(|pattern| pattern.cast::<IUIAutomationTextPattern>())
-        .or_else(|_| unsafe {
-            element
-                .GetCurrentPattern(UIA_TextPattern2Id)?
-                .cast::<IUIAutomationTextPattern2>()?
-                .cast::<IUIAutomationTextPattern>()
-        })
-        .or_else(|_| unsafe {
-            element
-                .GetCurrentPattern(UIA_TextEditPatternId)?
-                .cast::<IUIAutomationTextEditPattern>()?
-                .cast::<IUIAutomationTextPattern>()
-        });
-    let pattern = match pattern {
-        Ok(pattern) => pattern,
-        Err(_) => return Ok(None),
+    let Some(pattern) = text_pattern(element) else {
+        return Ok(None);
     };
     let range = unsafe { pattern.DocumentRange() }
         .map_err(|error| automation_error("TextPattern.DocumentRange", error))?;
@@ -1017,6 +1266,52 @@ mod focus_tests {
         ] {
             assert!(!super::reports_non_editable(plausible_editor, None, false));
         }
+    }
+
+    #[test]
+    fn a_window_or_page_is_not_mistaken_for_the_focused_text_field() {
+        use super::FocusKind::{Control, ReadOnlyDocument, Window};
+        use windows::Win32::UI::Accessibility::{
+            UIA_CustomControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+            UIA_PaneControlTypeId, UIA_WindowControlTypeId,
+        };
+
+        for (control_type, read_only, has_text, expected) in [
+            // Chrome before its accessibility tree exists, then the text field.
+            (Some(UIA_PaneControlTypeId), None, false, Window),
+            (Some(UIA_EditControlTypeId), Some(false), true, Control),
+            // Firefox names its window first and then the page.
+            (Some(UIA_WindowControlTypeId), Some(true), false, Window),
+            (
+                Some(UIA_DocumentControlTypeId),
+                Some(true),
+                true,
+                ReadOnlyDocument,
+            ),
+            // Editors with a generic role or a document role stay controls.
+            (Some(UIA_PaneControlTypeId), None, true, Control),
+            (Some(UIA_PaneControlTypeId), Some(false), false, Control),
+            (Some(UIA_DocumentControlTypeId), None, true, Control),
+            (Some(UIA_DocumentControlTypeId), Some(false), true, Control),
+            (Some(UIA_CustomControlTypeId), None, false, Control),
+            (None, None, false, Control),
+        ] {
+            assert_eq!(
+                super::focus_kind(control_type, || read_only, || has_text),
+                expected,
+                "{control_type:?} {read_only:?} {has_text}"
+            );
+        }
+    }
+
+    #[test]
+    fn insertion_waits_only_for_an_observation_that_would_refuse_the_text() {
+        use super::FocusKind::{Control, ReadOnlyDocument, Window};
+
+        assert!(!Control.is_worth_waiting(true));
+        assert!(Window.is_worth_waiting(true));
+        assert!(!Window.is_worth_waiting(false));
+        assert!(ReadOnlyDocument.is_worth_waiting(false));
     }
 
     #[test]

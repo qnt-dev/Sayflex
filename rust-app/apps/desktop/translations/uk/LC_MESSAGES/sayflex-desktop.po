@@ -394,8 +394,8 @@ msgstr "Клавіші кирилиці → латинська розкладк�
 msgid "Dark panel"
 msgstr "Темна панель"
 
-msgid "Decide from the text"
-msgstr "Визначити на основі тексту"
+msgid "Translate at once"
+msgstr "Одразу перекладати"
 
 msgid "Delete every entry from disk?"
 msgstr "Видалити всі записи з диска?"
@@ -886,8 +886,8 @@ msgstr "налаштування: {value}"
 msgid "prepared"
 msgstr "підготовлено"
 
-msgid "Prepares results during natural pauses"
-msgstr "Готує результати під час природних пауз"
+msgid "Prepares results as you speak and keeps the model loaded"
+msgstr "Готує розпізнаний текст під час диктування й тримає модель у пам’яті"
 
 msgid "Preparing model"
 msgstr "Підготовка моделі"
@@ -1278,8 +1278,8 @@ msgstr "Перекласти на англійську"
 msgid "Translated by {provider}."
 msgstr "Перекладено {provider}."
 
-msgid "Translates foreign text, offers layout candidates for the rest"
-msgstr "Перекладає іноземний текст, пропонує варіанти оформлення для решти"
+msgid "The selected text is translated without a question"
+msgstr "Виділений текст перекладається без запитань"
 
 msgid "Translating locally…"
 msgstr "Локальний переклад…"
@@ -1751,8 +1751,8 @@ msgstr "Не вдалося скопіювати"
 msgid "SayFlex total"
 msgstr "SayFlex — усього"
 
-msgid "SayFlex may unload idle engines to protect system resources. Active work is never interrupted."
-msgstr "SayFlex може вивантажувати невикористовувані рушії, щоб заощаджувати системні ресурси. Активна робота ніколи не переривається."
+msgid "SayFlex unloads idle engines to protect system resources. With Fast response, the speech model stays loaded. Active work is never interrupted."
+msgstr "SayFlex вивантажує невикористовувані рушії, щоб заощаджувати системні ресурси. У режимі «Швидка відповідь» модель мовлення залишається завантаженою. Активна робота ніколи не переривається."
 
 msgid "The saved screen translation could not be restored."
 msgstr "Не вдалося відновити збережений переклад знімка екрана."
@@ -2037,3 +2037,327 @@ msgstr "Дочекайтеся завершення запису, обробки
 
 msgid "CUDA could not start. SayFlex continues using Vulkan or CPU. Check your GPU compatibility and NVIDIA driver."
 msgstr "Не вдалося запустити CUDA. SayFlex продовжує працювати через Vulkan або CPU. Перевірте сумісність відеокарти та драйвер NVIDIA."
+
+msgid "Selection translation direction"
+msgstr "Напрямок перекладу виділеного тексту"
+
+msgid "English → Russian"
+msgstr "Англійська → російська"
+
+msgid "RECORDING"
+msgstr "ЗАПИС"
+
+msgid "Hold or tap"
+msgstr "Утримання або натискання"
+
+msgid "Hold only"
+msgstr "Лише утримання"
+
+msgid "A short press records until you press the shortcut again"
+msgstr "Коротке натискання починає запис, наступне його завершує"
+
+msgid "Recording stops as soon as you let go"
+msgstr "Запис завершується, щойно ви відпускаєте клавіші"
+
+msgid "The microphone is silent"
+msgstr "Мікрофон мовчить"
+
+msgid "Sound settings"
+msgstr "Налаштування звуку"
+
+msgid "“{microphone}” gives no sound. It may be muted, or Windows may be using the wrong microphone."
+msgstr "«{microphone}» не передає звук. Можливо, його вимкнено або у Windows вибрано не той мікрофон."
+
+msgid "It may be muted, or Windows may be using the wrong microphone."
+msgstr "Можливо, його вимкнено або у Windows вибрано не той мікрофон."
+
+msgid "Words"
+msgstr "Слова"
+
+msgid "Dictation words"
+msgstr "Слова для диктування"
+
+msgid "Add names and terms that dictation gets wrong. The program listens for them and corrects them before it inserts the text."
+msgstr "Додайте імена й терміни, у яких диктування помиляється. Програма очікуватиме їх і виправить до вставлення тексту."
+
+msgid "WRITE IT LIKE THIS"
+msgstr "ПИСАТИ ТАК"
+
+msgid "INSTEAD OF"
+msgstr "ЗАМІСТЬ"
+
+msgid "Optional. Separate variants with commas."
+msgstr "Необов’язково. Варіанти – через кому."
+
+msgid "Add word"
+msgstr "Додати слово"
+
+msgid "No words yet"
+msgstr "Слів поки немає"
+
+msgid "Only the spelling"
+msgstr "Лише написання"
+
+msgid "Instead of: {}"
+msgstr "Замість: {}"
+
+msgid "This word is already in the list"
+msgstr "Це слово вже є у списку"
+
+msgid "The list is full. Delete a word first."
+msgstr "Список заповнено. Спочатку видаліть одне слово."
+
+msgid "Rewrite dictated text"
+msgstr "Переписати продиктоване"
+
+msgid "Turns the selected text or the last dictation into clear writing"
+msgstr "Робить виділений текст або останню диктовку гладкими"
+
+msgid "Rewriting the text"
+msgstr "Переписую текст"
+
+msgid "The first time takes longer, because the model has to load."
+msgstr "Перший раз довше: модель завантажується в пам'ять."
+
+msgid "The text was not changed"
+msgstr "Текст не змінено"
+
+msgid "This needs a Qwen language model on this computer. Your text is not sent anywhere."
+msgstr "Потрібна мовна модель Qwen на цьому комп'ютері. Ваш текст нікуди не надсилається."
+
+msgid "Open Models"
+msgstr "Відкрити моделі"
+
+msgid "The model gave an answer that does not match your text. Try a shorter part."
+msgstr "Відповідь моделі не відповідає вашому тексту. Спробуйте коротшу частину."
+
+msgid "The language model did not answer. Try again."
+msgstr "Мовна модель не відповіла. Спробуйте ще раз."
+
+msgid "The text is already clear."
+msgstr "Текст уже гладкий."
+
+msgid "Dictate something first, or select the text."
+msgstr "Спочатку продиктуйте щось або виділіть текст."
+
+msgid "The dictation is not finished yet. Try again when its text appears."
+msgstr "Диктовку ще не завершено. Спробуйте, коли з'явиться текст."
+
+msgid "The selection changed in the meantime, so the text in the field stays as it was."
+msgstr "Виділення за цей час змінилося, тому текст у полі залишився попереднім."
+
+msgid "This is your last dictation. No selected text was found in this window."
+msgstr "Це ваша остання диктовка. Виділений текст у цьому вікні не знайдено."
+
+msgid "The text is rewritten"
+msgstr "Текст переписано"
+
+msgid "Delete this word?"
+msgstr "Видалити це слово?"
+
+msgid "No text from the dictation"
+msgstr "Диктування не дало тексту"
+
+msgid "The dictation did not start"
+msgstr "Диктування не почалося"
+
+msgid "Windows gave no sound from the microphone. Connect it, or choose another one in the sound settings."
+msgstr "Windows не отримала звук із мікрофона. Під’єднайте мікрофон або виберіть інший у параметрах звуку."
+
+msgid "No speech service returned a text. The Providers page shows what is wrong."
+msgstr "Жоден сервіс мовлення не повернув текст. Причину показано на сторінці «Провайдери»."
+
+msgid "The speech model on this computer stopped with an error. Dictate again."
+msgstr "Модель мовлення на цьому комп’ютері зупинилася з помилкою. Продиктуйте ще раз."
+
+msgid "Open Providers"
+msgstr "Відкрити провайдерів"
+
+msgid "Finish the current dictation or model download, then change this setting."
+msgstr "Дочекайтеся кінця диктування або завантаження моделі, потім змініть це налаштування."
+
+msgid "Filler words"
+msgstr "Слова-паразити"
+
+msgid "What dictation leaves out of the finished text"
+msgstr "Що диктування прибирає з готового тексту"
+
+msgid "Keep everything"
+msgstr "Залишати все"
+
+msgid "The text stays as the model heard it"
+msgstr "Текст залишається таким, яким його почула модель"
+
+msgid "Remove hesitations"
+msgstr "Прибирати «е-е» та «ем»"
+
+msgid "Sounds such as “um” and “uh”"
+msgstr "Лише звуки, які не бувають словами"
+
+msgid "Remove filler phrases too"
+msgstr "Прибирати й слова-паразити"
+
+msgid "Also “you know” or “I mean” between commas"
+msgstr "Ще «коротше», «типу», «як би» між комами"
+
+msgid "No speech was heard in the recording."
+msgstr "У записі не чути мовлення."
+
+msgid "Choose a recording or a video"
+msgstr "Виберіть запис або відео"
+
+msgid "Audio and video"
+msgstr "Аудіо та відео"
+
+msgid "All files"
+msgstr "Усі файли"
+
+msgid "Text"
+msgstr "Текст"
+
+msgid "Subtitles"
+msgstr "Субтитри"
+
+msgid "The speech model is still loading. Try again in a moment."
+msgstr "Модель мовлення ще завантажується. Спробуйте за хвилину."
+
+msgid "Files need a speech model on this computer. Choose one under Models."
+msgstr "Для файлів потрібна модель мовлення на цьому комп’ютері. Виберіть її на сторінці «Моделі»."
+
+msgid "Windows cannot read this file."
+msgstr "Windows не може прочитати цей файл."
+
+msgid "There is no sound in this file."
+msgstr "У цьому файлі немає звуку."
+
+msgid "No speech was heard in this file."
+msgstr "У цьому файлі не чути мовлення."
+
+msgid "The file could not be written down. Try again."
+msgstr "Не вдалося розшифрувати файл. Спробуйте ще раз."
+
+msgid "The file has been saved."
+msgstr "Файл збережено."
+
+msgid "The file could not be saved. Choose another folder."
+msgstr "Не вдалося зберегти файл. Виберіть іншу папку."
+
+msgid "Files"
+msgstr "Файли"
+
+msgid "Choose a recording or a video, and SayFlex writes down what is said in it. You can dictate meanwhile: the file waits."
+msgstr "Виберіть запис або відео, і SayFlex запише текстом усе, що там говорять. Тим часом можна диктувати: файл зачекає."
+
+msgid "Choose a file"
+msgstr "Вибрати файл"
+
+msgid "Save the text"
+msgstr "Зберегти текст"
+
+msgid "Save subtitles"
+msgstr "Зберегти субтитри"
+
+msgid "No check has run yet since SayFlex started."
+msgstr "Після запуску SayFlex перевірки ще не було."
+
+msgid "SayFlex checks only when you press the button."
+msgstr "SayFlex перевіряє лише після натискання кнопки."
+
+msgid "Asking GitHub…"
+msgstr "Запитую GitHub…"
+
+msgid "You have the newest version."
+msgstr "У вас найновіша версія."
+
+msgid "GitHub did not answer. Try again later."
+msgstr "GitHub не відповів. Спробуйте пізніше."
+
+msgid "SayFlex {version} has been released ({size})."
+msgstr "Вийшла SayFlex {version} ({size})."
+
+msgid "Downloading SayFlex {version}: {percent}%"
+msgstr "SayFlex {version} завантажується: {percent} %"
+
+msgid "SayFlex {version} is downloaded. SayFlex will close, install it and open again."
+msgstr "SayFlex {version} завантажено. SayFlex закриється, встановить її та відкриється знову."
+
+msgid "The download did not finish. Try again."
+msgstr "Завантаження не завершилося. Спробуйте ще раз."
+
+msgid "The installer did not start. Download it again."
+msgstr "Інсталятор не запустився. Завантажте його ще раз."
+
+msgid "SayFlex is still working. Try again when it has finished."
+msgstr "SayFlex ще працює. Спробуйте, коли робота закінчиться."
+
+msgid "Check for new versions"
+msgstr "Перевіряти нові версії"
+
+msgid "SayFlex asks GitHub when it starts and once a day"
+msgstr "SayFlex запитує GitHub під час запуску та раз на день"
+
+msgid "New version"
+msgstr "Нова версія"
+
+msgid "New version…"
+msgstr "Нова версія…"
+
+msgid "What is new"
+msgstr "Що нового"
+
+msgid "Check now"
+msgstr "Перевірити"
+
+msgid "Download"
+msgstr "Завантажити"
+
+msgid "Install and restart"
+msgstr "Установити"
+
+msgid "English → Russian takes every selected text for English"
+msgstr "«Англійська → російська» вважає будь-який виділений текст англійським"
+
+msgid "The area holds too much text. The first {count} blocks are translated. Select a smaller area for the rest."
+msgstr "В області забагато тексту. Перекладено блоків: {count}. Для решти виділіть меншу область."
+
+msgid "Captures that are stored already stay until they expire. “Delete now” removes them."
+msgstr "Уже збережені знімки залишаються до кінця терміну. «Видалити зараз» прибирає їх."
+
+msgid "The text is too long for one go. Select a shorter part."
+msgstr "Текст задовгий для одного разу. Виділіть коротшу частину."
+
+msgid "A language model is still being downloaded. Try again when it is ready."
+msgstr "Мовна модель ще завантажується. Повторіть, коли вона буде готова."
+
+msgid "SayFlex could not read the text in this window."
+msgstr "SayFlex не зміг прочитати текст у цьому вікні."
+
+msgid "The part of SayFlex that types the text stopped and is starting again. Dictate again."
+msgstr "Частина SayFlex, яка вводить текст, зупинилася й запускається знову. Продиктуйте ще раз."
+
+msgid "Something went wrong inside SayFlex. Dictate again."
+msgstr "Усередині SayFlex сталася помилка. Продиктуйте ще раз."
+
+msgid "SayFlex is installing a new version. Dictate again when it has opened."
+msgstr "SayFlex встановлює нову версію. Продиктуйте знову, коли програма відкриється."
+
+msgid "A model download stopped. Start it again: it continues where it was."
+msgstr "Завантаження моделі зупинилося. Запустіть його знову: воно продовжиться з того самого місця."
+
+msgid "The file could be read only up to {time}. This is the text until then."
+msgstr "Файл вдалося прочитати лише до {time}. Тут текст до цього місця."
+
+msgid "SayFlex is still busy with the file before. Try again in a moment."
+msgstr "SayFlex ще зайнятий попереднім файлом. Повторіть трохи пізніше."
+
+msgid "Windows cannot open audio and video here. Add the Media Feature Pack under Optional features in the Windows settings."
+msgstr "Windows на цьому комп’ютері не відкриває звук і відео. Додайте Media Feature Pack у параметрах Windows, у розділі «Додаткові компоненти»."
+
+msgid "Windows did not open the window for choosing files. Try again."
+msgstr "Windows не відкрила вікно вибору файлів. Повторіть спробу."
+
+msgid "The text could not be copied. Try again."
+msgstr "Не вдалося скопіювати текст. Повторіть спробу."
+
+msgid "Type how the word is written."
+msgstr "Впишіть, як пишеться слово."

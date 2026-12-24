@@ -1,4 +1,5 @@
 use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -92,7 +93,11 @@ enum ProviderCommand {
 /// time. Consequently credential/status commands never wait for network I/O,
 /// no request creates an OS thread, and user work remains bounded to one active
 /// request plus one replaceable pending request.
+///
+/// Rewriting a dictation has a lane of its own. It never asks a service, and
+/// neither it nor a translation may end the other one unseen.
 pub(crate) struct ProviderActorHandle {
+    rewrites: RewriteLane,
     generation: Arc<AtomicU64>,
     current_request: Arc<Mutex<Option<RequestId>>>,
     commands: SyncSender<ProviderCommand>,
@@ -100,6 +105,88 @@ pub(crate) struct ProviderActorHandle {
     network_thread: Option<JoinHandle<()>>,
     actor_finished: Receiver<()>,
     network_finished: Receiver<()>,
+}
+
+/// One rewrite runs, one waits. The model itself is shared: whoever holds the
+/// worker state uses it.
+struct RewriteLane {
+    generation: Arc<AtomicU64>,
+    current_request: Arc<Mutex<Option<RequestId>>>,
+    queue: Arc<(Mutex<QueueState<Job>>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+    finished: Receiver<()>,
+}
+
+impl RewriteLane {
+    fn start(commands: SyncSender<ProviderCommand>) -> Result<Self> {
+        let generation = Arc::new(AtomicU64::new(0));
+        let current_request = Arc::new(Mutex::new(None));
+        let queue = Arc::new((Mutex::new(QueueState::default()), Condvar::new()));
+        let (finished_sender, finished) = mpsc::sync_channel(1);
+        let (worker_queue, worker_generation, worker_current) = (
+            Arc::clone(&queue),
+            Arc::clone(&generation),
+            Arc::clone(&current_request),
+        );
+        let thread = thread::Builder::new()
+            .name("rewrite".to_owned())
+            .spawn(move || {
+                worker_loop(worker_queue, worker_generation, worker_current, commands);
+                let _ = finished_sender.send(());
+            })?;
+        Ok(Self {
+            generation,
+            current_request,
+            queue,
+            thread: Some(thread),
+            finished,
+        })
+    }
+
+    fn submit(&self, state: Arc<Mutex<WorkerState>>, writer: EventWriter, asked: Asked) {
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        *recover_lock(&self.current_request) = Some(asked.request_id());
+        let (lock, wake) = &*self.queue;
+        let replaced = recover_lock(lock).replace_pending(Job {
+            state,
+            providers: None,
+            writer,
+            asked,
+            generation,
+        });
+        wake.notify_one();
+        if let Some(job) = replaced {
+            job.report_cancelled();
+        }
+    }
+
+    fn cancel(&self, request_id: RequestId) {
+        if *recover_lock(&self.current_request) == Some(request_id) {
+            self.cancel_all();
+        }
+    }
+
+    fn cancel_all(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let pending = recover_lock(&self.queue.0).take_pending();
+        if let Some(job) = pending {
+            job.report_cancelled();
+        }
+    }
+
+    fn begin_shutdown(&self) {
+        self.cancel_all();
+        recover_lock(&self.queue.0).shutdown = true;
+        self.queue.1.notify_one();
+    }
+}
+
+impl Job {
+    fn report_cancelled(&self) {
+        let _ = self.writer.send(&TranslationWorkerEvent::Cancelled {
+            request_id: self.asked.request_id(),
+        });
+    }
 }
 
 impl ProviderActorHandle {
@@ -136,6 +223,7 @@ impl ProviderActorHandle {
             })?;
 
         Ok(Self {
+            rewrites: RewriteLane::start(commands.clone())?,
             generation,
             current_request,
             commands,
@@ -152,6 +240,10 @@ impl ProviderActorHandle {
         writer: EventWriter,
         asked: Asked,
     ) -> Result<()> {
+        if matches!(asked, Asked::Rewrite { .. }) {
+            self.rewrites.submit(state, writer, asked);
+            return Ok(());
+        }
         let request_id = asked.request_id();
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         *recover_lock(&self.current_request) = Some(request_id);
@@ -232,6 +324,7 @@ impl ProviderActorHandle {
     }
 
     pub(crate) fn cancel(&self, request_id: RequestId) {
+        self.rewrites.cancel(request_id);
         if *recover_lock(&self.current_request) != Some(request_id) {
             return;
         }
@@ -240,6 +333,7 @@ impl ProviderActorHandle {
     }
 
     pub(crate) fn cancel_all(&self) {
+        self.rewrites.cancel_all();
         self.generation.fetch_add(1, Ordering::AcqRel);
         let _ = self.commands.send(ProviderCommand::CancelAll);
     }
@@ -249,6 +343,7 @@ impl ProviderActorHandle {
     /// does not return, dropping its JoinHandle deliberately detaches it and
     /// process teardown terminates it instead of hanging shutdown.
     pub(crate) fn shutdown(mut self) -> bool {
+        self.rewrites.begin_shutdown();
         self.generation.fetch_add(1, Ordering::AcqRel);
         let _ = self.commands.send(ProviderCommand::Shutdown);
         let actor_stopped = join_with_deadline(
@@ -261,7 +356,12 @@ impl ProviderActorHandle {
             &self.network_finished,
             Duration::from_millis(250),
         );
-        actor_stopped && network_stopped
+        let rewrites_stopped = join_with_deadline(
+            self.rewrites.thread.take(),
+            &self.rewrites.finished,
+            Duration::from_millis(250),
+        );
+        actor_stopped && network_stopped && rewrites_stopped
     }
 }
 
@@ -408,6 +508,30 @@ fn run_job(
     current_request: &Mutex<Option<RequestId>>,
     commands: &SyncSender<ProviderCommand>,
 ) {
+    answer_job(
+        job,
+        generation,
+        current_request,
+        commands,
+        |state, providers, writer, asked, is_current| {
+            translate_request(state, providers, writer, asked, is_current)
+        },
+    );
+}
+
+fn answer_job(
+    job: Job,
+    generation: &AtomicU64,
+    current_request: &Mutex<Option<RequestId>>,
+    commands: &SyncSender<ProviderCommand>,
+    translate: impl FnOnce(
+        &Arc<Mutex<WorkerState>>,
+        Option<&mut ProvidersSnapshot>,
+        &EventWriter,
+        Asked,
+        &dyn Fn() -> bool,
+    ) -> Result<()>,
+) {
     let Job {
         state,
         mut providers,
@@ -416,8 +540,19 @@ fn run_job(
         generation: job_generation,
     } = job;
     let request_id = asked.request_id();
-    let result = translate_request(&state, providers.as_mut(), &writer, asked, || {
-        generation_is_current(generation, job_generation)
+    // This is the only request thread. It must outlive a panic, and the panic
+    // text stays out of the answer because it may quote the user's text.
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        translate(&state, providers.as_mut(), &writer, asked, &|| {
+            generation_is_current(generation, job_generation)
+        })
+    }))
+    .unwrap_or_else(|_| {
+        Err(super::request_failure(
+            TranslationFailureKind::Internal,
+            "the translation stopped unexpectedly",
+            Vec::new(),
+        ))
     });
     if let Some(snapshot) = providers {
         let _ = commands.send(ProviderCommand::Adopt(snapshot));
@@ -610,6 +745,7 @@ mod tests {
                 target_language: None,
                 language_policy: Default::default(),
                 glossary: None,
+                history: history.clone(),
             },
             generation: 1,
         };
@@ -622,6 +758,76 @@ mod tests {
             Ok(TranslationWorkerEvent::Cancelled { request_id: id }) if id == request_id
         ));
         assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_panic_fails_its_request_and_the_thread_answers_the_next_one() {
+        use rust_protocol::{RequestId, TranslationFailureKind, TranslationWorkerEvent};
+        use std::sync::{Arc, Mutex};
+
+        let directory = tempfile::tempdir().unwrap();
+        let (history, history_thread) =
+            crate::TranslationHistoryActor::start(directory.path().join("history.json")).unwrap();
+        let (glossary, glossary_thread) =
+            crate::GlossaryActor::start(directory.path().join("glossary.json")).unwrap();
+        let state = Arc::new(Mutex::new(
+            crate::WorkerState::new(history.clone()).unwrap(),
+        ));
+        let providers = Providers::new(directory.path().join("credentials.dat"));
+        let generation = AtomicU64::new(1);
+        let current = Mutex::new(None);
+        let (events, received) = mpsc::channel();
+        let (commands, adopted) = mpsc::sync_channel(2);
+        let start = |text| {
+            let request_id = RequestId::new();
+            *current.lock().unwrap() = Some(request_id);
+            let job = super::Job {
+                state: Arc::clone(&state),
+                providers: Some(providers.snapshot()),
+                writer: crate::EventWriter {
+                    events: events.clone(),
+                },
+                asked: screen_request(request_id, text, glossary.clone()),
+                generation: 1,
+            };
+            (request_id, job)
+        };
+
+        let (failed_id, job) = start("private text");
+        super::answer_job(
+            job,
+            &generation,
+            &current,
+            &commands,
+            |state, _, writer, _, _| {
+                crate::with_request_engine(state, writer, |_| panic!("private text"))
+            },
+        );
+        let event = received.try_recv().unwrap();
+        let TranslationWorkerEvent::RequestFailed {
+            request_id,
+            failure,
+        } = event
+        else {
+            panic!("unexpected event {event:?}");
+        };
+        assert_eq!(request_id, failed_id);
+        assert_eq!(failure.kind, TranslationFailureKind::Internal);
+        assert!(!failure.detail.contains("private"));
+        assert!(received.try_recv().is_err());
+        assert_eq!(*current.lock().unwrap(), None);
+        assert!(matches!(adopted.try_recv(), Ok(ProviderCommand::Adopt(_))));
+
+        let (next_id, job) = start("42");
+        super::run_job(job, &generation, &current, &commands);
+        assert!(received.try_iter().any(|event| matches!(
+            event,
+            TranslationWorkerEvent::ScreenBlocksCompleted { request_id, .. } if request_id == next_id
+        )));
+        history.shutdown();
+        history_thread.join().unwrap();
+        glossary.shutdown();
+        glossary_thread.join().unwrap();
     }
 
     #[test]
@@ -753,6 +959,81 @@ mod tests {
             failure.required_catalog_id.as_deref(),
             Some(expected_pack.as_str())
         );
+    }
+
+    #[test]
+    fn a_rewrite_and_a_translation_do_not_end_each_other() {
+        use rust_protocol::{TranslationFailureKind, TranslationWorkerEvent};
+        use std::sync::{Arc, Mutex};
+
+        let directory = tempfile::tempdir().unwrap();
+        let (history, history_thread) =
+            crate::TranslationHistoryActor::start(directory.path().join("history.json")).unwrap();
+        let (glossary, glossary_thread) =
+            crate::GlossaryActor::start(directory.path().join("glossary.json")).unwrap();
+        let mut state = crate::WorkerState::new(history.clone()).unwrap();
+        state.installer = rust_model_manager::BundleInstaller::new(directory.path().join("models"));
+        let state = Arc::new(Mutex::new(state));
+        let actor =
+            ProviderActorHandle::start(Providers::new(directory.path().join("credentials.dat")))
+                .unwrap();
+        let (events, received) = mpsc::channel();
+        let (entered, blocked) = mpsc::sync_channel(1);
+        let (release, released) = mpsc::sync_channel(1);
+        actor
+            .commands
+            .send(ProviderCommand::BlockNetwork {
+                entered,
+                release: released,
+            })
+            .unwrap();
+        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+        let translation = rust_protocol::RequestId::new();
+        let rewrite = rust_protocol::RequestId::new();
+        let submit = |asked| {
+            actor
+                .submit(
+                    Arc::clone(&state),
+                    crate::EventWriter {
+                        events: events.clone(),
+                    },
+                    asked,
+                )
+                .unwrap();
+        };
+        submit(screen_request(translation, "42", glossary.clone()));
+        submit(crate::Asked::Rewrite {
+            request_id: rewrite,
+            text: "um hello".to_owned(),
+        });
+
+        // The rewrite is answered while the translation still waits.
+        match received.recv_timeout(Duration::from_secs(5)).unwrap() {
+            TranslationWorkerEvent::RequestFailed {
+                request_id,
+                failure,
+            } => {
+                assert_eq!(request_id, rewrite);
+                assert_eq!(failure.kind, TranslationFailureKind::LocalModelMissing);
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+        release.send(()).unwrap();
+        loop {
+            match received.recv_timeout(Duration::from_secs(5)).unwrap() {
+                TranslationWorkerEvent::Cancelled { .. } => panic!("nothing was cancelled"),
+                TranslationWorkerEvent::ScreenBlocksCompleted { request_id, .. } => {
+                    assert_eq!(request_id, translation);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(actor.shutdown());
+        history.shutdown();
+        history_thread.join().unwrap();
+        glossary.shutdown();
+        glossary_thread.join().unwrap();
     }
 
     #[test]

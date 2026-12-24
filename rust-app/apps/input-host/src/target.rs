@@ -88,10 +88,14 @@ pub(crate) fn checked_text_focus(
         target.window_handle as usize as *mut c_void,
         target.thread_id,
     );
-    inject::verify_known_focus(
-        target.focused_window_handle.unwrap_or_default(),
-        focus.map_or(0, |window| window as usize as u64),
-    )?;
+    let expected = target.focused_window_handle.unwrap_or_default();
+    let actual = focus.map_or(0, |window| window as usize as u64);
+    inject::verify_known_focus(expected, actual).inspect_err(|_| {
+        crate::diagnostic_line(&format!(
+            "target focus=native_child_mismatch pid={} window={} expected_child={expected} actual_child={actual}",
+            target.process_id, target.window_handle
+        ));
+    })?;
     if focus.is_some_and(focused_control_is_password) {
         return Err(InjectionError::Protected);
     }
@@ -138,10 +142,35 @@ pub fn paste_shortcut(target: TargetSnapshot) -> PasteShortcut {
         .unwrap_or(PasteShortcut::ControlV)
 }
 
+/// A window that hosts a command line. Keys sent there are commands, not
+/// changes of a text field.
+pub fn is_terminal_target(target: TargetSnapshot) -> bool {
+    process_name(target.process_id)
+        .as_deref()
+        .is_some_and(is_terminal)
+}
+
+fn is_terminal(process_name: &str) -> bool {
+    is_wezterm(process_name)
+        || uses_control_shift_c(process_name)
+        || uses_control_insert(process_name)
+        || ["conhost", "cmd", "powershell", "pwsh"]
+            .iter()
+            .any(|candidate| process_name.eq_ignore_ascii_case(candidate))
+}
+
 pub fn is_wezterm_target(target: TargetSnapshot) -> bool {
     process_name(target.process_id)
         .as_deref()
         .is_some_and(is_wezterm)
+}
+
+pub(crate) fn is_browser_target(target: TargetSnapshot) -> bool {
+    process_name(target.process_id).is_some_and(|name| {
+        ["chrome", "msedge", "firefox", "brave", "opera", "vivaldi"]
+            .iter()
+            .any(|browser| name.eq_ignore_ascii_case(browser))
+    })
 }
 
 fn selection_copy_shortcut_for_process(process_name: &str) -> Option<SelectionCopyShortcut> {
@@ -151,7 +180,7 @@ fn selection_copy_shortcut_for_process(process_name: &str) -> Option<SelectionCo
         Some(SelectionCopyShortcut::ControlShiftC)
     } else if [
         "notepad", "wordpad", "winword", "excel", "powerpnt", "chrome", "msedge", "firefox",
-        "brave", "opera", "vivaldi",
+        "brave", "opera", "vivaldi", "telegram",
     ]
     .iter()
     .any(|candidate| process_name.eq_ignore_ascii_case(candidate))
@@ -327,6 +356,14 @@ mod tests {
             PasteShortcut::ControlV
         );
         assert!(!is_wezterm("notepad"));
+    }
+
+    #[test]
+    fn telegram_desktop_uses_standard_copy_when_accessibility_has_no_selection() {
+        assert_eq!(
+            selection_copy_shortcut_for_process("Telegram"),
+            Some(SelectionCopyShortcut::ControlC)
+        );
     }
 
     #[test]

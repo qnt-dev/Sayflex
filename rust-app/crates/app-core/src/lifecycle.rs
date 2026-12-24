@@ -124,13 +124,24 @@ pub fn install_panic_hook() {
             })
             .unwrap_or("non-string panic payload");
         diagnostics::log_line(&format!(
-            "desktop lifecycle=panic location={location} payload={payload} frames={} backtrace={}",
+            "desktop lifecycle=panic location={location} payload={} frames={} backtrace={}",
+            without_quoted_text(payload),
             module_relative_frames(),
             Backtrace::force_capture()
         ));
         let _ = diagnostics::flush();
         previous(information);
     }));
+}
+
+/// Rust quotes the value itself in some messages: a string cut at a wrong
+/// place, or the text inside a failed `unwrap`. The log must not carry what the
+/// user dictated or translated, and the location already names the mistake.
+fn without_quoted_text(message: &str) -> String {
+    match message.find(['`', '"']) {
+        Some(quote) => format!("{}[text withheld]", &message[..quote]),
+        None => message.to_owned(),
+    }
 }
 
 /// The panicking thread's return addresses as `module+0xoffset`.
@@ -216,6 +227,20 @@ fn unix_ms() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::{MARKER_FILE_NAME, RunSession};
+
+    #[test]
+    fn a_panic_never_writes_the_users_text_into_the_log() {
+        let cut = std::panic::catch_unwind(|| "Привет, мир"[..1].to_owned())
+            .unwrap_err()
+            .downcast::<String>()
+            .unwrap();
+        assert!(cut.contains("Привет"));
+        assert!(!super::without_quoted_text(&cut).contains("Привет"));
+        assert_eq!(
+            super::without_quoted_text("index out of bounds: the len is 3"),
+            "index out of bounds: the len is 3"
+        );
+    }
 
     #[test]
     fn clean_finish_removes_marker() {

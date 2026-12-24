@@ -14,8 +14,8 @@ use std::{
 };
 
 use rust_protocol::{
-    DictationLanguage, HotkeyBindings, SpeechOutputMode, TranscriptionProviderEntry,
-    TranslationLanguage, TranslationProviderEntry, TranslationTier,
+    DictationLanguage, DictationWord, FillerCleanup, HotkeyBindings, SpeechOutputMode,
+    TranscriptionProviderEntry, TranslationLanguage, TranslationProviderEntry, TranslationTier,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -452,6 +452,11 @@ pub(crate) struct SavedSettings {
     pub(crate) dictation_language: DictationLanguage,
     pub(crate) fast_release_previews: bool,
     pub(crate) avoid_clipboard_insertion: bool,
+    pub(crate) tap_to_record: bool,
+    /// Words the user taught the dictation, newest first.
+    pub(crate) dictation_words: Vec<DictationWord>,
+    pub(crate) filler_cleanup: FillerCleanup,
+    pub(crate) check_for_updates: bool,
     pub(crate) visualizer_style: VisualizerStyle,
     pub(crate) circular_spectrum_palette: CircularSpectrumPalette,
     pub(crate) broadcast_mic_palette: BroadcastMicPalette,
@@ -466,6 +471,7 @@ pub(crate) struct SavedSettings {
     pub(crate) translation_blur_radius: u32,
     pub(crate) translation_primary_language: TranslationLanguage,
     pub(crate) translation_secondary_language: TranslationLanguage,
+    pub(crate) selection_english_to_russian: bool,
     pub(crate) screen_translation_target_language: Option<TranslationLanguage>,
     pub(crate) text_action_mode: TextActionMode,
     pub(crate) translation_delivery: TranslationDelivery,
@@ -492,6 +498,10 @@ impl Default for SavedSettings {
             dictation_language: DictationLanguage::default(),
             fast_release_previews: true,
             avoid_clipboard_insertion: false,
+            tap_to_record: true,
+            dictation_words: Vec::new(),
+            filler_cleanup: FillerCleanup::default(),
+            check_for_updates: true,
             visualizer_style: DEFAULT_VISUALIZER_STYLE,
             circular_spectrum_palette: CircularSpectrumPalette::default(),
             broadcast_mic_palette: BroadcastMicPalette::default(),
@@ -506,6 +516,7 @@ impl Default for SavedSettings {
             translation_blur_radius: DEFAULT_TRANSLATION_BLUR_RADIUS,
             translation_primary_language: TranslationLanguage::English,
             translation_secondary_language: TranslationLanguage::Russian,
+            selection_english_to_russian: false,
             screen_translation_target_language: None,
             text_action_mode: TextActionMode::default(),
             translation_delivery: TranslationDelivery::default(),
@@ -573,6 +584,16 @@ impl SavedSettings {
             &document,
             "avoid_clipboard_insertion",
             &mut settings.avoid_clipboard_insertion,
+        );
+        read(&document, "tap_to_record", &mut settings.tap_to_record);
+        read(&document, "dictation_words", &mut settings.dictation_words);
+        settings.dictation_words =
+            rust_app_core::dictation_words::normalized_list(&settings.dictation_words);
+        read(&document, "filler_cleanup", &mut settings.filler_cleanup);
+        read(
+            &document,
+            "check_for_updates",
+            &mut settings.check_for_updates,
         );
         read(
             &document,
@@ -643,6 +664,11 @@ impl SavedSettings {
         );
         read(
             &document,
+            "selection_english_to_russian",
+            &mut settings.selection_english_to_russian,
+        );
+        read(
+            &document,
             "screen_translation_target_language",
             &mut settings.screen_translation_target_language,
         );
@@ -704,6 +730,10 @@ impl SavedSettings {
             dictation_language: state.dictation_language,
             fast_release_previews: state.fast_release_previews,
             avoid_clipboard_insertion: state.avoid_clipboard_insertion,
+            tap_to_record: state.tap_to_record,
+            dictation_words: state.dictation_words.clone(),
+            filler_cleanup: state.filler_cleanup,
+            check_for_updates: state.check_for_updates,
             visualizer_style: state.visualizer_style,
             circular_spectrum_palette: state.circular_spectrum_palette,
             broadcast_mic_palette: state.broadcast_mic_palette,
@@ -718,6 +748,7 @@ impl SavedSettings {
             translation_blur_radius: state.translation_blur_radius,
             translation_primary_language: state.translation_primary_language,
             translation_secondary_language: state.translation_secondary_language,
+            selection_english_to_russian: state.selection_english_to_russian,
             screen_translation_target_language: state.screen_translation_target_language,
             text_action_mode: state.text_action_mode,
             translation_delivery: state.translation_delivery,

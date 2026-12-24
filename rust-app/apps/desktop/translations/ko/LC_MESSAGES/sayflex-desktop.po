@@ -394,8 +394,8 @@ msgstr "키릴 문자 키 → 라틴 문자 레이아웃"
 msgid "Dark panel"
 msgstr "어두운 패널"
 
-msgid "Decide from the text"
-msgstr "텍스트를 기준으로 결정"
+msgid "Translate at once"
+msgstr "바로 번역"
 
 msgid "Delete every entry from disk?"
 msgstr "디스크에서 모든 항목을 삭제하시겠습니까?"
@@ -886,8 +886,8 @@ msgstr "기본 설정: {value}"
 msgid "prepared"
 msgstr "준비됨"
 
-msgid "Prepares results during natural pauses"
-msgstr "자연스러운 멈춤 동안 결과를 준비합니다"
+msgid "Prepares results as you speak and keeps the model loaded"
+msgstr "받아쓰는 동안 텍스트를 준비하고 모델을 메모리에 유지합니다"
 
 msgid "Preparing model"
 msgstr "모델 준비 중"
@@ -1278,8 +1278,8 @@ msgstr "영어로 번역"
 msgid "Translated by {provider}."
 msgstr "{provider}에 의해 번역되었습니다."
 
-msgid "Translates foreign text, offers layout candidates for the rest"
-msgstr "외국어 텍스트를 번역하고, 나머지 부분에 대한 레이아웃 후보를 제안합니다"
+msgid "The selected text is translated without a question"
+msgstr "선택한 텍스트를 묻지 않고 번역합니다"
 
 msgid "Translating locally…"
 msgstr "로컬에서 번역 중…"
@@ -1751,8 +1751,8 @@ msgstr "복사 실패"
 msgid "SayFlex total"
 msgstr "SayFlex 전체"
 
-msgid "SayFlex may unload idle engines to protect system resources. Active work is never interrupted."
-msgstr "SayFlex는 시스템 리소스를 보호하기 위해 유휴 엔진을 메모리에서 해제할 수 있습니다. 진행 중인 작업은 절대 중단되지 않습니다."
+msgid "SayFlex unloads idle engines to protect system resources. With Fast response, the speech model stays loaded. Active work is never interrupted."
+msgstr "SayFlex는 시스템 리소스를 보호하기 위해 유휴 엔진을 메모리에서 해제합니다. ‘빠른 응답’ 모드에서는 음성 모델이 로드된 상태로 유지됩니다. 진행 중인 작업은 중단되지 않습니다."
 
 msgid "The saved screen translation could not be restored."
 msgstr "저장된 화면 번역을 복원하지 못했습니다."
@@ -2037,3 +2037,327 @@ msgstr "녹음, 처리 및 모델 다운로드가 끝날 때까지 기다린 후
 
 msgid "CUDA could not start. SayFlex continues using Vulkan or CPU. Check your GPU compatibility and NVIDIA driver."
 msgstr "CUDA를 시작할 수 없습니다. SayFlex는 계속 Vulkan 또는 CPU를 사용합니다. 그래픽 카드 호환성과 NVIDIA 드라이버를 확인하세요."
+
+msgid "Selection translation direction"
+msgstr "선택한 텍스트의 번역 방향"
+
+msgid "English → Russian"
+msgstr "영어 → 러시아어"
+
+msgid "RECORDING"
+msgstr "녹음"
+
+msgid "Hold or tap"
+msgstr "길게 누르기 또는 짧게 누르기"
+
+msgid "Hold only"
+msgstr "길게 누르기만"
+
+msgid "A short press records until you press the shortcut again"
+msgstr "짧게 누르면 단축키를 다시 누를 때까지 녹음합니다"
+
+msgid "Recording stops as soon as you let go"
+msgstr "키에서 손을 떼면 바로 녹음이 끝납니다"
+
+msgid "The microphone is silent"
+msgstr "마이크에서 소리가 들어오지 않습니다"
+
+msgid "Sound settings"
+msgstr "소리 설정"
+
+msgid "“{microphone}” gives no sound. It may be muted, or Windows may be using the wrong microphone."
+msgstr "“{microphone}”에서 소리가 들어오지 않습니다. 음소거되었거나 Windows가 다른 마이크를 사용 중일 수 있습니다."
+
+msgid "It may be muted, or Windows may be using the wrong microphone."
+msgstr "음소거되었거나 Windows가 다른 마이크를 사용 중일 수 있습니다."
+
+msgid "Words"
+msgstr "단어"
+
+msgid "Dictation words"
+msgstr "받아쓰기 단어"
+
+msgid "Add names and terms that dictation gets wrong. The program listens for them and corrects them before it inserts the text."
+msgstr "받아쓰기가 자주 틀리는 이름과 용어를 추가하세요. 프로그램이 이를 참고해 인식하고 텍스트를 넣기 전에 바로잡습니다."
+
+msgid "WRITE IT LIKE THIS"
+msgstr "이렇게 쓰기"
+
+msgid "INSTEAD OF"
+msgstr "바꿀 표현"
+
+msgid "Optional. Separate variants with commas."
+msgstr "선택 사항입니다. 여러 표현은 쉼표로 구분하세요."
+
+msgid "Add word"
+msgstr "단어 추가"
+
+msgid "No words yet"
+msgstr "아직 단어가 없습니다"
+
+msgid "Only the spelling"
+msgstr "표기만 지정"
+
+msgid "Instead of: {}"
+msgstr "바꿀 표현: {}"
+
+msgid "This word is already in the list"
+msgstr "이미 목록에 있는 단어입니다"
+
+msgid "The list is full. Delete a word first."
+msgstr "목록이 가득 찼습니다. 먼저 단어를 삭제하세요."
+
+msgid "Rewrite dictated text"
+msgstr "받아쓴 글 다듬기"
+
+msgid "Turns the selected text or the last dictation into clear writing"
+msgstr "선택한 텍스트나 마지막 받아쓰기를 매끄러운 글로 바꿉니다"
+
+msgid "Rewriting the text"
+msgstr "글을 다듬는 중"
+
+msgid "The first time takes longer, because the model has to load."
+msgstr "처음에는 모델을 불러오느라 시간이 더 걸립니다."
+
+msgid "The text was not changed"
+msgstr "텍스트가 변경되지 않았습니다"
+
+msgid "This needs a Qwen language model on this computer. Your text is not sent anywhere."
+msgstr "이 컴퓨터에 Qwen 언어 모델이 필요합니다. 텍스트는 어디로도 전송되지 않습니다."
+
+msgid "Open Models"
+msgstr "모델 열기"
+
+msgid "The model gave an answer that does not match your text. Try a shorter part."
+msgstr "모델의 답이 원래 텍스트와 맞지 않습니다. 더 짧은 부분으로 시도해 보세요."
+
+msgid "The language model did not answer. Try again."
+msgstr "언어 모델이 응답하지 않았습니다. 다시 시도해 보세요."
+
+msgid "The text is already clear."
+msgstr "이미 매끄러운 글입니다."
+
+msgid "Dictate something first, or select the text."
+msgstr "먼저 받아쓰기를 하거나 텍스트를 선택하세요."
+
+msgid "The dictation is not finished yet. Try again when its text appears."
+msgstr "받아쓰기가 아직 끝나지 않았습니다. 텍스트가 나타나면 다시 시도하세요."
+
+msgid "The selection changed in the meantime, so the text in the field stays as it was."
+msgstr "그동안 선택 영역이 바뀌어 입력란의 텍스트는 그대로 두었습니다."
+
+msgid "This is your last dictation. No selected text was found in this window."
+msgstr "마지막 받아쓰기입니다. 이 창에서 선택한 텍스트를 찾지 못했습니다."
+
+msgid "The text is rewritten"
+msgstr "글을 다듬었습니다"
+
+msgid "Delete this word?"
+msgstr "이 단어를 삭제할까요?"
+
+msgid "No text from the dictation"
+msgstr "받아쓰기에서 텍스트를 얻지 못했습니다"
+
+msgid "The dictation did not start"
+msgstr "받아쓰기가 시작되지 않았습니다"
+
+msgid "Windows gave no sound from the microphone. Connect it, or choose another one in the sound settings."
+msgstr "Windows가 마이크 소리를 받지 못했습니다. 마이크를 연결하거나 소리 설정에서 다른 마이크를 선택하세요."
+
+msgid "No speech service returned a text. The Providers page shows what is wrong."
+msgstr "텍스트를 반환한 음성 서비스가 없습니다. 서비스 페이지에서 원인을 확인하세요."
+
+msgid "The speech model on this computer stopped with an error. Dictate again."
+msgstr "이 컴퓨터의 음성 모델이 오류로 중지되었습니다. 다시 받아쓰기하세요."
+
+msgid "Open Providers"
+msgstr "서비스 열기"
+
+msgid "Finish the current dictation or model download, then change this setting."
+msgstr "현재 받아쓰기나 모델 다운로드를 마친 뒤 이 설정을 변경하세요."
+
+msgid "Filler words"
+msgstr "군더더기 말"
+
+msgid "What dictation leaves out of the finished text"
+msgstr "받아쓰기가 완성된 텍스트에서 빼는 것"
+
+msgid "Keep everything"
+msgstr "모두 유지"
+
+msgid "The text stays as the model heard it"
+msgstr "모델이 들은 그대로 텍스트를 남깁니다"
+
+msgid "Remove hesitations"
+msgstr "머뭇거리는 소리 제거"
+
+msgid "Sounds such as “um” and “uh”"
+msgstr "‘음’, ‘어’ 같은 소리"
+
+msgid "Remove filler phrases too"
+msgstr "습관적인 말도 제거"
+
+msgid "Also “you know” or “I mean” between commas"
+msgstr "쉼표 사이의 ‘그러니까’, ‘있잖아’도 포함"
+
+msgid "No speech was heard in the recording."
+msgstr "녹음에서 음성이 들리지 않았습니다."
+
+msgid "Choose a recording or a video"
+msgstr "녹음 또는 동영상 선택"
+
+msgid "Audio and video"
+msgstr "오디오 및 비디오"
+
+msgid "All files"
+msgstr "모든 파일"
+
+msgid "Text"
+msgstr "텍스트"
+
+msgid "Subtitles"
+msgstr "자막"
+
+msgid "The speech model is still loading. Try again in a moment."
+msgstr "음성 모델을 아직 불러오는 중입니다. 잠시 후 다시 시도하세요."
+
+msgid "Files need a speech model on this computer. Choose one under Models."
+msgstr "파일을 처리하려면 이 컴퓨터에 음성 모델이 필요합니다. 모델 페이지에서 선택하세요."
+
+msgid "Windows cannot read this file."
+msgstr "Windows에서 이 파일을 읽을 수 없습니다."
+
+msgid "There is no sound in this file."
+msgstr "이 파일에는 소리가 없습니다."
+
+msgid "No speech was heard in this file."
+msgstr "이 파일에서 음성이 들리지 않았습니다."
+
+msgid "The file could not be written down. Try again."
+msgstr "파일을 텍스트로 옮기지 못했습니다. 다시 시도하세요."
+
+msgid "The file has been saved."
+msgstr "파일을 저장했습니다."
+
+msgid "The file could not be saved. Choose another folder."
+msgstr "파일을 저장하지 못했습니다. 다른 폴더를 선택하세요."
+
+msgid "Files"
+msgstr "파일"
+
+msgid "Choose a recording or a video, and SayFlex writes down what is said in it. You can dictate meanwhile: the file waits."
+msgstr "녹음이나 동영상을 선택하면 SayFlex가 그 안의 말을 글로 옮깁니다. 그동안 받아쓰기를 해도 됩니다. 파일은 기다립니다."
+
+msgid "Choose a file"
+msgstr "파일 선택"
+
+msgid "Save the text"
+msgstr "텍스트 저장"
+
+msgid "Save subtitles"
+msgstr "자막 저장"
+
+msgid "No check has run yet since SayFlex started."
+msgstr "SayFlex를 시작한 뒤 아직 확인하지 않았습니다."
+
+msgid "SayFlex checks only when you press the button."
+msgstr "SayFlex는 버튼을 누를 때만 확인합니다."
+
+msgid "Asking GitHub…"
+msgstr "GitHub에 확인하는 중…"
+
+msgid "You have the newest version."
+msgstr "최신 버전을 사용하고 있습니다."
+
+msgid "GitHub did not answer. Try again later."
+msgstr "GitHub가 응답하지 않았습니다. 나중에 다시 시도하세요."
+
+msgid "SayFlex {version} has been released ({size})."
+msgstr "SayFlex {version}이(가) 나왔습니다({size})."
+
+msgid "Downloading SayFlex {version}: {percent}%"
+msgstr "SayFlex {version} 다운로드 중: {percent}%"
+
+msgid "SayFlex {version} is downloaded. SayFlex will close, install it and open again."
+msgstr "SayFlex {version}을(를) 다운로드했습니다. SayFlex가 닫히고 설치한 뒤 다시 열립니다."
+
+msgid "The download did not finish. Try again."
+msgstr "다운로드가 끝나지 않았습니다. 다시 시도하세요."
+
+msgid "The installer did not start. Download it again."
+msgstr "설치 프로그램이 시작되지 않았습니다. 다시 다운로드하세요."
+
+msgid "SayFlex is still working. Try again when it has finished."
+msgstr "SayFlex가 아직 작업 중입니다. 작업이 끝난 뒤 다시 시도하세요."
+
+msgid "Check for new versions"
+msgstr "새 버전 확인"
+
+msgid "SayFlex asks GitHub when it starts and once a day"
+msgstr "SayFlex가 시작할 때와 하루에 한 번 GitHub에 확인합니다"
+
+msgid "New version"
+msgstr "새 버전"
+
+msgid "New version…"
+msgstr "새 버전…"
+
+msgid "What is new"
+msgstr "새로운 기능"
+
+msgid "Check now"
+msgstr "지금 확인"
+
+msgid "Download"
+msgstr "다운로드"
+
+msgid "Install and restart"
+msgstr "설치 후 다시 시작"
+
+msgid "English → Russian takes every selected text for English"
+msgstr "‘영어 → 러시아어’는 선택한 모든 텍스트를 영어로 봅니다"
+
+msgid "The area holds too much text. The first {count} blocks are translated. Select a smaller area for the rest."
+msgstr "영역에 텍스트가 너무 많습니다. 처음 {count}개 블록을 번역했습니다. 나머지는 더 작은 영역을 선택하세요."
+
+msgid "Captures that are stored already stay until they expire. “Delete now” removes them."
+msgstr "이미 저장된 캡처는 만료될 때까지 남습니다. ‘지금 삭제’를 누르면 지워집니다."
+
+msgid "The text is too long for one go. Select a shorter part."
+msgstr "텍스트가 한 번에 처리하기에는 너무 깁니다. 더 짧은 부분을 선택하세요."
+
+msgid "A language model is still being downloaded. Try again when it is ready."
+msgstr "언어 모델을 아직 다운로드하고 있습니다. 준비되면 다시 시도하세요."
+
+msgid "SayFlex could not read the text in this window."
+msgstr "SayFlex가 이 창의 텍스트를 읽지 못했습니다."
+
+msgid "The part of SayFlex that types the text stopped and is starting again. Dictate again."
+msgstr "텍스트를 입력하는 SayFlex 구성 요소가 중지되어 다시 시작하고 있습니다. 다시 받아쓰기하세요."
+
+msgid "Something went wrong inside SayFlex. Dictate again."
+msgstr "SayFlex 내부에서 오류가 발생했습니다. 다시 받아쓰기하세요."
+
+msgid "SayFlex is installing a new version. Dictate again when it has opened."
+msgstr "SayFlex가 새 버전을 설치하고 있습니다. 다시 열리면 받아쓰기하세요."
+
+msgid "A model download stopped. Start it again: it continues where it was."
+msgstr "모델 다운로드가 중지되었습니다. 다시 시작하면 이어서 다운로드합니다."
+
+msgid "The file could be read only up to {time}. This is the text until then."
+msgstr "파일을 {time}까지만 읽을 수 있었습니다. 그때까지의 텍스트입니다."
+
+msgid "SayFlex is still busy with the file before. Try again in a moment."
+msgstr "SayFlex가 아직 이전 파일을 처리하고 있습니다. 잠시 후 다시 시도하세요."
+
+msgid "Windows cannot open audio and video here. Add the Media Feature Pack under Optional features in the Windows settings."
+msgstr "이 컴퓨터의 Windows에서는 오디오와 비디오를 열 수 없습니다. Windows 설정의 선택적 기능에서 Media Feature Pack을 추가하세요."
+
+msgid "Windows did not open the window for choosing files. Try again."
+msgstr "Windows에서 파일 선택 창을 열지 못했습니다. 다시 시도하세요."
+
+msgid "The text could not be copied. Try again."
+msgstr "텍스트를 복사하지 못했습니다. 다시 시도하세요."
+
+msgid "Type how the word is written."
+msgstr "단어의 표기를 입력하세요."

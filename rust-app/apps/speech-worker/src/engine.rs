@@ -20,6 +20,7 @@ use whisper_rs::whisper_rs_sys::{ggml_log_level, whisper_context, whisper_state}
 
 use crate::{
     audio::{MIN_AUDIO_MS, RecordedAudio, resample_bandlimited},
+    inference::InferenceHandle,
     transcription_mailbox::SessionPublicationGuard,
     vad::{self, NoSpeech, SpeechGate},
 };
@@ -93,7 +94,6 @@ struct WhisperDecodePolicy {
 const fn whisper_decode_policy(
     single_segment: bool,
     sample_count: usize,
-    initial_prompt: Option<&str>,
     output_mode: SpeechOutputMode,
 ) -> WhisperDecodePolicy {
     WhisperDecodePolicy {
@@ -102,9 +102,10 @@ const fn whisper_decode_policy(
         // work can become a reusable stable prefix.
         no_timestamps: single_segment,
         single_segment,
+        // Also for the tail after a reused beginning. It lost this protection
+        // before, because it always carries that beginning as its prompt.
         independent_windows: !single_segment
             && sample_count >= LONG_DICTATION_SAMPLES
-            && initial_prompt.is_none()
             && matches!(output_mode, SpeechOutputMode::OriginalLanguage),
     }
 }
@@ -125,16 +126,36 @@ pub(crate) enum DecodeAbort {
         publication: SessionPublicationGuard,
         stopping: Arc<AtomicBool>,
     },
+    /// A passage of a file. A dictation always comes first.
+    File {
+        cancelled: Arc<AtomicBool>,
+        dictation: InferenceHandle,
+        /// Stays set: the dictation may be over before the pass has stopped.
+        interrupted: Arc<AtomicBool>,
+    },
 }
 
 impl DecodeAbort {
-    fn was_cancelled(&self) -> bool {
+    pub(crate) fn was_cancelled(&self) -> bool {
         match self {
             Self::Preview { current, expected } => current.load(Ordering::Acquire) != *expected,
             Self::Final {
                 publication,
                 stopping,
             } => stopping.load(Ordering::Acquire) || publication.is_cancelled(),
+            Self::File {
+                cancelled,
+                dictation,
+                interrupted,
+            } => {
+                if cancelled.load(Ordering::Acquire)
+                    || dictation.is_stopping()
+                    || dictation.dictation_is_active()
+                {
+                    interrupted.store(true, Ordering::Release);
+                }
+                interrupted.load(Ordering::Acquire)
+            }
         }
     }
 }
@@ -142,6 +163,8 @@ impl DecodeAbort {
 #[derive(Default)]
 pub(crate) struct DecodeControl<'a> {
     pub(crate) abort: Option<DecodeAbort>,
+    /// Wins over the language of the user's dictations.
+    pub(crate) language: Option<&'a str>,
     pub(crate) progress: Option<&'a mut dyn FnMut()>,
 }
 
@@ -149,6 +172,7 @@ impl<'a> DecodeControl<'a> {
     pub(crate) fn final_pass(abort: DecodeAbort, progress: &'a mut dyn FnMut()) -> Self {
         Self {
             abort: Some(abort),
+            language: None,
             progress: Some(progress),
         }
     }
@@ -160,6 +184,7 @@ pub struct WhisperEngine {
     state: Option<WhisperState>,
     direct_translation_supported: bool,
     language: Option<String>,
+    vocabulary: Option<String>,
     /// Languages of this Windows user, most preferred first. "Auto" chooses
     /// among these instead of all 99 Whisper languages.
     user_languages: Vec<(String, i32)>,
@@ -174,6 +199,7 @@ impl WhisperEngine {
             context: None,
             state: None,
             language: None,
+            vocabulary: None,
             direct_translation_supported: false,
             user_languages: ranked_language_candidates(
                 &rust_platform_windows::user_language_codes(),
@@ -191,6 +217,11 @@ impl WhisperEngine {
         }
         self.speech_gate_attempted = true;
         self.speech_gate = SpeechGate::load_bundled();
+    }
+
+    /// Spellings to expect, kept across model reloads like the language.
+    pub fn set_vocabulary(&mut self, vocabulary: Option<String>) {
+        self.vocabulary = vocabulary;
     }
 
     pub fn set_language(&mut self, language: Option<&str>) {
@@ -396,9 +427,10 @@ impl WhisperEngine {
         source_language_hint: Option<&str>,
         control: DecodeControl<'_>,
     ) -> Result<DecodedTranscript> {
-        let language = match self
+        let language = match control
             .language
-            .clone()
+            .map(str::to_owned)
+            .or_else(|| self.language.clone())
             .or_else(|| source_language_hint.map(str::to_owned))
         {
             Some(language) => Some(language),
@@ -415,8 +447,7 @@ impl WhisperEngine {
             .as_mut()
             .context("Whisper inference state is not prepared")?;
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        let decode_policy =
-            whisper_decode_policy(single_segment, audio.len(), initial_prompt, output_mode);
+        let decode_policy = whisper_decode_policy(single_segment, audio.len(), output_mode);
         params.set_n_threads(inference_threads());
         params.set_language(language.as_deref());
         params.set_translate(output_mode == SpeechOutputMode::TranslateToEnglish);
@@ -426,8 +457,18 @@ impl WhisperEngine {
             // into later windows of this call. Repeated predictions can replace new speech.
             params.set_n_max_text_ctx(0);
         }
-        if let Some(prompt) = initial_prompt.filter(|prompt| !prompt.is_empty()) {
-            params.set_initial_prompt(prompt);
+        // The warm-up probe decodes silence, and independent windows read no
+        // prompt at all. Everything else sees the taught names first and the
+        // words just before this audio last, where they weigh the most.
+        let vocabulary = self.vocabulary.as_deref().filter(|_| !single_segment);
+        let prompt = [vocabulary, initial_prompt]
+            .into_iter()
+            .flatten()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !prompt.is_empty() {
+            params.set_initial_prompt(&prompt);
         }
         params.set_no_timestamps(decode_policy.no_timestamps);
         params.set_single_segment(decode_policy.single_segment);
@@ -797,24 +838,23 @@ mod tests {
 
     #[test]
     fn reusable_transcription_keeps_segment_timestamps_enabled() {
-        let policy = whisper_decode_policy(false, 16_000, None, SpeechOutputMode::OriginalLanguage);
+        let policy = whisper_decode_policy(false, 16_000, SpeechOutputMode::OriginalLanguage);
 
         assert!(!policy.no_timestamps);
         assert!(!policy.single_segment);
     }
 
     #[test]
-    fn long_unprompted_dictation_decodes_windows_independently() {
+    fn a_long_dictation_decodes_windows_independently() {
         let mode = SpeechOutputMode::OriginalLanguage;
         let samples = LONG_DICTATION_SAMPLES;
-        let policy = whisper_decode_policy(false, samples, None, mode);
+        let policy = whisper_decode_policy(false, samples, mode);
         assert!(policy.independent_windows);
         assert!(!policy.no_timestamps);
-        assert!(!whisper_decode_policy(false, samples - 1, None, mode).independent_windows);
-        assert!(!whisper_decode_policy(false, samples, Some("prefix"), mode).independent_windows);
-        assert!(!whisper_decode_policy(true, samples, None, mode).independent_windows);
+        assert!(!whisper_decode_policy(false, samples - 1, mode).independent_windows);
+        assert!(!whisper_decode_policy(true, samples, mode).independent_windows);
         assert!(
-            !whisper_decode_policy(false, samples, None, SpeechOutputMode::TranslateToEnglish)
+            !whisper_decode_policy(false, samples, SpeechOutputMode::TranslateToEnglish)
                 .independent_windows
         );
     }

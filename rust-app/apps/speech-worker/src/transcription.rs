@@ -62,6 +62,8 @@ pub enum TranscriptionCommand {
     ReportStatus,
     /// Replaces the explicit language hint. `Auto` becomes no hint at all.
     SetLanguage(DictationLanguage),
+    /// Spellings for services that accept such a hint.
+    SetVocabulary(Option<String>),
     /// A finished recording to transcribe.
     Finalize {
         recording: Box<RecordedAudio>,
@@ -144,6 +146,7 @@ pub fn start(
                 prefers_cloud: worker_prefers_cloud,
                 cancelled: worker_cancelled,
                 language: DictationLanguage::Auto,
+                vocabulary: None,
                 router_revision: 0,
                 network,
                 network_results,
@@ -199,6 +202,7 @@ struct NetworkJob {
     audio_finalize_ms: u64,
     release_started: Instant,
     language: DictationLanguage,
+    vocabulary: Option<String>,
     events: Sender<SpeechWorkerEvent>,
     history: Sender<HistoryCommand>,
     inference: InferenceHandle,
@@ -383,6 +387,7 @@ impl NetworkJob {
             upload_bytes: wav.len() as u64,
             translate_to_english: self.output_mode == SpeechOutputMode::TranslateToEnglish,
             language: self.language.locale().and_then(LanguageHint::new),
+            vocabulary: self.vocabulary.clone(),
         };
         let started = Instant::now();
         let outcome = self.router.transcribe(
@@ -405,7 +410,12 @@ impl NetworkJob {
                 let transcript = Transcript {
                     session_id,
                     text,
-                    language: reported_language(request.language.as_ref()),
+                    // The text of a translation is in English.
+                    language: if request.translate_to_english {
+                        "en".to_owned()
+                    } else {
+                        reported_language(request.language.as_ref())
+                    },
                     audio_duration_ms: self.recording.duration_ms,
                     processing_duration_ms: crate::elapsed_ms(started),
                     provider: Some(provider.to_string()),
@@ -492,12 +502,7 @@ impl NetworkJob {
     }
 
     fn publish_no_speech(&self, session_id: SessionId, watcher: &SessionPublicationGuard) {
-        self.publish_failure(
-            session_id,
-            watcher,
-            "transcription",
-            "no speech was recognized",
-        );
+        self.publish_failure(session_id, watcher, "no_speech", "no speech was recognized");
     }
 
     fn publish_failure(
@@ -557,6 +562,7 @@ struct State {
     prefers_cloud: Arc<AtomicBool>,
     cancelled: SessionCancellationSet,
     language: DictationLanguage,
+    vocabulary: Option<String>,
     router_revision: u64,
     network: NetworkWorker,
     network_results: Receiver<NetworkLedger>,
@@ -619,7 +625,7 @@ impl State {
                         // chance without waiting for a cooldown.
                         self.router
                             .ledger_mut()
-                            .clear_credential_refusal(&ProviderId::new(&provider_id));
+                            .credential_replaced(&ProviderId::new(&provider_id));
                         self.router_revision = self.router_revision.wrapping_add(1);
                     }
                     Err(error) => {
@@ -639,6 +645,7 @@ impl State {
                 self.language = language;
                 self.report_status();
             }
+            TranscriptionCommand::SetVocabulary(vocabulary) => self.vocabulary = vocabulary,
             TranscriptionCommand::Finalize {
                 recording,
                 output_mode,
@@ -686,6 +693,7 @@ impl State {
             audio_finalize_ms,
             release_started,
             language: self.language,
+            vocabulary: self.vocabulary.clone(),
             events: self.events.clone(),
             history: self.history.clone(),
             inference: self.inference.clone(),
@@ -730,7 +738,10 @@ impl State {
             .map(|status| TranscriptionProviderStatus {
                 detail: describe(&status.unavailable),
                 enabled: !matches!(status.unavailable, Some(Unavailable::Disabled)),
-                available: status.is_available(),
+                // A cooling provider still takes a recording when nothing
+                // else can, so the desktop must not refuse to start one.
+                available: status.is_available()
+                    || matches!(status.unavailable, Some(Unavailable::CoolingDown { .. })),
                 has_credential: self.credentials.has(status.id.as_str()),
                 credential_hint: self.credentials.hint(status.id.as_str()),
                 position: status.position,

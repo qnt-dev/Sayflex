@@ -8,7 +8,9 @@ param(
     [string]$VulkanTarget,
     [switch]$KeepBuildArtifacts,
     [switch]$TestNvidia,
-    [switch]$PublicRelease
+    [switch]$PublicRelease,
+    # The installer of an earlier build is the way back to it.
+    [switch]$ReplaceInstaller
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,6 +39,10 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 
 if ($PublicRelease) {
     Assert-SayFlexPublicReleaseSource -RepositoryPath $rustRoot -Version $workspaceVersion
+}
+$existingInstaller = Join-Path $rustRoot "dist\SayFlex-$Version-win-x64-setup.exe"
+if (-not $TestNvidia -and -not $ReplaceInstaller -and (Test-Path -LiteralPath $existingInstaller)) {
+    throw "An installer for version $Version already exists. Raise the version, or pass -ReplaceInstaller to overwrite it."
 }
 $publishMutex = Enter-SayFlexPublishLock
 try {

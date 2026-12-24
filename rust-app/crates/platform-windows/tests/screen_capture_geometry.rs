@@ -240,27 +240,39 @@ fn black_capture() -> DesktopCapture {
 }
 
 #[test]
-fn fallback_runs_only_after_a_temporary_dxgi_failure() {
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let dxgi = FakeBackend {
-        name: "dxgi",
-        calls: Arc::clone(&calls),
-        result: Err(CaptureError::TemporaryUnavailable("busy".into())),
-    };
-    let gdi = FakeBackend {
-        name: "gdi",
-        calls: Arc::clone(&calls),
-        result: Ok(one_pixel_capture()),
-    };
+fn fallback_runs_after_every_dxgi_failure_that_is_not_a_refusal() {
+    for error in [
+        CaptureError::TemporaryUnavailable("busy".into()),
+        CaptureError::AccessLost,
+        CaptureError::BackendFailure("device removed".into()),
+        CaptureError::OverlappingOutputs {
+            first: 0,
+            second: 1,
+        },
+        CaptureError::NoOutputs,
+        CaptureError::UnsupportedRotation,
+    ] {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let dxgi = FakeBackend {
+            name: "dxgi",
+            calls: Arc::clone(&calls),
+            result: Err(error),
+        };
+        let gdi = FakeBackend {
+            name: "gdi",
+            calls: Arc::clone(&calls),
+            result: Ok(one_pixel_capture()),
+        };
 
-    let capture = capture_with_fallback(&dxgi, &gdi).unwrap();
+        let capture = capture_with_fallback(&dxgi, &gdi).unwrap();
 
-    assert_eq!(capture.backend(), CaptureBackendKind::Fallback);
-    assert_eq!(
-        capture.crop(rect(0, 0, 1, 1)).unwrap().pixel(0, 0),
-        Some([1, 2, 3, 255])
-    );
-    assert_eq!(*calls.lock().unwrap(), vec!["dxgi", "gdi"]);
+        assert_eq!(capture.backend(), CaptureBackendKind::Fallback);
+        assert_eq!(
+            capture.crop(rect(0, 0, 1, 1)).unwrap().pixel(0, 0),
+            Some([1, 2, 3, 255])
+        );
+        assert_eq!(*calls.lock().unwrap(), vec!["dxgi", "gdi"]);
+    }
 }
 
 #[test]
@@ -288,8 +300,8 @@ fn fallback_runs_when_dxgi_reports_success_with_an_all_black_frame() {
 }
 
 #[test]
-fn fallback_does_not_hide_access_lost_or_protected_content() {
-    for error in [CaptureError::AccessLost, CaptureError::ProtectedContent] {
+fn fallback_does_not_hide_the_secure_desktop_or_protected_content() {
+    for error in [CaptureError::SecureDesktop, CaptureError::ProtectedContent] {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let dxgi = FakeBackend {
             name: "dxgi",

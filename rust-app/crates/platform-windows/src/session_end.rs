@@ -2,11 +2,12 @@ use std::{
     mem::size_of,
     ptr,
     sync::{
-        Mutex, OnceLock,
+        Condvar, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
+    time::Duration,
 };
 
 use windows_sys::Win32::{
@@ -19,6 +20,11 @@ use windows_sys::Win32::{
     },
 };
 
+/// Windows may end the process as soon as WM_ENDSESSION returns, and treats a
+/// window that takes 5 s as hung. The desktop gives its workers up to 3 s.
+const CLEANUP_LIMIT: Duration = Duration::from_secs(4);
+
+static CLEANUP: CleanupGate = CleanupGate::new();
 static SESSION_ENDING: AtomicBool = AtomicBool::new(false);
 static MONITOR_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static SESSION_EVENT_SENDER: OnceLock<Mutex<Option<mpsc::Sender<MonitorSignal>>>> = OnceLock::new();
@@ -35,6 +41,37 @@ enum MonitorSignal {
     Shutdown,
 }
 
+struct CleanupGate {
+    finished: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl CleanupGate {
+    const fn new() -> Self {
+        Self {
+            finished: Mutex::new(false),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn set_finished(&self, finished: bool) {
+        *self.finished.lock().unwrap_or_else(PoisonError::into_inner) = finished;
+        self.changed.notify_all();
+    }
+
+    fn wait(&self, limit: Duration) -> bool {
+        let finished = self.finished.lock().unwrap_or_else(PoisonError::into_inner);
+        *self
+            .changed
+            .wait_timeout_while(finished, limit, |finished| !*finished)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+    }
+}
+
+/// Reports the end of the Windows session. A confirmed end waits until this
+/// monitor is dropped, or for [`CLEANUP_LIMIT`]. The owner must therefore drop
+/// it after everything that has to finish before the process may be ended.
 pub struct SessionEndMonitor {
     thread_id: u32,
     native_thread: Option<thread::JoinHandle<()>>,
@@ -54,6 +91,7 @@ impl SessionEndMonitor {
             }
             *sender = Some(event_sender);
         }
+        CLEANUP.set_finished(false);
 
         let event_thread = match thread::Builder::new()
             .name("session-end-events".to_owned())
@@ -114,6 +152,9 @@ impl SessionEndMonitor {
 
 impl Drop for SessionEndMonitor {
     fn drop(&mut self) {
+        // The window thread may be waiting for this in WM_ENDSESSION, and it
+        // must return before it can be joined.
+        CLEANUP.set_finished(true);
         // SAFETY: thread_id belongs to the native window thread, whose message
         // queue exists before the ready notification.
         unsafe {
@@ -234,6 +275,7 @@ unsafe extern "system" fn window_proc(
             if w_param != 0 {
                 SESSION_ENDING.store(true, Ordering::Release);
                 send_signal(MonitorSignal::Event(SessionEndEvent::Confirmed));
+                CLEANUP.wait(CLEANUP_LIMIT);
             } else {
                 SESSION_ENDING.store(false, Ordering::Release);
                 send_signal(MonitorSignal::Event(SessionEndEvent::Cancelled));
@@ -274,13 +316,29 @@ fn test_window_handle() -> HWND {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::mpsc, time::Duration};
-
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SendMessageW, WM_ENDSESSION, WM_QUERYENDSESSION,
+    use std::{
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
     };
 
-    use super::{SessionEndEvent, SessionEndMonitor, session_is_ending};
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{SendMessageW, WM_ENDSESSION, WM_QUERYENDSESSION},
+    };
+
+    use super::{CleanupGate, SessionEndEvent, SessionEndMonitor, session_is_ending};
+
+    #[test]
+    fn a_cleanup_that_does_not_finish_blocks_the_session_only_for_its_limit() {
+        let gate = CleanupGate::new();
+        let started = Instant::now();
+        assert!(!gate.wait(Duration::from_millis(30)));
+        assert!(started.elapsed() >= Duration::from_millis(30));
+
+        gate.set_finished(true);
+        assert!(gate.wait(Duration::from_secs(60)));
+    }
 
     #[test]
     fn native_messages_drive_query_cancel_and_confirm_states() {
@@ -316,16 +374,27 @@ mod tests {
             let _ = SendMessageW(window, WM_QUERYENDSESSION, 0, 0);
         }
         let _ = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
-        unsafe {
-            let _ = SendMessageW(window, WM_ENDSESSION, 1, 0);
-        }
+        let window = window as usize;
+        let windows = thread::spawn(move || {
+            // SAFETY: the monitor stays alive until this call is in progress,
+            // and SendMessageW returns when its window is destroyed.
+            unsafe { SendMessageW(window as HWND, WM_ENDSESSION, 1, 0) }
+        });
         assert_eq!(
             receiver.recv_timeout(Duration::from_secs(2)).unwrap(),
             SessionEndEvent::Confirmed
         );
         assert!(session_is_ending());
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !windows.is_finished(),
+            "Windows was allowed to end the process before the cleanup"
+        );
 
+        let released = Instant::now();
         drop(monitor);
+        windows.join().unwrap();
+        assert!(released.elapsed() < Duration::from_secs(2));
         assert!(!session_is_ending());
     }
 }

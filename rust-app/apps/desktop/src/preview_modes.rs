@@ -24,9 +24,11 @@ use slint::{
 };
 
 use crate::{
-    ActionPalette, InsertionNotice, SelectionChooser, TranslationPair, TranslationPreview,
-    adaptive_text_panel_height, apply_translation_preview_layout,
-    configure_indicator_native_window, flow_sphere, native_window_handle,
+    ActionPalette, InsertionNotice, MessageNotice, MicrophoneNotice, RewriteNotice,
+    SelectionChooser, TranslationPair, TranslationPreview, adaptive_text_panel_height,
+    apply_translation_preview_layout, configure_indicator_native_window, flow_sphere,
+    insertion_notice::NoticeWindow,
+    native_window_handle,
     overlay_presenter::{OverlayContract, OverlayPresenter},
     precreate_indicator, refresh_cloaked_translation_backdrop,
     settings_document::data_root,
@@ -712,15 +714,7 @@ pub(crate) fn run_insertion_notice_preview() -> Result<(), Box<dyn Error>> {
     let _single_instance = rust_platform_windows::SingleInstanceGuard::acquire(
         "Local\\SayFlex.InsertionNoticePreview",
     )?;
-    let locale = env::args()
-        .find_map(|argument| argument.strip_prefix("--ui-locale=").map(str::to_owned))
-        .and_then(|code| crate::localization::UiLocale::from_code(&code))
-        .unwrap_or(crate::localization::UiLocale::English);
-    let system_locale = rust_platform_windows::user_locale_name();
-    let catalog_seed = InsertionNotice::new()?;
-    slint::select_bundled_translation(locale.resolved_code(&system_locale))?;
-    let notice = InsertionNotice::new()?;
-    drop(catalog_seed);
+    let (locale, notice) = localized_notice(InsertionNotice::new)?;
     notice.set_reason(
         crate::localization::text(
             locale,
@@ -729,7 +723,6 @@ pub(crate) fn run_insertion_notice_preview() -> Result<(), Box<dyn Error>> {
         .into(),
     );
     notice.set_preview("Send the report to Anna before the meeting on Friday.".into());
-    notice.set_prepared(true);
     notice.on_insert(|| {
         let _ = slint::quit_event_loop();
     });
@@ -739,10 +732,106 @@ pub(crate) fn run_insertion_notice_preview() -> Result<(), Box<dyn Error>> {
     notice.on_dismiss(|| {
         let _ = slint::quit_event_loop();
     });
+    run_notice_preview(&notice)
+}
+
+pub(crate) fn run_microphone_notice_preview() -> Result<(), Box<dyn Error>> {
+    let _single_instance = rust_platform_windows::SingleInstanceGuard::acquire(
+        "Local\\SayFlex.MicrophoneNoticePreview",
+    )?;
+    let (locale, notice) = localized_notice(MicrophoneNotice::new)?;
+    notice.set_reason(
+        crate::microphone_notice::reason(locale, "Headset Microphone (Wireless Headset)").into(),
+    );
+    notice.on_open_settings(|| {
+        let _ = slint::quit_event_loop();
+    });
+    notice.on_dismiss(|| {
+        let _ = slint::quit_event_loop();
+    });
+    run_notice_preview(&notice)
+}
+
+/// `--rewrite-notice-preview`: the rewritten text with Insert and Copy.
+pub(crate) fn run_rewrite_notice_preview() -> Result<(), Box<dyn Error>> {
+    let _single_instance =
+        rust_platform_windows::SingleInstanceGuard::acquire("Local\\SayFlex.RewriteNoticePreview")?;
+    let (locale, notice) = localized_notice(RewriteNotice::new)?;
+    notice.set_reason(
+        crate::localization::text(locale, crate::localization::UiText::RewriteSelectionChanged)
+            .into(),
+    );
+    notice.set_preview(
+        crate::rewrite::preview(
+            "I was thinking we should move the release to Wednesday, because the tests are still \
+             failing and nobody has looked at them yet. Can you check the last three runs today? \
+             If they fail for the same reason, tell Anna before the meeting, and we will decide \
+             together what to leave out of this version.",
+        )
+        .into(),
+    );
+    notice.on_insert(quit_preview);
+    notice.on_copy(quit_preview);
+    notice.on_dismiss(quit_preview);
+    run_notice_preview(&notice)
+}
+
+/// `--rewrite-message-preview[=working]`: the missing model, or the progress.
+pub(crate) fn run_rewrite_message_preview(working: bool) -> Result<(), Box<dyn Error>> {
+    use crate::localization::{UiText, text};
+    let _single_instance = rust_platform_windows::SingleInstanceGuard::acquire(
+        "Local\\SayFlex.RewriteMessagePreview",
+    )?;
+    let (locale, notice) = localized_notice(MessageNotice::new)?;
+    let (heading, reason, primary) = if working {
+        (
+            UiText::RewriteInProgress,
+            UiText::RewriteFirstTimeIsSlower,
+            "",
+        )
+    } else {
+        (
+            UiText::RewriteNotDone,
+            UiText::RewriteNeedsModel,
+            text(locale, UiText::OpenModels),
+        )
+    };
+    notice.set_working(working);
+    notice.set_heading(text(locale, heading).into());
+    notice.set_reason(text(locale, reason).into());
+    notice.set_primary_label(primary.into());
+    notice.on_primary(quit_preview);
+    notice.on_dismiss(quit_preview);
+    run_notice_preview(&notice)
+}
+
+fn quit_preview() {
+    let _ = slint::quit_event_loop();
+}
+
+/// A notice in the language named by `--ui-locale`. The first component loads
+/// the bundled catalogs, the second one is built with the chosen language.
+fn localized_notice<T>(
+    create: impl Fn() -> Result<T, slint::PlatformError>,
+) -> Result<(crate::localization::UiLocale, T), Box<dyn Error>> {
+    let locale = env::args()
+        .find_map(|argument| argument.strip_prefix("--ui-locale=").map(str::to_owned))
+        .and_then(|code| crate::localization::UiLocale::from_code(&code))
+        .unwrap_or(crate::localization::UiLocale::English);
+    let system_locale = rust_platform_windows::user_locale_name();
+    let catalog_seed = create()?;
+    slint::select_bundled_translation(locale.resolved_code(&system_locale))?;
+    let notice = create()?;
+    drop(catalog_seed);
+    Ok((locale, notice))
+}
+
+fn run_notice_preview(notice: &impl NoticeWindow) -> Result<(), Box<dyn Error>> {
+    notice.mark_prepared(true);
     notice.show()?;
-    let notice_weak = notice.as_weak();
+    let notice = notice.as_weak();
     slint::spawn_local(async move {
-        if let Some(notice) = notice_weak.upgrade() {
+        if let Some(notice) = notice.upgrade() {
             let handle = notice
                 .window()
                 .winit_window()
@@ -754,7 +843,7 @@ pub(crate) fn run_insertion_notice_preview() -> Result<(), Box<dyn Error>> {
                 .ok_or_else(|| "native notice window is unavailable".to_owned())
                 .and_then(rust_platform_windows::configure_notice_window)
             {
-                eprintln!("could not configure insertion notice preview: {error}");
+                eprintln!("could not configure the notice preview: {error}");
             }
         }
     })?;

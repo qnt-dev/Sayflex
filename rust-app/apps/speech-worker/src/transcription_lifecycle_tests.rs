@@ -42,6 +42,7 @@ fn job() -> (
             audio_finalize_ms: 0,
             release_started: Instant::now(),
             language: DictationLanguage::Auto,
+            vocabulary: None,
             events,
             history,
             cancelled: inference.cancellations(),
@@ -261,7 +262,7 @@ fn cloud_no_speech_releases_session() {
     job.run(verified_speech_fixture);
     server.join().unwrap();
     assert!(events.try_iter().any(
-        |event| matches!(event, SpeechWorkerEvent::Failed { code, .. } if code == "transcription")
+        |event| matches!(event, SpeechWorkerEvent::Failed { code, .. } if code == "no_speech")
     ));
     assert!(!inference.has_active_session());
     inference.shutdown();

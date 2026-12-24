@@ -8,7 +8,7 @@ import { ListView } from "std-widgets.slint";
 import { Sheet } from "sheet.slint";
 import { HotkeyRow } from "rows.slint";
 import { RowAction, ConfirmAction, Toggle, Stepper, MenuButton, MenuOption, ScrollRail } from "controls.slint";
-import { ListHead, FormRow, ListRow, Note, GroupLabel, PageLede } from "parts.slint";
+import { ListHead, FormRow, ListRow, Note, GroupLabel, PageLede, SideNote } from "parts.slint";
 
 // ── Translation ──────────────────────────────────────────
 export component TranslationPage inherits VerticalLayout {
@@ -27,6 +27,7 @@ export component TranslationPage inherits VerticalLayout {
     in property <string> primary-language-value: "en";
     in property <string> secondary-language: "Russian";
     in property <string> secondary-language-value: "ru";
+    in property <bool> selection-english-to-russian: false;
     in property <string> note-text;
     in property <string> note-action;
     in property <bool> note-signal: false;
@@ -41,6 +42,7 @@ export component TranslationPage inherits VerticalLayout {
     callback set-blur(int);
     callback set-primary-language(string);
     callback set-secondary-language(string);
+    callback set-selection-english-to-russian(bool);
     callback open-translator();
     callback note-acted();
     callback set-screenshot-retention-enabled(bool);
@@ -50,7 +52,7 @@ export component TranslationPage inherits VerticalLayout {
     spacing: 0px;
 
     ListHead {
-        index: "03 / 11";
+        index: "05 / 13";
         title: @tr("Translation");
         lede: @tr("Detects the selected text, then follows the Text provider order. Network providers send that text to their service; the local model keeps it here.");
         claim: root.ready ? @tr("Ready") : @tr("Not ready");
@@ -71,6 +73,17 @@ export component TranslationPage inherits VerticalLayout {
             on-label: @tr("Enabled");
             off-label: @tr("Disabled");
             toggled(next) => { root.set-enabled(next); }
+        }
+    }
+
+    FormRow {
+        label: @tr("Selection translation direction");
+        hint: @tr("English → Russian takes every selected text for English");
+        Toggle {
+            checked: root.selection-english-to-russian;
+            on-label: @tr("English → Russian");
+            off-label: @tr("Auto-detect");
+            toggled(next) => { root.set-selection-english-to-russian(next); }
         }
     }
 
@@ -220,7 +233,7 @@ export component TranslationPage inherits VerticalLayout {
             value: root.text-action-value;
             current-index: root.text-action-value == "adaptive" ? 0 : 1;
             options: [
-                { value: "adaptive", label: @tr("Decide from the text"), note: @tr("Translates foreign text, offers layout candidates for the rest") },
+                { value: "adaptive", label: @tr("Translate at once"), note: @tr("The selected text is translated without a question") },
                 { value: "palette", label: @tr("Always ask"), note: @tr("Shows the palette every time, whatever the text looks like") },
             ];
             chosen(value) => { root.set-text-action(value); }
@@ -248,6 +261,10 @@ export component TranslationPage inherits VerticalLayout {
             off-label: @tr("Do not keep");
             toggled(next) => { root.set-screenshot-retention-enabled(next); }
         }
+    }
+
+    if !root.screenshot-retention-enabled : SideNote {
+        text: @tr("Captures that are stored already stay until they expire. “Delete now” removes them.");
     }
 
     FormRow {
@@ -307,7 +324,7 @@ export component HotkeysPage inherits VerticalLayout {
     spacing: 0px;
 
     ListHead {
-        index: "09 / 11";
+        index: "11 / 13";
         title: @tr("Hotkeys");
         lede: @tr("Choose Change, press a new key combination, then Save. It takes effect only after Windows accepts it.");
         claim: root.summary;
@@ -437,7 +454,31 @@ export component HotkeysPage inherits VerticalLayout {
                     }
                 }
 
-                if row.mode != "" && row.enabled : HorizontalLayout {
+                if row.mode == "recording" && row.enabled : HorizontalLayout {
+                    height: 42px;
+                    padding-left: 110px;
+                    padding-bottom: 10px;
+                    alignment: end;
+                    spacing: 12px;
+                    GroupLabel {
+                        text: @tr("RECORDING");
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    MenuButton {
+                        compact: true;
+                        text: row.mode-value;
+                        value: row.mode-key;
+                        current-index: row.mode-key == "tap" ? 0 : 1;
+                        options: [
+                            { value: "tap", label: @tr("Hold or tap"), note: @tr("A short press records until you press the shortcut again") },
+                            { value: "hold", label: @tr("Hold only"), note: @tr("Recording stops as soon as you let go") },
+                        ];
+                        chosen(value) => { root.set-mode(row.mode, value); }
+                    }
+                }
+
+                if row.mode == "text-action" && row.enabled : HorizontalLayout {
                     height: 42px;
                     padding-left: 110px;
                     padding-bottom: 10px;
@@ -454,7 +495,7 @@ export component HotkeysPage inherits VerticalLayout {
                         value: row.mode-key;
                         current-index: row.mode-key == "adaptive" ? 0 : 1;
                         options: [
-                            { value: "adaptive", label: @tr("Decide from the text"), note: @tr("Translates foreign text, offers layout candidates for the rest") },
+                            { value: "adaptive", label: @tr("Translate at once"), note: @tr("The selected text is translated without a question") },
                             { value: "palette", label: @tr("Always ask"), note: @tr("Shows the palette every time") },
                         ];
                         chosen(value) => { root.set-mode(row.mode, value); }

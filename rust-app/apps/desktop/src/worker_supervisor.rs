@@ -912,6 +912,16 @@ impl Workers {
         }
     }
 
+    /// Forgets an OCR process that ended and was not started again, so that the
+    /// next capture starts a new one.
+    #[cfg(feature = "screen-translation")]
+    pub(crate) fn forget_ocr(&self, instance_id: u64) {
+        if self.is_current_instance(WorkerKind::Ocr, instance_id) {
+            self.ocr.borrow_mut().take();
+            self.ocr_child.borrow_mut().take();
+        }
+    }
+
     #[cfg(feature = "screen-translation")]
     pub(crate) fn ensure_ocr(&self) -> Result<(), String> {
         if self.ocr.borrow().is_some() {

@@ -17,24 +17,16 @@ pub(crate) fn activate(
 ) -> Result<(), String> {
     {
         let app = state.borrow();
-        if app.registry.has_pending_work()
-            || app.indicator_session.is_some()
-            || !app.downloads.is_empty()
-            || app.speech_unloading
-            || !app.speech_worker_ready
-        {
+        if app.speech_worker_is_in_use() || !app.speech_worker_ready {
             return Err(text(active_locale(app.ui_locale), UiText::CudaActivationBusy).to_owned());
         }
     }
     let active = workers.switch_speech_backend(SpeechBackendPreference::Cuda)?;
     {
         let mut app = state.borrow_mut();
+        app.forget_speech_worker();
         app.speech_backend_preference = SpeechBackendPreference::Cuda;
         app.speech_backend_active = Some(active);
-        app.speech_worker_ready = false;
-        app.speech_ready = false;
-        app.speech_reload_on_next_use = false;
-        app.speech_loaded_model_id = None;
     }
     sync_action_settings(settings, state);
     crate::initialize_speech_worker(workers, &state.borrow()).map_err(|error| error.to_string())?;

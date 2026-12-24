@@ -22,8 +22,9 @@ use windows_sys::Win32::{
         Com::{STGMEDIUM, STGMEDIUM_0, TYMED_ENHMF, TYMED_GDI, TYMED_HGLOBAL, TYMED_MFPICT},
         DataExchange::{
             CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-            GetClipboardOwner, GetClipboardSequenceNumber, GetOpenClipboardWindow,
-            IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+            GetClipboardFormatNameW, GetClipboardOwner, GetClipboardSequenceNumber,
+            GetOpenClipboardWindow, IsClipboardFormatAvailable, OpenClipboard,
+            RegisterClipboardFormatW, SetClipboardData,
         },
         LibraryLoader::GetModuleHandleW,
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
@@ -1621,18 +1622,59 @@ impl Drop for ClipboardFormatSnapshot {
     }
 }
 
+/// Registered formats that programs exchange, unlike their private ones.
+fn is_content_format(format: u32) -> bool {
+    let mut name = [0_u16; 64];
+    // SAFETY: the buffer and its length belong together.
+    let length = unsafe { GetClipboardFormatNameW(format, name.as_mut_ptr(), name.len() as i32) };
+    let Some(name) = usize::try_from(length)
+        .ok()
+        .and_then(|length| name.get(..length))
+    else {
+        return false;
+    };
+    matches!(
+        String::from_utf16_lossy(name).to_ascii_lowercase().as_str(),
+        "html format"
+            | "rich text format"
+            | "png"
+            | "image/png"
+            | "jfif"
+            | "gif"
+            | "filenamew"
+            | "shell idlist array"
+    )
+}
+
 struct ClipboardSnapshot {
     formats: Vec<ClipboardFormatSnapshot>,
 }
 
 fn collect_preservable_formats<T>(
     advertised_formats: impl IntoIterator<Item = u32>,
+    is_content: impl Fn(u32) -> bool,
     mut preserve: impl FnMut(u32) -> Result<Option<T>, ClipboardError>,
 ) -> Result<Vec<T>, ClipboardError> {
-    advertised_formats
-        .into_iter()
-        .map(|format| preserve(format)?.ok_or(ClipboardError::InvalidData))
-        .collect()
+    /// The first number Windows gives to a format an application registers.
+    const FIRST_REGISTERED_FORMAT: u32 = 0xC000;
+
+    let mut skipped = false;
+    let mut formats = Vec::new();
+    for format in advertised_formats {
+        match preserve(format)? {
+            Some(preserved) => formats.push(preserved),
+            // An application may announce a private format and then not supply
+            // it. Nobody can read it, so nothing is lost without it. A
+            // standard format is the user's content, and so are formatted
+            // text, pictures and files.
+            None if format >= FIRST_REGISTERED_FORMAT && !is_content(format) => skipped = true,
+            None => return Err(ClipboardError::InvalidData),
+        }
+    }
+    if skipped && formats.is_empty() {
+        return Err(ClipboardError::InvalidData);
+    }
+    Ok(formats)
 }
 
 fn restore_preserved_formats_if_current<T>(
@@ -1749,29 +1791,34 @@ impl ClipboardSnapshot {
                 previous = format;
             }
 
-            let formats = collect_preservable_formats(advertised_formats, |format| {
-                let clipboard_handle = unsafe { GetClipboardData(format) };
-                if clipboard_handle.is_null() {
-                    crate::diagnostic_line(&format!(
-                        "clipboard_snapshot format={format} result=failed reason=unavailable"
-                    ));
-                    return Ok(None);
-                }
-                let clipboard_format =
-                    u16::try_from(format).map_err(|_| ClipboardError::InvalidData)?;
-                let duplicated =
-                    unsafe { OleDuplicateData(clipboard_handle, clipboard_format, GMEM_MOVEABLE) };
-                if duplicated.is_null() {
-                    crate::diagnostic_line(&format!(
-                        "clipboard_snapshot format={format} result=failed reason=not_duplicable"
-                    ));
-                    return Err(ClipboardError::Allocation);
-                }
-                Ok(Some(ClipboardFormatSnapshot {
-                    format,
-                    handle: duplicated,
-                }))
-            })?;
+            let formats = collect_preservable_formats(
+                advertised_formats,
+                is_content_format,
+                |format| {
+                    let clipboard_handle = unsafe { GetClipboardData(format) };
+                    if clipboard_handle.is_null() {
+                        crate::diagnostic_line(&format!(
+                            "clipboard_snapshot format={format} result=skipped_or_failed reason=unavailable"
+                        ));
+                        return Ok(None);
+                    }
+                    let clipboard_format =
+                        u16::try_from(format).map_err(|_| ClipboardError::InvalidData)?;
+                    let duplicated = unsafe {
+                        OleDuplicateData(clipboard_handle, clipboard_format, GMEM_MOVEABLE)
+                    };
+                    if duplicated.is_null() {
+                        crate::diagnostic_line(&format!(
+                            "clipboard_snapshot format={format} result=failed reason=not_duplicable"
+                        ));
+                        return Err(ClipboardError::Allocation);
+                    }
+                    Ok(Some(ClipboardFormatSnapshot {
+                        format,
+                        handle: duplicated,
+                    }))
+                },
+            )?;
             Ok(Self { formats })
         })
     }
@@ -2208,37 +2255,48 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_private_format_aborts_capture_before_replacing_the_clipboard() {
-        let formats = collect_preservable_formats([13, 49_858, 17], |format| {
-            Ok((format != 49_858).then_some(format))
-        });
-        assert_eq!(formats, Err(ClipboardError::InvalidData));
+    fn only_an_unreadable_standard_format_aborts_the_capture() {
+        let without = |missing: u32| {
+            collect_preservable_formats(
+                [13, 49_858, 49_900, 17],
+                |format| format == 49_900,
+                move |format| Ok((format != missing).then_some(format)),
+            )
+        };
+        assert_eq!(without(49_858), Ok(vec![13, 49_900, 17]));
+        assert_eq!(without(49_900), Err(ClipboardError::InvalidData));
+        assert_eq!(without(17), Err(ClipboardError::InvalidData));
     }
 
     #[test]
     fn a_nonempty_clipboard_with_no_readable_formats_is_rejected() {
-        let result = collect_preservable_formats([49_858], |_| Ok(None::<u32>));
+        let result = collect_preservable_formats([49_858], |_| false, |_| Ok(None::<u32>));
 
         assert_eq!(result, Err(ClipboardError::InvalidData));
     }
 
     #[test]
     fn a_duplication_failure_aborts_the_entire_snapshot() {
-        let result = collect_preservable_formats([13, 17], |format| {
-            if format == 17 {
-                Err(ClipboardError::Allocation)
-            } else {
-                Ok(Some(format))
-            }
-        });
+        let result = collect_preservable_formats(
+            [13, 17],
+            |_| false,
+            |format| {
+                if format == 17 {
+                    Err(ClipboardError::Allocation)
+                } else {
+                    Ok(Some(format))
+                }
+            },
+        );
 
         assert_eq!(result, Err(ClipboardError::Allocation));
     }
 
     #[test]
     fn all_advertised_readable_formats_restore_together() {
-        let mut formats = collect_preservable_formats([13, 8], |format| Ok(Some(format)))
-            .expect("readable standard formats should form a complete snapshot");
+        let mut formats =
+            collect_preservable_formats([13, 8], |_| false, |format| Ok(Some(format)))
+                .expect("readable standard formats should form a complete snapshot");
         let mut clipboard_was_emptied = false;
         let mut restored = Vec::new();
 

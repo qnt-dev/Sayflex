@@ -48,6 +48,8 @@ pub struct TranscriptionRequest {
     /// The user asked for English out of non-English speech.
     pub translate_to_english: bool,
     pub language: Option<LanguageHint>,
+    /// Names the user taught, for services that accept a spelling hint.
+    pub vocabulary: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +153,7 @@ mod tests {
             upload_bytes: 128_000,
             translate_to_english: false,
             language: LanguageHint::new("ru-RU"),
+            vocabulary: None,
         }
     }
 

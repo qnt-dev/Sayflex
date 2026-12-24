@@ -170,14 +170,19 @@ fn translate_via_english(
     }
     check_active(deadline, is_current)?;
     let second = translate_leg(&first.text, english, target, deadline);
-    check_active(deadline, is_current)?;
+    if second.is_err() {
+        check_active(deadline, is_current)?;
+    }
+    // A finished translation is worth more than its time limit.
     let mut second = second?;
     second.protected_values_changed = leg_changed_protected_values(&first.text, &second)?
         || !protected_values_match(input, &second.text);
     if second.protected_values_changed && matches!(content, PivotInput::ScreenBlock(_)) {
         return Err(BlockContentError::ProtectedValuesChanged.into());
     }
-    check_active(deadline, is_current)?;
+    if !is_current() {
+        return Err(TranslationCancelled.into());
+    }
 
     second.source_language = source;
     second.target_language = target;
@@ -530,6 +535,34 @@ mod tests {
             |_, _, _, _| panic!("an expired request cannot open a model"),
         );
         assert!(result.err().unwrap().is::<PivotDeadline>());
+    }
+
+    #[test]
+    fn a_finished_translation_outlives_the_deadline_but_not_a_cancellation() {
+        for cancelled in [false, true] {
+            let end = Instant::now() + Duration::from_millis(200);
+            let current = Cell::new(true);
+            let result = translate_via_english(
+                PivotInput::Text("Hola"),
+                Spanish,
+                Russian,
+                end,
+                &|| current.get(),
+                |_, src, dst, _| {
+                    if dst == Russian {
+                        while Instant::now() < end {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        current.set(!cancelled);
+                    }
+                    Ok(output("Hello", src, dst))
+                },
+            );
+            match result {
+                Ok(output) => assert!(!cancelled && output.text == "Hello"),
+                Err(error) => assert!(cancelled && error.is::<TranslationCancelled>()),
+            }
+        }
     }
 
     fn block(id: &str, text: &str) -> ScreenTextBlock {
