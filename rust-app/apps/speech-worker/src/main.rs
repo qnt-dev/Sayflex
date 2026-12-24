@@ -9,6 +9,7 @@ mod history_actor;
 mod inference;
 mod model_actor;
 mod model_io;
+mod parakeet;
 mod speculation;
 mod transcription;
 mod transcription_mailbox;
@@ -25,7 +26,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use audio::{AudioRecorder, RecordedAudio, RecordingStop};
-use engine::{DecodeControl, WhisperEngine};
+use engine::{DecodeControl, LocalEngine};
 use history_actor::HistoryCommand;
 use inference::InferenceHandle;
 use model_actor::{EnsureMode, ModelCommand, catalog_summaries};
@@ -207,7 +208,7 @@ fn transcribe_wav_diagnostic() -> Result<()> {
         sample_rate_hz: specification.sample_rate,
         duration_ms,
     };
-    let mut engine = WhisperEngine::new();
+    let mut engine = LocalEngine::new();
     engine.set_vocabulary(vocabulary);
     engine.prepare(Path::new(&model_path))?;
     let started = Instant::now();
@@ -414,7 +415,11 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
                         }
                         inference.begin_session(session_id);
                         if !use_routing_actor(local_model_enabled, transcription.prefers_cloud()) {
-                            speculation.begin(session_id, output_mode, fast_release_previews);
+                            speculation.begin(
+                                session_id,
+                                output_mode,
+                                fast_release_previews && !inference.model_runs_on_processor(),
+                            );
                         }
                         let _ = events.send(SpeechWorkerEvent::Listening { session_id });
                     }

@@ -61,6 +61,76 @@
       },
       "compute_backends": ["auto", "cpu", "cuda", "vulkan", "metal"],
       "supports_speech_translation": true
+    },
+    {
+      "id": "parakeet-tdt-0.6b-v3",
+      "display_name": "NVIDIA Parakeet v3",
+      "description": "On the processor, 25 European languages. Ignores added names.",
+      "engine": "parakeet",
+      "tier": "balanced",
+      "artifact": {
+        "file_name": "parakeet-tdt-0.6b-v3-encoder.int8.onnx",
+        "url": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/14bad591109f9512ad41f964d38c55b3c5d4a67e/encoder-model.int8.onnx",
+        "bytes": 636386400,
+        "sha256": "9aae7296cc0207f48dab8f983a8a359ec21cf7bdc224d0e70af1a817681cc441"
+      },
+      "companions": [
+        {
+          "file_name": "parakeet-tdt-0.6b-v3-vocab.txt",
+          "url": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/14bad591109f9512ad41f964d38c55b3c5d4a67e/vocab.txt",
+          "bytes": 93939,
+          "sha256": "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"
+        },
+        {
+          "file_name": "parakeet-tdt-0.6b-v3-features.onnx",
+          "url": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/14bad591109f9512ad41f964d38c55b3c5d4a67e/nemo128.onnx",
+          "bytes": 138778,
+          "sha256": "52a876971ab68a567d3654ae5790234601146ca2808381204e00fdc5b99a3c07"
+        },
+        {
+          "file_name": "parakeet-tdt-0.6b-v3-decoder.int8.onnx",
+          "url": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/14bad591109f9512ad41f964d38c55b3c5d4a67e/decoder_joint-model.int8.onnx",
+          "bytes": 23543873,
+          "sha256": "4a4a463225c6fb65618ce2d26b4a38e825a372a170b7dcbc1cd23a3e6d6dc5b0"
+        }
+      ],
+      "compute_backends": ["cpu"],
+      "supports_speech_translation": false
+    },
+    {
+      "id": "parakeet-tdt-0.6b-v3-ultra",
+      "display_name": "Parakeet Ultra",
+      "description": "Parakeet v3, trained further by Moondream. Same limits.",
+      "engine": "parakeet",
+      "tier": "balanced",
+      "artifact": {
+        "file_name": "parakeet-tdt-0.6b-v3-ultra-encoder.int8.onnx",
+        "url": "https://huggingface.co/Olicorne/parakeet-tdt-0.6b-v3-ultra-onnx/resolve/1024c48eabd5238be40858ec784ddd2c67ab0a5a/int8/encoder-model.int8.onnx",
+        "bytes": 649431593,
+        "sha256": "714047d70be4b612dce02e0ab2f9e0d6552f78adc421f408d154070796bc2dcf"
+      },
+      "companions": [
+        {
+          "file_name": "parakeet-tdt-0.6b-v3-ultra-vocab.txt",
+          "url": "https://huggingface.co/Olicorne/parakeet-tdt-0.6b-v3-ultra-onnx/resolve/1024c48eabd5238be40858ec784ddd2c67ab0a5a/vocab.txt",
+          "bytes": 93939,
+          "sha256": "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"
+        },
+        {
+          "file_name": "parakeet-tdt-0.6b-v3-ultra-features.onnx",
+          "url": "https://huggingface.co/Olicorne/parakeet-tdt-0.6b-v3-ultra-onnx/resolve/1024c48eabd5238be40858ec784ddd2c67ab0a5a/nemo128.onnx",
+          "bytes": 139764,
+          "sha256": "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f"
+        },
+        {
+          "file_name": "parakeet-tdt-0.6b-v3-ultra-decoder.int8.onnx",
+          "url": "https://huggingface.co/Olicorne/parakeet-tdt-0.6b-v3-ultra-onnx/resolve/1024c48eabd5238be40858ec784ddd2c67ab0a5a/int8/decoder_joint-model.int8.onnx",
+          "bytes": 18203490,
+          "sha256": "667ffde2242a560923cba6bc7f69ef03d736f8a36ca9588f2e6f9fa818cf2fc1"
+        }
+      ],
+      "compute_backends": ["cpu"],
+      "supports_speech_translation": false
     }
   ]
 }

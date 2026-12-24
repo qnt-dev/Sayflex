@@ -24,6 +24,12 @@ Copyright (c) 2026 Ilya Granin
 - OpenAI Whisper model weights, including `large-v3-turbo`:
   <https://github.com/openai/whisper>.
   Copyright (c) 2022 OpenAI.
+
+- NVIDIA Parakeet TDT 0.6B v3 (CC-BY-4.0, NVIDIA) and Parakeet Ultra (CC-BY-4.0,
+  Moondream, based on the NVIDIA model), downloaded on request:
+  <https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3>,
+  <https://huggingface.co/moondream/parakeet-ultra>.
+
 - whisper.cpp and GGML conversion/runtime:
   <https://github.com/ggml-org/whisper.cpp>.
   Copyright (c) 2023-2026 The ggml authors.

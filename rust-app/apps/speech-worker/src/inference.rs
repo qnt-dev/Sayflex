@@ -1,5 +1,5 @@
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -16,8 +16,9 @@ use rust_protocol::{
 
 use crate::{
     audio::RecordedAudio,
-    engine::{DecodeAbort, DecodeControl, EngineTranscript, WhisperEngine},
+    engine::{DecodeAbort, DecodeControl, EngineTranscript, LocalEngine},
     history_actor::{HistoryCommand, queue_completion},
+    parakeet::ParakeetModel,
     transcription_mailbox::{SessionCancellationSet, SessionPublicationGuard},
 };
 
@@ -121,6 +122,7 @@ pub struct InferenceHandle {
     stopping: Arc<AtomicBool>,
     finalizing_session: Arc<Mutex<Option<SessionId>>>,
     file_active: Arc<AtomicBool>,
+    model_on_processor: Arc<AtomicBool>,
 }
 
 impl InferenceHandle {
@@ -164,11 +166,20 @@ impl InferenceHandle {
             stopping: Arc::new(AtomicBool::new(false)),
             finalizing_session,
             file_active: Arc::default(),
+            model_on_processor: Arc::default(),
         })
+    }
+
+    /// Whether the chosen model runs on the processor in every build. Its
+    /// previews then cost as much as those of the CPU build.
+    pub fn model_runs_on_processor(&self) -> bool {
+        self.model_on_processor.load(Ordering::Acquire)
     }
 
     pub fn load_model(&self, catalog_id: String, path: PathBuf, selected: bool) {
         self.reset_segmented_session();
+        self.model_on_processor
+            .store(ParakeetModel::owns(&path), Ordering::Release);
         if let Err(error) = self.commands.send(InferenceCommand::Load {
             catalog_id,
             path,
@@ -458,7 +469,7 @@ fn inference_loop(
     events: mpsc::Sender<SpeechWorkerEvent>,
     history: mpsc::Sender<HistoryCommand>,
 ) {
-    let mut engine = WhisperEngine::new();
+    let mut engine = LocalEngine::new();
     let mut loaded_catalog_id: Option<String> = None;
     let mut reload_target: Option<(String, PathBuf)> = None;
     let mut stable_prefix: Option<PreviewResult> = None;
@@ -502,7 +513,7 @@ fn inference_loop(
                         });
                         let _ = events.send(SpeechWorkerEvent::Failed {
                             session_id: None,
-                            code: "model_prepare".to_owned(),
+                            code: preparation_failure(&path).to_owned(),
                             message: format!("{error:#}"),
                             retryable: true,
                         });
@@ -543,7 +554,7 @@ fn inference_loop(
                         });
                         let _ = events.send(SpeechWorkerEvent::Failed {
                             session_id: None,
-                            code: "model_prepare".to_owned(),
+                            code: preparation_failure(&path).to_owned(),
                             message: format!("{error:#}"),
                             retryable: true,
                         });
@@ -803,6 +814,16 @@ fn inference_loop(
     }
 }
 
+/// Whisper fails here when the graphics card cannot run it, and the desktop
+/// then tries the next backend. That does not help a model without one.
+fn preparation_failure(model: &Path) -> &'static str {
+    if ParakeetModel::owns(model) {
+        "model_load"
+    } else {
+        "model_prepare"
+    }
+}
+
 fn retained_reload_target(
     target: Option<(String, PathBuf)>,
     retain: bool,
@@ -911,7 +932,7 @@ fn advance_stable_prefix(
 }
 
 fn finalize_from_stable_prefix(
-    engine: &mut WhisperEngine,
+    engine: &mut LocalEngine,
     recording: &RecordedAudio,
     output_mode: SpeechOutputMode,
     prefix: &EngineTranscript,
@@ -1034,7 +1055,7 @@ fn join_transcript_text(prefix: &str, segment: &str) -> String {
     }
 }
 
-fn is_attached_punctuation(value: char) -> bool {
+pub(crate) fn is_attached_punctuation(value: char) -> bool {
     matches!(
         value,
         '.' | ',' | '!' | '?' | ':' | ';' | ')' | ']' | '}' | '…' | '，' | '。' | '！' | '？'
@@ -1165,9 +1186,32 @@ mod tests {
                 stopping: Arc::new(AtomicBool::new(false)),
                 finalizing_session: Arc::new(Mutex::new(None)),
                 file_active: Arc::default(),
+                model_on_processor: Arc::default(),
             },
             queued,
         )
+    }
+
+    #[test]
+    fn a_parakeet_failure_does_not_blame_the_graphics_backend() {
+        let folder = tempfile::tempdir().unwrap();
+        let (events, received) = mpsc::channel();
+        let (history, _history) = mpsc::channel();
+        let inference = InferenceHandle::start(events, history).unwrap();
+        for (file, expected, on_processor) in [
+            ("missing-encoder.int8.onnx", "model_load", true),
+            ("missing.bin", "model_prepare", false),
+        ] {
+            inference.load_model("chosen".into(), folder.path().join(file), true);
+            let code = loop {
+                let event = received.recv_timeout(Duration::from_secs(30)).unwrap();
+                if let SpeechWorkerEvent::Failed { code, .. } = event {
+                    break code;
+                }
+            };
+            assert_eq!(code, expected);
+            assert_eq!(inference.model_runs_on_processor(), on_processor);
+        }
     }
 
     #[test]

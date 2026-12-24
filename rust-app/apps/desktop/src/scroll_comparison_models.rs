@@ -55,11 +55,12 @@ fn rows(locale: UiLocale) -> Result<Vec<ModelRow>, Box<dyn Error>> {
     let mut rows = Vec::with_capacity(speech.models.len() + translation.packs.len());
     for model in speech.models {
         let selected = model.id == speech.default_model;
+        let size_bytes = model.total_bytes();
         let summary = ModelSummary {
             catalog_id: model.id,
             display_name: model.display_name,
             description: model.description,
-            size_bytes: model.artifact.bytes,
+            size_bytes,
             installed: selected,
             selected,
             recommended: model.tier == ModelTier::Recommended,
@@ -115,6 +116,8 @@ mod tests {
                 "whisper-medium",
                 "whisper-large-v3-turbo",
                 "whisper-large-v3",
+                "parakeet-tdt-0.6b-v3",
+                "parakeet-tdt-0.6b-v3-ultra",
                 "firefox-ru-en-v3.1",
                 "firefox-uk-en-v3",
                 "firefox-es-en-v3",
@@ -133,6 +136,9 @@ mod tests {
                 "firefox-tr-en-v3",
                 "qwen35-4b-q4",
                 "qwen35-9b-q4",
+                "hy-mt3-7b-q4",
+                "qingqiu-mt-9b-q4",
+                "hy-mt3-30b-a3b-q4",
             ]
         );
     }
@@ -158,7 +164,8 @@ mod tests {
         assert_eq!(rows[0].section.as_str(), "Речь");
         assert_eq!(rows[0].state.as_str(), "Не установлено");
         assert_eq!(rows[2].state.as_str(), "В использовании");
-        assert_eq!(rows[4].title.as_str(), "Русский ↔ Английский");
-        assert_eq!(rows[4].state.as_str(), "Не установлено");
+        assert_eq!(rows[4].title.as_str(), "NVIDIA Parakeet v3");
+        assert_eq!(rows[6].title.as_str(), "Русский ↔ Английский");
+        assert_eq!(rows[6].state.as_str(), "Не установлено");
     }
 }

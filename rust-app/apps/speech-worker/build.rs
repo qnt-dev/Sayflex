@@ -13,6 +13,14 @@ fn main() {
     )
     .expect("speech-worker backend features must identify one published executable");
     embed_windows_version(metadata.description, metadata.original_filename);
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // ONNX Runtime comes with its DirectML backend, which SayFlex does not
+        // use. Dictation must not need these libraries to start.
+        for library in ["DirectML.dll", "d3d12.dll", "dxgi.dll"] {
+            println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{library}");
+        }
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+    }
     if std::env::var_os("CARGO_FEATURE_CUDA").is_some()
         && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
     {

@@ -253,6 +253,38 @@ fn speech_install_failure_and_cancel_replace_stale_preparing_footer() {
         assert_eq!(settings.get_indicator_status(), status);
         assert_eq!(settings.get_status_is_a_problem(), !cancelled);
     }
+    // A failure of the model that was chosen before says nothing about this one.
+    state
+        .borrow_mut()
+        .begin_speech_model_install("selected".into(), RequestId::new());
+    state.borrow_mut().speech_loading_model_id = Some("previous".into());
+    super::show_speech_model_load_failure(
+        "could not load the encoder".into(),
+        &settings.as_weak(),
+        &state,
+    );
+    assert!(state.borrow().selected_speech_install_failure().is_none());
+
+    // Its files are complete, but it cannot be loaded.
+    state.borrow_mut().speech_loading_model_id = Some("selected".into());
+    super::show_speech_model_load_failure(
+        "could not load the encoder".into(),
+        &settings.as_weak(),
+        &state,
+    );
+    assert_eq!(settings.get_runtime_status(), "Not ready");
+    let refusal = "The chosen speech model did not start. Choose another one on the Models page.";
+    assert_eq!(settings.get_overview_sub(), refusal);
+    assert!(settings.get_status_is_a_problem());
+    assert_eq!(
+        state
+            .borrow()
+            .selected_speech_install_failure()
+            .unwrap()
+            .status(UiLocale::English),
+        refusal
+    );
+
     state
         .borrow_mut()
         .begin_speech_model_install("selected".into(), RequestId::new());

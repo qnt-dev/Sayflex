@@ -16,6 +16,8 @@ not the day it shipped.
   replacements that are applied to every dictation.
 - Add `Ctrl + Alt + R`: a local Qwen model rewrites the selected text or the
   last dictation as clear written text, in the same place.
+- Offer more models to download: Parakeet v3 and Parakeet Ultra for dictation on
+  the processor, and Hy-MT3 7B, Hy-MT3 30B and Qingqiu-MT 9B for translation.
 - Leave hesitations such as “um” out of dictated text. The Words page can also
   remove filler phrases or keep everything.
 - Add the Files page: audio and video files become text or subtitles on this

@@ -381,6 +381,11 @@ Describe 'SayFlex Compact translation catalog' {
                 (@($pack[0].languages) -contains $language) | Should Be $true
             }
         }
+        foreach ($id in @('hy-mt3-7b-q4', 'hy-mt3-30b-a3b-q4', 'qingqiu-mt-9b-q4')) {
+            $pack = @($catalog.packs | Where-Object id -eq $id)
+            $pack.Count | Should Be 1
+            ($pack[0].backend.prompt -in @('hy_mt', 'qingqiu')) | Should Be $true
+        }
     }
 }
 

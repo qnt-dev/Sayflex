@@ -416,7 +416,7 @@ pub(crate) fn sync_models(settings: &slint::Weak<SettingsWindow>, state: &Rc<Ref
     );
     settings.set_translation_model_detail(
         selected_translation_model
-            .map(|model| translation_model_hint_localized(model.tier, locale))
+            .map(|model| translation_model_hint_localized(model, locale))
             .unwrap_or_default()
             .into(),
     );
@@ -476,7 +476,7 @@ pub(crate) fn sync_action_settings(
     settings.set_speech_backend_verified(state.speech_ready);
     settings.set_speech_backend_detail(
         state
-            .speech_backend_active
+            .speech_runs_on()
             .map_or_else(
                 || text(locale, UiText::NoCompatibleSpeechBackend).to_owned(),
                 |active| {
@@ -486,6 +486,9 @@ pub(crate) fn sync_action_settings(
                             UiText::BackendVerified,
                             &[("backend", active.display_name())],
                         )
+                    } else if state.speech_backend_active != Some(active) {
+                        // This model runs in one place. There is no search.
+                        text(locale, UiText::SpeechModelPreparing).to_owned()
                     } else {
                         // Chosen is not the same as proved. The warm-up is what
                         // proves it, and until it finishes the line says so.
@@ -502,7 +505,7 @@ pub(crate) fn sync_action_settings(
     // The CPU worker always uses the bounded efficient profile. Keep the saved
     // preference so Fast response can resume when a GPU worker is active.
     let fast_release_supported =
-        state.speech_backend_active != Some(crate::speech_backend::SpeechBackend::Cpu);
+        state.speech_runs_on() != Some(crate::speech_backend::SpeechBackend::Cpu);
     let fast_release_enabled = state.fast_release_previews && fast_release_supported;
     settings.set_insertion_mode(
         if state.avoid_clipboard_insertion {
@@ -1271,7 +1274,7 @@ fn sync_overview(settings: &SettingsWindow, state: &AppState) {
         Fact {
             label: text(locale, UiText::SpeechEngine).into(),
             value: state
-                .speech_backend_active
+                .speech_runs_on()
                 .map_or_else(
                     || text(locale, UiText::None).to_owned(),
                     |active| active.display_name().to_owned(),

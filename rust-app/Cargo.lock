@@ -5810,6 +5810,7 @@ dependencies = [
  "cc",
  "cpal",
  "hound",
+ "ort",
  "rtrb",
  "rust-app-core",
  "rust-cloud-speech",

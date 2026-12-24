@@ -425,7 +425,9 @@ impl std::fmt::Display for LocalPackSelectionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoSelection => formatter.write_str("no translation model is selected"),
-            Self::UnsupportedPair => formatter.write_str("no compact package supports this pair"),
+            Self::UnsupportedPair => {
+                formatter.write_str("the translation model does not support this language pair")
+            }
             Self::Missing { catalog_id } => {
                 write!(
                     formatter,
@@ -807,6 +809,30 @@ impl WorkerState {
         self.local_direction(detected, source_confirmed, target_named, policy)
     }
 
+    /// The engine for a request and the time when the request ends. A model of
+    /// many gigabytes may take longer from a slow disk than a whole request,
+    /// so it gets its own time and the request begins after it.
+    fn started_request_engine(
+        &mut self,
+        writer: &EventWriter,
+        source: TranslationLanguage,
+        target: TranslationLanguage,
+        limit: Duration,
+        is_current: &impl Fn() -> bool,
+    ) -> Result<(RequestEngine<'_>, Instant)> {
+        let mut deadline = Instant::now() + limit;
+        let mut engine = self.request_engine(writer, source, target, deadline, is_current)?;
+        if let RequestEngine::Direct(engine) = &mut engine
+            && engine.needs_long_start()
+        {
+            // The desktop waits longer for a request behind a preparation.
+            let _preparation = ModelPreparation::begin(writer);
+            engine.start(is_current)?;
+            deadline = Instant::now() + limit;
+        }
+        Ok((engine, deadline))
+    }
+
     fn request_engine(
         &mut self,
         writer: &EventWriter,
@@ -879,23 +905,12 @@ impl WorkerState {
     /// The installed contextual model for rewriting: the one selected for
     /// translation, so two models never share the memory, otherwise the largest.
     fn rewrite_pack(&self) -> Option<&TranslationPackDescriptor> {
-        let usable = |pack: &&TranslationPackDescriptor| {
-            pack.backend.requires_llama_runtime() && self.model_installed(&pack.id)
-        };
         if !self.runtime.is_installed() {
             return None;
         }
-        self.selected_catalog_id
-            .as_deref()
-            .and_then(|id| self.catalog.by_id(id))
-            .filter(usable)
-            .or_else(|| {
-                self.catalog
-                    .packs
-                    .iter()
-                    .filter(usable)
-                    .max_by_key(|pack| pack.as_bundle().total_bytes())
-            })
+        choose_rewrite_pack(&self.catalog, self.selected_catalog_id.as_deref(), |id| {
+            self.model_installed(id)
+        })
     }
 
     /// Uses the same place as the translation engine. An idle model is released
@@ -1962,6 +1977,27 @@ fn translate_request(
 /// It has nothing to do with the translation route: the services never see the
 /// text, and it works with local translation switched off, because the user
 /// asked for this one text by pressing the shortcut.
+/// A model made only for translation would translate the text instead.
+fn choose_rewrite_pack<'a>(
+    catalog: &'a TranslationCatalog,
+    selected: Option<&str>,
+    installed: impl Fn(&str) -> bool,
+) -> Option<&'a TranslationPackDescriptor> {
+    let usable = |pack: &&TranslationPackDescriptor| {
+        pack.backend.follows_instructions() && installed(&pack.id)
+    };
+    selected
+        .and_then(|id| catalog.by_id(id))
+        .filter(usable)
+        .or_else(|| {
+            catalog
+                .packs
+                .iter()
+                .filter(usable)
+                .max_by_key(|pack| pack.as_bundle().total_bytes())
+        })
+}
+
 fn rewrite_request(
     state: &Mutex<WorkerState>,
     writer: &EventWriter,
@@ -2198,9 +2234,9 @@ fn translate_text_request(
             selection_glossary_mask(glossary, &text, source, target)
         };
         // A rewrite may have had the model until now.
-        let deadline = Instant::now() + translation_operation_timeout(text.chars().count());
-        let mut engine = state
-            .request_engine(writer, source, target, deadline, &is_current)
+        let limit = translation_operation_timeout(text.chars().count());
+        let (mut engine, deadline) = state
+            .started_request_engine(writer, source, target, limit, &is_current)
             .map_err(|error| {
                 local_engine_failure(error, local_failure_kind.clone(), provider_attempts.clone())
             })?;
@@ -2583,9 +2619,9 @@ fn translate_blocks_request(
                     .filter(|entry| guidance_ids.insert(entry.entry_id.clone())),
             );
         }
-        let local_deadline = Instant::now() + screen_operation_timeout(&model_blocks);
-        let engine = state
-            .request_engine(writer, source, target, local_deadline, &is_current)
+        let limit = screen_operation_timeout(&model_blocks);
+        let (engine, local_deadline) = state
+            .started_request_engine(writer, source, target, limit, &is_current)
             .map_err(|error| local_engine_failure(error, failure_kind, Vec::new()))?;
         let local_plan = BlockTranslationPlan::new(
             model_blocks,
@@ -3470,6 +3506,24 @@ mod screen_progress_tests {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, b"a").unwrap();
         }
+    }
+
+    #[test]
+    fn a_translation_only_model_never_rewrites_text() {
+        let catalog = TranslationCatalog::load().unwrap();
+        let choose = |selected: &str, installed: &[&str]| {
+            super::choose_rewrite_pack(&catalog, Some(selected), |id| installed.contains(&id))
+                .map(|pack| pack.id.as_str())
+        };
+        // The largest installed model is one of them, and still not taken.
+        let installed = ["qwen35-4b-q4", "hy-mt3-7b-q4", "hy-mt3-30b-a3b-q4"];
+        assert_eq!(
+            choose("hy-mt3-30b-a3b-q4", &installed),
+            Some("qwen35-4b-q4")
+        );
+        assert_eq!(choose("qwen35-4b-q4", &installed), Some("qwen35-4b-q4"));
+        assert_eq!(choose("qingqiu-mt-9b-q4", &["qingqiu-mt-9b-q4"]), None);
+        assert_eq!(choose("firefox-de-en-v3", &["firefox-de-en-v3"]), None);
     }
 
     #[test]

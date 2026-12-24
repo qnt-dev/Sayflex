@@ -249,7 +249,7 @@ fn unavailable_vad_hands_the_original_recording_to_an_enabled_local_route() {
     assert!(matches!(
         events.recv_timeout(Duration::from_secs(2)).unwrap(),
         SpeechWorkerEvent::Failed { session_id: Some(id), code, message, .. }
-            if id == session_id && code == "transcription" && message == "Whisper model is not prepared"
+            if id == session_id && code == "transcription" && message == "the speech model is not prepared"
     ));
     inference.shutdown();
 }

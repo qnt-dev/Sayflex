@@ -1,4 +1,4 @@
-# Third-party translation models
+# Third-party translation and speech models
 
 Translation models are not distributed inside the installer. The application
 downloads a user-selected pack directly from the pinned upstream revision and
@@ -9,6 +9,13 @@ verifies every artifact before installation.
 | 16 compact English pairs | Firefox Translations v3 base-memory/tiny models | Mozilla Remote Settings records pinned by artifact URL, compressed and expanded byte length, and SHA-256 | MPL-2.0 |
 | Fast multilingual | `Qwen/Qwen3.5-4B`, GGUF by `bartowski` | `4168f45a16a1290d65a4ec0fa312ae917a4c15d6` | Apache-2.0 |
 | Quality multilingual | `Qwen/Qwen3.5-9B`, GGUF by `bartowski` | `182be2fd6c7bc44887d88a91cb03ff009cc9f549` | Apache-2.0 |
+| Hy-MT3 7B | `tencent/Hy-MT3-7B-GGUF` | `4447cb3fa166b0a9b7219fe942a7fa979ac46423` | Apache-2.0 |
+| Qingqiu-MT 9B | `WPS-Qingqiu/Qingqiu-MT-9B`, GGUF by `mradermacher` | `f0912f7c759e0da84a5ee0a8e588899b4314ee7d` | Apache-2.0 |
+| Hy-MT3 30B | `tencent/Hy-MT3-30B-A3B-GGUF` | `f42e8581c94e4d1b2259d6171fa199a7fae56edd` | Apache-2.0 |
+
+The Hy-MT3 and Qingqiu-MT models are trained only for translation. They receive
+the request in the wording of their model cards, translate screen blocks one by
+one, and are never used to rewrite text.
 
 The compact catalog provides independent bidirectional packages between
 English and Russian, Ukrainian, Spanish, Portuguese (Brazil), German, French,
@@ -30,6 +37,25 @@ extraction. llama.cpp is MIT-licensed.
 
 The exact URLs, compressed and installed sizes, and SHA-256 values used by the installer live in
 `crates/translation-engine/models/catalog.json`.
+
+## Speech models
+
+Speech models are downloaded in the same way, only when the user chooses one.
+
+| Catalog entry | Upstream model | Pinned revision | License |
+| --- | --- | --- | --- |
+| Whisper Small, Medium, Large v3 Turbo, Large v3 | OpenAI Whisper, converted by `ggerganov/whisper.cpp` | SHA-256 of each file | MIT |
+| NVIDIA Parakeet v3 | `nvidia/parakeet-tdt-0.6b-v3`, ONNX by `istupakov` | `14bad591109f9512ad41f964d38c55b3c5d4a67e` | CC-BY-4.0 |
+| Parakeet Ultra | `moondream/parakeet-ultra`, ONNX by `Olicorne`, based on NVIDIA Parakeet v3 | `1024c48eabd5238be40858ec784ddd2c67ab0a5a` | CC-BY-4.0 |
+
+Parakeet consists of four files: encoder, decoder, sound features and
+vocabulary. They are one installation in the interface. The model runs through
+ONNX Runtime on the processor in every speech program, also in the CUDA and
+Vulkan ones. It recognizes 25 European languages. It cannot be told the
+language, does not report it, takes no list of names, and does not translate.
+
+The exact URLs, sizes, and SHA-256 values live in
+`crates/model-manager/models/catalog.json`.
 
 ## Screen OCR bundle
 

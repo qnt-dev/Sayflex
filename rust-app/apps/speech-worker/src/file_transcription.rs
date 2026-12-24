@@ -399,7 +399,7 @@ impl Passages {
 }
 
 /// The middle of the quietest window that begins at `from` or later.
-fn quietest_place(samples: &[f32], from: usize, window: usize) -> usize {
+pub(crate) fn quietest_place(samples: &[f32], from: usize, window: usize) -> usize {
     let step = (window / 6).max(1);
     let energy = |start: usize| {
         samples[start..start + window]

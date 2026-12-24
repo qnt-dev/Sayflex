@@ -57,7 +57,9 @@ pub(crate) fn failure(code: &str) -> Option<(UiText, Option<Remedy>)> {
         "transcription_failed" => (UiText::DictationServiceFailed, Some(Remedy::Providers)),
         "speech_vad_unavailable" => (UiText::CloudSpeechCheckFailed, None),
         "recording_busy" => (UiText::FinishingPreviousDictation, None),
-        "transcription" | "model_prepare" => (UiText::DictationModelFailed, Some(Remedy::Models)),
+        "transcription" | "model_prepare" | "model_load" => {
+            (UiText::DictationModelFailed, Some(Remedy::Models))
+        }
         _ => (UiText::DictationInternalError, None),
     })
 }

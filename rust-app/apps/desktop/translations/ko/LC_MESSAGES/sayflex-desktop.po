@@ -2361,3 +2361,21 @@ msgstr "텍스트를 복사하지 못했습니다. 다시 시도하세요."
 
 msgid "Type how the word is written."
 msgstr "단어의 표기를 입력하세요."
+
+msgid "Only translates, does not rewrite text. For a discrete GPU."
+msgstr "번역만 하고 글은 다듬지 않습니다. 외장 GPU용."
+
+msgid "Only translates: EN, RU, UK, DE, CS, ZH, JA, KO."
+msgstr "번역 전용: EN, RU, UK, DE, CS, ZH, JA, KO."
+
+msgid "Only translates, slower. Needs about 21 GB of memory."
+msgstr "번역 전용, 더 느립니다. 메모리 약 21GB 필요."
+
+msgid "On the processor, 25 European languages. Ignores added names."
+msgstr "프로세서에서 실행, 유럽 언어 25개. 추가한 이름은 무시."
+
+msgid "Parakeet v3, trained further by Moondream. Same limits."
+msgstr "Moondream이 추가 학습한 Parakeet v3. 제한은 같습니다."
+
+msgid "The chosen speech model did not start. Choose another one on the Models page."
+msgstr "선택한 음성 모델이 시작되지 않았습니다. ‘모델’ 페이지에서 다른 모델을 선택하세요."

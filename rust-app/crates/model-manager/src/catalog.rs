@@ -28,9 +28,26 @@ pub struct ModelDescriptor {
     pub description: String,
     pub engine: SpeechEngineKind,
     pub tier: ModelTier,
+    /// The file that the engine loads.
     pub artifact: ModelArtifact,
+    /// Further files of the same model, installed beside it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub companions: Vec<ModelArtifact>,
     pub compute_backends: Vec<ComputeBackend>,
     pub supports_speech_translation: bool,
+}
+
+impl ModelDescriptor {
+    /// Every file of the model. The one that the engine loads comes last, so
+    /// an interrupted installation does not look complete.
+    pub fn files(&self) -> impl Iterator<Item = &ModelArtifact> {
+        self.companions.iter().chain([&self.artifact])
+    }
+
+    #[must_use]
+    pub fn total_bytes(&self) -> u64 {
+        self.files().map(|file| file.bytes).sum()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,10 +77,20 @@ impl ModelCatalog {
 
         for model in &self.models {
             if model.id.trim().is_empty()
-                || model.artifact.file_name.trim().is_empty()
-                || model.artifact.url.trim().is_empty()
-                || model.artifact.bytes == 0
-                || model.artifact.sha256.len() != 64
+                || model.files().any(|file| {
+                    file.file_name.trim().is_empty()
+                        || file.url.trim().is_empty()
+                        || file.bytes == 0
+                        || file.sha256.len() != 64
+                        // Models share one folder.
+                        || self
+                            .models
+                            .iter()
+                            .flat_map(ModelDescriptor::files)
+                            .filter(|other| other.file_name == file.file_name)
+                            .count()
+                            != 1
+                })
             {
                 return Err(CatalogError::InvalidModel(model.id.clone()));
             }
@@ -118,6 +145,8 @@ pub enum CatalogError {
 
 #[cfg(test)]
 mod tests {
+    use rust_speech_api::{ComputeBackend, SpeechEngineKind};
+
     use super::{BuiltInCatalog, ModelTier};
 
     #[test]
@@ -133,6 +162,46 @@ mod tests {
                 .unwrap()
                 .supports_speech_translation
         );
-        assert_eq!(catalog.models.len(), 4);
+        assert_eq!(catalog.models.len(), 6);
+    }
+
+    #[test]
+    fn parakeet_names_its_files_as_the_engine_looks_for_them() {
+        let catalog = BuiltInCatalog::load().unwrap();
+        let models = catalog
+            .models
+            .iter()
+            .filter(|model| model.engine == SpeechEngineKind::Parakeet)
+            .collect::<Vec<_>>();
+        assert_eq!(models.len(), 2);
+        for model in models {
+            let name = model
+                .artifact
+                .file_name
+                .strip_suffix("-encoder.int8.onnx")
+                .unwrap();
+            let files = model
+                .companions
+                .iter()
+                .map(|file| file.file_name.strip_prefix(name).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                files,
+                ["-vocab.txt", "-features.onnx", "-decoder.int8.onnx"]
+            );
+            // A download that changes upstream would no longer match its checksum.
+            for file in model.files() {
+                assert!(file.url.contains("/resolve/") && !file.url.contains("/main/"));
+            }
+            assert!(!model.supports_speech_translation);
+            assert_eq!(model.compute_backends, [ComputeBackend::Cpu]);
+        }
+    }
+
+    #[test]
+    fn two_models_cannot_own_the_same_file() {
+        let mut catalog = BuiltInCatalog::load().unwrap();
+        catalog.models[1].artifact.file_name = catalog.models[0].artifact.file_name.clone();
+        assert!(catalog.validate().is_err());
     }
 }

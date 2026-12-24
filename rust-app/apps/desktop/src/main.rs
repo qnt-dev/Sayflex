@@ -1050,12 +1050,16 @@ enum InsertLastResolution {
 struct SpeechInstallFailure {
     catalog_id: String,
     cancelled: bool,
+    /// The files are complete, but the model could not be loaded.
+    did_not_start: bool,
     message: String,
 }
 
 impl SpeechInstallFailure {
     fn status(&self, locale: UiLocale) -> String {
-        if self.cancelled {
+        if self.did_not_start {
+            text(locale, UiText::SpeechModelDidNotStart).to_owned()
+        } else if self.cancelled {
             text(locale, UiText::InstallCancelled).to_owned()
         } else {
             render(
@@ -1148,6 +1152,8 @@ struct AppState {
     speech_ready: bool,
     speech_install_attempt: Option<SpeechInstallAttempt>,
     speech_install_failure: Option<SpeechInstallFailure>,
+    /// The model that the worker is loading. A failure names none.
+    speech_loading_model_id: Option<String>,
     /// A user-requested memory release keeps the installed selection. The
     /// next local dictation may therefore start the worker's lazy reload.
     speech_reload_on_next_use: bool,
@@ -1266,6 +1272,12 @@ pub(crate) struct PendingCredential {
 }
 
 impl AppState {
+    /// Where the chosen speech model runs, for the interface.
+    fn speech_runs_on(&self) -> Option<SpeechBackend> {
+        self.speech_backend_active
+            .map(|program| speech_backend::backend_of_model(&self.selected_model_id, program))
+    }
+
     fn new(
         selected_model_id: String,
         output_mode: SpeechOutputMode,
@@ -1311,6 +1323,7 @@ impl AppState {
             speech_ready: false,
             speech_install_attempt: None,
             speech_install_failure: None,
+            speech_loading_model_id: None,
             speech_reload_on_next_use: false,
             speech_unloading: false,
             indicator_session: None,
@@ -9525,6 +9538,7 @@ fn handle_speech_install_terminal_event(
         let failure = SpeechInstallFailure {
             catalog_id: catalog_id.clone(),
             cancelled: *cancelled,
+            did_not_start: false,
             message: message.clone(),
         };
         let status = failure.status(active_locale(app.ui_locale));
@@ -9550,6 +9564,39 @@ fn handle_speech_install_terminal_event(
         set_status_problem(settings, &status);
     }
     true
+}
+
+/// A model without another place to run. Dictation would otherwise go on saying
+/// that it is being prepared.
+fn show_speech_model_load_failure(
+    message: String,
+    settings: &slint::Weak<SettingsWindow>,
+    state: &Rc<RefCell<AppState>>,
+) {
+    rust_app_core::diagnostics::log_line(&format!("speech_model load=failed message={message}"));
+    let status = {
+        let mut app = state.borrow_mut();
+        let failed = app.speech_loading_model_id.take();
+        if failed.is_some_and(|failed| failed != app.selected_model_id) {
+            // The user has chosen another model since. That one comes next.
+            return;
+        }
+        app.speech_ready = false;
+        let failure = SpeechInstallFailure {
+            catalog_id: app.selected_model_id.clone(),
+            cancelled: false,
+            did_not_start: true,
+            message,
+        };
+        let status = failure.status(active_locale(app.ui_locale));
+        app.speech_install_failure = Some(failure);
+        status
+    };
+    sync_models(settings, state);
+    if state.borrow().selected_speech_install_failure().is_some() {
+        set_runtime_status(settings, state_text(state, UiText::NotReady));
+    }
+    set_status_problem(settings, &status);
 }
 
 fn handle_speech_event(
@@ -9744,7 +9791,9 @@ fn handle_speech_event(
                 &state_message(state, UiText::ModelFilesRemoved, &[("size", &size)]),
             );
         }
-        SpeechWorkerEvent::ModelPrepareStarted { .. } => {}
+        SpeechWorkerEvent::ModelPrepareStarted { catalog_id } => {
+            state.borrow_mut().speech_loading_model_id = Some(catalog_id);
+        }
         SpeechWorkerEvent::FileTranscriptionAdvanced {
             request_id,
             position_ms,
@@ -9846,6 +9895,7 @@ fn handle_speech_event(
                     model.installed = true;
                 }
                 state.speech_ready = true;
+                state.speech_install_failure = None;
                 state.speech_reload_on_next_use = false;
                 state.speech_unloading = false;
             }
@@ -10258,6 +10308,10 @@ delivery={} target_pid={}",
                         );
                     }
                 }
+                return;
+            }
+            if session_id.is_none() && code == "model_load" {
+                show_speech_model_load_failure(message, settings, state);
                 return;
             }
             rust_app_core::diagnostics::log_line(&format!(

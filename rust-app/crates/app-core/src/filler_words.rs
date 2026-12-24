@@ -217,6 +217,11 @@ fn rules(language: &str, text: &str) -> &'static Language {
         {
             &UKRAINIAN
         }
+        // Parakeet names no language. A short Russian text often has none of
+        // the letters above.
+        "" | "und" | "auto" if text.chars().any(|c| matches!(c, 'а'..='я' | 'А'..='Я')) => {
+            &RUSSIAN
+        }
         _ => &UNKNOWN_LATIN,
     }
 }
@@ -663,6 +668,11 @@ mod tests {
             &[("Um teste, um dois.", "Um teste, um dois.")],
         );
         check("", Sounds, &[("Э-э, это тест.", "Это тест.")]);
+        check(
+            "und",
+            Phrases,
+            &[("Короче, завтра не приеду.", "Завтра не приеду.")],
+        );
     }
 
     #[test]

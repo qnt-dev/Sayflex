@@ -171,12 +171,14 @@ impl CpuHarness {
         let TranslationBackendDescriptor::LlamaCpp {
             context_size,
             max_output_tokens,
+            prompt,
             ..
         } = &pack.backend
         else {
             unreachable!("catalog selection accepts only LlamaCpp packs");
         };
-        let (context_size, max_output_tokens) = (*context_size, *max_output_tokens);
+        let (context_size, max_output_tokens, prompt) =
+            (*context_size, *max_output_tokens, *prompt);
         let output_root = required_path("SAYFLEX_LIVE_OUTPUT_DIR")?;
         fs::create_dir_all(&output_root)?;
         let run_id = Uuid::new_v4().simple().to_string();
@@ -254,6 +256,7 @@ impl CpuHarness {
             endpoint: format!("http://127.0.0.1:{port}"),
             authorization: format!("Bearer {key}"),
             max_output_tokens,
+            prompt,
         };
         // LlamaRuntime owns and kills only this newly spawned child on every exit.
         let ready = runtime.wait_until_ready(Instant::now() + SERVER_START_TIMEOUT, &|| true)?;

@@ -17,6 +17,8 @@ cpu-compat = []
 anyhow = "1.0.100"
 cpal = "0.18.1"
 hound = "3.5.1"
+# The version and the build that the OCR engine already uses.
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "download-binaries", "tls-native"] }
 
 rtrb = "0.3.5"
 rust-app-core = { version = "0.8.0", path = "../../crates/app-core" }

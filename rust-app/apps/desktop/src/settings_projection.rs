@@ -288,10 +288,11 @@ const fn translation_language_text(language: TranslationLanguage) -> UiText {
 }
 
 pub(crate) fn translation_model_hint_localized(
-    tier: TranslationTier,
+    model: &TranslationModelSummary,
     locale: UiLocale,
 ) -> &'static str {
-    match tier {
+    match model.tier {
+        _ if let Some(own) = translation_only_description(&model.catalog_id) => text(locale, own),
         TranslationTier::Compact => text(locale, UiText::CompactTranslationModelHint),
         TranslationTier::Tiny | TranslationTier::Teacher => {
             text(locale, UiText::ContextualTranslationModelHint)
@@ -311,10 +312,26 @@ fn model_description_localized<'a>(
         "whisper-large-v3" => UiText::WhisperLargeDescription,
         "qwen35-4b-q4" => UiText::QwenFastDescription,
         "qwen35-9b-q4" => UiText::QwenQualityDescription,
+        "parakeet-tdt-0.6b-v3" => UiText::ParakeetDescription,
+        "parakeet-tdt-0.6b-v3-ultra" => UiText::ParakeetUltraDescription,
         "firefox-ru-en-v3.1" => UiText::FirefoxRuEnDescription,
-        _ => return std::borrow::Cow::Borrowed(fallback),
+        _ => match translation_only_description(catalog_id) {
+            Some(own) => own,
+            None => return std::borrow::Cow::Borrowed(fallback),
+        },
     };
     std::borrow::Cow::Borrowed(text(locale, message))
+}
+
+/// These models take no context, so the words about contextual models do not
+/// fit them.
+fn translation_only_description(catalog_id: &str) -> Option<UiText> {
+    Some(match catalog_id {
+        "hy-mt3-7b-q4" => UiText::TranslationOnlyModelDescription,
+        "qingqiu-mt-9b-q4" => UiText::QingqiuModelDescription,
+        "hy-mt3-30b-a3b-q4" => UiText::LargeTranslationOnlyModelDescription,
+        _ => return None,
+    })
 }
 
 fn model_action_key(installed: bool, selected: bool, download: Option<Download>) -> &'static str {

@@ -82,6 +82,12 @@ The current release exposes:
 
 - Fast: Qwen3.5 4B Q4_K_M, about 2.8 GiB.
 - Quality: Qwen3.5 9B Q4_K_M, about 5.7 GiB.
+- Translation only: Hy-MT3 7B (about 4.8 GiB), Qingqiu-MT 9B (about 5.2 GiB, nine
+  languages) and Hy-MT3 30B-A3B (about 18.2 GiB), all Q4_K_M.
+
+The translation-only models follow no instructions besides translating. The
+catalog names the wording that each of them was trained with. They get no
+context, no glossary and no JSON blocks, and the rewrite command skips them.
 
 The pinned llama.cpp Vulkan runtime is a separate 32 MiB verified download and
 is extracted atomically. It is shared by all translation models. The worker

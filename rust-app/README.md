@@ -13,7 +13,8 @@ The release contains five process roles and eight SayFlex executables:
 - `SayFlex.InputHost.exe` — Windows low-level keyboard hook, immutable target
   capture, Unicode insertion, clipboard recovery and selected-text capture.
 - `SayFlex.Speech.*.exe` — CPAL microphone capture, verified model
-  installation, CUDA/Vulkan/CPU `whisper.cpp` inference and durable history.
+  installation, CUDA/Vulkan/CPU `whisper.cpp` inference, NVIDIA Parakeet through
+  ONNX Runtime on the CPU, and durable history.
 - `SayFlex.Translation.exe` — verified Qwen3.5 model/runtime installation,
   compact Firefox translation, lifecycle-isolated local llama.cpp inference,
   translation history and the personal glossary.
@@ -97,11 +98,15 @@ Speech output remains in the detected language for the recommended
 model: upstream does not train it for that task. Direct speech-to-English mode
 is available only for compatible non-Turbo Whisper models.
 
+NVIDIA Parakeet v3 and Parakeet Ultra are offered beside Whisper. They run on
+the processor and detect 25 European languages by themselves.
+
 Translation offers lightweight Firefox language-pair packs and multilingual
 Qwen3.5 models through a pinned llama.cpp Vulkan runtime. Translation packs are
 not downloaded automatically. Users can install multiple compact language
 pairs or choose a 4B Fast / 9B Quality model; the system locale only marks a
-recommendation. Qwen supports structured screen blocks, automatic context and
+recommendation. Hy-MT3 7B and 30B and Qingqiu-MT 9B are made only for
+translation: they take no context or glossary and do not rewrite text. Qwen supports structured screen blocks, automatic context and
 glossary guidance. Compact packs preserve block identity but intentionally
 advertise limited context/glossary capability.
 

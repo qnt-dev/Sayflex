@@ -2361,3 +2361,21 @@ msgstr "Der Text konnte nicht kopiert werden. Versuchen Sie es erneut."
 
 msgid "Type how the word is written."
 msgstr "Geben Sie ein, wie das Wort geschrieben wird."
+
+msgid "Only translates, does not rewrite text. For a discrete GPU."
+msgstr "Nur Übersetzung, kein Umformulieren. Für dedizierte GPUs."
+
+msgid "Only translates: EN, RU, UK, DE, CS, ZH, JA, KO."
+msgstr "Nur Übersetzung: EN, RU, UK, DE, CS, ZH, JA, KO."
+
+msgid "Only translates, slower. Needs about 21 GB of memory."
+msgstr "Nur Übersetzung, langsamer. Braucht etwa 21 GB Speicher."
+
+msgid "On the processor, 25 European languages. Ignores added names."
+msgstr "Auf dem Prozessor, 25 Sprachen Europas. Ignoriert eigene Namen."
+
+msgid "Parakeet v3, trained further by Moondream. Same limits."
+msgstr "Parakeet v3, von Moondream weiter trainiert. Gleiche Grenzen."
+
+msgid "The chosen speech model did not start. Choose another one on the Models page."
+msgstr "Das gewählte Sprachmodell ist nicht gestartet. Wählen Sie auf der Seite „Modelle“ ein anderes."

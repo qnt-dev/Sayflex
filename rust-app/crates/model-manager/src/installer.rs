@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    ModelDescriptor,
+    ModelArtifact, ModelDescriptor,
     artifact_verification::{
         FileStamp, changed_during_verification, tolerate_read_only_receipt_cache,
         verify_file_with_activity, write_receipt,
@@ -71,9 +71,14 @@ impl ModelInstaller {
         Self { root }
     }
 
+    /// The file that an engine loads. Companions lie beside it.
     #[must_use]
     pub fn model_path(&self, model: &ModelDescriptor) -> PathBuf {
-        self.root.join(&model.artifact.file_name)
+        self.file_path(&model.artifact)
+    }
+
+    fn file_path(&self, file: &ModelArtifact) -> PathBuf {
+        self.root.join(&file.file_name)
     }
 
     pub fn is_installed(&self, model: &ModelDescriptor) -> Result<bool, ModelInstallError> {
@@ -84,9 +89,22 @@ impl ModelInstaller {
     pub fn is_installed_with_activity(
         &self,
         model: &ModelDescriptor,
+        mut activity: impl FnMut(),
+    ) -> Result<bool, ModelInstallError> {
+        for file in model.files() {
+            if !self.is_file_installed(file, &mut activity)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn is_file_installed(
+        &self,
+        model: &ModelArtifact,
         activity: impl FnMut(),
     ) -> Result<bool, ModelInstallError> {
-        let path = self.model_path(model);
+        let path = self.file_path(model);
         let mut file = match File::open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -96,12 +114,7 @@ impl ModelInstaller {
         if stamp.is_some_and(|stamp| verification_receipt_matches(&path, model, stamp)) {
             return Ok(true);
         }
-        match verify_file_with_activity(
-            &mut file,
-            model.artifact.bytes,
-            &model.artifact.sha256,
-            activity,
-        ) {
+        match verify_file_with_activity(&mut file, model.bytes, &model.sha256, activity) {
             Ok(stamp) => {
                 if let Some(stamp) = stamp {
                     if FileStamp::for_path(&path) != Some(stamp) {
@@ -141,50 +154,68 @@ impl ModelInstaller {
         mut progress: impl FnMut(DownloadProgress),
         mut activity: impl FnMut(),
     ) -> Result<PathBuf, ModelInstallError> {
-        let final_path = self.model_path(model);
-        if self.is_installed_with_activity(model, &mut activity)?
+        let total_bytes = model.total_bytes();
+        let mut finished_bytes = 0;
+        for file in model.files() {
+            self.ensure_file_installed(
+                file,
+                fetcher,
+                |step| {
+                    progress(DownloadProgress {
+                        phase: step.phase,
+                        bytes_received: finished_bytes + step.bytes_received,
+                        total_bytes,
+                    });
+                },
+                &mut activity,
+            )?;
+            finished_bytes += file.bytes;
+        }
+        progress(DownloadProgress {
+            phase: InstallPhase::Ready,
+            bytes_received: total_bytes,
+            total_bytes,
+        });
+        Ok(self.model_path(model))
+    }
+
+    fn ensure_file_installed(
+        &self,
+        model: &ModelArtifact,
+        fetcher: &dyn ArtifactFetcher,
+        mut progress: impl FnMut(DownloadProgress),
+        mut activity: impl FnMut(),
+    ) -> Result<(), ModelInstallError> {
+        let final_path = self.file_path(model);
+        if self.is_file_installed(model, &mut activity)?
             || restore_previous_model(&final_path, model, &mut activity)?
         {
-            progress(DownloadProgress {
-                phase: InstallPhase::Ready,
-                bytes_received: model.artifact.bytes,
-                total_bytes: model.artifact.bytes,
-            });
-            return Ok(final_path);
+            return Ok(());
         }
 
         fs::create_dir_all(&self.root)?;
         let temporary_path = final_path.with_extension("download");
         if temporary_path
             .metadata()
-            .is_ok_and(|metadata| metadata.len() > model.artifact.bytes)
+            .is_ok_and(|metadata| metadata.len() > model.bytes)
         {
             fs::remove_file(&temporary_path)?;
         }
 
         let result = (|| {
-            fetcher.fetch(
-                &model.artifact.url,
-                &temporary_path,
-                model.artifact.bytes,
-                &mut progress,
-            )?;
+            fetcher.fetch(&model.url, &temporary_path, model.bytes, &mut progress)?;
             progress(DownloadProgress {
                 phase: InstallPhase::Verifying,
-                bytes_received: model.artifact.bytes,
-                total_bytes: model.artifact.bytes,
+                bytes_received: model.bytes,
+                total_bytes: model.bytes,
             });
             let mut file = open_for_verification(&temporary_path, true)?;
-            let mut stamp = verify_file_with_activity(
-                &mut file,
-                model.artifact.bytes,
-                &model.artifact.sha256,
-                &mut activity,
-            )?;
+            let mut stamp =
+                verify_file_with_activity(&mut file, model.bytes, &model.sha256, &mut activity)?;
             progress(DownloadProgress {
                 phase: InstallPhase::Installing,
-                bytes_received: model.artifact.bytes,
-                total_bytes: model.artifact.bytes,
+                bytes_received: model.bytes,
+                total_bytes: model.bytes,
             });
             if stamp.is_none() {
                 // A filesystem without a stable identity cannot vouch for
@@ -193,8 +224,8 @@ impl ModelInstaller {
                 file = open_for_verification(&temporary_path, true)?;
                 stamp = verify_file_with_activity(
                     &mut file,
-                    model.artifact.bytes,
-                    &model.artifact.sha256,
+                    model.bytes,
+                    &model.sha256,
                     &mut activity,
                 )?;
             }
@@ -210,12 +241,7 @@ impl ModelInstaller {
             if let Some(stamp) = published_stamp {
                 write_verification_receipt(&final_path, model, stamp)?;
             }
-            progress(DownloadProgress {
-                phase: InstallPhase::Ready,
-                bytes_received: model.artifact.bytes,
-                total_bytes: model.artifact.bytes,
-            });
-            Ok(final_path)
+            Ok(())
         })();
 
         // A cancelled or interrupted download keeps its partial file so the
@@ -241,17 +267,20 @@ impl ModelInstaller {
     /// derived from the validated catalog descriptor are accepted; no path is
     /// received from IPC or followed outside `root`.
     pub fn remove(&self, model: &ModelDescriptor) -> Result<RemovalReceipt, ModelInstallError> {
-        validate_direct_child_name(&model.artifact.file_name)
-            .map_err(|()| ModelInstallError::InvalidModel(model.id.clone()))?;
-        let final_path = self.model_path(model);
-        let receipt = verification_receipt_path(&final_path);
-        let targets = [
-            final_path.clone(),
-            receipt.clone(),
-            receipt.with_extension("tmp"),
-            final_path.with_extension("download"),
-            final_path.with_extension("previous"),
-        ];
+        let mut targets = Vec::new();
+        for file in model.files() {
+            validate_direct_child_name(&file.file_name)
+                .map_err(|()| ModelInstallError::InvalidModel(model.id.clone()))?;
+            let final_path = self.file_path(file);
+            let receipt = verification_receipt_path(&final_path);
+            targets.extend([
+                receipt.with_extension("tmp"),
+                receipt,
+                final_path.with_extension("download"),
+                final_path.with_extension("previous"),
+                final_path,
+            ]);
+        }
         let mut removed = RemovalReceipt::default();
         for target in targets {
             ensure_direct_child(&self.root, &target)
@@ -328,26 +357,26 @@ struct VerificationReceipt {
     stamp: FileStamp,
 }
 
-fn verification_receipt_matches(path: &Path, model: &ModelDescriptor, stamp: FileStamp) -> bool {
+fn verification_receipt_matches(path: &Path, model: &ModelArtifact, stamp: FileStamp) -> bool {
     let receipt = fs::read(verification_receipt_path(path))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<VerificationReceipt>(&bytes).ok());
     receipt.is_some_and(|receipt| {
-        stamp.bytes() == model.artifact.bytes
-            && receipt.bytes == model.artifact.bytes
-            && receipt.sha256.eq_ignore_ascii_case(&model.artifact.sha256)
+        stamp.bytes() == model.bytes
+            && receipt.bytes == model.bytes
+            && receipt.sha256.eq_ignore_ascii_case(&model.sha256)
             && receipt.stamp == stamp
     })
 }
 
 fn write_verification_receipt(
     path: &Path,
-    model: &ModelDescriptor,
+    model: &ModelArtifact,
     stamp: FileStamp,
 ) -> Result<(), ModelInstallError> {
     let receipt = VerificationReceipt {
-        bytes: model.artifact.bytes,
-        sha256: model.artifact.sha256.clone(),
+        bytes: model.bytes,
+        sha256: model.sha256.clone(),
         stamp,
     };
     write_receipt(&verification_receipt_path(path), &receipt)
@@ -378,7 +407,7 @@ fn confirm_published_model(
     destination: &Path,
     verified_file: &File,
     stamp: Option<FileStamp>,
-    model: &ModelDescriptor,
+    model: &ModelArtifact,
     activity: impl FnMut(),
 ) -> Result<Option<FileStamp>, ModelInstallError> {
     let mut published = File::open(destination)?;
@@ -389,17 +418,12 @@ fn confirm_published_model(
     {
         return Ok(Some(after));
     }
-    verify_file_with_activity(
-        &mut published,
-        model.artifact.bytes,
-        &model.artifact.sha256,
-        activity,
-    )
+    verify_file_with_activity(&mut published, model.bytes, &model.sha256, activity)
 }
 
 fn restore_previous_model(
     final_path: &Path,
-    model: &ModelDescriptor,
+    model: &ModelArtifact,
     mut activity: impl FnMut(),
 ) -> Result<bool, ModelInstallError> {
     let backup_path = final_path.with_extension("previous");
@@ -407,20 +431,16 @@ fn restore_previous_model(
         return Ok(false);
     }
     let mut file = open_for_verification(&backup_path, false)?;
-    let stamp = match verify_file_with_activity(
-        &mut file,
-        model.artifact.bytes,
-        &model.artifact.sha256,
-        &mut activity,
-    ) {
-        Ok(stamp) => stamp,
-        Err(
-            ModelInstallError::ChecksumMismatch { .. } | ModelInstallError::SizeMismatch { .. },
-        ) => {
-            return Ok(false);
-        }
-        Err(error) => return Err(error),
-    };
+    let stamp =
+        match verify_file_with_activity(&mut file, model.bytes, &model.sha256, &mut activity) {
+            Ok(stamp) => stamp,
+            Err(
+                ModelInstallError::ChecksumMismatch { .. } | ModelInstallError::SizeMismatch { .. },
+            ) => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
     if stamp.is_some_and(|stamp| FileStamp::for_path(&backup_path) != Some(stamp)) {
         return Err(changed_during_verification());
     }
@@ -588,6 +608,7 @@ mod tests {
                 sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
                     .to_owned(),
             },
+            companions: Vec::new(),
             compute_backends: vec![ComputeBackend::Cpu],
             supports_speech_translation: true,
         }
@@ -623,6 +644,76 @@ mod tests {
                 InstallPhase::Ready,
             ]
         );
+    }
+
+    #[test]
+    fn a_model_of_several_files_is_one_installation() {
+        struct ByName;
+        impl ArtifactFetcher for ByName {
+            fn fetch(
+                &self,
+                url: &str,
+                destination: &Path,
+                expected_bytes: u64,
+                progress: &mut dyn FnMut(DownloadProgress),
+            ) -> Result<(), ModelInstallError> {
+                let payload: &[u8] = if url.ends_with("vocab.txt") {
+                    b"words"
+                } else {
+                    b"hello"
+                };
+                BytesFetcher(payload.to_vec()).fetch(url, destination, expected_bytes, progress)
+            }
+        }
+
+        let directory = tempdir().unwrap();
+        let installer = ModelInstaller::new(directory.path().to_owned());
+        let mut model = model();
+        model.companions.push(ModelArtifact {
+            file_name: "model-vocab.txt".to_owned(),
+            url: "https://example.invalid/vocab.txt".to_owned(),
+            bytes: 5,
+            sha256: format!("{:x}", Sha256::digest(b"words")),
+        });
+        // The engine's own file comes last: without it nothing looks installed.
+        let mut received = Vec::new();
+        let mut phases = Vec::new();
+        let path = installer
+            .ensure_installed(&model, &ByName, |step| {
+                assert_eq!(step.total_bytes, 10);
+                received.push(step.bytes_received);
+                phases.push(step.phase);
+            })
+            .unwrap();
+        assert_eq!(path, directory.path().join("model.bin"));
+        assert!(received.is_sorted(), "{received:?}");
+        assert_eq!(received.first(), Some(&5));
+        assert_eq!(phases.last(), Some(&InstallPhase::Ready));
+        assert_eq!(
+            phases
+                .iter()
+                .filter(|phase| **phase == InstallPhase::Ready)
+                .count(),
+            1
+        );
+        assert!(installer.is_installed(&model).unwrap());
+
+        // A lost companion alone is fetched again.
+        let vocabulary = directory.path().join("model-vocab.txt");
+        fs::remove_file(&vocabulary).unwrap();
+        assert!(!installer.is_installed(&model).unwrap());
+        let mut started_at = None;
+        installer
+            .ensure_installed(&model, &ByName, |step| {
+                started_at.get_or_insert(step.bytes_received);
+            })
+            .unwrap();
+        assert_eq!(fs::read(&vocabulary).unwrap(), b"words");
+        assert!(installer.is_installed(&model).unwrap());
+
+        let removed = installer.remove(&model).unwrap();
+        assert!(removed.removed_bytes >= 10);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 
     #[test]

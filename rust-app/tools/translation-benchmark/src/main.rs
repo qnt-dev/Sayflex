@@ -298,6 +298,7 @@ fn select_pack(args: &Args, catalog: &TranslationCatalog) -> Result<SelectedPack
                     model_file,
                     context_size: 4_096,
                     max_output_tokens: 2_048,
+                    prompt: Default::default(),
                 },
                 artifacts: Vec::new(),
                 languages: vec![TranslationLanguage::English, TranslationLanguage::Russian],

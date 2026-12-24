@@ -81,6 +81,8 @@ pub(crate) const WORKER_STARTUP_STABILITY: Duration = Duration::from_secs(2);
 const WORKER_STARTUP_DEADLINE: Duration = Duration::from_secs(300);
 const SPEECH_MODEL_PREPARE_DEADLINE: Duration = Duration::from_secs(300);
 pub(crate) const TRANSLATION_MODEL_PREPARE_DEADLINE: Duration = Duration::from_secs(300);
+/// A hard disk.
+const SLOW_DISK_BYTES_PER_SECOND: u64 = 100_000_000;
 
 pub(crate) static NEXT_WORKER_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
@@ -182,7 +184,9 @@ impl SpeechModelPrepareWatchdog {
                 session_id: None,
                 code,
                 ..
-            } if code == "model_prepare" && matches!(self, Self::Waiting { .. }) => {
+            } if matches!(code.as_str(), "model_prepare" | "model_load")
+                && matches!(self, Self::Waiting { .. }) =>
+            {
                 // Both prepare paths emit this error from the same serial
                 // inference actor that announces the start.
                 *self = Self::Idle;
@@ -265,6 +269,12 @@ impl TranslationModelPrepareWatchdog {
                     if *downloaded_bytes > *highest {
                         *highest = *downloaded_bytes;
                         *deadline = now + TRANSLATION_MODEL_PREPARE_DEADLINE;
+                        if *downloaded_bytes >= *total_bytes {
+                            // The worker now reads the whole model twice without
+                            // a report: for its checksum, and to load it.
+                            *deadline +=
+                                Duration::from_secs(2 * *total_bytes / SLOW_DISK_BYTES_PER_SECOND);
+                        }
                         return true;
                     }
                 }
@@ -2223,22 +2233,24 @@ mod worker_lifecycle_tests {
             assert_eq!(watch.is_expired(deadline), catalog_id == "previous");
         }
 
-        watch.observe(
-            &SpeechWorkerEvent::ModelPrepareStarted {
-                catalog_id: "next".to_owned(),
-            },
-            deadline,
-        );
-        watch.observe(
-            &SpeechWorkerEvent::Failed {
-                session_id: None,
-                code: "model_prepare".to_owned(),
-                message: String::new(),
-                retryable: true,
-            },
-            deadline,
-        );
-        assert!(!watch.is_expired(deadline + SPEECH_MODEL_PREPARE_DEADLINE));
+        for code in ["model_prepare", "model_load"] {
+            watch.observe(
+                &SpeechWorkerEvent::ModelPrepareStarted {
+                    catalog_id: "next".to_owned(),
+                },
+                deadline,
+            );
+            watch.observe(
+                &SpeechWorkerEvent::Failed {
+                    session_id: None,
+                    code: code.to_owned(),
+                    message: String::new(),
+                    retryable: true,
+                },
+                deadline,
+            );
+            assert!(!watch.is_expired(deadline + SPEECH_MODEL_PREPARE_DEADLINE));
+        }
     }
 
     #[test]
@@ -2569,6 +2581,23 @@ mod translation_model_prepare_tests {
             watch.state,
             TranslationModelPrepareState::TimedOut
         ));
+    }
+
+    #[test]
+    fn a_finished_download_has_time_to_be_read_from_a_slow_disk() {
+        let now = Instant::now();
+        let limit = now + TRANSLATION_MODEL_PREPARE_DEADLINE;
+        let bytes = 19_502_694_048;
+        let mut watch = TranslationModelPrepareWatchdog::default();
+        watch.observe(&start(7), now);
+        watch.observe(&progress(Some(7), bytes - 1, bytes), now);
+        assert!(watch.is_expired(limit));
+
+        let mut watch = TranslationModelPrepareWatchdog::default();
+        watch.observe(&start(7), now);
+        watch.observe(&progress(Some(7), bytes, bytes), now);
+        assert!(!watch.is_expired(limit + Duration::from_secs(389)));
+        assert!(watch.is_expired(limit + Duration::from_secs(390)));
     }
 
     #[test]

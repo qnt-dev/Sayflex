@@ -293,7 +293,7 @@ pub fn catalog_summaries(catalog: &ModelCatalog, selected: &str) -> Vec<ModelSum
             catalog_id: model.id.clone(),
             display_name: model.display_name.clone(),
             description: model.description.clone(),
-            size_bytes: model.artifact.bytes,
+            size_bytes: model.total_bytes(),
             installed: false,
             selected: model.id == selected,
             recommended: model.tier == ModelTier::Recommended,

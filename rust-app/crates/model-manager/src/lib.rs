@@ -17,3 +17,4 @@ pub use installer::{
     RemovalReceipt,
 };
 pub use ocr_catalog::screen_ocr_bundle;
+pub use rust_speech_api::ComputeBackend;

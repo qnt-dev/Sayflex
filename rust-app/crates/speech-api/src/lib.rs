@@ -8,6 +8,8 @@ use thiserror::Error;
 #[serde(rename_all = "snake_case")]
 pub enum SpeechEngineKind {
     WhisperCpp,
+    /// NVIDIA Parakeet TDT through ONNX Runtime, on the processor.
+    Parakeet,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

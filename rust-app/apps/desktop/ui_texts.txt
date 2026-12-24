@@ -460,3 +460,9 @@ FileNeedsMediaFeatures|Windows cannot open audio and video here. Add the Media F
 FileDialogFailed|Windows did not open the window for choosing files. Try again.
 FileTextNotCopied|The text could not be copied. Try again.
 WordNeedsText|Type how the word is written.
+TranslationOnlyModelDescription|Only translates, does not rewrite text. For a discrete GPU.
+QingqiuModelDescription|Only translates: EN, RU, UK, DE, CS, ZH, JA, KO.
+LargeTranslationOnlyModelDescription|Only translates, slower. Needs about 21 GB of memory.
+ParakeetDescription|On the processor, 25 European languages. Ignores added names.
+ParakeetUltraDescription|Parakeet v3, trained further by Moondream. Same limits.
+SpeechModelDidNotStart|The chosen speech model did not start. Choose another one on the Models page.

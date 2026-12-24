@@ -369,7 +369,7 @@ fn resource_residencies(
                 releasing: state.speech_unloading,
                 protected: state.fast_release_previews
                     && matches!(
-                        state.speech_backend_active,
+                        state.speech_runs_on(),
                         Some(
                             crate::speech_backend::SpeechBackend::Cuda
                                 | crate::speech_backend::SpeechBackend::Vulkan

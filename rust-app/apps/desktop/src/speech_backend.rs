@@ -1,6 +1,26 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::LazyLock};
 
+use rust_model_manager::{BuiltInCatalog, ComputeBackend};
 use serde::{Deserialize, Serialize};
+
+/// Where a local model runs. Some models use the processor in every speech
+/// program, also in the one for a graphics card.
+pub(crate) fn backend_of_model(catalog_id: &str, program: SpeechBackend) -> SpeechBackend {
+    static PROCESSOR_ONLY: LazyLock<Vec<String>> = LazyLock::new(|| {
+        BuiltInCatalog::load()
+            .map(|catalog| catalog.models)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|model| model.compute_backends == [ComputeBackend::Cpu])
+            .map(|model| model.id)
+            .collect()
+    });
+    if PROCESSOR_ONLY.iter().any(|id| id == catalog_id) {
+        SpeechBackend::Cpu
+    } else {
+        program
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -172,7 +192,22 @@ impl SpeechBackendPlan {
 
 #[cfg(test)]
 mod tests {
-    use super::{SpeechBackend, SpeechBackendPlan, SpeechBackendPreference};
+    use super::{SpeechBackend, SpeechBackendPlan, SpeechBackendPreference, backend_of_model};
+
+    #[test]
+    fn parakeet_runs_on_the_processor_in_every_speech_program() {
+        for program in [
+            SpeechBackend::Cuda,
+            SpeechBackend::Vulkan,
+            SpeechBackend::Cpu,
+        ] {
+            assert_eq!(
+                backend_of_model("parakeet-tdt-0.6b-v3", program),
+                SpeechBackend::Cpu
+            );
+            assert_eq!(backend_of_model("whisper-small", program), program);
+        }
+    }
 
     #[test]
     fn auto_falls_back_once_per_backend() {

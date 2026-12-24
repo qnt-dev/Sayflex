@@ -2361,3 +2361,21 @@ msgstr "Не вдалося скопіювати текст. Повторіть 
 
 msgid "Type how the word is written."
 msgstr "Впишіть, як пишеться слово."
+
+msgid "Only translates, does not rewrite text. For a discrete GPU."
+msgstr "Лише перекладає, не переписує. Для відеокарти."
+
+msgid "Only translates: EN, RU, UK, DE, CS, ZH, JA, KO."
+msgstr "Лише перекладає: EN, RU, UK, DE, CS, ZH, JA, KO."
+
+msgid "Only translates, slower. Needs about 21 GB of memory."
+msgstr "Лише перекладає, повільніше. Потрібно близько 21 ГБ."
+
+msgid "On the processor, 25 European languages. Ignores added names."
+msgstr "На процесорі, 25 мов Європи. Без імен зі «Слів»."
+
+msgid "Parakeet v3, trained further by Moondream. Same limits."
+msgstr "Parakeet v3, донавчена Moondream. Ті самі обмеження."
+
+msgid "The chosen speech model did not start. Choose another one on the Models page."
+msgstr "Вибрана модель мовлення не запустилася. Виберіть іншу на сторінці «Моделі»."

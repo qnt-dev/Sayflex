@@ -21,6 +21,7 @@ use whisper_rs::whisper_rs_sys::{ggml_log_level, whisper_context, whisper_state}
 use crate::{
     audio::{MIN_AUDIO_MS, RecordedAudio, resample_bandlimited},
     inference::InferenceHandle,
+    parakeet::ParakeetModel,
     transcription_mailbox::SessionPublicationGuard,
     vad::{self, NoSpeech, SpeechGate},
 };
@@ -178,8 +179,10 @@ impl<'a> DecodeControl<'a> {
     }
 }
 
-pub struct WhisperEngine {
+/// The local speech model in use: Whisper, or Parakeet when its file is loaded.
+pub struct LocalEngine {
     loaded_path: Option<PathBuf>,
+    parakeet: Option<ParakeetModel>,
     context: Option<WhisperContext>,
     state: Option<WhisperState>,
     direct_translation_supported: bool,
@@ -192,10 +195,11 @@ pub struct WhisperEngine {
     speech_gate_attempted: bool,
 }
 
-impl WhisperEngine {
+impl LocalEngine {
     pub fn new() -> Self {
         Self {
             loaded_path: None,
+            parakeet: None,
             context: None,
             state: None,
             language: None,
@@ -236,6 +240,7 @@ impl WhisperEngine {
         // model replacement: no second context is allocated while one is live.
         self.state = None;
         self.context = None;
+        self.parakeet = None;
         self.loaded_path = None;
         self.direct_translation_supported = false;
     }
@@ -249,8 +254,7 @@ impl WhisperEngine {
     /// pays model I/O, CUDA context creation, or first-kernel initialization.
     pub fn prepare(&mut self, model_path: &Path) -> Result<PreparedModel> {
         if self.loaded_path.as_deref() == Some(model_path)
-            && self.context.is_some()
-            && self.state.is_some()
+            && (self.parakeet.is_some() || self.context.is_some() && self.state.is_some())
         {
             return Ok(PreparedModel {
                 load_duration_ms: 0,
@@ -261,6 +265,9 @@ impl WhisperEngine {
 
         self.release_runtime();
 
+        if ParakeetModel::owns(model_path) {
+            return self.prepare_parakeet(model_path);
+        }
         let load_started = Instant::now();
         let model = model_path
             .to_str()
@@ -324,6 +331,27 @@ impl WhisperEngine {
         })
     }
 
+    fn prepare_parakeet(&mut self, model_path: &Path) -> Result<PreparedModel> {
+        let load_started = Instant::now();
+        let mut model = ParakeetModel::load(model_path)?;
+        let load_duration_ms = elapsed_ms(load_started);
+        // Shows before the first dictation whether the four files work together.
+        let warmup_started = Instant::now();
+        model
+            .transcribe(&vec![0.0; WARMUP_SAMPLES], DecodeControl::default())
+            .context("the Parakeet model did not pass its first run")?;
+        self.parakeet = Some(model);
+        self.loaded_path = Some(model_path.to_owned());
+        self.ensure_speech_gate();
+        Ok(PreparedModel {
+            load_duration_ms,
+            warmup_duration_ms: elapsed_ms(warmup_started),
+            // The desktop compares this with the program it has started. The
+            // model itself runs on the processor in each of them.
+            backend: backend_name(),
+        })
+    }
+
     pub(crate) fn transcribe(
         &mut self,
         recording: &RecordedAudio,
@@ -351,13 +379,13 @@ impl WhisperEngine {
         {
             bail!("recording segment does not match its absolute source range");
         }
-        if self.state.is_none() {
-            bail!("Whisper model is not prepared");
+        if self.state.is_none() && self.parakeet.is_none() {
+            bail!("the speech model is not prepared");
         }
         if output_mode == SpeechOutputMode::TranslateToEnglish && !self.direct_translation_supported
         {
             bail!(
-                "the selected Whisper Turbo model is optimized for transcription and does not \
+                "the selected speech model is optimized for transcription and does not \
                  support reliable speech translation"
             );
         }
@@ -385,14 +413,19 @@ impl WhisperEngine {
         } else {
             audio.len()
         };
-        let decoded = self.run_whisper(
-            &audio[..decode_end],
-            output_mode,
-            false,
-            initial_prompt,
-            source_language_hint,
-            control,
-        )?;
+        let audio = &audio[..decode_end];
+        let decoded = if self.parakeet.is_some() {
+            self.run_parakeet(audio, control)?
+        } else {
+            self.run_whisper(
+                audio,
+                output_mode,
+                false,
+                initial_prompt,
+                source_language_hint,
+                control,
+            )?
+        };
         let segments = decoded
             .segments
             .into_iter()
@@ -414,6 +447,44 @@ impl WhisperEngine {
             source_sample_count: recording.source_total_samples,
             preprocessing_ms,
             inference_ms: elapsed_ms(inference_started),
+            segments,
+        })
+    }
+
+    /// Parakeet takes neither a language nor a prompt: it hears which of its
+    /// languages is spoken, but does not name it.
+    fn run_parakeet(
+        &mut self,
+        audio: &[f32],
+        control: DecodeControl<'_>,
+    ) -> Result<DecodedTranscript> {
+        let language = match control.language {
+            Some(_) => None,
+            None => self.language.clone(),
+        };
+        let segments = self
+            .parakeet
+            .as_mut()
+            .context("the Parakeet model is not prepared")?
+            .transcribe(audio, control)?
+            .into_iter()
+            .map(|phrase| DecodedSegment {
+                text: phrase.text,
+                start_timestamp_cs: phrase.start_cs,
+                end_timestamp_cs: phrase.end_cs,
+            })
+            .collect::<Vec<_>>();
+        if segments.is_empty() {
+            return Err(NoSpeech.into());
+        }
+        Ok(DecodedTranscript {
+            text: segments
+                .iter()
+                .map(|segment| segment.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            language: language.unwrap_or_else(|| "und".to_owned()),
+            source_language: None,
             segments,
         })
     }
@@ -559,7 +630,7 @@ impl WhisperEngine {
     }
 }
 
-impl WhisperEngine {
+impl LocalEngine {
     /// With "Auto", the most likely of the user's own languages. One language
     /// needs no detection; several are compared with Whisper's language
     /// probabilities before decoding the first segment.
@@ -706,7 +777,7 @@ mod tests {
     use rust_protocol::{SessionId, SpeechOutputMode};
 
     use super::{
-        LONG_DICTATION_SAMPLES, WhisperEngine, choose_user_language, inference_threads,
+        LONG_DICTATION_SAMPLES, LocalEngine, choose_user_language, inference_threads,
         normalize_transcript, ranked_language_candidates, source_sample_at_timestamp,
         supports_direct_translation, whisper_decode_policy,
     };
@@ -861,7 +932,7 @@ mod tests {
 
     #[test]
     fn releasing_runtime_preserves_the_configured_language() {
-        let mut engine = WhisperEngine::new();
+        let mut engine = LocalEngine::new();
         engine.set_language(Some("ru-RU"));
 
         engine.release_runtime();

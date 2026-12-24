@@ -453,7 +453,7 @@ fn handle_request(
                         catalog_id: model.id.clone(),
                         display_name: model.display_name.clone(),
                         description: model.description.clone(),
-                        size_bytes: model.artifact.bytes,
+                        size_bytes: model.total_bytes(),
                         installed,
                         selected: model.id == selected_model_id,
                         recommended: model.tier == ModelTier::Recommended,

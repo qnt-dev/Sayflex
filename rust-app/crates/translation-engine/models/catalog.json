@@ -1587,6 +1587,124 @@
         "czech",
         "turkish"
       ]
+    },
+    {
+      "id": "hy-mt3-7b-q4",
+      "display_name": "Hy-MT3 7B · Translation",
+      "description": "Only translates, does not rewrite text. For a discrete GPU.",
+      "tier": "teacher",
+      "license": "Apache-2.0",
+      "recommended_locales": [],
+      "backend": {
+        "kind": "llama_cpp",
+        "model_file": "Hy-MT3-7B-Q4_K_M.gguf",
+        "context_size": 4096,
+        "max_output_tokens": 2048,
+        "prompt": "hy_mt"
+      },
+      "artifacts": [
+        {
+          "relative_path": "Hy-MT3-7B-Q4_K_M.gguf",
+          "url": "https://huggingface.co/tencent/Hy-MT3-7B-GGUF/resolve/4447cb3fa166b0a9b7219fe942a7fa979ac46423/Hy-MT3-7B-Q4_K_M.gguf?download=true",
+          "bytes": 5145531232,
+          "sha256": "e08a5098918c6615e1a84fbe714637237bfdc832e17761bdde4bb65878eb17c9"
+        }
+      ],
+      "languages": [
+        "english",
+        "russian",
+        "ukrainian",
+        "spanish",
+        "portuguese_brazil",
+        "german",
+        "french",
+        "italian",
+        "chinese_simplified",
+        "chinese_traditional",
+        "japanese",
+        "korean",
+        "hindi",
+        "arabic",
+        "polish",
+        "czech",
+        "turkish"
+      ]
+    },
+    {
+      "id": "qingqiu-mt-9b-q4",
+      "display_name": "Qingqiu-MT 9B · Translation",
+      "description": "Only translates: EN, RU, UK, DE, CS, ZH, JA, KO.",
+      "tier": "teacher",
+      "license": "Apache-2.0",
+      "recommended_locales": [],
+      "backend": {
+        "kind": "llama_cpp",
+        "model_file": "Qingqiu-MT-9B.Q4_K_M.gguf",
+        "context_size": 4096,
+        "max_output_tokens": 2048,
+        "prompt": "qingqiu"
+      },
+      "artifacts": [
+        {
+          "relative_path": "Qingqiu-MT-9B.Q4_K_M.gguf",
+          "url": "https://huggingface.co/mradermacher/Qingqiu-MT-9B-GGUF/resolve/f0912f7c759e0da84a5ee0a8e588899b4314ee7d/Qingqiu-MT-9B.Q4_K_M.gguf?download=true",
+          "bytes": 5629109536,
+          "sha256": "2d137cb22d556f316783526603ab049c9be37a0d50e3746417ff17a283a4cc06"
+        }
+      ],
+      "languages": [
+        "english",
+        "russian",
+        "ukrainian",
+        "german",
+        "chinese_simplified",
+        "chinese_traditional",
+        "japanese",
+        "korean",
+        "czech"
+      ]
+    },
+    {
+      "id": "hy-mt3-30b-a3b-q4",
+      "display_name": "Hy-MT3 30B · Translation",
+      "description": "Only translates, slower. Needs about 21 GB of memory.",
+      "tier": "teacher",
+      "license": "Apache-2.0",
+      "recommended_locales": [],
+      "backend": {
+        "kind": "llama_cpp",
+        "model_file": "Hy-MT3-30B-A3B-Q4_K_M.gguf",
+        "context_size": 4096,
+        "max_output_tokens": 2048,
+        "prompt": "hy_mt"
+      },
+      "artifacts": [
+        {
+          "relative_path": "Hy-MT3-30B-A3B-Q4_K_M.gguf",
+          "url": "https://huggingface.co/tencent/Hy-MT3-30B-A3B-GGUF/resolve/f42e8581c94e4d1b2259d6171fa199a7fae56edd/Hy-MT3-30B-A3B-Q4_K_M.gguf?download=true",
+          "bytes": 19502694048,
+          "sha256": "6e301af0e6d374ff16953dd61665c53e2993ef0b439e2d5ee28f1b6f6570bfea"
+        }
+      ],
+      "languages": [
+        "english",
+        "russian",
+        "ukrainian",
+        "spanish",
+        "portuguese_brazil",
+        "german",
+        "french",
+        "italian",
+        "chinese_simplified",
+        "chinese_traditional",
+        "japanese",
+        "korean",
+        "hindi",
+        "arabic",
+        "polish",
+        "czech",
+        "turkish"
+      ]
     }
   ]
 }

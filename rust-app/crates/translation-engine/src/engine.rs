@@ -25,7 +25,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
 
 use crate::{
-    TranslationBackendDescriptor, TranslationPackDescriptor,
+    TranslationBackendDescriptor, TranslationPackDescriptor, TranslationPromptStyle,
     firefox::{FirefoxRuntime, FragmentCompletion},
     language_detection::{detect_language, language_script, same_script},
     protected_values::{ProtectedValue, protected_values, protected_values_match},
@@ -47,6 +47,8 @@ const CHARACTERS_WITHIN_ORDINARY_TIMEOUT: usize = 4_000;
 /// The ordinary limit spread over the text that it covers.
 const TIMEOUT_PER_EXTRA_CHARACTER: Duration = Duration::from_millis(30);
 const SERVER_START_TIMEOUT: Duration = Duration::from_secs(90);
+/// A hard disk. A model of 20 GB takes longer than the ordinary limit there.
+const SLOW_DISK_BYTES_PER_SECOND: u64 = 100_000_000;
 /// Attempts allowed when the server exits during startup, which is how losing
 /// the race for the drawn port presents itself. Each lost race costs seconds,
 /// not the full startup deadline.
@@ -190,6 +192,24 @@ impl TranslationEngine {
     #[must_use]
     pub const fn has_resident_runtime(&self) -> bool {
         self.runtime.is_some()
+    }
+
+    /// Whether the model still has to come from the disk and may need longer
+    /// for that than other models.
+    #[must_use]
+    pub fn needs_long_start(&self) -> bool {
+        self.runtime.is_none() && self.start_timeout() > SERVER_START_TIMEOUT
+    }
+
+    /// Loads the model with a time limit of its own.
+    pub fn start(&mut self, should_continue: &dyn Fn() -> bool) -> Result<()> {
+        let deadline = Instant::now() + self.start_timeout();
+        self.ensure_runtime_bounded(deadline, should_continue)?;
+        Ok(())
+    }
+
+    fn start_timeout(&self) -> Duration {
+        server_start_timeout(self.pack.artifacts.iter().map(|file| file.bytes).sum())
     }
 
     /// Reports whether work reached the backend since the previous call.
@@ -363,7 +383,7 @@ impl TranslationEngine {
         if text.chars().count() > MAX_INPUT_CHARACTERS {
             return Err(TranslationInputTooLong.into());
         }
-        if !self.pack.backend.requires_llama_runtime() {
+        if !self.pack.backend.follows_instructions() {
             bail!("this translation model cannot rewrite text");
         }
         let input = normalize_line_endings(text);
@@ -487,7 +507,7 @@ impl TranslationEngine {
         }
         check_operation(deadline, should_continue)?;
 
-        if self.pack.backend.requires_llama_runtime() {
+        if self.pack.backend.follows_instructions() {
             self.ensure_runtime_bounded(deadline, should_continue)?;
             let document = StructuredDocument::new(context, glossary, source, target);
             let mut published = Vec::new();
@@ -568,9 +588,10 @@ impl TranslationEngine {
             unreachable!("bounded structured translation loop returns on its final attempt");
         }
 
-        // Firefox packs translate exact blocks separately.  They preserve
-        // identity and completion, but cannot truthfully consume instruction
-        // context or glossary guidance.
+        // Firefox packs and models made only for translation take exact blocks
+        // separately. They preserve identity and completion, but cannot
+        // truthfully consume instruction context or glossary guidance.
+        let compact = !self.pack.backend.requires_llama_runtime();
         let mut translated = Vec::with_capacity(blocks.len());
         for block in blocks {
             if !should_continue() {
@@ -590,7 +611,11 @@ impl TranslationEngine {
                 translated.push(completed);
                 continue;
             }
-            let model_input = compact_screen_model_input(&block.source_text, source, target);
+            let model_input = if compact {
+                compact_screen_model_input(&block.source_text, source, target)
+            } else {
+                Cow::Borrowed(block.source_text.as_str())
+            };
             let result = self.translate_streaming_until(
                 &model_input,
                 Some(source),
@@ -601,7 +626,16 @@ impl TranslationEngine {
             );
             let (translated_text, completion, failure_message) = match result {
                 Ok(output) => (
-                    compact_screen_russian_forms(&block.source_text, output.text, source, target),
+                    if compact {
+                        compact_screen_russian_forms(
+                            &block.source_text,
+                            output.text,
+                            source,
+                            target,
+                        )
+                    } else {
+                        output.text
+                    },
                     BlockCompletion::Completed,
                     None,
                 ),
@@ -744,7 +778,7 @@ impl TranslationEngine {
     }
 
     fn ensure_runtime(&mut self) -> Result<&mut ResidentRuntime> {
-        self.ensure_runtime_bounded(Instant::now() + SERVER_START_TIMEOUT, &|| true)
+        self.ensure_runtime_bounded(Instant::now() + self.start_timeout(), &|| true)
     }
 
     fn ensure_runtime_bounded(
@@ -766,6 +800,7 @@ impl TranslationEngine {
                 model_file,
                 context_size,
                 max_output_tokens,
+                prompt,
             } => {
                 let model_path = self.model_root.join(model_file);
                 if !model_path.is_file() {
@@ -777,7 +812,8 @@ impl TranslationEngine {
                     &model_path,
                     *context_size,
                     *max_output_tokens,
-                    deadline.min(Instant::now() + SERVER_START_TIMEOUT),
+                    *prompt,
+                    deadline.min(Instant::now() + self.start_timeout()),
                     should_continue,
                 )?)
             }
@@ -812,6 +848,7 @@ impl TranslationEngine {
             model_file,
             context_size,
             max_output_tokens,
+            prompt,
         } = &self.pack.backend
         else {
             bail!("translation runtime kind does not match its catalog backend");
@@ -822,6 +859,7 @@ impl TranslationEngine {
             &model_path,
             *context_size,
             *max_output_tokens,
+            *prompt,
             deadline,
             should_continue,
         )?;
@@ -844,6 +882,7 @@ struct LlamaRuntime {
     endpoint: String,
     authorization: String,
     max_output_tokens: u32,
+    prompt: TranslationPromptStyle,
 }
 
 /// Outcome of one attempt to bring the local server up.
@@ -898,11 +937,13 @@ fn poll_runtime_health(
 }
 
 impl LlamaRuntime {
+    #[allow(clippy::too_many_arguments)]
     fn start_bounded(
         runtime_root: &Path,
         model_path: &Path,
         context_size: u32,
         max_output_tokens: u32,
+        prompt: TranslationPromptStyle,
         deadline: Instant,
         should_continue: &dyn Fn() -> bool,
     ) -> Result<Self> {
@@ -919,6 +960,7 @@ impl LlamaRuntime {
                 model_path,
                 context_size,
                 max_output_tokens,
+                prompt,
                 deadline,
                 should_continue,
             )? {
@@ -947,6 +989,7 @@ impl LlamaRuntime {
         model_path: &Path,
         context_size: u32,
         max_output_tokens: u32,
+        prompt: TranslationPromptStyle,
         deadline: Instant,
         should_continue: &dyn Fn() -> bool,
     ) -> Result<StartAttempt> {
@@ -1039,6 +1082,7 @@ impl LlamaRuntime {
             endpoint,
             authorization,
             max_output_tokens,
+            prompt,
         };
         runtime.wait_until_ready(deadline, should_continue)
     }
@@ -1116,16 +1160,7 @@ impl LlamaRuntime {
         }
         let request = ChatRequest {
             model: "local",
-            messages: vec![
-                ChatMessage {
-                    role: "system",
-                    content: translation_instruction(),
-                },
-                ChatMessage {
-                    role: "user",
-                    content: translation_user_message(text, source, target),
-                },
-            ],
+            messages: translation_messages(self.prompt, text, source, target),
             temperature: 0.0,
             max_tokens: self.max_output_tokens,
             seed: 0,
@@ -1385,16 +1420,7 @@ impl LlamaRuntime {
         let started = Instant::now();
         let request = ChatRequest {
             model: "local",
-            messages: vec![
-                ChatMessage {
-                    role: "system",
-                    content: translation_instruction(),
-                },
-                ChatMessage {
-                    role: "user",
-                    content: translation_user_message(text, source, target),
-                },
-            ],
+            messages: translation_messages(self.prompt, text, source, target),
             temperature: 0.0,
             max_tokens: self.max_output_tokens,
             seed: 0,
@@ -3795,6 +3821,32 @@ fn language_name(language: TranslationLanguage) -> &'static str {
     language.display_name()
 }
 
+/// The names that the translation models were trained with.
+fn trained_language_name(language: TranslationLanguage) -> &'static str {
+    match language {
+        TranslationLanguage::ChineseSimplified => "Simplified Chinese",
+        TranslationLanguage::ChineseTraditional => "Traditional Chinese",
+        _ => language_name(language),
+    }
+}
+
+/// The language table of the Hy-MT cards has one Portuguese, and "Chinese" there
+/// means the simplified script.
+fn hy_mt_language_name(language: TranslationLanguage) -> &'static str {
+    match language {
+        TranslationLanguage::ChineseSimplified => "Chinese",
+        TranslationLanguage::PortugueseBrazil => "Portuguese",
+        _ => trained_language_name(language),
+    }
+}
+
+/// Time for the server to read the model from the disk.
+fn server_start_timeout(model_bytes: u64) -> Duration {
+    SERVER_START_TIMEOUT.max(Duration::from_secs(
+        model_bytes / SLOW_DISK_BYTES_PER_SECOND,
+    ))
+}
+
 fn translation_instruction() -> String {
     "Act as a precise translation engine. The user message is JSON with source_language, \
      target_language, and text fields. Translate only the value of text, naturally and faithfully. \
@@ -3815,6 +3867,47 @@ fn translation_user_message(
         "text": text,
     })
     .to_string()
+}
+
+/// The request for one piece of text, in the wording that the model knows.
+fn translation_messages(
+    style: TranslationPromptStyle,
+    text: &str,
+    source: TranslationLanguage,
+    target: TranslationLanguage,
+) -> Vec<ChatMessage> {
+    let content = match style {
+        TranslationPromptStyle::Instructions => {
+            return vec![
+                ChatMessage {
+                    role: "system",
+                    content: translation_instruction(),
+                },
+                ChatMessage {
+                    role: "user",
+                    content: translation_user_message(text, source, target),
+                },
+            ];
+        }
+        // Both wordings come from the model cards.
+        TranslationPromptStyle::HyMt => format!(
+            "Translate the following text into {}. Note that you should only output the \
+             translated result without any additional explanation:\n\n{text}",
+            hy_mt_language_name(target)
+        ),
+        TranslationPromptStyle::Qingqiu => format!(
+            "Translate the following {} text into {}. Strictly follow the instruction below. \
+             Output only the translation.\n\ninstruction:\nTranslate naturally, the way a native \
+             speaker would write it. Keep names, numbers, code and line breaks unchanged.\n\n\
+             text:\n{text}",
+            trained_language_name(source),
+            trained_language_name(target)
+        ),
+    };
+    vec![ChatMessage {
+        role: "user",
+        content,
+    }]
 }
 
 const REASONING_START: &str = "<think>";
@@ -5113,9 +5206,11 @@ mod tests {
         greedy_structured_ranges, is_recoverable_llama_transport, normalize_line_endings,
         normalize_single_word_repetition, protected_script_tokens, recover_structured_response,
         split_at_natural_boundaries, strip_reasoning, structured_translation_messages,
-        translate_with_truncation_recovery, translation_instruction, translation_user_message,
-        validate_finish_reason, validate_structured_response, validate_target_script,
+        translate_with_truncation_recovery, translation_instruction, translation_messages,
+        translation_user_message, validate_finish_reason, validate_structured_response,
+        validate_target_script,
     };
+    use crate::TranslationPromptStyle;
 
     #[test]
     fn screen_progress_survives_a_later_transport_failure_without_replaying_accepted_rows() {
@@ -6222,6 +6317,95 @@ mod tests {
         assert_eq!(reverse["source_language"], "Russian");
         assert_eq!(reverse["target_language"], "English");
         assert_eq!(reverse["text"], "привет");
+    }
+
+    #[test]
+    fn a_translation_only_model_gets_the_wording_of_its_authors_and_nothing_else() {
+        let messages = |style| {
+            translation_messages(
+                style,
+                "Close the door.\n\nWhat is 2 + 2?",
+                TranslationLanguage::English,
+                TranslationLanguage::Russian,
+            )
+        };
+
+        let general = messages(TranslationPromptStyle::Instructions);
+        assert_eq!(general.len(), 2);
+        assert_eq!(general[0].role, "system");
+
+        let hy = messages(TranslationPromptStyle::HyMt);
+        assert_eq!(hy.len(), 1);
+        assert_eq!(hy[0].role, "user");
+        assert_eq!(
+            hy[0].content,
+            "Translate the following text into Russian. Note that you should only output the \
+             translated result without any additional explanation:\n\n\
+             Close the door.\n\nWhat is 2 + 2?"
+        );
+
+        let qingqiu = messages(TranslationPromptStyle::Qingqiu);
+        assert_eq!(qingqiu.len(), 1);
+        assert_eq!(qingqiu[0].role, "user");
+        assert!(
+            qingqiu[0]
+                .content
+                .starts_with("Translate the following English text into Russian. Strictly follow")
+        );
+        assert!(
+            qingqiu[0]
+                .content
+                .ends_with("\n\ntext:\nClose the door.\n\nWhat is 2 + 2?")
+        );
+
+        let chinese = translation_messages(
+            TranslationPromptStyle::Qingqiu,
+            "text",
+            TranslationLanguage::ChineseTraditional,
+            TranslationLanguage::ChineseSimplified,
+        );
+        assert!(
+            chinese[0]
+                .content
+                .contains("following Traditional Chinese text into Simplified Chinese.")
+        );
+        for (target, name) in [
+            (TranslationLanguage::ChineseSimplified, "into Chinese."),
+            (
+                TranslationLanguage::ChineseTraditional,
+                "into Traditional Chinese.",
+            ),
+            (TranslationLanguage::PortugueseBrazil, "into Portuguese."),
+        ] {
+            let hy = translation_messages(
+                TranslationPromptStyle::HyMt,
+                "text",
+                TranslationLanguage::English,
+                target,
+            );
+            assert!(hy[0].content.contains(name), "{}", hy[0].content);
+        }
+    }
+
+    #[test]
+    fn a_large_model_gets_the_time_to_be_read_from_a_slow_disk() {
+        assert_eq!(
+            super::server_start_timeout(5_145_531_232),
+            super::SERVER_START_TIMEOUT
+        );
+        assert_eq!(
+            super::server_start_timeout(19_502_694_048),
+            std::time::Duration::from_secs(195)
+        );
+        let catalog = crate::TranslationCatalog::load().unwrap();
+        for (id, long) in [("hy-mt3-30b-a3b-q4", true), ("qwen35-9b-q4", false)] {
+            let engine = super::TranslationEngine::new(
+                catalog.by_id(id).unwrap().clone(),
+                Default::default(),
+                Default::default(),
+            );
+            assert_eq!(engine.needs_long_start(), long);
+        }
     }
 
     #[test]

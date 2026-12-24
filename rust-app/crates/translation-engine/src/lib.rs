@@ -8,7 +8,7 @@ mod rewrite;
 
 pub use catalog::{
     FirefoxDirectionDescriptor, TranslationBackendDescriptor, TranslationCatalog,
-    TranslationCatalogError, TranslationPackDescriptor,
+    TranslationCatalogError, TranslationPackDescriptor, TranslationPromptStyle,
 };
 pub use compact_screen_lexicon::compact_screen_appraisal_candidate;
 pub use engine::{
