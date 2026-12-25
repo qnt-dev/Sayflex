@@ -45,7 +45,9 @@ same-user threat model, are documented in [`SECURITY.md`](SECURITY.md).
   or failed recording does not hide the newest successfully completed text.
 - `Ctrl + Alt + R` turns the selected text, or the last dictation when nothing
   is selected, into clear written text and puts it in the same place. A local
-  Qwen model does this; the text never leaves the computer. If the selection
+  Qwen model does this and the text stays on the computer, unless a cloud
+  language model has been switched on with your own key in Settings →
+  Providers. If the selection
   changed in the meantime, a notice offers the result with Insert and Copy.
 - `Ctrl + Alt + K` captures selected text and offers explicit RU/EN keyboard
   layout candidates. Ordinary text is never changed automatically.

@@ -7,6 +7,9 @@
 use rust_protocol::TranslationLanguage;
 
 use crate::{
+    engine::{
+        MAX_INPUT_CHARACTERS, TranslationInputTooLong, normalize_line_endings, with_line_endings_of,
+    },
     language_detection::{detect_language, reliable_latin_language, same_script},
     protected_values::protected_literals,
 };
@@ -411,9 +414,57 @@ pub(crate) fn acceptable(source: &str, rewritten: &str) -> bool {
         && !has_a_label(source, rewritten)
 }
 
+/// The chat messages, as `(role, content)`, that ask a cloud model to rewrite
+/// the whole text at once. The local model gets the same instruction.
+///
+/// # Errors
+/// A text above the limit of the local model is refused here too.
+pub fn rewrite_messages(
+    text: &str,
+) -> Result<Vec<(&'static str, String)>, TranslationInputTooLong> {
+    if text.chars().count() > MAX_INPUT_CHARACTERS {
+        return Err(TranslationInputTooLong);
+    }
+    let text = normalize_line_endings(text);
+    let text = text.trim();
+    Ok(messages(text, certain_language(text)))
+}
+
+/// The text to put in the place of `source`, or `None` when the answer of a
+/// cloud model is not a rewrite of it. The white space around the text and its
+/// line endings stay as they were.
+#[must_use]
+pub fn rewrite_from_answer(source: &str, answer: &str) -> Option<String> {
+    let normalized = normalize_line_endings(source);
+    let body = normalized.trim();
+    let rewritten = unwrapped(body, &normalize_line_endings(answer));
+    let paragraphs = |text: &str| {
+        text.split("\n\n")
+            .map(str::trim)
+            .filter(|paragraph| !paragraph.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let (before, after) = (paragraphs(body), paragraphs(&rewritten));
+    // One paragraph that lost its link or became an answer is hard to see in
+    // the whole text.
+    let matches = if before.len() == after.len() {
+        before.iter().zip(&after).all(|(a, b)| acceptable(a, b))
+    } else {
+        acceptable(body, &rewritten)
+    };
+    if !matches {
+        return None;
+    }
+    let start = normalized.len() - normalized.trim_start().len();
+    let end = normalized.trim_end().len();
+    let text = format!("{}{rewritten}{}", &normalized[..start], &normalized[end..]);
+    Some(with_line_endings_of(source, text))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{acceptable, certain_language, messages};
+    use super::{acceptable, certain_language, messages, rewrite_from_answer, rewrite_messages};
     use rust_protocol::TranslationLanguage;
 
     #[test]
@@ -594,6 +645,53 @@ mod tests {
             unwrapped("say yes or no", "\"Yes\" or \"no\""),
             "\"Yes\" or \"no\""
         );
+    }
+
+    #[test]
+    fn a_cloud_answer_keeps_the_place_of_the_text() {
+        assert_eq!(
+            rewrite_from_answer(
+                "  ну эээ давай завтра\r\n\r\nну а сегодня это самое отдыхаем\r\n",
+                "Давай завтра.\n\nА сегодня отдыхаем.\n"
+            )
+            .as_deref(),
+            Some("  Давай завтра.\r\n\r\nА сегодня отдыхаем.\r\n")
+        );
+        assert_eq!(
+            rewrite_from_answer("um hello there", "\"Hello there.\"").as_deref(),
+            Some("Hello there.")
+        );
+    }
+
+    #[test]
+    fn a_cloud_answer_is_checked_paragraph_by_paragraph() {
+        let source = "please look at https://example.com/page and tell me what you think\n\n\
+                      and uh the second one is https://example.com/other okay";
+        assert!(
+            rewrite_from_answer(
+                source,
+                "Please look at https://example.com/page and tell me what you think.\n\n\
+                 The second one is https://example.com/other."
+            )
+            .is_some()
+        );
+        assert_eq!(
+            rewrite_from_answer(
+                source,
+                "Please look at https://example.com/page and tell me what you think.\n\n\
+                 The second one is okay."
+            ),
+            None
+        );
+        assert_eq!(rewrite_from_answer("как дела", "У меня всё хорошо!"), None);
+    }
+
+    #[test]
+    fn a_cloud_request_carries_the_whole_text_once() {
+        let request = rewrite_messages(" ну вот\r\n\r\nтак \n").unwrap();
+        assert_eq!(request[0].0, "system");
+        assert!(request.last().unwrap().1.contains(r"ну вот\n\nтак"));
+        assert!(rewrite_messages(&"а".repeat(32_001)).is_err());
     }
 
     #[test]

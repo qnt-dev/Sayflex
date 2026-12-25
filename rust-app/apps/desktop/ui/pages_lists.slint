@@ -148,7 +148,11 @@ export component ProvidersPage inherits VerticalLayout {
     in-out property <string> problem;
     in-out property <string> draft-secret;
     in-out property <string> draft-extra;
+    in-out property <string> draft-model;
     in property <bool> draft-busy: false;
+    /// The models that the service of the open form offers.
+    in property <[MenuOption]> models;
+    in property <bool> models-loading: false;
     callback toggle-provider(int);
     callback move-provider(int, int);
     callback use-provider-only(int);
@@ -156,16 +160,23 @@ export component ProvidersPage inherits VerticalLayout {
     callback save-provider(string, string, string);
     callback edit-provider(string);
     callback update-provider-draft(string, string, string);
+    callback update-provider-model(string, string);
+    callback load-provider-models(string);
     callback discard-provider-draft(string);
     /// Deleting a stored key stays its own command, asked for in place.
     callback forget-provider-key(string);
+
+    // A form that closes can leave the list scrolled past its own end, with the
+    // row it belonged to out of sight.
+    property <bool> form-closed: false;
+    changed editing => { root.form-closed = root.editing == ""; }
 
     spacing: 0px;
 
     ListHead {
         index: "07 / 13";
         title: @tr("Provider order");
-        lede: @tr("Speech and text use separate provider lists. The first enabled provider is tried first; failed services move down. Make one provider exclusive, or place a cloud service above This computer to keep a local fallback.");
+        lede: @tr("Dictation, translation and rewriting have separate provider lists. The first enabled provider is asked first; if it fails, the next one is asked. Make one provider exclusive, or place a cloud service above This computer to keep a local fallback.");
         claim: root.claim;
         claim-signal: root.audio-leaves-device;
     }
@@ -189,17 +200,25 @@ export component ProvidersPage inherits VerticalLayout {
             // a strip of the list's width for itself whether it is showing or
             // not, which is what pushed the rail in off the window's edge.
             vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+            changed viewport-height => {
+                if (root.form-closed) {
+                    root.form-closed = false;
+                    self.viewport-y = max(self.viewport-y, min(0px, self.height - self.viewport-height));
+                }
+            }
 
             for row[index] in root.rows : VerticalLayout {
                 width: list.width;
                 spacing: 0px;
 
-                // Speech and text are two separate orders with separate keys and
-                // separate allowances, drawn as one list so they scroll together.
+                // Three separate orders with separate keys and separate
+                // allowances, drawn as one list so they scroll together.
                 if index == 0 || root.rows[index - 1].section != row.section : GroupLabel {
                     text: row.section == "SPEECH"
                         ? @tr("SPEECH — WHAT TRANSCRIBES A RECORDING")
-                        : @tr("TEXT — WHAT TRANSLATES A SELECTION");
+                        : row.section == "TEXT"
+                            ? @tr("TEXT — WHAT TRANSLATES A SELECTION")
+                            : @tr("REWRITING — WHAT TURNS TEXT INTO CLEAR WRITING");
                     // One height for every heading. A height that varied with the
                     // row's index made the list's own estimate of how tall an item
                     // is wrong, and the first heading was scrolled out of sight
@@ -240,6 +259,7 @@ export component ProvidersPage inherits VerticalLayout {
 
                     RowAction {
                         label: row.id == "speech:local" || row.id == "text:local"
+                            || row.id == "rewrite:local"
                             ? @tr("Locally")
                             : @tr("Only this service");
                         enabled: !row.needs-key || row.key-hint != "";
@@ -247,8 +267,12 @@ export component ProvidersPage inherits VerticalLayout {
                         clicked => { root.use-provider-only(index); }
                     }
 
-                    if row.needs-key : RowAction {
-                        label: row.key-hint == "" ? @tr("Add key") : @tr("Replace key");
+                    // The form of a rewriting service also holds the model, so it
+                    // is more than a place for a key.
+                    if row.needs-key || (row.section == "REWRITE" && row.id != "rewrite:local") : RowAction {
+                        label: row.needs-key && row.key-hint == ""
+                            ? @tr("Add key")
+                            : row.section == "REWRITE" ? @tr("Set up") : @tr("Replace key");
                         clicked => {
                             if (root.editing == row.id) {
                                 root.discard-provider-draft(row.id);
@@ -271,16 +295,27 @@ export component ProvidersPage inherits VerticalLayout {
                         padding-top: 4px;
                         spacing: 9px;
 
-                        GroupLabel { text: row.key-hint == "" ? @tr("API KEY") : @tr("REPLACE THE KEY"); }
+                        GroupLabel {
+                            text: row.key-hint == "" || row.section == "REWRITE"
+                                ? @tr("API KEY")
+                                : @tr("REPLACE THE KEY");
+                        }
                         key := Field {
                             width: 340px;
-                            placeholder: @tr("Paste the key");
+                            placeholder: row.section == "REWRITE" && row.key-hint != ""
+                                ? @tr("Leave empty to keep the stored key")
+                                : @tr("Paste the key");
                             masked: true;
                             read-only: root.draft-busy;
                             value <=> root.draft-secret;
                             edited(value) => {
                                 root.update-provider-draft(row.id, value, root.draft-extra);
                             }
+                        }
+                        // Beside the key: below it come fields that are not secret.
+                        FieldNote {
+                            width: 460px;
+                            text: @tr("Stored encrypted with Windows DPAPI, in its own file and never in settings.json. Once saved it is never shown again — only the last four characters.");
                         }
 
                         if row.field-label != "" : GroupLabel { text: row.field-label; }
@@ -296,7 +331,7 @@ export component ProvidersPage inherits VerticalLayout {
                             // the stable identity used for behavior.
                             placeholder: row.id == "speech:custom"
                                 ? "https://speech.example.com/v1"
-                                : "";
+                                : row.id == "rewrite:custom" ? "https://openrouter.ai/api/v1" : "";
                             read-only: root.draft-busy;
                             value <=> root.draft-extra;
                             edited(value) => {
@@ -304,9 +339,49 @@ export component ProvidersPage inherits VerticalLayout {
                             }
                         }
 
-                        FieldNote {
+                        if row.id == "rewrite:custom" : FieldNote {
                             width: 460px;
-                            text: @tr("Stored encrypted with Windows DPAPI, in its own file and never in settings.json. Once saved it is never shown again — only the last four characters.");
+                            text: @tr("A program on this computer, such as Ollama or LM Studio, needs no key.");
+                        }
+
+                        if row.section == "REWRITE" : GroupLabel { text: @tr("LANGUAGE MODEL"); }
+                        if row.section == "REWRITE" : HorizontalLayout {
+                            spacing: 9px;
+                            alignment: start;
+                            Field {
+                                width: 340px;
+                                name: @tr("LANGUAGE MODEL");
+                                placeholder: @tr("Name of the model");
+                                read-only: root.draft-busy;
+                                value <=> root.draft-model;
+                                edited(value) => { root.update-provider-model(row.id, value); }
+                            }
+                            if root.models.length == 0 : VerticalLayout {
+                                alignment: center;
+                                RowAction {
+                                    label: root.models-loading ? @tr("Loading…") : @tr("Show models");
+                                    enabled: !root.models-loading && !root.draft-busy;
+                                    clicked => { root.load-provider-models(row.id); }
+                                }
+                            }
+                            if root.models.length > 0 : MenuButton {
+                                compact: true;
+                                label: @tr("Choose a model");
+                                text: @tr("Choose a model");
+                                value: root.draft-model;
+                                options: root.models;
+                                menu-enabled: !root.draft-busy;
+                                max-panel-height: 268px;
+                                panel-min-width: 320px;
+                                chosen(model) => {
+                                    root.draft-model = model;
+                                    root.update-provider-model(row.id, model);
+                                }
+                            }
+                        }
+                        if row.section == "REWRITE" : FieldNote {
+                            width: 460px;
+                            text: @tr("When the service is on, the text you rewrite is sent to it. Your account with the service pays.");
                         }
 
                         if root.problem != "" && root.problem-for == row.id : FieldNote {

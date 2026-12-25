@@ -4,9 +4,9 @@ SayFlex is designed as a local desktop utility. Audio capture, speech
 recognition, layout conversion, and installed translation-model inference run
 on the user's machine, and that is what a fresh installation does.
 
-## Two kinds of content can be sent to a network service, and neither is by default
+## Speech and text can be sent to a network service, and neither is by default
 
-Settings holds two separate ordered lists of providers, and each is its own
+Settings holds three separate ordered lists of providers, and each is its own
 decision:
 
 - **Speech.** A recording can be transcribed by Groq, Cloudflare Workers AI,
@@ -15,13 +15,20 @@ decision:
 - **Text.** A selection or locally recognized screen-text block can be
   translated by DeepL or Azure Translator instead of by the engine on this
   machine. Screen pixels are not sent to these providers.
+- **Rewriting.** The selected text or the last dictation can be rewritten by a
+  language model of OpenAI, Anthropic, Google or an OpenAI-compatible service
+  of your choice instead of by the model on this machine. Only `Ctrl+Alt+R`
+  sends it. Requests to OpenAI ask it not to store the response. How long a
+  service keeps a text, and whether people may read it or it is used for
+  training, is up to the terms of your account there. Free Google accounts, for
+  example, allow more than paid ones.
 
 They are deliberately not one list and not one switch. A key for Azure
 Translator is not a key for Azure Speech, the free allowances are counted
 separately, and somebody willing to send a few seconds of audio to a service is
 not thereby willing to send the contents of their documents.
 
-Every cloud row in both lists starts switched off and stays off until the user
+Every cloud row in the three lists starts switched off and stays off until the user
 supplies a key. The local engine starts enabled as a row in each list, and the
 walk stops the moment it reaches an enabled one — so anything placed below it
 is never asked.
@@ -32,7 +39,12 @@ them.
 Keys are encrypted with Windows DPAPI in the current user's scope, kept in their
 own file rather than in `settings.json`, and never shown again after they are
 saved: a row displays only the last four characters. A custom speech endpoint
-must be HTTPS, because the key and the audio travel in the same request. Any key
+must be HTTPS, because the key and the audio travel in the same request. A
+custom rewriting address must be HTTPS as well, except for a program on this
+computer, which also needs no key. A key is stored together with the address and
+never sent to another one: a changed address needs the key again, and redirects
+are not followed. Opening the settings of a rewriting service, or saving them,
+asks it for its list of models. That request carries the key and no text. Any key
 a service echoes back in an error is removed before that error reaches the log.
 
 ## Data handling

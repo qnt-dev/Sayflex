@@ -32,7 +32,7 @@ use crate::{
     rewrite,
 };
 
-const MAX_INPUT_CHARACTERS: usize = 32_000;
+pub(crate) const MAX_INPUT_CHARACTERS: usize = 32_000;
 const MAX_SOURCE_TOKENS_PER_REQUEST: usize = 1_200;
 // Qwen uses byte-fallback tokenization with special tokens disabled for this
 // endpoint. Staying below this conservative UTF-8 byte bound therefore cannot
@@ -402,13 +402,9 @@ impl TranslationEngine {
                     restarted = true;
                     self.runtime = None;
                 }
-                // The text goes back into a field that counts line breaks its
-                // own way.
-                Ok(rewritten) if text.contains("\r\n") => {
-                    return Ok(rewritten.replace('\n', "\r\n"));
+                result => {
+                    return result.map(|rewritten| with_line_endings_of(text, rewritten));
                 }
-                Ok(rewritten) if text.contains('\r') => return Ok(rewritten.replace('\n', "\r")),
-                result => return result,
             }
         }
     }
@@ -4235,7 +4231,18 @@ fn normalize_single_word_repetition(source: &str, translated: &str) -> String {
     normalized
 }
 
-fn normalize_line_endings(text: &str) -> Cow<'_, str> {
+/// The text goes back into a field that counts line breaks its own way.
+pub(crate) fn with_line_endings_of(source: &str, text: String) -> String {
+    if source.contains("\r\n") {
+        text.replace('\n', "\r\n")
+    } else if source.contains('\r') {
+        text.replace('\n', "\r")
+    } else {
+        text
+    }
+}
+
+pub(crate) fn normalize_line_endings(text: &str) -> Cow<'_, str> {
     if !text.contains('\r') {
         return Cow::Borrowed(text);
     }

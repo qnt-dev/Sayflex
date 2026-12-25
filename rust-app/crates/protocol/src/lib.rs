@@ -27,7 +27,7 @@ use uuid::Uuid;
 /// happily. A desktop and a worker from those two builds would have agreed they
 /// understood each other and then quietly disagreed about where a translation
 /// came from.
-pub const PROTOCOL_VERSION: u32 = 46;
+pub const PROTOCOL_VERSION: u32 = 47;
 /// Source identity injected by the release builder. Development builds say so
 /// explicitly instead of pretending to belong to an arbitrary checkout.
 pub const BUILD_COMMIT: &str = match option_env!("SAYFLEX_BUILD_COMMIT") {
@@ -354,6 +354,36 @@ pub struct TranslationProviderStatus {
     pub has_credential: bool,
     #[serde(default)]
     pub credential_hint: Option<String>,
+}
+
+/// One row of the user's ordered list of services that rewrite text.
+///
+/// Its own list with its own keys: these are language models, and none of them
+/// is a speech or translation service of the other two lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewriteProviderEntry {
+    pub id: String,
+    pub enabled: bool,
+    /// `None` means the model that this version suggests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The base address of the user's own OpenAI-compatible service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+}
+
+/// What the worker knows about one rewriting service. The desktop owns the
+/// order and the switches, so they do not come back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewriteProviderStatus {
+    pub id: String,
+    pub has_credential: bool,
+    /// The masked end of the stored key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_hint: Option<String>,
+    /// How the last request failed. `None` after a success or a new key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<TranslationFailureKind>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1622,8 +1652,9 @@ pub enum TranslationWorkerCommand {
         target_language: Option<TranslationLanguage>,
         language_policy: TranslationLanguagePolicy,
     },
-    /// Rewrites dictated text in its own language with a local model. The text
-    /// never goes to a translation service and is not kept in the history.
+    /// Rewrites dictated text in its own language. The text goes to the first
+    /// usable row of `SetRewriteProviders`, never to a translation service, and
+    /// is not kept in the history.
     Rewrite {
         request_id: RequestId,
         text: String,
@@ -1676,6 +1707,30 @@ pub enum TranslationWorkerCommand {
         secret: Option<String>,
     },
     GetTranslationProviders,
+    /// Replaces the ordered list of rewriting services. Answered with
+    /// `RewriteProviders`.
+    SetRewriteProviders {
+        providers: Vec<RewriteProviderEntry>,
+    },
+    /// Stores the key of one rewriting service, or clears it with `None`. The
+    /// key of an own server is only used for `endpoint`.
+    SetRewriteProviderCredential {
+        operation_id: RequestId,
+        provider_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        endpoint: Option<String>,
+        secret: Option<String>,
+    },
+    /// Asks a rewriting service which models the key can use. Without `secret`
+    /// the stored key is used.
+    ListRewriteModels {
+        operation_id: RequestId,
+        provider_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        endpoint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secret: Option<String>,
+    },
     GetHistory {
         limit: usize,
     },
@@ -1994,10 +2049,25 @@ pub enum TranslationWorkerEvent {
         request_id: RequestId,
         failure: TranslationFailureReport,
     },
+    /// The keys and the last failures of the rewriting services.
+    RewriteProviders {
+        statuses: Vec<RewriteProviderStatus>,
+    },
+    /// The answer to `ListRewriteModels`. `failure` says why the list is empty.
+    RewriteModels {
+        operation_id: RequestId,
+        provider_id: String,
+        models: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<TranslationFailureKind>,
+    },
     /// The answer to `Rewrite`.
     Rewritten {
         request_id: RequestId,
         text: String,
+        /// The service that rewrote the text. `None` for the local model.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_id: Option<String>,
         processing_duration_ms: u64,
     },
     Failed {
@@ -3064,6 +3134,8 @@ pub fn translation_event_name(event: &TranslationWorkerEvent) -> &'static str {
         TranslationWorkerEvent::TranslationProviders { .. } => "translation_providers",
         TranslationWorkerEvent::CredentialSaved { .. } => "credential_saved",
         TranslationWorkerEvent::RequestFailed { .. } => "request_failed",
+        TranslationWorkerEvent::RewriteProviders { .. } => "rewrite_providers",
+        TranslationWorkerEvent::RewriteModels { .. } => "rewrite_models",
         TranslationWorkerEvent::Rewritten { .. } => "rewritten",
         TranslationWorkerEvent::Failed { .. } => "failed",
     }
@@ -3239,8 +3311,8 @@ mod wire_schema_tests {
     #[test]
     fn the_wire_shape_belongs_to_this_version() {
         assert_eq!(
-            PROTOCOL_VERSION, 46,
-            "the wire schema below belongs to protocol 46: if a shape \
+            PROTOCOL_VERSION, 47,
+            "the wire schema below belongs to protocol 47: if a shape \
              changes, this number changes with it"
         );
     }
@@ -4053,6 +4125,26 @@ mod complete_wire_schema_tests {
                 secret: Some("secret".to_owned()),
             },
             TranslationWorkerCommand::GetTranslationProviders,
+            TranslationWorkerCommand::SetRewriteProviders {
+                providers: vec![RewriteProviderEntry {
+                    id: "provider".to_owned(),
+                    enabled: true,
+                    model: Some("model".to_owned()),
+                    endpoint: Some("https://example.com/v1".to_owned()),
+                }],
+            },
+            TranslationWorkerCommand::SetRewriteProviderCredential {
+                operation_id: request_id,
+                provider_id: "provider".to_owned(),
+                endpoint: Some("https://example.com/v1".to_owned()),
+                secret: Some("secret".to_owned()),
+            },
+            TranslationWorkerCommand::ListRewriteModels {
+                operation_id: request_id,
+                provider_id: "provider".to_owned(),
+                endpoint: Some("https://example.com/v1".to_owned()),
+                secret: Some("secret".to_owned()),
+            },
             TranslationWorkerCommand::GetHistory { limit: 1 },
             TranslationWorkerCommand::SetHistoryEnabled { enabled: true },
             TranslationWorkerCommand::ClearHistory,
@@ -4212,7 +4304,22 @@ mod complete_wire_schema_tests {
             TranslationWorkerEvent::Rewritten {
                 request_id,
                 text: "text".to_owned(),
+                provider_id: Some("provider".to_owned()),
                 processing_duration_ms: 1,
+            },
+            TranslationWorkerEvent::RewriteProviders {
+                statuses: vec![RewriteProviderStatus {
+                    id: "provider".to_owned(),
+                    has_credential: true,
+                    credential_hint: Some("hint".to_owned()),
+                    failure: Some(TranslationFailureKind::Credential),
+                }],
+            },
+            TranslationWorkerEvent::RewriteModels {
+                operation_id: request_id,
+                provider_id: "provider".to_owned(),
+                models: vec!["model".to_owned()],
+                failure: Some(TranslationFailureKind::Credential),
             },
             TranslationWorkerEvent::History {
                 entries: vec![TranslationHistoryEntry {
@@ -4506,7 +4613,9 @@ mod complete_wire_schema_tests {
         TranslationWorkerCommand::GetTranslationProviders => 14, TranslationWorkerCommand::GetHistory { .. } => 15,
         TranslationWorkerCommand::SetHistoryEnabled { .. } => 16, TranslationWorkerCommand::ClearHistory => 17,
         TranslationWorkerCommand::UnloadLocalModel => 18, TranslationWorkerCommand::Shutdown => 19,
-        TranslationWorkerCommand::Rewrite { .. } => 20
+        TranslationWorkerCommand::Rewrite { .. } => 20, TranslationWorkerCommand::SetRewriteProviders { .. } => 21,
+        TranslationWorkerCommand::SetRewriteProviderCredential { .. } => 22,
+        TranslationWorkerCommand::ListRewriteModels { .. } => 23
     );
     index_fn!(translation_event_index, TranslationWorkerEvent,
         TranslationWorkerEvent::Ready { .. } => 0, TranslationWorkerEvent::ModelDownloadProgress { .. } => 1,
@@ -4522,7 +4631,8 @@ mod complete_wire_schema_tests {
         TranslationWorkerEvent::Failed { .. } => 20, TranslationWorkerEvent::HistoryCleared { .. } => 21,
         TranslationWorkerEvent::ModelPreparationStarted { .. } => 22,
         TranslationWorkerEvent::ModelPreparationFinished { .. } => 23,
-        TranslationWorkerEvent::Rewritten { .. } => 24
+        TranslationWorkerEvent::Rewritten { .. } => 24, TranslationWorkerEvent::RewriteProviders { .. } => 25,
+        TranslationWorkerEvent::RewriteModels { .. } => 26
     );
     index_fn!(speech_command_index, SpeechWorkerCommand,
         SpeechWorkerCommand::Initialize { .. } => 0, SpeechWorkerCommand::Begin { .. } => 1,
@@ -4647,8 +4757,8 @@ mod complete_wire_schema_tests {
         assert_complete(&input_commands, input_command_index, 13);
         assert_complete(&ocr_commands, ocr_command_index, 3);
         assert_complete(&ocr_events, ocr_event_index, 4);
-        assert_complete(&translation_commands, translation_command_index, 21);
-        assert_complete(&translation_events, translation_event_index, 25);
+        assert_complete(&translation_commands, translation_command_index, 24);
+        assert_complete(&translation_events, translation_event_index, 27);
         assert_complete(&speech_commands, speech_command_index, 23);
         assert_complete(&speech_events, speech_event_index, 33);
 
@@ -4716,7 +4826,27 @@ mod complete_wire_schema_tests {
             ),
             (
                 "translation.event.rewritten(",
-                "translation.event.rewritten(processing_duration_ms:number,request_id:string,text:string)",
+                "translation.event.rewritten(processing_duration_ms:number,provider_id:string,request_id:string,text:string)",
+            ),
+            (
+                "translation.command.set_rewrite_providers(",
+                "translation.command.set_rewrite_providers(providers[].enabled:bool,providers[].endpoint:string,providers[].id:string,providers[].model:string)",
+            ),
+            (
+                "translation.command.set_rewrite_provider_credential(",
+                "translation.command.set_rewrite_provider_credential(endpoint:string,operation_id:string,provider_id:string,secret:string)",
+            ),
+            (
+                "translation.command.list_rewrite_models(",
+                "translation.command.list_rewrite_models(endpoint:string,operation_id:string,provider_id:string,secret:string)",
+            ),
+            (
+                "translation.event.rewrite_providers(",
+                "translation.event.rewrite_providers(statuses[].credential_hint:string,statuses[].failure:string,statuses[].has_credential:bool,statuses[].id:string)",
+            ),
+            (
+                "translation.event.rewrite_models(",
+                "translation.event.rewrite_models(failure:string,models[]:string,operation_id:string,provider_id:string)",
             ),
             (
                 "translation.event.model_preparation_started(",

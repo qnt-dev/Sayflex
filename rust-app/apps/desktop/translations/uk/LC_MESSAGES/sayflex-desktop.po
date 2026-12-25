@@ -1082,8 +1082,8 @@ msgstr "Мова"
 msgid "SPEECH — WHAT TRANSCRIBES A RECORDING"
 msgstr "ДИКТУВАННЯ — СЕРВІСИ РОЗПІЗНАВАННЯ МОВЛЕННЯ"
 
-msgid "Speech and text use separate provider lists. The first enabled provider is tried first; failed services move down. Make one provider exclusive, or place a cloud service above This computer to keep a local fallback."
-msgstr "Для мовлення й тексту використовуються окремі списки. Першим викликається верхній увімкнений провайдер; після помилки сервіс переміщується нижче. Можна залишити лише один провайдер або поставити хмарний сервіс вище пункту «Цей комп’ютер», зберігши локальний резерв."
+msgid "Dictation, translation and rewriting have separate provider lists. The first enabled provider is asked first; if it fails, the next one is asked. Make one provider exclusive, or place a cloud service above This computer to keep a local fallback."
+msgstr "Для диктування, перекладу й виправлення тексту є окремі списки. Першим викликається верхній увімкнений провайдер; якщо він не впорався, викликається наступний. Можна залишити лише один провайдер або поставити хмарний сервіс вище пункту «Цей комп’ютер», зберігши локальний резерв."
 
 msgid "Speech backend could not be changed: {error}"
 msgstr "Не вдалося змінити рушій мовлення: {error}"
@@ -2122,8 +2122,8 @@ msgstr "Перший раз довше: модель завантажуєтьс�
 msgid "The text was not changed"
 msgstr "Текст не змінено"
 
-msgid "This needs a Qwen language model on this computer. Your text is not sent anywhere."
-msgstr "Потрібна мовна модель Qwen на цьому комп'ютері. Ваш текст нікуди не надсилається."
+msgid "This needs a language model. Install Qwen on the Models page, or add the key of a cloud service on the Providers page."
+msgstr "Потрібна мовна модель. Установіть Qwen на сторінці «Моделі» або додайте ключ хмарного сервісу на сторінці «Провайдери»."
 
 msgid "Open Models"
 msgstr "Відкрити моделі"
@@ -2379,3 +2379,69 @@ msgstr "Parakeet v3, донавчена Moondream. Ті самі обмежен�
 
 msgid "The chosen speech model did not start. Choose another one on the Models page."
 msgstr "Вибрана модель мовлення не запустилася. Виберіть іншу на сторінці «Моделі»."
+
+msgid "Cloud language model · you choose the model, your account pays"
+msgstr "Хмарна мовна модель · модель обираєте ви, платить ваш обліковий запис"
+
+msgid "Language model"
+msgstr "Мовна модель"
+
+msgid "This address cannot be used. It must start with https://, for example https://openrouter.ai/api/v1. Only a program on this computer may use http://."
+msgstr "Ця адреса не підходить. Вона має починатися з https://, наприклад https://openrouter.ai/api/v1. Адреса http:// дозволена лише для програми на цьому комп'ютері."
+
+msgid "{provider} did not send a list of models. Type the name of the model yourself."
+msgstr "Сервіс {provider} не надіслав список моделей. Введіть назву моделі самі."
+
+msgid "The rewriting order could not be applied: {error}"
+msgstr "Не вдалося застосувати порядок виправлення тексту: {error}"
+
+msgid "{provider} is set up for rewriting."
+msgstr "Сервіс {provider} налаштовано для виправлення тексту."
+
+msgid "{provider} is set up. Switch it on in the list to use it."
+msgstr "Сервіс {provider} налаштовано. Увімкніть його у списку, щоб користуватися ним."
+
+msgid "The text was sent to {provider}."
+msgstr "Текст надіслано до {provider}."
+
+msgid "{provider} returned no text. Try a shorter part or another model."
+msgstr "Сервіс {provider} не повернув текст. Спробуйте коротшу частину або іншу модель."
+
+msgid "Nothing is switched on for rewriting. Switch on a service with a key, or This computer, in Providers."
+msgstr "Для виправлення тексту нічого не ввімкнено. Увімкніть у «Провайдерах» сервіс із ключем або «Цей комп'ютер»."
+
+msgid "REWRITING — WHAT TURNS TEXT INTO CLEAR WRITING"
+msgstr "ВИПРАВЛЕННЯ ТЕКСТУ — МОВНІ МОДЕЛІ"
+
+msgid "Set up"
+msgstr "Налаштувати"
+
+msgid "Leave empty to keep the stored key"
+msgstr "Залиште порожнім, щоб не змінювати ключ"
+
+msgid "LANGUAGE MODEL"
+msgstr "МОВНА МОДЕЛЬ"
+
+msgid "Name of the model"
+msgstr "Назва моделі"
+
+msgid "Loading…"
+msgstr "Завантаження…"
+
+msgid "Show models"
+msgstr "Показати моделі"
+
+msgid "Choose a model"
+msgstr "Вибрати модель"
+
+msgid "When the service is on, the text you rewrite is sent to it. Your account with the service pays."
+msgstr "Коли сервіс увімкнено, текст для виправлення надсилається до нього. Платить ваш обліковий запис у цьому сервісі."
+
+msgid "Any OpenAI-compatible address, such as OpenRouter or Ollama"
+msgstr "Будь-яка адреса, сумісна з OpenAI, наприклад OpenRouter або Ollama"
+
+msgid "The stored key belongs to the earlier address. Enter the key for the new one."
+msgstr "Збережений ключ належить попередній адресі. Введіть ключ для нової."
+
+msgid "A program on this computer, such as Ollama or LM Studio, needs no key."
+msgstr "Програмі на цьому комп'ютері, наприклад Ollama або LM Studio, ключ не потрібен."

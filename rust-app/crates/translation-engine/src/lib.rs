@@ -23,3 +23,4 @@ pub use language_detection::{
     screen_has_english_interface_labels, screen_text_already_in_target,
 };
 pub use protected_values::protected_values_match;
+pub use rewrite::{rewrite_from_answer, rewrite_messages};

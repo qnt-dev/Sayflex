@@ -331,7 +331,7 @@ pub(crate) fn run_settings_preview() -> Result<(), Box<dyn Error>> {
     if compare_scroll {
         scroll_comparison_models::fill(&settings, preview_locale)?;
     }
-    fill_providers(&settings);
+    fill_providers(&settings, preview_locale);
     fill_visuals(&settings);
     fill_history(&settings);
     fill_words(&settings);
@@ -853,12 +853,12 @@ fn fill_models(settings: &SettingsWindow) {
 
 /// A refused key, a service in use, and one below the local engine that the
 /// router will never reach.
-fn fill_providers(settings: &SettingsWindow) {
+fn fill_providers(settings: &SettingsWindow, locale: crate::localization::UiLocale) {
     settings.set_provider_claim("Audio leaves this device for Groq".into());
     settings.set_audio_leaves_device(true);
     settings.set_text_leaves_device(false);
     settings.set_departure_badge("AUDIO LEAVES DEVICE".into());
-    settings.set_provider_rows(ModelRc::new(VecModel::from(vec![
+    let mut rows = vec![
         ProviderRow {
             section: "SPEECH".into(),
             id: "speech:cloudflare".into(),
@@ -996,7 +996,51 @@ fn fill_providers(settings: &SettingsWindow) {
             tone: "off".into(),
             unreachable: false,
         },
-    ])));
+    ];
+    rows.extend(rewriting_rows(locale));
+    settings.set_provider_rows(ModelRc::new(VecModel::from(rows)));
+    // `--provider-form=rewrite:openai` opens the form of one row.
+    if let Some(row) = std::env::args()
+        .find_map(|argument| Some(argument.strip_prefix("--provider-form=")?.into()))
+    {
+        settings.set_provider_editing(row);
+        settings.set_provider_draft_model("claude-opus-5-6".into());
+        let models: Vec<_> = (1..=30)
+            .map(|index| crate::MenuOption {
+                value: format!("example-model-{index}").into(),
+                label: format!("example-model-{index}").into(),
+                ..Default::default()
+            })
+            .collect();
+        settings.set_provider_models(ModelRc::new(VecModel::from(models)));
+    }
+}
+
+/// A service in use, one with a refused key, an own server, and the local model
+/// in reserve.
+fn rewriting_rows(locale: crate::localization::UiLocale) -> Vec<ProviderRow> {
+    use rust_app_core::rewrite_services::{ANTHROPIC, CUSTOM, OPENAI, complete_chain};
+    use rust_protocol::{RewriteProviderStatus, TranslationFailureKind};
+    let mut chain = complete_chain(&[]);
+    for entry in &mut chain {
+        entry.enabled |= [OPENAI, ANTHROPIC].contains(&entry.id.as_str());
+        if entry.id == CUSTOM {
+            entry.endpoint = Some("https://openrouter.ai/api/v1".to_owned());
+            entry.model = Some("vendor/example-model".to_owned());
+        }
+    }
+    let statuses = [
+        (OPENAI, Some(TranslationFailureKind::Credential)),
+        (ANTHROPIC, None),
+        (CUSTOM, None),
+    ]
+    .map(|(id, failure)| RewriteProviderStatus {
+        id: id.to_owned(),
+        has_credential: true,
+        credential_hint: Some("\u{2022}\u{2022}\u{2022}\u{2022}9c07".to_owned()),
+        failure,
+    });
+    crate::rewriting_view::rows(&chain, &statuses, locale)
 }
 
 fn fill_visuals(settings: &SettingsWindow) {

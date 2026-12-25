@@ -37,11 +37,11 @@ export struct ModelRow {
 
 // One entry in the transcription order.
 export struct ProviderRow {
-    // Prefixed with which list this row belongs to — speech or text — because
-    // both lists have an `azure` and a `local`, and they are different services
-    // with different keys.
+    // Prefixed with which list this row belongs to — speech, text or rewrite —
+    // because the lists share an `azure` and a `local`, and these are different
+    // services with different keys.
     id: string,
-    // Stable group identity ("SPEECH" or "TEXT"). The UI translates the
+    // Stable group identity ("SPEECH", "TEXT" or "REWRITE"). The UI translates the
     // heading separately; translating this discriminator made every
     // non-English speech row fall through to the Text heading.
     section: string,

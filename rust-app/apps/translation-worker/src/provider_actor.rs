@@ -94,10 +94,11 @@ enum ProviderCommand {
 /// no request creates an OS thread, and user work remains bounded to one active
 /// request plus one replaceable pending request.
 ///
-/// Rewriting a dictation has a lane of its own. It never asks a service, and
-/// neither it nor a translation may end the other one unseen.
+/// Rewriting a dictation has a lane of its own: neither it nor a translation
+/// may end the other one unseen. So has the list of models for its settings.
 pub(crate) struct ProviderActorHandle {
     rewrites: RewriteLane,
+    model_lists: RewriteLane,
     generation: Arc<AtomicU64>,
     current_request: Arc<Mutex<Option<RequestId>>>,
     commands: SyncSender<ProviderCommand>,
@@ -118,7 +119,7 @@ struct RewriteLane {
 }
 
 impl RewriteLane {
-    fn start(commands: SyncSender<ProviderCommand>) -> Result<Self> {
+    fn start(name: &str, commands: SyncSender<ProviderCommand>) -> Result<Self> {
         let generation = Arc::new(AtomicU64::new(0));
         let current_request = Arc::new(Mutex::new(None));
         let queue = Arc::new((Mutex::new(QueueState::default()), Condvar::new()));
@@ -129,7 +130,7 @@ impl RewriteLane {
             Arc::clone(&current_request),
         );
         let thread = thread::Builder::new()
-            .name("rewrite".to_owned())
+            .name(name.to_owned())
             .spawn(move || {
                 worker_loop(worker_queue, worker_generation, worker_current, commands);
                 let _ = finished_sender.send(());
@@ -223,7 +224,8 @@ impl ProviderActorHandle {
             })?;
 
         Ok(Self {
-            rewrites: RewriteLane::start(commands.clone())?,
+            rewrites: RewriteLane::start("rewrite", commands.clone())?,
+            model_lists: RewriteLane::start("rewrite-models", commands.clone())?,
             generation,
             current_request,
             commands,
@@ -240,9 +242,16 @@ impl ProviderActorHandle {
         writer: EventWriter,
         asked: Asked,
     ) -> Result<()> {
-        if matches!(asked, Asked::Rewrite { .. }) {
-            self.rewrites.submit(state, writer, asked);
-            return Ok(());
+        match asked {
+            Asked::Rewrite { .. } => {
+                self.rewrites.submit(state, writer, asked);
+                return Ok(());
+            }
+            Asked::RewriteModels { .. } => {
+                self.model_lists.submit(state, writer, asked);
+                return Ok(());
+            }
+            _ => {}
         }
         let request_id = asked.request_id();
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -344,6 +353,7 @@ impl ProviderActorHandle {
     /// process teardown terminates it instead of hanging shutdown.
     pub(crate) fn shutdown(mut self) -> bool {
         self.rewrites.begin_shutdown();
+        self.model_lists.begin_shutdown();
         self.generation.fetch_add(1, Ordering::AcqRel);
         let _ = self.commands.send(ProviderCommand::Shutdown);
         let actor_stopped = join_with_deadline(
@@ -361,7 +371,12 @@ impl ProviderActorHandle {
             &self.rewrites.finished,
             Duration::from_millis(250),
         );
-        actor_stopped && network_stopped && rewrites_stopped
+        let model_lists_stopped = join_with_deadline(
+            self.model_lists.thread.take(),
+            &self.model_lists.finished,
+            Duration::from_millis(250),
+        );
+        actor_stopped && network_stopped && rewrites_stopped && model_lists_stopped
     }
 }
 
@@ -1005,6 +1020,9 @@ mod tests {
         submit(crate::Asked::Rewrite {
             request_id: rewrite,
             text: "um hello".to_owned(),
+            services: Arc::new(Mutex::new(crate::RewriteServices::new(
+                directory.path().join("rewrite-credentials.dat"),
+            ))),
         });
 
         // The rewrite is answered while the translation still waits.

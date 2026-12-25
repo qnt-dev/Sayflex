@@ -9,6 +9,7 @@ license.workspace = true
 anyhow = "1.0.100"
 
 rust-app-core = { version = "0.8.0", path = "../../crates/app-core" }
+rust-cloud-rewrite = { version = "0.8.0", path = "../../crates/cloud-rewrite" }
 rust-cloud-translation = { version = "0.8.0", path = "../../crates/cloud-translation" }
 rust-model-manager = { version = "0.8.0", path = "../../crates/model-manager" }
 rust-platform-windows = { version = "0.8.0", path = "../../crates/platform-windows" }

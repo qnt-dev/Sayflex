@@ -89,6 +89,11 @@ The translation-only models follow no instructions besides translating. The
 catalog names the wording that each of them was trained with. They get no
 context, no glossary and no JSON blocks, and the rewrite command skips them.
 
+The rewrite command has an ordered list of its own. `crates/cloud-rewrite` asks
+the enabled services above the local model one after another, checks every answer
+with the same rules as the answer of the local model, and hands over to the local
+model when it is next. Its keys are in `rewrite-credentials.dat`.
+
 The pinned llama.cpp Vulkan runtime is a separate 32 MiB verified download and
 is extracted atomically. It is shared by all translation models. The worker
 launches it on a random loopback port with a random per-process API key,

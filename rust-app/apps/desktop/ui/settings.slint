@@ -8,7 +8,7 @@
 import { Sheet } from "sheet.slint";
 import { Fact } from "parts.slint";
 import { ModelRow, ProviderRow, HistoryRow, GlossaryRow, WordRow, FileTranscriptRow, HotkeyRow, ResourceRow } from "rows.slint";
-import { RowAction, ScrollRail } from "controls.slint";
+import { MenuOption, RowAction, ScrollRail } from "controls.slint";
 import { ModelsPage, ProvidersPage, HistoryPage, GlossaryPage, WordsPage } from "pages_lists.slint";
 import { FilesPage } from "pages_files.slint";
 import { TranslationPage, HotkeysPage } from "pages_forms.slint";
@@ -398,6 +398,8 @@ export component SettingsWindow inherits Window {
     callback save-provider(string, string, string);
     callback edit-provider(string);
     callback update-provider-draft(string, string, string);
+    callback update-provider-model(string, string);
+    callback load-provider-models(string);
     callback discard-provider-draft(string);
     callback forget-provider-key(string);
     /// What the last save was refused for, and which row asked. Written by the
@@ -406,6 +408,9 @@ export component SettingsWindow inherits Window {
     in-out property <string> provider-problem-for;
     in-out property <string> provider-draft-secret;
     in-out property <string> provider-draft-extra;
+    in-out property <string> provider-draft-model;
+    in property <[MenuOption]> provider-models;
+    in property <bool> provider-models-loading: false;
     in property <bool> provider-draft-busy: false;
 
     VerticalLayout {
@@ -640,11 +645,16 @@ export component SettingsWindow inherits Window {
                     problem-for <=> root.provider-problem-for;
                     draft-secret <=> root.provider-draft-secret;
                     draft-extra <=> root.provider-draft-extra;
+                    draft-model <=> root.provider-draft-model;
+                    models: root.provider-models;
+                    models-loading: root.provider-models-loading;
                     draft-busy: root.provider-draft-busy;
                     save-provider(id, secret, extra) => {
                         root.save-provider(id, secret, extra);
                     }
                     edit-provider(id) => { root.edit-provider(id); }
+                    update-provider-model(id, model) => { root.update-provider-model(id, model); }
+                    load-provider-models(id) => { root.load-provider-models(id); }
                     update-provider-draft(id, secret, extra) => {
                         root.update-provider-draft(id, secret, extra);
                     }
@@ -870,11 +880,16 @@ export component SettingsWindow inherits Window {
                             problem-for <=> root.provider-problem-for;
                             draft-secret <=> root.provider-draft-secret;
                             draft-extra <=> root.provider-draft-extra;
+                            draft-model <=> root.provider-draft-model;
+                            models: root.provider-models;
+                            models-loading: root.provider-models-loading;
                             draft-busy: root.provider-draft-busy;
                             save-provider(id, secret, extra) => {
                                 root.save-provider(id, secret, extra);
                             }
                             edit-provider(id) => { root.edit-provider(id); }
+                            update-provider-model(id, model) => { root.update-provider-model(id, model); }
+                            load-provider-models(id) => { root.load-provider-models(id); }
                             update-provider-draft(id, secret, extra) => {
                                 root.update-provider-draft(id, secret, extra);
                             }

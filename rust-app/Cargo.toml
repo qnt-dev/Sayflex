@@ -6,6 +6,7 @@ members = [
     "apps/speech-worker",
     "apps/translation-worker",
     "crates/app-core",
+    "crates/cloud-rewrite",
     "crates/cloud-speech",
     "crates/cloud-translation",
     "crates/model-manager",
@@ -21,7 +22,7 @@ resolver = "3"
 exclude = ["vendor/fxtranslate"]
 
 [workspace.package]
-version = "0.8.15"
+version = "0.8.16"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"

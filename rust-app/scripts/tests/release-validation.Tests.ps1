@@ -232,7 +232,7 @@ Describe 'SayFlex public repository presentation' {
         $security | Should Match 'DeepL'
         $security | Should Match 'Azure Translator'
         $security | Should Not Match 'Google Cloud Translation'
-        $security | Should Match 'Every cloud row in both lists starts switched off'
+        $security | Should Match 'Every cloud row in the three lists starts switched off'
     }
 
     It 'resolves the notice output after Windows PowerShell initializes PSScriptRoot' {

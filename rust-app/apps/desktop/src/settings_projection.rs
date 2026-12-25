@@ -11,9 +11,9 @@
 //! protocol carries no remaining-quota figure, so none is drawn.
 
 use rust_protocol::{
-    HistoryEntry, ModelSummary, TranscriptionProviderEntry, TranscriptionProviderStatus,
-    TranslationLanguage, TranslationModelSummary, TranslationProviderEntry,
-    TranslationProviderStatus, TranslationTier,
+    HistoryEntry, ModelSummary, RewriteProviderEntry, TranscriptionProviderEntry,
+    TranscriptionProviderStatus, TranslationLanguage, TranslationModelSummary,
+    TranslationProviderEntry, TranslationProviderStatus, TranslationTier,
 };
 
 use crate::{
@@ -518,7 +518,7 @@ pub(crate) fn provider_row_localized(
 /// Shared by both lists, because a row is a row: whether it is a service that
 /// transcribes or one that translates changes nothing about what "cooling down"
 /// looks like.
-fn row_state_localized(
+pub(crate) fn row_state_localized(
     enabled: bool,
     id: &str,
     has_credential: bool,
@@ -745,6 +745,22 @@ impl Departures {
 
     pub(crate) const fn text_leaves(&self) -> bool {
         self.text_to.is_some()
+    }
+
+    /// Adds the service that a rewrite would reach. Translating and rewriting
+    /// both send text, so the window names the receiver of each.
+    pub(crate) fn with_rewriting(
+        mut self,
+        chain: &[RewriteProviderEntry],
+        keyed: impl Fn(&str) -> bool,
+    ) -> Self {
+        if let Some(service) = crate::rewriting_view::destination(chain, keyed) {
+            self.text_to = Some(match self.text_to {
+                Some(known) if known != service => format!("{known}, {service}"),
+                _ => service,
+            });
+        }
+        self
     }
 }
 

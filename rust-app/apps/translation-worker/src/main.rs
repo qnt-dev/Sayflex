@@ -10,6 +10,7 @@ mod history;
 mod history_actor;
 mod provider_actor;
 mod providers;
+mod rewriting;
 mod runtime;
 mod screen_diagnostics;
 
@@ -49,6 +50,7 @@ use rust_translation_engine::{
 };
 
 use crate::providers::{Providers, Routed};
+use crate::rewriting::RewriteServices;
 use crate::{
     block_translation::{BlockTranslationPlan, validate_completed_blocks, validate_partial_block},
     provider_actor::ProviderActorHandle,
@@ -1042,6 +1044,9 @@ fn main() -> Result<()> {
     let coordinator = ProviderActorHandle::start(Providers::new(
         data_root().join("translation-credentials.dat"),
     ))?;
+    let rewriting = Arc::new(Mutex::new(RewriteServices::new(
+        data_root().join("rewrite-credentials.dat"),
+    )));
     for line in BufReader::new(stdin.lock()).lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -1074,6 +1079,7 @@ fn main() -> Result<()> {
             &installs,
             &history,
             &glossary,
+            &rewriting,
         ) {
             writer.send(&TranslationWorkerEvent::Failed {
                 request_id: None,
@@ -1139,6 +1145,7 @@ fn reject_invalid_bounded_command(
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_command(
     command: TranslationWorkerCommand,
     state: Arc<Mutex<WorkerState>>,
@@ -1147,6 +1154,7 @@ fn handle_command(
     installs: &InstallActor,
     history: &TranslationHistoryActor,
     glossary: &GlossaryActor,
+    rewriting: &Arc<Mutex<RewriteServices>>,
 ) -> Result<()> {
     match command {
         TranslationWorkerCommand::Initialize {
@@ -1211,8 +1219,66 @@ fn handle_command(
                 },
             )?;
         }
-        TranslationWorkerCommand::Rewrite { request_id, text } => {
-            coordinator.submit(state, writer.clone(), Asked::Rewrite { request_id, text })?
+        TranslationWorkerCommand::Rewrite { request_id, text } => coordinator.submit(
+            state,
+            writer.clone(),
+            Asked::Rewrite {
+                request_id,
+                text,
+                services: Arc::clone(rewriting),
+            },
+        )?,
+        TranslationWorkerCommand::ListRewriteModels {
+            operation_id,
+            provider_id,
+            endpoint,
+            secret,
+        } => coordinator.submit(
+            state,
+            writer.clone(),
+            Asked::RewriteModels {
+                operation_id,
+                provider_id,
+                endpoint,
+                secret,
+                services: Arc::clone(rewriting),
+            },
+        )?,
+        TranslationWorkerCommand::SetRewriteProviders { providers } => {
+            let (trouble, statuses) = {
+                let mut services = recover_lock(rewriting);
+                services.set_chain(&providers);
+                (services.recovery_message(), services.statuses())
+            };
+            if let Some(trouble) = trouble {
+                writer.send(&TranslationWorkerEvent::Failed {
+                    request_id: None,
+                    catalog_id: None,
+                    code: "credential_store".to_owned(),
+                    message: trouble,
+                    retryable: false,
+                })?;
+            }
+            writer.send(&TranslationWorkerEvent::RewriteProviders { statuses })?;
+        }
+        TranslationWorkerCommand::SetRewriteProviderCredential {
+            operation_id,
+            provider_id,
+            endpoint,
+            secret,
+        } => {
+            let (outcome, statuses) = {
+                let mut services = recover_lock(rewriting);
+                let outcome =
+                    services.set_credential(&provider_id, endpoint.as_deref(), secret.as_deref());
+                (outcome, services.statuses())
+            };
+            writer.send(&TranslationWorkerEvent::CredentialSaved {
+                operation_id,
+                provider_id,
+                error: outcome.err().unwrap_or_default(),
+            })?;
+            writer.send(&TranslationWorkerEvent::RewriteProviders { statuses })?;
         }
         TranslationWorkerCommand::TranslateBlocks {
             request_id,
@@ -1734,6 +1800,14 @@ enum Asked {
     Rewrite {
         request_id: RequestId,
         text: String,
+        services: Arc<Mutex<RewriteServices>>,
+    },
+    RewriteModels {
+        operation_id: RequestId,
+        provider_id: String,
+        endpoint: Option<String>,
+        secret: Option<String>,
+        services: Arc<Mutex<RewriteServices>>,
     },
 }
 
@@ -1742,7 +1816,11 @@ impl Asked {
         match self {
             Self::Text { request_id, .. }
             | Self::Blocks { request_id, .. }
-            | Self::Rewrite { request_id, .. } => *request_id,
+            | Self::Rewrite { request_id, .. }
+            | Self::RewriteModels {
+                operation_id: request_id,
+                ..
+            } => *request_id,
         }
     }
 }
@@ -1966,18 +2044,47 @@ fn translate_request(
             &glossary,
             is_current,
         ),
-        Asked::Rewrite { request_id, text } => {
-            rewrite_request(state, writer, request_id, &text, is_current)
+        Asked::Rewrite {
+            request_id,
+            text,
+            services,
+        } => rewrite_request(state, &services, writer, request_id, &text, is_current),
+        Asked::RewriteModels {
+            operation_id,
+            provider_id,
+            endpoint,
+            secret,
+            services,
+        } => {
+            let before = recover_lock(&services).statuses();
+            let answer = rewriting::list_models(
+                &services,
+                &provider_id,
+                endpoint.as_deref(),
+                secret,
+                &is_current,
+            );
+            let (models, failure) = match answer {
+                Some(Ok(models)) => (models, None),
+                Some(Err(failure)) => (Vec::new(), Some(failure)),
+                None => return Err(TranslationCancelled.into()),
+            };
+            let after = recover_lock(&services).statuses();
+            if after != before {
+                writer.send(&TranslationWorkerEvent::RewriteProviders { statuses: after })?;
+            }
+            writer.send(&TranslationWorkerEvent::RewriteModels {
+                operation_id,
+                provider_id,
+                models,
+                failure,
+            })
         }
     }
 }
 
-/// Rewrites dictated text with a contextual model on this computer.
-///
-/// It has nothing to do with the translation route: the services never see the
-/// text, and it works with local translation switched off, because the user
-/// asked for this one text by pressing the shortcut.
-/// A model made only for translation would translate the text instead.
+/// The contextual model on this computer that rewrites text. A model made only
+/// for translation would translate the text instead.
 fn choose_rewrite_pack<'a>(
     catalog: &'a TranslationCatalog,
     selected: Option<&str>,
@@ -1998,8 +2105,27 @@ fn choose_rewrite_pack<'a>(
         })
 }
 
+fn is_free_in_time<T>(state: &Mutex<T>, limit: Duration, is_current: &dyn Fn() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        if !matches!(state.try_lock(), Err(TryLockError::WouldBlock)) {
+            return true;
+        }
+        if !is_current() || Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Rewrites text with the first usable row of the rewriting list.
+///
+/// It has nothing to do with the translation route, and the local model works
+/// here with local translation switched off, because the user asked for this
+/// one text by pressing the shortcut.
 fn rewrite_request(
     state: &Mutex<WorkerState>,
+    services: &Mutex<RewriteServices>,
     writer: &EventWriter,
     request_id: RequestId,
     text: &str,
@@ -2013,9 +2139,56 @@ fn rewrite_request(
             Vec::new(),
         ));
     }
+    let before = recover_lock(services).statuses();
+    let outcome = rewriting::rewrite(services, text, &is_current).map_err(|error| {
+        request_failure(
+            TranslationFailureKind::UnsupportedRequest,
+            error.to_string(),
+            Vec::new(),
+        )
+    })?;
+    let after = recover_lock(services).statuses();
+    if after != before {
+        writer.send(&TranslationWorkerEvent::RewriteProviders { statuses: after })?;
+    }
+    let attempts = match outcome {
+        rust_cloud_rewrite::Outcome::Rewritten {
+            provider_id, text, ..
+        } => {
+            if !is_current() {
+                return Err(TranslationCancelled.into());
+            }
+            return writer.send(&TranslationWorkerEvent::Rewritten {
+                request_id,
+                text,
+                provider_id: Some(provider_id),
+                processing_duration_ms: elapsed_ms(started),
+            });
+        }
+        rust_cloud_rewrite::Outcome::UseLocal { attempts } => attempts,
+        rust_cloud_rewrite::Outcome::Cancelled => return Err(TranslationCancelled.into()),
+        rust_cloud_rewrite::Outcome::Exhausted { attempts } => {
+            return Err(TranslationRequestFailure(rewriting::failure_report(&attempts)).into());
+        }
+    };
+    // The local model is the reserve now. When it cannot help, the user needs to
+    // know what is wrong with the service.
+    let service_failure = || TranslationRequestFailure(rewriting::failure_report(&attempts)).into();
+    if !attempts.is_empty()
+        && !is_free_in_time(
+            state,
+            rust_app_core::rewrite_services::LOCAL_MODEL_WAIT,
+            &is_current,
+        )
+    {
+        return Err(service_failure());
+    }
     let rewritten = with_request_engine(state, writer, |state| {
         if !is_current() {
             return Err(TranslationCancelled.into());
+        }
+        if !attempts.is_empty() && state.rewrite_pack().is_none() {
+            return Err(service_failure());
         }
         // A translation may have had the model until now.
         let deadline = Instant::now() + translation_operation_timeout(text.chars().count());
@@ -2041,6 +2214,7 @@ fn rewrite_request(
     writer.send(&TranslationWorkerEvent::Rewritten {
         request_id,
         text: rewritten,
+        provider_id: None,
         processing_duration_ms: elapsed_ms(started),
     })
 }

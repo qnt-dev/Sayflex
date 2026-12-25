@@ -36,13 +36,13 @@ use rust_platform_windows::screen_capture::DesktopCaptureBackend as _;
 use rust_protocol::{
     BUILD_COMMIT, DictationLanguage, HistoryEntry, HotkeyAction, HotkeyBindings,
     HotkeyConfiguration, HotkeyFailure, HotkeyRejection, InputHostCommand, InputHostEvent,
-    ModelSummary, PROTOCOL_VERSION, PhysicalRect, RequestId, SessionId, SpeechOutputMode,
-    SpeechWorkerCommand, SpeechWorkerEvent, TargetSnapshot, TextActionIntent, Transcript,
-    TranscriptionProviderEntry, TranscriptionProviderStatus, TranslationFailureKind,
-    TranslationFailureReport, TranslationHistoryEntry, TranslationLanguage,
-    TranslationLanguagePolicy, TranslationModelSummary, TranslationProviderEntry,
-    TranslationProviderStatus, TranslationResult, TranslationTier, TranslationWorkerCommand,
-    TranslationWorkerEvent,
+    ModelSummary, PROTOCOL_VERSION, PhysicalRect, RequestId, RewriteProviderEntry,
+    RewriteProviderStatus, SessionId, SpeechOutputMode, SpeechWorkerCommand, SpeechWorkerEvent,
+    TargetSnapshot, TextActionIntent, Transcript, TranscriptionProviderEntry,
+    TranscriptionProviderStatus, TranslationFailureKind, TranslationFailureReport,
+    TranslationHistoryEntry, TranslationLanguage, TranslationLanguagePolicy,
+    TranslationModelSummary, TranslationProviderEntry, TranslationProviderStatus,
+    TranslationResult, TranslationTier, TranslationWorkerCommand, TranslationWorkerEvent,
 };
 #[cfg(feature = "screen-translation")]
 use rust_protocol::{
@@ -139,6 +139,7 @@ mod providers_view;
 mod pulse_matrix;
 mod resource_view;
 mod rewrite;
+mod rewriting_view;
 #[cfg(feature = "screen-translation")]
 mod screen_geometry;
 #[cfg(feature = "screen-translation")]
@@ -1238,6 +1239,13 @@ struct AppState {
     /// somebody willing to send audio is not thereby willing to send documents.
     translation_providers: Vec<TranslationProviderStatus>,
     translation_chain: Vec<TranslationProviderEntry>,
+    /// What rewrites text, apart from the translation list for the same reason.
+    rewrite_providers: Vec<RewriteProviderStatus>,
+    rewrite_chain: Vec<RewriteProviderEntry>,
+    /// The models that a service has named, until SayFlex ends.
+    rewrite_models: HashMap<String, Vec<String>>,
+    /// The question that is on its way, and the service it was put to.
+    rewrite_models_request: Option<(RequestId, String)>,
     /// Key saves that have been sent and not yet answered.
     ///
     /// A successful `send` puts bytes in a pipe; the store is written later, in
@@ -1257,6 +1265,8 @@ pub(crate) struct PendingCredential {
     pub(crate) operation_id: RequestId,
     /// The row it belongs to, prefixed with its list.
     pub(crate) row_id: String,
+    /// The chosen language model, kept back for the same reason as `extra`.
+    pub(crate) model: Option<String>,
     /// The second field, held here until the key is known to be stored. It is
     /// settings rather than a secret, and writing it before the key landed left
     /// rows configured for a service they had no key for.
@@ -1376,6 +1386,12 @@ impl AppState {
             transcription_chain: saved_settings.transcription_providers.clone(),
             translation_providers: Vec::new(),
             translation_chain: saved_settings.translation_providers.clone(),
+            rewrite_providers: Vec::new(),
+            rewrite_chain: rust_app_core::rewrite_services::complete_chain(
+                &saved_settings.rewrite_providers,
+            ),
+            rewrite_models: HashMap::new(),
+            rewrite_models_request: None,
             pending_credentials: HashMap::new(),
             provider_drafts: ProviderDraftStore::default(),
             history_enabled: saved_settings.history_enabled,
@@ -1427,6 +1443,16 @@ impl AppState {
                 "local" => local_supports,
                 _ => false,
             })
+    }
+
+    /// The service that a rewrite asks first, or `None` when the local model
+    /// comes first or nothing can rewrite.
+    fn rewrite_service(&self) -> Option<&RewriteProviderEntry> {
+        use rust_app_core::rewrite_services::{LOCAL, first_usable};
+        let first = first_usable(&self.rewrite_chain, |id| {
+            providers_view::has_key(self, providers_view::Kind::Rewrite, id)
+        })?;
+        Some(&self.rewrite_chain[first]).filter(|entry| entry.id != LOCAL)
     }
 
     fn local_translation_enabled(&self) -> bool {
@@ -6074,7 +6100,10 @@ fn handle_worker_exit(
         (active, orphaned)
     };
     match kind {
-        WorkerKind::Translation => sync_translation_models(&runtime.settings, &runtime.state),
+        WorkerKind::Translation => {
+            rewriting_view::abandon_models(&runtime.settings, &runtime.state);
+            sync_translation_models(&runtime.settings, &runtime.state);
+        }
         WorkerKind::Speech => {
             sync_models(&runtime.settings, &runtime.state);
             files_view::sync_all(&runtime.settings, &runtime.state);
@@ -9441,6 +9470,11 @@ fn initialize_translation_worker(
     }
     workers
         .translation
+        .send(&TranslationWorkerCommand::SetRewriteProviders {
+            providers: state.rewrite_chain.clone(),
+        })?;
+    workers
+        .translation
         .send(&TranslationWorkerCommand::GetTranslationProviders)
 }
 
@@ -11451,6 +11485,24 @@ fn handle_translation_event(event: TranslationWorkerEvent, runtime: &RuntimeUi) 
                 operation_id,
                 &provider_id,
                 &error,
+            );
+        }
+        TranslationWorkerEvent::RewriteProviders { statuses } => {
+            rewriting_view::set_statuses(settings, state, statuses);
+        }
+        TranslationWorkerEvent::RewriteModels {
+            operation_id,
+            provider_id,
+            models,
+            failure,
+        } => {
+            rewriting_view::settle_models(
+                settings,
+                state,
+                operation_id,
+                &provider_id,
+                models,
+                failure.as_ref(),
             );
         }
         TranslationWorkerEvent::TranslationProviders { statuses } => {

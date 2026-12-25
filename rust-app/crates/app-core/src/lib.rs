@@ -9,6 +9,7 @@ mod layout;
 pub mod lifecycle;
 pub mod product;
 pub mod provider_drafts;
+pub mod rewrite_services;
 mod session_registry;
 pub mod text_values;
 pub mod worker_stream;

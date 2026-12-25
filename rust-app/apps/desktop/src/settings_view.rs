@@ -45,14 +45,16 @@ use crate::{
     native_window_handle,
     overlay_presenter::OverlayPresenter,
     providers_view::{
-        Kind, SaveRefused, apply_provider_chain, apply_translation_chain,
-        begin_provider_draft_save, cancel_provider_draft_save, check_provider_configuration,
-        check_provider_extra, check_translation_provider_configuration, discard_provider_draft,
-        edit_provider_draft, locate, provider_credential_pending, provider_extra_retry_allowed,
-        row_display_name_localized, save_provider_configuration, split_row_id,
-        sync_provider_draft_busy, sync_providers, update_provider_draft,
+        Kind, SaveRefused, apply_chain, begin_provider_draft_save, cancel_provider_draft_save,
+        check_provider_configuration, check_provider_extra,
+        check_translation_provider_configuration, discard_provider_draft, edit_provider_draft,
+        has_key, locate, provider_credential_pending, provider_extra_retry_allowed,
+        row_display_name_localized, save_provider_configuration, send_credential,
+        show_rewrite_service_status, split_row_id, sync_provider_draft_busy, sync_providers,
+        update_provider_draft,
     },
     pulse_matrix::PulseMatrixPalette,
+    rewriting_view,
     settings_document::save_settings,
     settings_projection::{
         departure_badge_localized, departures, history_row_localized, privacy_claim_localized,
@@ -1136,24 +1138,13 @@ fn downloading_now(state: &AppState) -> bool {
 /// The claim, the statement and the facts on Overview.
 fn sync_overview(settings: &SettingsWindow, state: &AppState) {
     let locale = active_locale(state.ui_locale);
-    let keyed = |id: &str| {
-        state
-            .transcription_providers
-            .iter()
-            .any(|status| status.id == id && status.has_credential)
-    };
-    let text_keyed = |id: &str| {
-        state
-            .translation_providers
-            .iter()
-            .any(|status| status.id == id && status.has_credential)
-    };
     let leaving = departures(
         &state.transcription_chain,
-        keyed,
+        |id| has_key(state, Kind::Speech, id),
         &state.translation_chain,
-        text_keyed,
-    );
+        |id| has_key(state, Kind::Text, id),
+    )
+    .with_rewriting(&state.rewrite_chain, |id| has_key(state, Kind::Rewrite, id));
     settings.set_audio_leaves_device(leaving.audio_leaves());
     settings.set_text_leaves_device(leaving.text_leaves());
     settings.set_departure_badge(departure_badge_localized(&leaving, locale).into());
@@ -2426,7 +2417,7 @@ pub(crate) fn wire_settings(
         let state = Rc::clone(state);
         let workers = Rc::clone(workers);
         settings.on_move_provider(move |from, to| {
-            // The two lists are drawn as one, so both ends of a move have to
+            // The lists are drawn as one, so both ends of a move have to
             // land in the same list: dragging a speech provider into the
             // translation order would be arranging a list it is not in.
             let moved = {
@@ -2451,13 +2442,14 @@ pub(crate) fn wire_settings(
                         let entry = state.translation_chain.remove(from);
                         state.translation_chain.insert(to, entry);
                     }
+                    Kind::Rewrite => {
+                        let entry = state.rewrite_chain.remove(from);
+                        state.rewrite_chain.insert(to, entry);
+                    }
                 }
                 kind
             };
-            match moved {
-                Kind::Speech => apply_provider_chain(&settings_weak, &state, &workers),
-                Kind::Text => apply_translation_chain(&settings_weak, &state, &workers),
-            }
+            apply_chain(moved, &settings_weak, &state, &workers);
         });
     }
     {
@@ -2484,17 +2476,21 @@ pub(crate) fn wire_settings(
                         .translation_chain
                         .get_mut(position)
                         .map(|entry| &mut entry.enabled),
+                    Kind::Rewrite => state
+                        .rewrite_chain
+                        .get_mut(position)
+                        .map(|entry| &mut entry.enabled),
                 };
                 let Some(enabled) = enabled else {
                     return;
                 };
                 *enabled = !*enabled;
-                kind
+                (kind, position)
             };
-            match toggled {
-                Kind::Speech => apply_provider_chain(&settings_weak, &state, &workers),
-                Kind::Text => apply_translation_chain(&settings_weak, &state, &workers),
+            if toggled.0 == Kind::Rewrite {
+                show_rewrite_service_status(&settings_weak, &state, toggled.1);
             }
+            apply_chain(toggled.0, &settings_weak, &state, &workers);
         });
     }
     {
@@ -2511,21 +2507,11 @@ pub(crate) fn wire_settings(
                     Kind::Speech => state
                         .transcription_chain
                         .get(position)
-                        .is_some_and(|entry| {
-                            entry.id == "local"
-                                || state
-                                    .transcription_providers
-                                    .iter()
-                                    .any(|status| status.id == entry.id && status.has_credential)
-                        }),
-                    Kind::Text => state.translation_chain.get(position).is_some_and(|entry| {
-                        entry.id == "local"
-                            || state
-                                .translation_providers
-                                .iter()
-                                .any(|status| status.id == entry.id && status.has_credential)
-                    }),
-                };
+                        .map(|entry| &entry.id),
+                    Kind::Text => state.translation_chain.get(position).map(|entry| &entry.id),
+                    Kind::Rewrite => state.rewrite_chain.get(position).map(|entry| &entry.id),
+                }
+                .is_some_and(|id| id == "local" || has_key(&state, kind, id));
                 if !configured {
                     return None;
                 }
@@ -2537,6 +2523,11 @@ pub(crate) fn wire_settings(
                     }
                     Kind::Text => {
                         for (candidate, entry) in state.translation_chain.iter_mut().enumerate() {
+                            entry.enabled = candidate == position;
+                        }
+                    }
+                    Kind::Rewrite => {
+                        for (candidate, entry) in state.rewrite_chain.iter_mut().enumerate() {
                             entry.enabled = candidate == position;
                         }
                     }
@@ -2553,10 +2544,7 @@ pub(crate) fn wire_settings(
                 );
                 return;
             };
-            match selected {
-                Kind::Speech => apply_provider_chain(&settings_weak, &state, &workers),
-                Kind::Text => apply_translation_chain(&settings_weak, &state, &workers),
-            }
+            apply_chain(selected, &settings_weak, &state, &workers);
         });
     }
     {
@@ -2628,13 +2616,42 @@ pub(crate) fn wire_settings(
     {
         let settings_weak = settings.as_weak();
         let state = Rc::clone(state);
+        let workers = Rc::clone(workers);
         settings.on_edit_provider(move |row_id| {
             edit_provider_draft(&settings_weak, &state, &row_id);
+            // The stored key can already name the models it may use.
+            let ask = split_row_id(&row_id).is_some_and(|(kind, id)| {
+                let app = state.borrow();
+                kind == Kind::Rewrite && has_key(&app, kind, id)
+            });
+            if ask {
+                rewriting_view::request_models(&settings_weak, &state, &workers, &row_id);
+            }
         });
     }
     {
+        let settings_weak = settings.as_weak();
+        let state = Rc::clone(state);
+        let workers = Rc::clone(workers);
+        settings.on_load_provider_models(move |row_id| {
+            if let Some(settings) = settings_weak.upgrade() {
+                settings.set_provider_problem("".into());
+            }
+            rewriting_view::request_models(&settings_weak, &state, &workers, &row_id);
+        });
+    }
+    {
+        let settings_weak = settings.as_weak();
+        let state = Rc::clone(state);
+        settings.on_update_provider_model(move |row_id, model| {
+            rewriting_view::edit_model(&settings_weak, &state, &row_id, &model);
+        });
+    }
+    {
+        let settings_weak = settings.as_weak();
         let state = Rc::clone(state);
         settings.on_update_provider_draft(move |row_id, secret, extra| {
+            rewriting_view::forget_models_of_other_address(&settings_weak, &state, &row_id, &extra);
             update_provider_draft(&state, &row_id, &secret, &extra);
         });
     }
@@ -2664,18 +2681,19 @@ pub(crate) fn wire_settings(
             let provider_id = provider_id.to_owned();
             let retry = secret.trim().is_empty()
                 && provider_extra_retry_allowed(&state.borrow(), kind, &provider_id);
-            let checked = if retry {
-                check_provider_extra(kind, &provider_id, &extra).map(|extra| (None, extra))
-            } else {
-                match kind {
-                    Kind::Speech => check_provider_configuration(&provider_id, &secret, &extra),
-                    Kind::Text => {
-                        check_translation_provider_configuration(&provider_id, &secret, &extra)
-                    }
+            let checked = match kind {
+                Kind::Rewrite => rewriting_view::check_form(&state.borrow(), &provider_id, retry)
+                    .map(|form| (form.secret, form.address, form.model)),
+                _ if retry => check_provider_extra(kind, &provider_id, &extra)
+                    .map(|extra| (None, extra, None)),
+                Kind::Speech => check_provider_configuration(&provider_id, &secret, &extra)
+                    .map(|(secret, extra)| (Some(secret), extra, None)),
+                Kind::Text => {
+                    check_translation_provider_configuration(&provider_id, &secret, &extra)
+                        .map(|(secret, extra)| (Some(secret), extra, None))
                 }
-                .map(|(secret, extra)| (Some(secret), extra))
             };
-            let (secret, extra) = match checked {
+            let (secret, extra, model) = match checked {
                 Ok(values) => values,
                 Err(reason) => {
                     if let Some(settings) = settings_weak.upgrade() {
@@ -2689,12 +2707,19 @@ pub(crate) fn wire_settings(
                                     "Account" => text(locale, UiText::Account),
                                     "Region" => text(locale, UiText::Region),
                                     "Endpoint" => text(locale, UiText::Endpoint),
+                                    "Model" => text(locale, UiText::LanguageModel),
                                     _ => &field,
                                 };
                                 render(locale, UiText::ProviderFieldRequired, &[("field", field)])
                             }
                             SaveRefused::InsecureEndpoint => {
                                 text(locale, UiText::ProviderEndpointHttps).to_owned()
+                            }
+                            SaveRefused::InvalidAddress => {
+                                text(locale, UiText::RewriteAddressInvalid).to_owned()
+                            }
+                            SaveRefused::KeyForNewAddress => {
+                                text(locale, UiText::RewriteKeyForNewAddress).to_owned()
                             }
                         };
                         settings.set_provider_problem(message.into());
@@ -2705,7 +2730,14 @@ pub(crate) fn wire_settings(
             };
 
             let Some(secret) = secret else {
-                save_provider_configuration(&settings_weak, &state, &workers, &row_id, extra);
+                save_provider_configuration(
+                    &settings_weak,
+                    &state,
+                    &workers,
+                    &row_id,
+                    extra,
+                    model,
+                );
                 return;
             };
 
@@ -2723,6 +2755,7 @@ pub(crate) fn wire_settings(
                     operation_id,
                     row_id: row_id.clone(),
                     extra: extra.clone(),
+                    model,
                     display_name,
                     forget: false,
                     sent: Instant::now(),
@@ -2730,22 +2763,14 @@ pub(crate) fn wire_settings(
             );
             sync_provider_draft_busy(&settings_weak, &state);
 
-            let sent = match kind {
-                Kind::Speech => workers
-                    .speech
-                    .send(&SpeechWorkerCommand::SetProviderCredential {
-                        operation_id,
-                        provider_id: provider_id.clone(),
-                        secret: Some(secret),
-                    }),
-                Kind::Text => workers.translation.send(
-                    &TranslationWorkerCommand::SetTranslationProviderCredential {
-                        operation_id,
-                        provider_id: provider_id.clone(),
-                        secret: Some(secret),
-                    },
-                ),
-            };
+            let sent = send_credential(
+                &workers,
+                kind,
+                operation_id,
+                provider_id.clone(),
+                extra,
+                Some(secret),
+            );
             if let Err(error) = sent {
                 state.borrow_mut().pending_credentials.remove(&operation_id);
                 cancel_provider_draft_save(&state, &row_id, operation_id);
@@ -2813,28 +2838,21 @@ pub(crate) fn wire_settings(
                     operation_id,
                     row_id: row_id.clone(),
                     extra: None,
+                    model: None,
                     display_name,
                     forget: true,
                     sent: Instant::now(),
                 },
             );
             sync_provider_draft_busy(&settings_weak, &state);
-            let sent = match kind {
-                Kind::Speech => workers
-                    .speech
-                    .send(&SpeechWorkerCommand::SetProviderCredential {
-                        operation_id,
-                        provider_id: provider_id.clone(),
-                        secret: None,
-                    }),
-                Kind::Text => workers.translation.send(
-                    &TranslationWorkerCommand::SetTranslationProviderCredential {
-                        operation_id,
-                        provider_id: provider_id.clone(),
-                        secret: None,
-                    },
-                ),
-            };
+            let sent = send_credential(
+                &workers,
+                kind,
+                operation_id,
+                provider_id.clone(),
+                None,
+                None,
+            );
             if sent.is_err() {
                 state.borrow_mut().pending_credentials.remove(&operation_id);
                 sync_provider_draft_busy(&settings_weak, &state);

@@ -14,8 +14,9 @@ use std::{
 };
 
 use rust_protocol::{
-    DictationLanguage, DictationWord, FillerCleanup, HotkeyBindings, SpeechOutputMode,
-    TranscriptionProviderEntry, TranslationLanguage, TranslationProviderEntry, TranslationTier,
+    DictationLanguage, DictationWord, FillerCleanup, HotkeyBindings, RewriteProviderEntry,
+    SpeechOutputMode, TranscriptionProviderEntry, TranslationLanguage, TranslationProviderEntry,
+    TranslationTier,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -484,6 +485,8 @@ pub(crate) struct SavedSettings {
     /// and the worker keeps its own default of the local engine first.
     pub(crate) transcription_providers: Vec<TranscriptionProviderEntry>,
     pub(crate) translation_providers: Vec<TranslationProviderEntry>,
+    /// The services and the local model that rewrite text.
+    pub(crate) rewrite_providers: Vec<RewriteProviderEntry>,
 }
 
 impl Default for SavedSettings {
@@ -527,6 +530,7 @@ impl Default for SavedSettings {
             hotkeys: HotkeyBindings::default(),
             transcription_providers: Vec::new(),
             translation_providers: Vec::new(),
+            rewrite_providers: Vec::new(),
         }
     }
 }
@@ -714,6 +718,11 @@ impl SavedSettings {
             "translation_providers",
             &mut settings.translation_providers,
         );
+        read(
+            &document,
+            "rewrite_providers",
+            &mut settings.rewrite_providers,
+        );
         settings
     }
 }
@@ -759,6 +768,7 @@ impl SavedSettings {
             hotkeys: state.hotkeys.clone(),
             transcription_providers: state.transcription_chain.clone(),
             translation_providers: state.translation_chain.clone(),
+            rewrite_providers: state.rewrite_chain.clone(),
         }
     }
 

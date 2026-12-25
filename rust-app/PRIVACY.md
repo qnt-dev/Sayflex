@@ -28,7 +28,7 @@ SayFlex stores its data in `%LOCALAPPDATA%\SayFlex`:
   copy nor the text: the text stays in the window until the next file or until
   SayFlex closes. Files are always transcribed on this computer.
 - **Service keys** you enter for optional online providers (`credentials.dat`,
-  `translation-credentials.dat`), encrypted with Windows DPAPI for your user
+  `translation-credentials.dat`, `rewrite-credentials.dat`), encrypted with Windows DPAPI for your user
   account.
 - **Downloaded models and runtimes** (`models`, `translation-models`,
   `runtimes`) and, until it is installed, a new version (`updates`).
@@ -39,7 +39,8 @@ SayFlex stores its data in `%LOCALAPPDATA%\SayFlex`:
 
 ## Network connections
 
-SayFlex connects to the internet only in these cases, and only over HTTPS:
+SayFlex connects to the internet only in these cases, and only over HTTPS. An
+address on this computer that you enter yourself may use HTTP.
 
 | When | Where | What is sent |
 |---|---|---|
@@ -49,7 +50,8 @@ SayFlex connects to the internet only in these cases, and only over HTTPS:
 | SayFlex starts, and once a day after that. Switch this off under Settings → About | api.github.com | a request for the newest version number |
 | You press **Check now** or **Download** for a new version of SayFlex | api.github.com, github.com, release-assets.githubusercontent.com | a file request |
 | You press **Accept and download** for NVIDIA acceleration | developer.download.nvidia.com | a file request |
-| You enable an online speech or translation provider and enter its key | the provider you chose | the audio or text of that request, as that provider's terms describe |
+| You enable an online provider for speech, translation or rewriting and enter its key | the provider you chose | the audio or text of that request, as that provider's terms describe |
+| You save or open the settings of an online provider for rewriting | that provider | your key, to ask which models it offers |
 
 GitHub and huggingface.co can pass a download on to another address of theirs,
 for example another name under githubusercontent.com.

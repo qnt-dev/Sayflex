@@ -7,6 +7,15 @@ new entries belong here.
 Format: newest first, grouped by product. Dates are the day the work landed,
 not the day it shipped.
 
+## 0.8.16
+
+- Choose what rewrites text with `Ctrl + Alt + R`: the local Qwen model, a model
+  of OpenAI, Anthropic or Google Gemini, or any OpenAI-compatible address, such
+  as OpenRouter or Ollama on this computer. Settings → Providers has a new list
+  for it, where you enter your key and pick the model from those the service
+  offers. A program on this computer needs no key. Services are off until you
+  switch them on, and the local model can stay in reserve.
+
 ## 0.8.15
 
 - Tap the dictation shortcut to record without holding it. The next press ends

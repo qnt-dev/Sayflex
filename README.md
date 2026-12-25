@@ -2,7 +2,7 @@
 
 SayFlex is a local-first Windows utility for voice dictation, selected-text
 translation, and RU/EN keyboard-layout correction. The current Rust/Slint
-release candidate is version **0.8.15**.
+release candidate is version **0.8.16**.
 
 Audio, local speech recognition, layout correction, and installed translation
 models run on the user's computer by default. Optional cloud providers remain
@@ -12,8 +12,9 @@ off until the user supplies credentials and enables them.
 
 - Hold `Ctrl + Alt + Space` to dictate into the currently focused application.
 - Press `Ctrl + Alt + V` to insert the newest successful dictation.
-- Press `Ctrl + Alt + R` to have a local model rewrite the selected text or the
-  last dictation as clear written text.
+- Press `Ctrl + Alt + R` to have a language model rewrite the selected text or
+  the last dictation as clear written text: a local one, or a model of OpenAI,
+  Anthropic, Google or another OpenAI-compatible service with your own key.
 - Teach dictation your names and terms, and leave hesitations such as “um” out
   of the text.
 - Turn audio and video files into text or subtitles on this computer.
@@ -24,7 +25,7 @@ off until the user supplies credentials and enables them.
 - Press `Ctrl + Alt + K` to correct the keyboard layout of selected text.
 - Use the standalone Quick translation window for pasted text.
 - Choose verified local Whisper and Qwen model packs or configure optional
-  cloud speech and translation providers.
+  cloud speech, translation and rewriting providers.
 - Remove installed local model packs from Settings to recover disk space.
 - Use CUDA, Vulkan, or CPU speech backends, with automatic verified fallback.
 - Keep dictation and translation history locally, or disable and clear it.
@@ -47,8 +48,8 @@ An installed copy asks GitHub once a day whether a newer version exists. This
 can be switched off under Settings → About. A new version is downloaded and
 installed only on request.
 
-Cloud speech and translation are separate provider lists. They are disabled by
-default, and the application explains when audio or text may leave the device.
+Cloud speech, translation and rewriting are separate provider lists. They are
+disabled by default, and the application explains when audio or text may leave the device.
 Provider keys are protected with Windows DPAPI for the current user.
 
 See [Security and privacy](rust-app/SECURITY.md) for the complete data-handling

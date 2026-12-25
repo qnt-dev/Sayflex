@@ -1082,8 +1082,8 @@ msgstr "음성"
 msgid "SPEECH — WHAT TRANSCRIBES A RECORDING"
 msgstr "받아쓰기 — 음성 인식 서비스"
 
-msgid "Speech and text use separate provider lists. The first enabled provider is tried first; failed services move down. Make one provider exclusive, or place a cloud service above This computer to keep a local fallback."
-msgstr "음성과 텍스트는 별도의 공급자 목록을 사용합니다. 활성화된 첫 번째 공급자를 먼저 시도하고 실패한 서비스는 아래로 이동합니다. 한 공급자만 사용하거나 클라우드 서비스를 이 컴퓨터 위에 두어 로컬 처리를 예비 수단으로 유지할 수 있습니다."
+msgid "Dictation, translation and rewriting have separate provider lists. The first enabled provider is asked first; if it fails, the next one is asked. Make one provider exclusive, or place a cloud service above This computer to keep a local fallback."
+msgstr "받아쓰기, 번역, 글 다듬기는 각각 별도의 공급자 목록을 사용합니다. 활성화된 첫 번째 공급자를 먼저 시도하고, 실패하면 다음 공급자를 사용합니다. 한 공급자만 사용하거나 클라우드 서비스를 이 컴퓨터 위에 두어 로컬 처리를 예비 수단으로 유지할 수 있습니다."
 
 msgid "Speech backend could not be changed: {error}"
 msgstr "음성 엔진을 변경할 수 없습니다: {error}"
@@ -2122,8 +2122,8 @@ msgstr "처음에는 모델을 불러오느라 시간이 더 걸립니다."
 msgid "The text was not changed"
 msgstr "텍스트가 변경되지 않았습니다"
 
-msgid "This needs a Qwen language model on this computer. Your text is not sent anywhere."
-msgstr "이 컴퓨터에 Qwen 언어 모델이 필요합니다. 텍스트는 어디로도 전송되지 않습니다."
+msgid "This needs a language model. Install Qwen on the Models page, or add the key of a cloud service on the Providers page."
+msgstr "언어 모델이 필요합니다. ‘모델’ 페이지에서 Qwen을 설치하거나 ‘서비스’ 페이지에서 클라우드 서비스의 키를 추가하세요."
 
 msgid "Open Models"
 msgstr "모델 열기"
@@ -2379,3 +2379,69 @@ msgstr "Moondream이 추가 학습한 Parakeet v3. 제한은 같습니다."
 
 msgid "The chosen speech model did not start. Choose another one on the Models page."
 msgstr "선택한 음성 모델이 시작되지 않았습니다. ‘모델’ 페이지에서 다른 모델을 선택하세요."
+
+msgid "Cloud language model · you choose the model, your account pays"
+msgstr "클라우드 언어 모델 · 모델은 직접 선택하며 요금은 내 계정에서 결제됩니다"
+
+msgid "Language model"
+msgstr "언어 모델"
+
+msgid "This address cannot be used. It must start with https://, for example https://openrouter.ai/api/v1. Only a program on this computer may use http://."
+msgstr "이 주소는 사용할 수 없습니다. https://로 시작해야 합니다. 예: https://openrouter.ai/api/v1. http://는 이 컴퓨터의 프로그램에만 사용할 수 있습니다."
+
+msgid "{provider} did not send a list of models. Type the name of the model yourself."
+msgstr "{provider}에서 모델 목록을 받지 못했습니다. 모델 이름을 직접 입력하세요."
+
+msgid "The rewriting order could not be applied: {error}"
+msgstr "글 다듬기 순서를 적용할 수 없습니다: {error}"
+
+msgid "{provider} is set up for rewriting."
+msgstr "{provider}에서 글을 다듬을 준비가 되었습니다."
+
+msgid "{provider} is set up. Switch it on in the list to use it."
+msgstr "{provider} 설정이 끝났습니다. 사용하려면 목록에서 켜세요."
+
+msgid "The text was sent to {provider}."
+msgstr "텍스트를 {provider}(으)로 보냈습니다."
+
+msgid "{provider} returned no text. Try a shorter part or another model."
+msgstr "{provider}에서 텍스트를 받지 못했습니다. 더 짧은 부분이나 다른 모델로 시도해 보세요."
+
+msgid "Nothing is switched on for rewriting. Switch on a service with a key, or This computer, in Providers."
+msgstr "글 다듬기에 켜진 항목이 없습니다. '서비스'에서 키가 있는 서비스나 '이 컴퓨터'를 켜세요."
+
+msgid "REWRITING — WHAT TURNS TEXT INTO CLEAR WRITING"
+msgstr "글 다듬기 — 매끄러운 글로 바꾸는 서비스"
+
+msgid "Set up"
+msgstr "설정"
+
+msgid "Leave empty to keep the stored key"
+msgstr "저장된 키를 유지하려면 비워 두세요"
+
+msgid "LANGUAGE MODEL"
+msgstr "언어 모델"
+
+msgid "Name of the model"
+msgstr "모델 이름"
+
+msgid "Loading…"
+msgstr "불러오는 중…"
+
+msgid "Show models"
+msgstr "모델 보기"
+
+msgid "Choose a model"
+msgstr "모델 선택"
+
+msgid "When the service is on, the text you rewrite is sent to it. Your account with the service pays."
+msgstr "서비스가 켜져 있으면 다듬을 텍스트가 이 서비스로 전송됩니다. 요금은 이 서비스의 내 계정에서 결제됩니다."
+
+msgid "Any OpenAI-compatible address, such as OpenRouter or Ollama"
+msgstr "OpenRouter, Ollama 등 OpenAI 호환 주소"
+
+msgid "The stored key belongs to the earlier address. Enter the key for the new one."
+msgstr "저장된 키는 이전 주소의 키입니다. 새 주소의 키를 입력하세요."
+
+msgid "A program on this computer, such as Ollama or LM Studio, needs no key."
+msgstr "Ollama, LM Studio 등 이 컴퓨터의 프로그램에는 키가 필요 없습니다."

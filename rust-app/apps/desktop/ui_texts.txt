@@ -404,7 +404,7 @@ RewriteActionDetail|Turns the selected text or the last dictation into clear wri
 RewriteInProgress|Rewriting the text
 RewriteFirstTimeIsSlower|The first time takes longer, because the model has to load.
 RewriteNotDone|The text was not changed
-RewriteNeedsModel|This needs a Qwen language model on this computer. Your text is not sent anywhere.
+RewriteNeedsModel|This needs a language model. Install Qwen on the Models page, or add the key of a cloud service on the Providers page.
 OpenModels|Open Models
 RewriteRefused|The model gave an answer that does not match your text. Try a shorter part.
 RewriteFailed|The language model did not answer. Try again.
@@ -466,3 +466,15 @@ LargeTranslationOnlyModelDescription|Only translates, slower. Needs about 21 GB 
 ParakeetDescription|On the processor, 25 European languages. Ignores added names.
 ParakeetUltraDescription|Parakeet v3, trained further by Moondream. Same limits.
 SpeechModelDidNotStart|The chosen speech model did not start. Choose another one on the Models page.
+RewriteServiceAbout|Cloud language model · you choose the model, your account pays
+LanguageModel|Language model
+RewriteAddressInvalid|This address cannot be used. It must start with https://, for example https://openrouter.ai/api/v1. Only a program on this computer may use http://.
+RewriteModelsFailed|{provider} did not send a list of models. Type the name of the model yourself.
+RewriteOrderFailed|The rewriting order could not be applied: {error}
+RewriteServiceReady|{provider} is set up for rewriting.
+RewriteServiceNeedsSwitch|{provider} is set up. Switch it on in the list to use it.
+RewriteSentTo|The text was sent to {provider}.
+RewriteNoText|{provider} returned no text. Try a shorter part or another model.
+RewriteNoProvider|Nothing is switched on for rewriting. Switch on a service with a key, or This computer, in Providers.
+RewriteOwnServerAbout|Any OpenAI-compatible address, such as OpenRouter or Ollama
+RewriteKeyForNewAddress|The stored key belongs to the earlier address. Enter the key for the new one.

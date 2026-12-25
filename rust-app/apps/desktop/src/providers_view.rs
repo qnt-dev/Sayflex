@@ -1,4 +1,4 @@
-//! The transcription list in Settings.
+//! The three provider lists in Settings.
 //!
 //! Turning the arranged order into rows the interface can draw, and turning
 //! what the user does to those rows back into a list the worker is told about.
@@ -7,7 +7,11 @@
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use rust_app_core::provider_drafts::{ProviderDraftKey, ProviderKind as DraftProviderKind};
+use rust_app_core::{
+    provider_drafts::{ProviderDraftKey, ProviderKind as DraftProviderKind},
+    rewrite_services::{default_model, model_of},
+    worker_stream::SendError,
+};
 use rust_protocol::{
     RequestId, SpeechWorkerCommand, TranscriptionProviderEntry, TranslationProviderEntry,
     TranslationWorkerCommand,
@@ -17,7 +21,7 @@ use slint::{Model, ModelRc, VecModel};
 use crate::{
     AppState, PendingCredential, ProviderRow, SettingsWindow,
     localization::{UiLocale, UiText, active_locale, render, text},
-    set_indicator_status,
+    rewriting_view, set_indicator_status,
     settings_document::save_settings,
     settings_projection::{
         chain_positions, departure_badge_localized, departures, privacy_claim_localized,
@@ -77,6 +81,8 @@ pub(crate) enum SaveRefused {
     KeyRequired,
     FieldRequired(String),
     InsecureEndpoint,
+    InvalidAddress,
+    KeyForNewAddress,
 }
 
 /// Checks one provider's configuration before any of it is stored.
@@ -240,6 +246,7 @@ pub(crate) fn expire_pending_credentials(
     let _ = workers
         .translation
         .send(&TranslationWorkerCommand::GetTranslationProviders);
+    rewriting_view::send_chain(settings, state, workers);
 }
 
 /// Ends the key saves one worker owed an answer to.
@@ -252,6 +259,8 @@ pub(crate) fn abandon_pending_credentials(
     kind: Kind,
     reason: &str,
 ) {
+    // Text and rewriting keys belong to the same worker.
+    let from_speech = |owner: Kind| owner == Kind::Speech;
     // Only the operations this worker owed. Draining the whole map meant a
     // speech worker falling over cancelled a translation key the user was in
     // the middle of storing, and the other way round.
@@ -261,7 +270,8 @@ pub(crate) fn abandon_pending_credentials(
             .pending_credentials
             .iter()
             .filter(|(_, pending)| {
-                split_row_id(&pending.row_id).is_some_and(|(owner, _)| owner == kind)
+                split_row_id(&pending.row_id)
+                    .is_some_and(|(owner, _)| from_speech(owner) == from_speech(kind))
             })
             .map(|(id, _)| *id)
             .collect();
@@ -370,10 +380,7 @@ pub(crate) fn settle_credential(
                 &[("provider", &pending.display_name)],
             ),
         );
-        match kind {
-            Kind::Speech => apply_provider_chain(settings, state, workers),
-            Kind::Text => apply_translation_chain(settings, state, workers),
-        }
+        apply_chain(kind, settings, state, workers);
         return;
     }
 
@@ -386,7 +393,14 @@ pub(crate) fn settle_credential(
     {
         settings.set_provider_draft_secret("".into());
     }
-    save_provider_configuration(settings, state, workers, &pending.row_id, pending.extra);
+    save_provider_configuration(
+        settings,
+        state,
+        workers,
+        &pending.row_id,
+        pending.extra,
+        pending.model,
+    );
 }
 
 pub(crate) fn provider_credential_pending(state: &AppState, row_id: &str) -> bool {
@@ -426,6 +440,7 @@ pub(crate) fn save_provider_configuration(
     workers: &Workers,
     row_id: &str,
     extra: Option<String>,
+    model: Option<String>,
 ) {
     let Some((kind, provider_id)) = split_row_id(row_id) else {
         return;
@@ -451,11 +466,22 @@ pub(crate) fn save_provider_configuration(
                     entry.region = extra;
                 }
             }
+            Kind::Rewrite => {
+                if let Some(entry) = app
+                    .rewrite_chain
+                    .iter_mut()
+                    .find(|entry| entry.id == provider_id)
+                {
+                    entry.endpoint = extra;
+                    entry.model = model;
+                }
+            }
         }
     }
     let applied = match kind {
         Kind::Speech => send_provider_chain(settings, state, workers),
         Kind::Text => send_translation_chain(settings, state, workers),
+        Kind::Rewrite => rewriting_view::send_chain(settings, state, workers),
     };
     let saved = save_settings(&state.borrow()).is_ok();
     if applied {
@@ -471,7 +497,13 @@ pub(crate) fn save_provider_configuration(
             .discard(&draft_key(kind, provider_id));
         clear_provider_form(settings, row_id);
         if applied {
+            let status = match kind {
+                Kind::Rewrite => rewrite_service_saved(&state.borrow(), locale, provider_id),
+                Kind::Speech | Kind::Text => status,
+            };
             set_indicator_status(settings, &status);
+            // Asking for the models shows at once whether the key works.
+            rewriting_view::request_models(settings, state, workers, row_id);
         }
     } else {
         let message = provider_settings_unsaved(locale, &status);
@@ -496,6 +528,45 @@ fn provider_key_stored(locale: UiLocale, kind: Kind, provider_id: &str) -> Strin
     )
 }
 
+fn rewrite_service_saved(state: &AppState, locale: UiLocale, provider_id: &str) -> String {
+    let enabled = state
+        .rewrite_chain
+        .iter()
+        .any(|entry| entry.id == provider_id && entry.enabled);
+    render(
+        locale,
+        if enabled {
+            UiText::RewriteServiceReady
+        } else {
+            UiText::RewriteServiceNeedsSwitch
+        },
+        &[(
+            "provider",
+            &row_display_name_localized(Kind::Rewrite, provider_id, locale),
+        )],
+    )
+}
+
+/// Saving a service that is off asks to switch it on. That must not stay in the
+/// status line after the user has done it.
+pub(crate) fn show_rewrite_service_status(
+    settings: &slint::Weak<SettingsWindow>,
+    state: &Rc<RefCell<AppState>>,
+    position: usize,
+) {
+    let status = {
+        let state = state.borrow();
+        state
+            .rewrite_chain
+            .get(position)
+            .filter(|entry| entry.id != "local" && has_key(&state, Kind::Rewrite, &entry.id))
+            .map(|entry| rewrite_service_saved(&state, active_locale(state.ui_locale), &entry.id))
+    };
+    if let Some(status) = status {
+        set_indicator_status(settings, &status);
+    }
+}
+
 fn provider_settings_unsaved(locale: UiLocale, key_status: &str) -> String {
     format!("{key_status} {}", text(locale, UiText::SettingsSaveFailed))
 }
@@ -507,28 +578,92 @@ fn clear_provider_form(settings: &slint::Weak<SettingsWindow>, row_id: &str) {
     {
         settings.set_provider_draft_secret("".into());
         settings.set_provider_draft_extra("".into());
+        settings.set_provider_draft_model("".into());
         settings.set_provider_problem("".into());
         settings.set_provider_problem_for("".into());
         settings.set_provider_editing("".into());
     }
 }
 
-/// Which of the two lists a row belongs to.
+/// Which of the three lists a row belongs to.
 ///
-/// Both lists have a row for Azure and a row for this computer, and they are
+/// The lists share a row for Azure and a row for this computer, and these are
 /// different services with different keys and different allowances. Every
 /// callback the interface raises carries this so nothing acts on the wrong one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Speech,
     Text,
+    Rewrite,
 }
 
-fn draft_key(kind: Kind, provider_id: &str) -> ProviderDraftKey {
+/// Whether the key of a row is stored, or the row needs none.
+pub(crate) fn has_key(state: &AppState, kind: Kind, id: &str) -> bool {
+    match kind {
+        Kind::Speech => state
+            .transcription_providers
+            .iter()
+            .any(|status| status.id == id && status.has_credential),
+        Kind::Text => state
+            .translation_providers
+            .iter()
+            .any(|status| status.id == id && status.has_credential),
+        Kind::Rewrite => {
+            state
+                .rewrite_providers
+                .iter()
+                .any(|status| status.id == id && status.has_credential)
+                || state.rewrite_chain.iter().any(|entry| {
+                    entry.id == id && !rust_app_core::rewrite_services::needs_key(entry)
+                })
+        }
+    }
+}
+
+/// Stores or removes a key. The worker answers with `CredentialSaved`.
+/// `address` is the server that the key of a rewriting service is for.
+pub(crate) fn send_credential(
+    workers: &Workers,
+    kind: Kind,
+    operation_id: RequestId,
+    provider_id: String,
+    address: Option<String>,
+    secret: Option<String>,
+) -> Result<(), SendError> {
+    match kind {
+        Kind::Speech => workers
+            .speech
+            .send(&SpeechWorkerCommand::SetProviderCredential {
+                operation_id,
+                provider_id,
+                secret,
+            }),
+        Kind::Text => workers.translation.send(
+            &TranslationWorkerCommand::SetTranslationProviderCredential {
+                operation_id,
+                provider_id,
+                secret,
+            },
+        ),
+        Kind::Rewrite => {
+            workers
+                .translation
+                .send(&TranslationWorkerCommand::SetRewriteProviderCredential {
+                    operation_id,
+                    provider_id,
+                    endpoint: address,
+                    secret,
+                })
+        }
+    }
+}
+
+pub(crate) fn draft_key(kind: Kind, provider_id: &str) -> ProviderDraftKey {
     ProviderDraftKey::new(
         match kind {
             Kind::Speech => DraftProviderKind::Speech,
             Kind::Text => DraftProviderKind::Translation,
+            Kind::Rewrite => DraftProviderKind::Rewrite,
         },
         provider_id,
     )
@@ -543,24 +678,33 @@ pub(crate) fn edit_provider_draft(
         return;
     };
     let key = draft_key(kind, provider_id);
-    let extra = {
+    let (extra, model) = {
         let app = state.borrow();
         match kind {
             Kind::Speech => app
                 .transcription_chain
                 .iter()
                 .find(|entry| entry.id == provider_id)
-                .map(provider_field_value)
-                .unwrap_or_default(),
+                .map(|entry| (provider_field_value(entry), String::new())),
             Kind::Text => app
                 .translation_chain
                 .iter()
                 .find(|entry| entry.id == provider_id)
-                .and_then(|entry| entry.region.clone())
-                .unwrap_or_default(),
+                .map(|entry| (entry.region.clone().unwrap_or_default(), String::new())),
+            Kind::Rewrite => app
+                .rewrite_chain
+                .iter()
+                .find(|entry| entry.id == provider_id)
+                .map(|entry| {
+                    (
+                        entry.endpoint.clone().unwrap_or_default(),
+                        model_of(entry).to_owned(),
+                    )
+                }),
         }
+        .unwrap_or_default()
     };
-    let (secret, extra, key_stored, locale) = {
+    let (secret, extra, model, key_stored, locale) = {
         let mut app = state.borrow_mut();
         // A form reopened while the save is pending must still receive
         // that save's acknowledgement, even if its first draft was closed.
@@ -572,13 +716,18 @@ pub(crate) fn edit_provider_draft(
                 (
                     pending.operation_id,
                     pending.extra.clone().unwrap_or_default(),
+                    pending
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| default_model(provider_id).to_owned()),
                 )
             });
-        if let Some((operation_id, pending_extra)) = pending_save {
-            app.provider_drafts.ensure(key.clone(), pending_extra);
+        if let Some((operation_id, pending_extra, pending_model)) = pending_save {
+            app.provider_drafts
+                .ensure(key.clone(), pending_extra, pending_model);
             app.provider_drafts.begin_save(key.clone(), operation_id);
         } else {
-            app.provider_drafts.ensure(key.clone(), extra);
+            app.provider_drafts.ensure(key.clone(), extra, model);
         }
         let draft = app
             .provider_drafts
@@ -587,6 +736,7 @@ pub(crate) fn edit_provider_draft(
         (
             draft.secret.clone(),
             draft.extra.clone(),
+            draft.model.clone(),
             draft.key_stored,
             active_locale(app.ui_locale),
         )
@@ -594,6 +744,7 @@ pub(crate) fn edit_provider_draft(
     if let Some(settings) = settings.upgrade() {
         settings.set_provider_draft_secret(secret.into());
         settings.set_provider_draft_extra(extra.into());
+        settings.set_provider_draft_model(model.into());
         if key_stored {
             let status = provider_key_stored(locale, kind, provider_id);
             let message = provider_settings_unsaved(locale, &status);
@@ -606,6 +757,7 @@ pub(crate) fn edit_provider_draft(
         settings.set_provider_draft_busy(provider_credential_pending(&state.borrow(), row_id));
         settings.set_provider_editing(row_id.into());
     }
+    rewriting_view::show_models(settings, state);
 }
 
 pub(crate) fn update_provider_draft(
@@ -667,6 +819,7 @@ pub(crate) fn discard_provider_draft(
     if let Some(settings) = settings.upgrade() {
         settings.set_provider_draft_secret("".into());
         settings.set_provider_draft_extra("".into());
+        settings.set_provider_draft_model("".into());
         settings.set_provider_draft_busy(false);
         settings.set_provider_editing("".into());
     }
@@ -677,21 +830,26 @@ pub(crate) fn split_row_id(id: &str) -> Option<(Kind, &str)> {
     match id.split_once(':') {
         Some(("speech", rest)) => Some((Kind::Speech, rest)),
         Some(("text", rest)) => Some((Kind::Text, rest)),
+        Some(("rewrite", rest)) => Some((Kind::Rewrite, rest)),
         _ => None,
     }
 }
 
 /// Which list a position in the drawn list falls in, and where in that list.
 ///
-/// The two are drawn as one list so they scroll together, so the index a row
-/// reports is an index into the pair of them.
+/// The three are drawn as one list so they scroll together, so the index a row
+/// reports is an index into all of them.
 pub(crate) fn locate(state: &AppState, index: usize) -> Option<(Kind, usize)> {
     let speech = state.transcription_chain.len();
     if index < speech {
         return Some((Kind::Speech, index));
     }
     let text = index - speech;
-    (text < state.translation_chain.len()).then_some((Kind::Text, text))
+    if text < state.translation_chain.len() {
+        return Some((Kind::Text, text));
+    }
+    let rewrite = text - state.translation_chain.len();
+    (rewrite < state.rewrite_chain.len()).then_some((Kind::Rewrite, rewrite))
 }
 
 /// What to call a row in a message to the user.
@@ -707,6 +865,7 @@ pub(crate) fn row_display_name_localized(
         Kind::Text => {
             crate::settings_projection::translation_provider_display_name_localized(id, locale)
         }
+        Kind::Rewrite => rewriting_view::display_name(id, locale),
     }
 }
 
@@ -764,18 +923,8 @@ pub(crate) fn sync_providers(
     };
     let state = state.borrow();
     let locale = active_locale(state.ui_locale);
-    let has_credential = |id: &str| {
-        state
-            .transcription_providers
-            .iter()
-            .any(|status| status.id == id && status.has_credential)
-    };
-    let has_text_credential = |id: &str| {
-        state
-            .translation_providers
-            .iter()
-            .any(|status| status.id == id && status.has_credential)
-    };
+    let has_credential = |id: &str| has_key(&state, Kind::Speech, id);
+    let has_text_credential = |id: &str| has_key(&state, Kind::Text, id);
     // Where the walk starts and where it stops, worked out once for the whole
     // list: a row cannot say "in use" while another row says the same.
     let (first_local, first_usable) = chain_positions(&state.transcription_chain, has_credential);
@@ -815,13 +964,21 @@ pub(crate) fn sync_providers(
                 )
             }),
     );
+    rows.extend(rewriting_view::rows(
+        &state.rewrite_chain,
+        &state.rewrite_providers,
+        locale,
+    ));
 
     let leaving = departures(
         &state.transcription_chain,
         has_credential,
         &state.translation_chain,
         has_text_credential,
-    );
+    )
+    .with_rewriting(&state.rewrite_chain, |id| {
+        has_key(&state, Kind::Rewrite, id)
+    });
     settings.set_audio_leaves_device(leaving.audio_leaves());
     settings.set_text_leaves_device(leaving.text_leaves());
     settings.set_departure_badge(departure_badge_localized(&leaving, locale).into());
@@ -855,6 +1012,25 @@ fn text_chain_positions(
         }
     }
     (first_local, first_usable)
+}
+
+/// Sends one arranged list to its worker and writes it to settings.
+pub(crate) fn apply_chain(
+    kind: Kind,
+    settings: &slint::Weak<SettingsWindow>,
+    state: &Rc<RefCell<AppState>>,
+    workers: &Workers,
+) {
+    match kind {
+        Kind::Speech => apply_provider_chain(settings, state, workers),
+        Kind::Text => apply_translation_chain(settings, state, workers),
+        Kind::Rewrite => {
+            if rewriting_view::send_chain(settings, state, workers) {
+                let _ = save_settings(&state.borrow());
+                sync_providers(settings, state);
+            }
+        }
+    }
 }
 
 /// Sends the arranged list to the worker and writes it to settings.
@@ -989,6 +1165,10 @@ mod translation_provider_tests {
         // DeepL-page key for Azure would reach the speech service instead.
         assert_eq!(split_row_id("speech:azure"), Some((Kind::Speech, "azure")));
         assert_eq!(split_row_id("text:azure"), Some((Kind::Text, "azure")));
+        assert_eq!(
+            split_row_id("rewrite:local"),
+            Some((Kind::Rewrite, "local"))
+        );
         assert_eq!(split_row_id("azure"), None);
         assert_eq!(split_row_id("other:azure"), None);
     }

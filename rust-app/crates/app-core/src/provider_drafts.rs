@@ -6,6 +6,7 @@ use rust_protocol::RequestId;
 pub enum ProviderKind {
     Speech,
     Translation,
+    Rewrite,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -28,6 +29,8 @@ impl ProviderDraftKey {
 pub struct ProviderDraft {
     pub secret: String,
     pub extra: String,
+    /// The language model. Only services that rewrite text have one.
+    pub model: String,
     pub pending_operation: Option<RequestId>,
     pub key_stored: bool,
 }
@@ -64,9 +67,19 @@ impl ProviderDraftStore {
         draft.extra = extra.into();
     }
 
-    pub fn ensure(&mut self, key: ProviderDraftKey, extra: impl Into<String>) {
+    pub fn edit_model(&mut self, key: ProviderDraftKey, model: impl Into<String>) {
+        self.drafts.entry(key).or_default().model = model.into();
+    }
+
+    pub fn ensure(
+        &mut self,
+        key: ProviderDraftKey,
+        extra: impl Into<String>,
+        model: impl Into<String>,
+    ) {
         self.drafts.entry(key).or_insert_with(|| ProviderDraft {
             extra: extra.into(),
+            model: model.into(),
             ..ProviderDraft::default()
         });
     }
@@ -151,6 +164,7 @@ mod tests {
         let mut drafts = ProviderDraftStore::default();
         let azure = key("azure");
         let operation = RequestId::new();
+        drafts.edit_model(azure.clone(), "example-model");
         drafts.edit(azure.clone(), "unsaved-key", "example-region");
         drafts.begin_save(azure.clone(), operation);
 
@@ -162,6 +176,7 @@ mod tests {
         let draft = drafts.get(&azure).unwrap();
         assert!(draft.secret.is_empty());
         assert_eq!(draft.extra, "example-region");
+        assert_eq!(draft.model, "example-model");
         assert_eq!(draft.pending_operation, None);
         assert!(draft.key_stored);
     }

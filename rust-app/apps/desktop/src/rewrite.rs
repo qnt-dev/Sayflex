@@ -1,7 +1,8 @@
 //! One press turns a clumsy dictation into clear written text.
 //!
 //! The input host sends the selected text, or the last dictation that it has
-//! found in the field. A local model rewrites it, and the input host puts the
+//! found in the field. The language model that the user chose on the Providers
+//! page rewrites it, on this computer or at a service, and the input host puts the
 //! result in the same place, if the same text is still selected. In every other
 //! case a notice shows the result with Insert and Copy, so nothing the user
 //! wrote in the meantime is touched.
@@ -12,24 +13,27 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rust_app_core::rewrite_services::{LOCAL_MODEL_WAIT, services_limit};
 use rust_protocol::{
     InputHostCommand, InputHostEvent, RequestId, TargetSnapshot, TextActionIntent, Transcript,
-    TranslationFailureKind, TranslationWorkerCommand, TranslationWorkerEvent,
+    TranslationFailureKind, TranslationFailureReport, TranslationWorkerCommand,
+    TranslationWorkerEvent,
 };
 use slint::{ComponentHandle, Timer, TimerMode};
 
 use crate::{
     AppState, MessageNotice, RewriteNotice, SettingsWindow, WorkerKind, active_locale,
     insertion_notice::{NoticeWindow, failure_reason, precreate, present},
-    localization::{UiLocale, UiText, text},
+    localization::{UiLocale, UiText, render, text},
     overlay_presenter::{OverlayContract, OverlayPresenter},
-    settings_view, slint_window_handle,
+    rewriting_view, settings_view, slint_window_handle,
     worker_supervisor::Workers,
 };
 
 const MESSAGE_OVERLAY: &str = "rewrite_message_overlay";
 const RESULT_OVERLAY: &str = "rewrite_result_overlay";
 const MODELS_PAGE: i32 = 3;
+const PROVIDERS_PAGE: i32 = 4;
 /// A warm model answers sooner than this, and a window that flashes is noise.
 const PROGRESS_AFTER: Duration = Duration::from_millis(600);
 /// For everything except the model, which has its own limit per text length.
@@ -111,6 +115,8 @@ pub(crate) struct RewriteController {
     /// The text behind Insert and Copy.
     offered: RefCell<Option<String>>,
     shown: Cell<Shown>,
+    /// The page behind the button of the message.
+    page: Cell<i32>,
     timer: Timer,
     state: Rc<RefCell<AppState>>,
     workers: Rc<Workers>,
@@ -142,6 +148,7 @@ impl RewriteController {
             operation: RefCell::default(),
             offered: RefCell::default(),
             shown: Cell::new(Shown::Nothing),
+            page: Cell::new(MODELS_PAGE),
             timer: Timer::default(),
             state: Rc::clone(state),
             workers: Rc::clone(workers),
@@ -176,9 +183,9 @@ impl RewriteController {
             controller.hide("dismissed");
         }));
         self.message.on_primary(on(|controller| {
-            controller.hide("open_models");
+            controller.hide("open_settings");
             if let Some(settings) = controller.settings.upgrade() {
-                settings.set_active_page(MODELS_PAGE);
+                settings.set_active_page(controller.page.get());
                 let _ = settings_view::present_settings_window(&settings);
                 if let Some(handle) = slint_window_handle(settings.window()) {
                     rust_platform_windows::activate_window(handle);
@@ -289,10 +296,12 @@ impl RewriteController {
             TranslationWorkerEvent::Rewritten {
                 request_id,
                 text,
+                provider_id,
                 processing_duration_ms,
             } => {
                 rust_app_core::diagnostics::log_line(&format!(
-                    "rewrite request={request_id} stage=rewritten model_ms={processing_duration_ms}"
+                    "rewrite request={request_id} stage=rewritten by={} model_ms={processing_duration_ms}",
+                    provider_id.as_deref().unwrap_or("local")
                 ));
                 self.deliver(*request_id, text.clone());
             }
@@ -302,7 +311,7 @@ impl RewriteController {
             } if self.is_current(*request_id) => {
                 log(*request_id, &format!("failed kind={:?}", failure.kind));
                 self.operation.borrow_mut().take();
-                self.explain_failure(&failure.kind);
+                self.explain_failure(failure);
             }
             TranslationWorkerEvent::Cancelled { request_id } if self.is_current(*request_id) => {
                 // The user's own cancel has already ended the operation here.
@@ -379,8 +388,12 @@ impl RewriteController {
     }
 
     fn rewrite(&self, request_id: RequestId, source: String, target: Option<TargetSnapshot>) {
-        // The worker answers nothing before the download has ended.
-        if self.state.borrow().translation_model_is_downloading() {
+        // The local model answers nothing before the download has ended.
+        let waits_for_download = {
+            let state = self.state.borrow();
+            state.rewrite_service().is_none() && state.translation_model_is_downloading()
+        };
+        if waits_for_download {
             self.finish(request_id, "model_is_downloading");
             self.explain(UiText::RewriteModelIsDownloading, MESSAGE_VISIBLE_FOR);
             return;
@@ -484,50 +497,77 @@ impl RewriteController {
         log(request_id, result);
     }
 
-    fn explain_failure(&self, kind: &TranslationFailureKind) {
-        match kind {
-            TranslationFailureKind::LocalModelMissing => {
-                self.message
-                    .set_primary_label(text(self.locale(), UiText::OpenModels).into());
-                self.show_message(
-                    UiText::RewriteNotDone,
-                    UiText::RewriteNeedsModel,
-                    Shown::Message {
-                        left: RESULT_VISIBLE_FOR,
-                    },
-                );
+    fn explain_failure(&self, failure: &TranslationFailureReport) {
+        // Which page helps, if any.
+        let (reason, page) = match (&failure.kind, &failure.provider_id) {
+            (TranslationFailureKind::LocalModelMissing, _) => {
+                (UiText::RewriteNeedsModel, Some(MODELS_PAGE))
             }
-            TranslationFailureKind::Rejected => {
-                self.explain(UiText::RewriteRefused, MESSAGE_VISIBLE_FOR);
+            (TranslationFailureKind::NoProviderAvailable, _) => {
+                (UiText::RewriteNoProvider, Some(PROVIDERS_PAGE))
             }
-            TranslationFailureKind::UnsupportedRequest => {
-                self.explain(UiText::RewriteTooLong, MESSAGE_VISIBLE_FOR);
-            }
-            _ => self.explain(UiText::RewriteFailed, MESSAGE_VISIBLE_FOR),
-        }
+            (TranslationFailureKind::Rejected, _) => (UiText::RewriteRefused, None),
+            (TranslationFailureKind::UnsupportedRequest, _) => (UiText::RewriteTooLong, None),
+            (kind, Some(_)) => (
+                rewriting_view::failure_text(kind).unwrap_or(UiText::RewriteFailed),
+                Some(PROVIDERS_PAGE),
+            ),
+            _ => (UiText::RewriteFailed, None),
+        };
+        let locale = self.locale();
+        let button = match page {
+            Some(MODELS_PAGE) => text(locale, UiText::OpenModels),
+            Some(_) => text(locale, UiText::OpenProviders),
+            None => "",
+        };
+        self.message.set_primary_label(button.into());
+        self.page.set(page.unwrap_or(MODELS_PAGE));
+        let left = if page.is_some() {
+            RESULT_VISIBLE_FOR
+        } else {
+            MESSAGE_VISIBLE_FOR
+        };
+        self.show_message(
+            UiText::RewriteNotDone,
+            reason,
+            failure.provider_id.as_deref(),
+            Shown::Message { left },
+        );
     }
 
     fn explain(&self, reason: UiText, left: Duration) {
         self.message.set_primary_label("".into());
-        self.show_message(UiText::RewriteNotDone, reason, Shown::Message { left });
+        self.show_message(
+            UiText::RewriteNotDone,
+            reason,
+            None,
+            Shown::Message { left },
+        );
     }
 
-    fn show_message(&self, title: UiText, reason: UiText, shown: Shown) {
+    /// `service` is the service that `reason` names.
+    fn show_message(&self, title: UiText, reason: UiText, service: Option<&str>, shown: Shown) {
         self.hide("replaced");
         let locale = self.locale();
         let working = shown == Shown::Progress;
-        self.message.set_working(working);
-        self.message.set_heading(text(locale, title).into());
-        self.message.set_reason(text(locale, reason).into());
         rust_app_core::diagnostics::log_line(&format!(
             "rewrite_notice action=show text={reason:?}"
         ));
+        let service = service.map(|id| rewriting_view::display_name(id, locale));
+        let reason = render(
+            locale,
+            reason,
+            &[("provider", service.as_deref().unwrap_or_default())],
+        );
+        self.message.set_working(working);
+        self.message.set_heading(text(locale, title).into());
+        self.message.set_reason(reason.clone().into());
         if present(&self.message, &self.message_presenter, MESSAGE_OVERLAY) {
             self.shown.set(shown);
             self.timer.restart();
         } else if !working {
             // Without the notice the status line is the last place to say it.
-            crate::set_status_problem(&self.settings, text(locale, reason));
+            crate::set_status_problem(&self.settings, &reason);
         }
     }
 
@@ -569,7 +609,15 @@ impl RewriteController {
         // The operation is not borrowed while a notice changes.
         let running = self.operation.borrow().as_ref().map(|operation| {
             let limit = match &operation.stage {
-                Stage::Rewriting { source, .. } => crate::translation_deadline(source),
+                Stage::Rewriting { source, .. } => {
+                    // The local model starts after the services have failed.
+                    let services = if self.state.borrow().rewrite_service().is_some() {
+                        services_limit(source.chars().count()) + LOCAL_MODEL_WAIT
+                    } else {
+                        Duration::ZERO
+                    };
+                    crate::translation_deadline(source) + services
+                }
                 _ => GIVE_UP_AFTER,
             };
             (operation.request_id, operation.started.elapsed(), limit)
@@ -598,9 +646,20 @@ impl RewriteController {
             (Shown::Progress, None) => self.hide("finished"),
             (Shown::Nothing, Some((_, elapsed, _))) if elapsed >= PROGRESS_AFTER => {
                 self.message.set_primary_label("".into());
+                let service = self
+                    .state
+                    .borrow()
+                    .rewrite_service()
+                    .map(|entry| entry.id.clone());
+                let reason = if service.is_some() {
+                    UiText::RewriteSentTo
+                } else {
+                    UiText::RewriteFirstTimeIsSlower
+                };
                 self.show_message(
                     UiText::RewriteInProgress,
-                    UiText::RewriteFirstTimeIsSlower,
+                    reason,
+                    service.as_deref(),
                     Shown::Progress,
                 );
             }

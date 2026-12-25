@@ -1082,8 +1082,8 @@ msgstr "Voz"
 msgid "SPEECH — WHAT TRANSCRIBES A RECORDING"
 msgstr "DICTADO — SERVICIOS DE RECONOCIMIENTO DE VOZ"
 
-msgid "Speech and text use separate provider lists. The first enabled provider is tried first; failed services move down. Make one provider exclusive, or place a cloud service above This computer to keep a local fallback."
-msgstr "La voz y el texto usan listas de proveedores separadas. Se prueba primero el proveedor activo superior; los servicios que fallan bajan. Puedes dejar un único proveedor o colocar un servicio en la nube sobre Este equipo para conservar una alternativa local."
+msgid "Dictation, translation and rewriting have separate provider lists. The first enabled provider is asked first; if it fails, the next one is asked. Make one provider exclusive, or place a cloud service above This computer to keep a local fallback."
+msgstr "El dictado, la traducción y la reescritura tienen listas de proveedores separadas. Se consulta primero el proveedor activo superior; si falla, se consulta el siguiente. Puedes dejar un único proveedor o colocar un servicio en la nube sobre Este equipo para conservar una alternativa local."
 
 msgid "Speech backend could not be changed: {error}"
 msgstr "No se pudo cambiar el motor de voz: {error}"
@@ -2122,8 +2122,8 @@ msgstr "La primera vez tarda más, porque el modelo tiene que cargarse."
 msgid "The text was not changed"
 msgstr "El texto no se modificó"
 
-msgid "This needs a Qwen language model on this computer. Your text is not sent anywhere."
-msgstr "Se necesita un modelo de lenguaje Qwen en este equipo. Tu texto no se envía a ningún sitio."
+msgid "This needs a language model. Install Qwen on the Models page, or add the key of a cloud service on the Providers page."
+msgstr "Se necesita un modelo de lenguaje. Instala Qwen en la página Modelos o añade la clave de un servicio en la nube en Proveedores."
 
 msgid "Open Models"
 msgstr "Abrir modelos"
@@ -2379,3 +2379,69 @@ msgstr "Parakeet v3, entrenado más por Moondream. Mismos límites."
 
 msgid "The chosen speech model did not start. Choose another one on the Models page."
 msgstr "El modelo de voz elegido no se inició. Elija otro en la página «Modelos»."
+
+msgid "Cloud language model · you choose the model, your account pays"
+msgstr "Modelo de lenguaje en la nube · tú eliges el modelo y paga tu cuenta"
+
+msgid "Language model"
+msgstr "Modelo de lenguaje"
+
+msgid "This address cannot be used. It must start with https://, for example https://openrouter.ai/api/v1. Only a program on this computer may use http://."
+msgstr "No se puede usar esta dirección. Debe empezar por https://, por ejemplo https://openrouter.ai/api/v1. Solo un programa de este equipo puede usar http://."
+
+msgid "{provider} did not send a list of models. Type the name of the model yourself."
+msgstr "{provider} no ha enviado una lista de modelos. Escribe tú el nombre del modelo."
+
+msgid "The rewriting order could not be applied: {error}"
+msgstr "No se pudo aplicar el orden de reescritura: {error}"
+
+msgid "{provider} is set up for rewriting."
+msgstr "{provider} está listo para reescribir textos."
+
+msgid "{provider} is set up. Switch it on in the list to use it."
+msgstr "{provider} está configurado. Actívalo en la lista para usarlo."
+
+msgid "The text was sent to {provider}."
+msgstr "El texto se ha enviado a {provider}."
+
+msgid "{provider} returned no text. Try a shorter part or another model."
+msgstr "{provider} no ha devuelto ningún texto. Prueba con una parte más corta o con otro modelo."
+
+msgid "Nothing is switched on for rewriting. Switch on a service with a key, or This computer, in Providers."
+msgstr "No hay nada activado para reescribir. Activa en Proveedores un servicio con clave o Este equipo."
+
+msgid "REWRITING — WHAT TURNS TEXT INTO CLEAR WRITING"
+msgstr "REESCRITURA — SERVICIOS QUE ACLARAN EL TEXTO"
+
+msgid "Set up"
+msgstr "Configurar"
+
+msgid "Leave empty to keep the stored key"
+msgstr "Déjalo vacío para conservar la clave"
+
+msgid "LANGUAGE MODEL"
+msgstr "MODELO DE LENGUAJE"
+
+msgid "Name of the model"
+msgstr "Nombre del modelo"
+
+msgid "Loading…"
+msgstr "Cargando…"
+
+msgid "Show models"
+msgstr "Mostrar modelos"
+
+msgid "Choose a model"
+msgstr "Elegir modelo"
+
+msgid "When the service is on, the text you rewrite is sent to it. Your account with the service pays."
+msgstr "Cuando el servicio está activado, se le envía el texto que reescribes. Paga tu cuenta en ese servicio."
+
+msgid "Any OpenAI-compatible address, such as OpenRouter or Ollama"
+msgstr "Cualquier dirección compatible con OpenAI, como OpenRouter u Ollama"
+
+msgid "The stored key belongs to the earlier address. Enter the key for the new one."
+msgstr "La clave guardada es de la dirección anterior. Introduce la clave de la nueva."
+
+msgid "A program on this computer, such as Ollama or LM Studio, needs no key."
+msgstr "Un programa de este equipo, como Ollama o LM Studio, no necesita clave."
