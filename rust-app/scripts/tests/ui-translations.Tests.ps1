@@ -35,8 +35,9 @@ Describe 'UI translation catalog validation' {
                 -TypedTextPath (Join-Path $root 'ui_texts.txt') 2>&1
         } | Out-String
         $LASTEXITCODE | Should Not Be 0
-        # An error is coloured and wrapped to the width of the console.
-        $said = $said -replace '\x1b\[[0-9;]*m', '' -replace '[\s|]+', ' '
+        # An error is coloured and wrapped to the width of the console, in the
+        # middle of a colour code too.
+        $said = $said -replace '\x1b\[[0-9;]*m', '' -replace '\x1b\[[0-9;\s|]*m', '' -replace '[\s|]+', ' '
         $said | Should Match "ko: placeholders changed in 'Hello"
         $said | Should Match "ko: stale 'Removed control'"
 

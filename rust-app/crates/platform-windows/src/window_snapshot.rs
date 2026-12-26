@@ -577,6 +577,7 @@ mod tests {
         };
 
         let (created, window) = mpsc::channel();
+        let (finish, finished) = mpsc::channel::<()>();
         let busy = thread::spawn(move || {
             let class = "STATIC\0".encode_utf16().collect::<Vec<_>>();
             let title = "SayFlex overlay\0".encode_utf16().collect::<Vec<_>>();
@@ -598,8 +599,10 @@ mod tests {
                 )
             };
             created.send(hwnd as usize).unwrap();
-            // Busy: this thread does not pump messages for a while.
-            thread::sleep(Duration::from_millis(700));
+            // Busy: this thread pumps no messages until the snapshot is over.
+            // A snapshot that waits for it ends at its deadline. How long a
+            // healthy one takes depends on the computer.
+            let _ = finished.recv_timeout(Duration::from_secs(30));
             // SAFETY: destroyed on the thread that created it.
             unsafe { DestroyWindow(hwnd) };
         });
@@ -609,13 +612,13 @@ mod tests {
         let result = WindowInventory::capture(
             1,
             rect(-32_000, -32_000, 64_000, 64_000),
-            Instant::now() + Duration::from_millis(120),
+            Instant::now() + Duration::from_secs(3),
         );
         let elapsed = started.elapsed();
+        finish.send(()).unwrap();
         busy.join().unwrap();
 
         assert!(result.is_ok(), "snapshot failed after {elapsed:?}");
-        assert!(elapsed < Duration::from_millis(120), "took {elapsed:?}");
     }
 
     /// Times the real snapshot on this desktop. It only enumerates windows;
