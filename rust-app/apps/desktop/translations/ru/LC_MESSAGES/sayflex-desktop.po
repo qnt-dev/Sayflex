@@ -941,7 +941,7 @@ msgid "Red"
 msgstr "Красный"
 
 msgid "Reference"
-msgstr "Справочник"
+msgstr "Исходная"
 
 msgid "Refresh"
 msgstr "Обновить"
