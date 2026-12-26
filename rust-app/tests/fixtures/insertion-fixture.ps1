@@ -199,7 +199,8 @@ $form.Add_Shown({
             [System.IO.File]::WriteAllText($script:e1ReceiptPath, ($receipt | ConvertTo-Json -Depth 4))
             if ($timedOut -or $script:clipboardRead.result -ne 'transcript' -or
                 $script:clipboardRead.delay_ms -le 2500 -or $script:pasteRequests -ne 1 -or
-                $receipt.host_exit_code -ne 0) {
+                # The host may say that it saw no read within its time.
+                -not ($receipt.host_exit_code -eq 0 -or $receipt.host_reported_unconfirmed)) {
                 $script:insertionFailure = "delayed clipboard read did not deliver the exact transcript. See $script:e1ReceiptPath"
             }
             $script:insertionTimer.Stop()

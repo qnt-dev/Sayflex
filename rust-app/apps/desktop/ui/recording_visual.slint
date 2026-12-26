@@ -67,6 +67,30 @@ export component BroadcastMicMark inherits Rectangle {
     }
 }
 
+// Three dots that light up one after another: the text is on its way. They
+// carry their own dark ground, because the window under them can be of any
+// colour.
+component WaitingDots inherits Rectangle {
+    // Seconds.
+    in property <float> waited;
+    width: 34px;
+    height: 13px;
+    border-radius: self.height / 2;
+    background: #111317e6;
+    border-width: 1px;
+    border-color: #ffffff2e;
+
+    for index in 3 : Rectangle {
+        x: 7px + index * 8px;
+        y: (parent.height - self.height) / 2;
+        width: 4px;
+        height: 4px;
+        border-radius: 2px;
+        background: #f5f5f2;
+        opacity: 0.28 + 0.72 * max(0, sin((root.waited * 1.1 - index * 0.16) * 360deg));
+    }
+}
+
 export component RecordingVisual inherits Rectangle {
     width: root.visualizer-style == 9
         ? 128px
@@ -113,6 +137,9 @@ export component RecordingVisual inherits Rectangle {
     in property <float> mic-near-height: 7;
     in property <float> visual-scale: 1;
     in property <float> visual-opacity: 1;
+    // How visible the dots of a long wait are, and for how long it has lasted.
+    in property <float> waiting-opacity: 0;
+    in property <float> waited: 0;
     in-out property <bool> prepared: false;
     // Broadcast mic is a mark made of a microphone and level traces. A dark
     // capsule behind it turns that mark into a boxed widget, which is not the
@@ -574,5 +601,12 @@ export component RecordingVisual inherits Rectangle {
                 }
             }
         }
+    }
+
+    if root.waiting-opacity > 0 : WaitingDots {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - self.height - (root.visualizer-style == 3 ? 0px : 5px);
+        waited: root.waited;
+        opacity: root.prepared ? root.waiting-opacity : 0;
     }
 }

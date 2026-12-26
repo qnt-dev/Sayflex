@@ -12,9 +12,13 @@ pub(crate) enum DeliveryMode {
 }
 
 impl DeliveryMode {
-    fn uses_unicode_fallback(self, avoid_clipboard: bool) -> bool {
+    /// Whether the text is typed rather than pasted. A paste arrives whole;
+    /// typed text shows up letter by letter in browsers and in programs built
+    /// on them. A command line shows typed text at once, and a paste there can
+    /// ask questions or run lines, so dictation keeps typing into it.
+    fn types_the_text(self, avoid_clipboard: bool, terminal: bool) -> bool {
         match self {
-            Self::Automatic => true,
+            Self::Automatic => avoid_clipboard || terminal,
             Self::Manual => avoid_clipboard,
             Self::ClipboardSmoke { .. } => false,
         }
@@ -50,7 +54,7 @@ pub struct DeliveryFailure {
 /// program can take the foreground for a moment; the user has not left.
 const FOREGROUND_RETURN_GRACE: Duration = Duration::from_millis(450);
 
-/// Saved fallback preference for the recovery card's explicit Insert action.
+/// The user's choice between pasting and typing.
 static AVOID_CLIPBOARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_avoid_clipboard(avoid: bool) {
@@ -139,7 +143,10 @@ pub(crate) fn deliver(
         }
     }
 
-    let use_unicode = mode.uses_unicode_fallback(avoids_clipboard());
+    let use_unicode = mode.types_the_text(
+        avoids_clipboard(),
+        target::is_terminal_target(target_snapshot),
+    );
     if !force_clipboard_transaction {
         let method = if use_unicode {
             InsertionMethod::UnicodeInput
@@ -151,41 +158,7 @@ pub(crate) fn deliver(
     }
 
     if use_unicode {
-        // Keep the first known UIA field bound to the dispatch. A target that
-        // offered no identity at precheck still has its native focus guard.
-        return inject::type_text(
-            target_snapshot,
-            initial_focus.native,
-            payload,
-            initial_focus.uia.windows_terminal_input,
-            || {
-                if initial_focus.uia.runtime_id.is_some() {
-                    let current = observed_focused_text_result(uia_selection::focused_identity(
-                        target_snapshot,
-                    ))?;
-                    require_fallback_editable(&current)?;
-                    validate_uia_dispatch_focus(&initial_focus.uia, &current, true)?;
-                }
-                Ok(())
-            },
-        )
-        .map(|()| {
-            on_dispatched();
-            DeliveryReceipt {
-                method: InsertionMethod::UnicodeInput,
-                delivery: InsertionDelivery::Dispatched,
-                clipboard_receipt: None,
-            }
-        })
-        .map_err(|error| {
-            let no_keys_sent = matches!(error, inject::InjectionError::Partial { sent: 0, .. });
-            let mut failure = injection_failure(InsertionMethod::UnicodeInput, error);
-            if no_keys_sent {
-                failure.state = DeliveryFailureState::NotDelivered;
-            }
-            failure.stage = "unicode_input";
-            failure
-        });
+        return type_payload(target_snapshot, &initial_focus, payload, on_dispatched);
     }
 
     let paste_focus = inject::check_paste_target_responsive(target_snapshot, initial_focus.native)
@@ -200,7 +173,7 @@ pub(crate) fn deliver(
     let verification_disabled_for_smoke =
         matches!(mode, DeliveryMode::ClipboardSmoke { verify_uia: false });
     let mut last_observation = Instant::now() - Duration::from_millis(75);
-    clipboard::dispatch_paste(
+    let pasted = clipboard::dispatch_paste(
         clipboard_host,
         // The same grace as the precheck at every check of this route: on
         // 2026-10-24 one instant without the target in front cancelled a paste
@@ -219,6 +192,8 @@ pub(crate) fn deliver(
                 .is_some_and(|current| uia_verified_insertion(baseline, &current, payload));
             verified_text && inject::verify_paste_focus(target_snapshot, paste_focus).is_ok()
         },
+        // The user may have gone to another window by now.
+        || inject::handles_messages(target_snapshot, paste_focus),
         || {
             // Refresh the witness and protection after the clipboard snapshot.
             // Probe the destination last, since reading UIA can itself take time.
@@ -266,49 +241,112 @@ pub(crate) fn deliver(
         target_snapshot,
         paste_focus,
         payload,
-    )
-    .map(|receipt| {
-        let delivery = match receipt.disposition {
-            clipboard::ClipboardPasteDisposition::VerifiedAndRestored
-            | clipboard::ClipboardPasteDisposition::VerifiedAndSuperseded
-            | clipboard::ClipboardPasteDisposition::VerifiedRestoreFailed => {
-                InsertionDelivery::Verified
+    );
+    if let Err(error) = &pasted
+        && matches!(mode, DeliveryMode::Automatic)
+        && clipboard_was_unusable(error)
+    {
+        crate::diagnostic_line(&format!("insertion fallback=typing error={error}"));
+        return type_payload(target_snapshot, &initial_focus, payload, on_dispatched);
+    }
+    pasted
+        .map(|receipt| {
+            let delivery = match receipt.disposition {
+                clipboard::ClipboardPasteDisposition::VerifiedAndRestored
+                | clipboard::ClipboardPasteDisposition::VerifiedAndSuperseded
+                | clipboard::ClipboardPasteDisposition::VerifiedRestoreFailed => {
+                    InsertionDelivery::Verified
+                }
+                clipboard::ClipboardPasteDisposition::PayloadReadAndRestored
+                | clipboard::ClipboardPasteDisposition::PayloadReadAndSuperseded
+                | clipboard::ClipboardPasteDisposition::PayloadReadRestoreFailed => {
+                    InsertionDelivery::PayloadRead
+                }
+                clipboard::ClipboardPasteDisposition::DispatchedUnverifiedAndRestored
+                | clipboard::ClipboardPasteDisposition::DispatchedUnverifiedAndKept => {
+                    InsertionDelivery::Dispatched
+                }
+            };
+            DeliveryReceipt {
+                method: InsertionMethod::ClipboardTransaction,
+                delivery,
+                clipboard_receipt: Some(receipt),
             }
-            clipboard::ClipboardPasteDisposition::PayloadReadAndRestored
-            | clipboard::ClipboardPasteDisposition::PayloadReadAndSuperseded
-            | clipboard::ClipboardPasteDisposition::PayloadReadRestoreFailed => {
-                InsertionDelivery::PayloadRead
-            }
-            clipboard::ClipboardPasteDisposition::DispatchedUnverifiedAndRestored => {
-                InsertionDelivery::Dispatched
-            }
-        };
-        DeliveryReceipt {
+        })
+        .map_err(|error| DeliveryFailure {
             method: InsertionMethod::ClipboardTransaction,
-            delivery,
-            clipboard_receipt: Some(receipt),
+            stage: "clipboard",
+            state: match error {
+                clipboard::ClipboardError::DeliveryUnconfirmed => DeliveryFailureState::Ambiguous,
+                clipboard::ClipboardError::TargetChanged
+                | clipboard::ClipboardError::Superseded => DeliveryFailureState::Superseded,
+                clipboard::ClipboardError::Protected
+                | clipboard::ClipboardError::Paste
+                | clipboard::ClipboardError::Busy
+                | clipboard::ClipboardError::Allocation
+                | clipboard::ClipboardError::NoText
+                | clipboard::ClipboardError::CopyTimeout
+                | clipboard::ClipboardError::InvalidData
+                | clipboard::ClipboardError::Ole(_) => DeliveryFailureState::NotDelivered,
+            },
+            recovery_code: None,
+            message: error.to_string(),
+        })
+}
+
+/// Types one line without the clipboard.
+fn type_payload(
+    target_snapshot: TargetSnapshot,
+    initial_focus: &InsertionFocus,
+    payload: &str,
+    on_dispatched: &mut dyn FnMut(),
+) -> Result<DeliveryReceipt, DeliveryFailure> {
+    // Keep the first known UIA field bound to the dispatch. A target that
+    // offered no identity at precheck still has its native focus guard.
+    inject::type_text(
+        target_snapshot,
+        initial_focus.native,
+        payload,
+        initial_focus.uia.windows_terminal_input,
+        || {
+            if initial_focus.uia.runtime_id.is_some() {
+                let current =
+                    observed_focused_text_result(uia_selection::focused_identity(target_snapshot))?;
+                require_fallback_editable(&current)?;
+                validate_uia_dispatch_focus(&initial_focus.uia, &current, true)?;
+            }
+            Ok(())
+        },
+    )
+    .map(|()| {
+        on_dispatched();
+        DeliveryReceipt {
+            method: InsertionMethod::UnicodeInput,
+            delivery: InsertionDelivery::Dispatched,
+            clipboard_receipt: None,
         }
     })
-    .map_err(|error| DeliveryFailure {
-        method: InsertionMethod::ClipboardTransaction,
-        stage: "clipboard",
-        state: match error {
-            clipboard::ClipboardError::DeliveryUnconfirmed => DeliveryFailureState::Ambiguous,
-            clipboard::ClipboardError::TargetChanged | clipboard::ClipboardError::Superseded => {
-                DeliveryFailureState::Superseded
-            }
-            clipboard::ClipboardError::Protected
-            | clipboard::ClipboardError::Paste
-            | clipboard::ClipboardError::Busy
-            | clipboard::ClipboardError::Allocation
-            | clipboard::ClipboardError::NoText
-            | clipboard::ClipboardError::CopyTimeout
-            | clipboard::ClipboardError::InvalidData
-            | clipboard::ClipboardError::Ole(_) => DeliveryFailureState::NotDelivered,
-        },
-        recovery_code: None,
-        message: error.to_string(),
+    .map_err(|error| {
+        let no_keys_sent = matches!(error, inject::InjectionError::Partial { sent: 0, .. });
+        let mut failure = injection_failure(InsertionMethod::UnicodeInput, error);
+        if no_keys_sent {
+            failure.state = DeliveryFailureState::NotDelivered;
+        }
+        failure.stage = "unicode_input";
+        failure
     })
+}
+
+/// The clipboard could not be saved or written, and no key was sent. Another
+/// program may hold it, or it holds something that cannot be saved.
+fn clipboard_was_unusable(error: &clipboard::ClipboardError) -> bool {
+    matches!(
+        error,
+        clipboard::ClipboardError::Busy
+            | clipboard::ClipboardError::Allocation
+            | clipboard::ClipboardError::InvalidData
+            | clipboard::ClipboardError::Ole(_)
+    )
 }
 
 fn require_fallback_editable(
@@ -600,13 +638,21 @@ fn uia_verified_insertion(
 }
 
 fn payload_was_inserted(baseline: &str, current: &str, payload: &str) -> bool {
-    let normalize = |value: &str| value.replace("\r\n", "\n");
+    // Editors store spaces and line breaks in their own way: a space at the
+    // end is trimmed, one next to other text becomes a no-break space, and a
+    // new paragraph reads as nothing, one break or two. Everything else must
+    // appear once more, exactly as it was sent.
+    let normalize = |value: &str| {
+        value
+            .chars()
+            .filter(|character| {
+                !character.is_whitespace()
+                    && !matches!(character, '\u{200b}' | '\u{feff}' | '\u{fffc}')
+            })
+            .collect::<String>()
+    };
     let current = normalize(current);
-    // SayFlex may append one convenience space after dictation. Accessibility
-    // providers (notably browser editors) are allowed to trim that terminal
-    // whitespace, so it cannot be part of the delivery proof. The immutable
-    // transcript body still must appear as a new exact occurrence.
-    let payload = normalize(payload).trim_end_matches(' ').to_owned();
+    let payload = normalize(payload);
     if payload.is_empty() {
         return false;
     }
@@ -759,18 +805,39 @@ mod tests {
     }
 
     #[test]
-    fn automatic_insertion_never_uses_the_saved_clipboard_preference() {
+    fn a_dictation_is_pasted_whole_unless_the_user_or_a_terminal_wants_it_typed() {
         use super::DeliveryMode;
 
-        for avoid_clipboard in [false, true] {
-            assert!(DeliveryMode::Automatic.uses_unicode_fallback(avoid_clipboard));
+        assert!(!DeliveryMode::Automatic.types_the_text(false, false));
+        assert!(DeliveryMode::Automatic.types_the_text(true, false));
+        assert!(DeliveryMode::Automatic.types_the_text(false, true));
+        for terminal in [false, true] {
+            assert!(!DeliveryMode::Manual.types_the_text(false, terminal));
+            assert!(DeliveryMode::Manual.types_the_text(true, terminal));
             assert!(
-                !DeliveryMode::ClipboardSmoke { verify_uia: false }
-                    .uses_unicode_fallback(avoid_clipboard)
+                !DeliveryMode::ClipboardSmoke { verify_uia: false }.types_the_text(true, terminal)
             );
         }
-        assert!(!DeliveryMode::Manual.uses_unicode_fallback(false));
-        assert!(DeliveryMode::Manual.uses_unicode_fallback(true));
+    }
+
+    #[test]
+    fn typing_takes_over_only_when_no_paste_was_sent() {
+        use super::clipboard_was_unusable;
+        use crate::clipboard::ClipboardError;
+
+        assert!(clipboard_was_unusable(&ClipboardError::Busy));
+        assert!(clipboard_was_unusable(&ClipboardError::InvalidData));
+        // A second way after one of these could insert the text twice, or into
+        // a place where it does not belong.
+        for error in [
+            ClipboardError::DeliveryUnconfirmed,
+            ClipboardError::TargetChanged,
+            ClipboardError::Superseded,
+            ClipboardError::Protected,
+            ClipboardError::Paste,
+        ] {
+            assert!(!clipboard_was_unusable(&error), "{error}");
+        }
     }
 
     #[test]
@@ -1004,6 +1071,18 @@ mod tests {
             "dictated text "
         ));
     }
+
+    #[test]
+    fn verification_knows_the_spaces_and_paragraphs_of_rich_editors() {
+        assert!(payload_was_inserted(
+            "First.",
+            "First.\u{a0}one two\u{200b}\n\nthree",
+            " one two\nthree"
+        ));
+        assert!(!payload_was_inserted("First.", "First. one", "one two"));
+        assert!(!payload_was_inserted("First.", "First. ", " "));
+    }
+
     #[test]
     fn the_same_window_coming_back_within_the_grace_period_is_accepted() {
         let checks = Cell::new(0);

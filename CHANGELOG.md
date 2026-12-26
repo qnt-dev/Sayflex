@@ -7,6 +7,21 @@ new entries belong here.
 Format: newest first, grouped by product. Dates are the day the work landed,
 not the day it shipped.
 
+## 0.8.18
+
+- Insert a dictation whole again. Since 0.8.14 it was typed, and browsers and
+  programs built on them showed the text growing. With *Insertion → Paste
+  through the clipboard* it is pasted; *Type the text* still types it, and so
+  does a command line.
+- Never paste the previous contents of the clipboard in place of a dictation.
+  They returned after 2.5 seconds even when a busy program had not pasted yet.
+  Now they return only after the text is seen in the field or the program's own
+  window has read it. Without that proof the dictation stays on the clipboard.
+- Show that a dictation is still being recognized. The sphere and the pulse
+  matrix keep breathing after the keys are released, and after 0.7 seconds
+  three running dots appear under every visualizer. A slow answer of a speech
+  service looked like a program that hangs.
+
 ## 0.8.17
 
 - Draw the recording visualizer smoothly. A second, hidden window drew the same

@@ -79,12 +79,14 @@ and never installs a driver or the CUDA Toolkit.
 
 ## The clipboard
 
-SayFlex types a dictation into the active field. It does not place dictated
-text on the clipboard by itself. The clipboard is used in these cases:
+The clipboard is used in these cases:
 
-- You press **Insert** in a notice. SayFlex places the text on the clipboard for
-  one paste and then restores what was there before. Choose **Type the text**
-  under Settings → Dictation → Insertion to have it typed instead.
+- A dictation is inserted, or you press **Insert** in a notice. SayFlex places
+  the text on the clipboard for one paste and restores what was there before
+  once the text has arrived. If the application gives no sign of that, the text
+  stays on the clipboard. Choose **Type the text** under Settings → Dictation →
+  Insertion to keep dictations off the clipboard. Command lines and standard
+  Windows text fields receive the text without the clipboard in any case.
 - You press **Copy**. The text stays on the clipboard as usual.
 - You use a shortcut for selected text, and the application does not offer the
   selection in another way. SayFlex then copies the selection and restores the

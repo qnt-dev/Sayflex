@@ -436,6 +436,15 @@ pub fn check_paste_target_responsive(
 ) -> Result<u64, InjectionError> {
     let focused = ensure_target_not_protected(target)?;
     verify_known_focus(expected_focus, focused)?;
+    if !handles_messages(target, focused) {
+        return Err(InjectionError::TargetUnavailable);
+    }
+    verify_paste_focus(target, focused)?;
+    Ok(focused)
+}
+
+/// Whether the target gets to its messages now, wherever the focus is.
+pub(crate) fn handles_messages(target: TargetSnapshot, focused: u64) -> bool {
     let window = if focused == 0 {
         target.window_handle
     } else {
@@ -457,11 +466,7 @@ pub fn check_paste_target_responsive(
         responded != 0
     };
     // A program that is busy for a moment gets a second chance.
-    if !answers() && !answers() {
-        return Err(InjectionError::TargetUnavailable);
-    }
-    verify_paste_focus(target, focused)?;
-    Ok(focused)
+    answers() || answers()
 }
 
 pub fn verify_paste_focus(target: TargetSnapshot, expected: u64) -> Result<(), InjectionError> {

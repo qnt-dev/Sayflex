@@ -1170,6 +1170,9 @@ struct AppState {
     speech_capture_wait: Option<SpeechCaptureWait>,
     active_visualizer_style: Option<VisualizerStyle>,
     release_started: HashMap<SessionId, Instant>,
+    /// Milliseconds from the release of the keys to the paste. The insertion
+    /// itself is finished later, when the clipboard has its contents back.
+    inserted_after: HashMap<SessionId, u64>,
     speech_processing_watchdog: speech_processing_watchdog::SpeechProcessingWatchdog,
     pending_insert_last: Option<PendingInsertLast>,
     pending_selection: Option<PendingSelection>,
@@ -1345,6 +1348,7 @@ impl AppState {
             speech_capture_wait: None,
             active_visualizer_style: None,
             release_started: HashMap::new(),
+            inserted_after: HashMap::new(),
             speech_processing_watchdog: Default::default(),
             pending_insert_last: None,
             pending_selection: None,
@@ -7675,6 +7679,7 @@ fn handle_input_event(event: InputHostEvent, runtime: &RuntimeUi) {
             recording_overlays.retire_inactive_surface(active_style);
             if let Some(overlay) = recording_overlays.for_style(active_style) {
                 overlay.indicator.set_processing(false);
+                overlay.indicator.set_waiting_opacity(0.0);
                 overlay.indicator.set_signal_opacity(0.54);
                 overlay.indicator.set_disc_opacity(1.0);
                 show_indicator(
@@ -7948,6 +7953,13 @@ uia_ms={:?} clipboard_ms={:?} total_ms={}",
             // screen after the text had already appeared.
             let owns_indicator = {
                 let mut state = state.borrow_mut();
+                // Anything older belongs to a paste that failed later on.
+                state.inserted_after.clear();
+                if let Some(started) = state.release_started.get(&session_id).copied() {
+                    state
+                        .inserted_after
+                        .insert(session_id, started.elapsed().as_millis() as u64);
+                }
                 if state.indicator_session == Some(session_id) {
                     state.indicator_session = None;
                     state.active_visualizer_style = None;
@@ -7975,6 +7987,7 @@ uia_ms={:?} clipboard_ms={:?} total_ms={}",
                     .release_started
                     .remove(&session_id)
                     .map(|started| started.elapsed().as_millis() as u64);
+                let total = state.inserted_after.remove(&session_id).or(total);
                 let transcript_latency = state
                     .transcripts
                     .get(&session_id)

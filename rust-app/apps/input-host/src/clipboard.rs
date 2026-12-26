@@ -143,6 +143,9 @@ impl Drop for ClipboardCaptureOwner {
 }
 
 const PASTE_READ_ACK_TIMEOUT: Duration = Duration::from_millis(2_500);
+/// Some programs read the clipboard more than once for one paste. The payload
+/// stays this long after the last read before the previous contents return.
+const PASTE_READ_SETTLE: Duration = Duration::from_millis(300);
 static CLIPBOARD_TRANSACTION: Mutex<()> = Mutex::new(());
 
 pub(crate) fn begin_clipboard_transaction() -> Result<MutexGuard<'static, ()>, ClipboardError> {
@@ -210,6 +213,8 @@ struct ClipboardRenderState {
     /// synthesize CF_TEXT silently; offering it ourselves makes every such
     /// request visible in the diagnostic log.
     ansi_renders: u32,
+    last_render: Option<Instant>,
+    target_process_requested: bool,
     pending_restore: Option<PendingRestore>,
 }
 
@@ -372,6 +377,7 @@ impl ClipboardPasteHost {
                 if outcome == ClipboardReadOutcome::TargetRead {
                     self.wait_until_clipboard_released(deadline);
                 }
+                self.let_reads_settle();
                 return Ok(outcome);
             }
             if self.shutting_down.load(Ordering::Acquire)
@@ -379,14 +385,50 @@ impl ClipboardPasteHost {
                 || !target_still_focused()
                 || Instant::now() >= deadline
             {
-                return Ok(if any_rendered {
+                if !any_rendered {
+                    return Ok(ClipboardReadOutcome::NoRead);
+                }
+                self.let_reads_settle();
+                return Ok(if self.state.borrow().target_process_requested {
                     ClipboardReadOutcome::DispatchedUnverified
                 } else {
-                    ClipboardReadOutcome::NoRead
+                    ClipboardReadOutcome::ReadByUnknown
                 });
             }
             thread::sleep(PASTE_READ_POLL_INTERVAL);
         }
+    }
+
+    /// Leaves the dictation on the clipboard as ordinary data, for a paste that
+    /// may still be waiting in the target. Putting the previous contents back
+    /// would make that late paste insert them in place of the dictation.
+    fn keep_payload(&mut self, publication: ClipboardPublication) -> Result<bool, ClipboardError> {
+        let mut payloads = vec![(
+            u32::from(CF_UNICODETEXT),
+            GlobalAllocation::from_utf16(&self.state.borrow().payload)?,
+        )];
+        payloads.extend(private_format_payloads()?);
+        let kept = with_open_clipboard_owner(self.hwnd, || {
+            // A newer Copy of the user wins here as well.
+            if !self.owns_publication(publication) {
+                return Ok(false);
+            }
+            if unsafe { EmptyClipboard() } == 0 {
+                return Err(ClipboardError::Busy);
+            }
+            for (format, payload) in &mut payloads {
+                if unsafe { SetClipboardData(*format, payload.handle) }.is_null() {
+                    return Err(ClipboardError::Allocation);
+                }
+                payload.release_to_clipboard();
+            }
+            Ok(true)
+        });
+        // After a failure the delayed payload stays on offer to the target.
+        if kept.is_ok() {
+            self.state.borrow_mut().retire_payload();
+        }
+        kept
     }
 
     fn finish_publication(
@@ -438,6 +480,19 @@ impl ClipboardPasteHost {
             unsafe { GetClipboardOwner() } as usize as u64,
             self.hwnd as usize as u64,
         )
+    }
+
+    fn let_reads_settle(&mut self) {
+        while !self.shutting_down.load(Ordering::Acquire)
+            && self
+                .state
+                .borrow()
+                .last_render
+                .is_some_and(|read| read.elapsed() < PASTE_READ_SETTLE)
+        {
+            self.pump_messages();
+            thread::sleep(PASTE_READ_POLL_INTERVAL);
+        }
     }
 
     fn wait_until_clipboard_released(&mut self, deadline: Instant) {
@@ -567,7 +622,12 @@ impl Drop for ClipboardPasteHost {
 enum ClipboardReadOutcome {
     TargetVerified,
     TargetRead,
+    /// A window of the target's process has read the payload.
     DispatchedUnverified,
+    /// Somebody who did not name a window has read the payload. Chromium does
+    /// that ahead of the page: while the page is busy, its paste is still to
+    /// come, and it reads the clipboard again.
+    ReadByUnknown,
     NoRead,
 }
 
@@ -688,7 +748,11 @@ unsafe extern "system" fn clipboard_render_window_proc(
     };
     match rendered {
         // A same-process helper can render the payload without proving a read by this window.
-        Ok(true) => state.target_requested |= target_window_match,
+        Ok(true) => {
+            state.target_requested |= target_window_match;
+            state.target_process_requested |= requester_process_id != 0;
+            state.last_render = Some(Instant::now());
+        }
         Ok(false) => {}
         Err(_) => state.render_failed = true,
     }
@@ -1379,6 +1443,9 @@ pub enum ClipboardPasteDisposition {
     /// A reader materialized the payload and the previous clipboard was
     /// restored. The target's own read could not be independently verified.
     DispatchedUnverifiedAndRestored,
+    /// The payload was read, and nothing shows that the text has arrived. It
+    /// stays on the clipboard, where a late paste still finds it.
+    DispatchedUnverifiedAndKept,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1396,13 +1463,14 @@ pub struct ClipboardPasteReceipt {
 /// Executes one serialized compatibility transaction for targets that expose
 /// no acknowledged native adapter. The previous OLE IDataObject is captured
 /// before the private delayed-rendered payload is published. Restoration is
-/// attempted only while this host is still the clipboard owner; a concurrent
-/// user Copy always wins.
+/// attempted only after the target has read the payload and only while this
+/// host is still the clipboard owner; a concurrent user Copy always wins.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_paste<Baseline>(
     host: &mut ClipboardPasteHost,
     target_still_focused: impl Fn() -> bool,
     mut target_contains_payload: impl FnMut(&Baseline) -> bool,
+    target_answers: impl Fn() -> bool,
     validate_before_publish: impl FnOnce() -> Result<Option<Baseline>, ClipboardError>,
     send_paste: impl FnOnce(&dyn Fn() -> bool) -> Result<(), ClipboardError>,
     on_dispatched: &mut dyn FnMut(),
@@ -1469,7 +1537,15 @@ pub fn dispatch_paste<Baseline>(
         })
     });
     let ansi_renders = host.state.borrow().ansi_renders;
-    let restored = host.finish_publication(snapshot, publication);
+    let restored = if previous_contents_may_return(&outcome, &target_answers) {
+        host.finish_publication(snapshot, publication)
+    } else {
+        let kept = host.keep_payload(publication);
+        crate::diagnostic_line(&format!(
+            "clipboard_transaction action=keep_dictation outcome={outcome:?} result={kept:?}"
+        ));
+        Ok(false)
+    };
     if outcome.is_err()
         && let Err(restore_error) = &restored
     {
@@ -1499,6 +1575,27 @@ pub fn dispatch_paste<Baseline>(
     })
 }
 
+/// Whether the clipboard can get its previous contents back.
+///
+/// A paste shortcut that was sent cannot be called back. Until the target has
+/// read the dictation, the paste may still be waiting there, and it takes what
+/// the clipboard holds at that later moment. Restoring by the clock alone
+/// inserted the previous contents in place of the dictation.
+fn previous_contents_may_return(
+    outcome: &Result<ClipboardReadOutcome, ClipboardError>,
+    target_answers: impl Fn() -> bool,
+) -> bool {
+    match outcome {
+        Ok(ClipboardReadOutcome::TargetVerified | ClipboardReadOutcome::TargetRead) => true,
+        // A target that also handles its messages has got past the shortcut.
+        Ok(ClipboardReadOutcome::DispatchedUnverified) => target_answers(),
+        Ok(ClipboardReadOutcome::ReadByUnknown | ClipboardReadOutcome::NoRead)
+        | Err(ClipboardError::DeliveryUnconfirmed) => false,
+        // Nothing was sent.
+        Err(_) => true,
+    }
+}
+
 fn await_paste_read(
     dispatch: Result<(), ClipboardError>,
     on_dispatched: &mut dyn FnMut(),
@@ -1515,9 +1612,9 @@ fn await_paste_read(
             match await_read()? {
                 outcome @ (ClipboardReadOutcome::TargetVerified
                 | ClipboardReadOutcome::TargetRead) => Ok(outcome),
-                ClipboardReadOutcome::DispatchedUnverified | ClipboardReadOutcome::NoRead => {
-                    Err(ClipboardError::DeliveryUnconfirmed)
-                }
+                ClipboardReadOutcome::DispatchedUnverified
+                | ClipboardReadOutcome::ReadByUnknown
+                | ClipboardReadOutcome::NoRead => Err(ClipboardError::DeliveryUnconfirmed),
             }
         }
         Err(error) => Err(error),
@@ -1560,6 +1657,9 @@ fn settled_disposition(
         }),
         ClipboardReadOutcome::DispatchedUnverified if restored == Ok(true) => {
             Ok(ClipboardPasteDisposition::DispatchedUnverifiedAndRestored)
+        }
+        ClipboardReadOutcome::ReadByUnknown => {
+            Ok(ClipboardPasteDisposition::DispatchedUnverifiedAndKept)
         }
         ClipboardReadOutcome::DispatchedUnverified | ClipboardReadOutcome::NoRead => {
             if let Err(error) = restored {
@@ -2589,6 +2689,43 @@ mod settled_disposition_tests {
     }
 
     #[test]
+    fn the_previous_clipboard_returns_only_after_the_target_has_read_the_dictation() {
+        use super::previous_contents_may_return;
+        let may_return =
+            |outcome, answers: bool| previous_contents_may_return(&outcome, || answers);
+        for answers in [false, true] {
+            assert!(may_return(
+                Ok(ClipboardReadOutcome::TargetVerified),
+                answers
+            ));
+            assert!(may_return(Ok(ClipboardReadOutcome::TargetRead), answers));
+            // The shortcut is on its way, and nothing shows that it was handled.
+            // On 2026-12-26 Edge read the dictation at once, its page was busy
+            // for four seconds, and the page then pasted the restored contents.
+            assert!(!may_return(
+                Ok(ClipboardReadOutcome::ReadByUnknown),
+                answers
+            ));
+            assert!(!may_return(Ok(ClipboardReadOutcome::NoRead), answers));
+            assert!(!may_return(
+                Err(ClipboardError::DeliveryUnconfirmed),
+                answers
+            ));
+            // No key was sent, so no paste can come late.
+            assert!(may_return(Err(ClipboardError::Superseded), answers));
+            assert!(may_return(Err(ClipboardError::Paste), answers));
+        }
+        assert!(may_return(
+            Ok(ClipboardReadOutcome::DispatchedUnverified),
+            true
+        ));
+        assert!(!may_return(
+            Ok(ClipboardReadOutcome::DispatchedUnverified),
+            false
+        ));
+    }
+
+    #[test]
     fn a_rejected_paste_does_not_wait_for_a_read() {
         let outcome = await_paste_read(
             Err(ClipboardError::Paste),
@@ -2631,6 +2768,10 @@ mod settled_disposition_tests {
         assert!(matches!(
             settled_disposition(ClipboardReadOutcome::TargetRead, Ok(false)),
             Ok(ClipboardPasteDisposition::PayloadReadAndSuperseded)
+        ));
+        assert!(matches!(
+            settled_disposition(ClipboardReadOutcome::ReadByUnknown, Ok(false)),
+            Ok(ClipboardPasteDisposition::DispatchedUnverifiedAndKept)
         ));
         assert!(matches!(
             settled_disposition(ClipboardReadOutcome::DispatchedUnverified, Ok(false)),

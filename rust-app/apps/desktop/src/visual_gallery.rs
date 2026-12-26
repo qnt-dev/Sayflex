@@ -511,6 +511,58 @@ fn gallery_of_the_small_windows_when_requested() {
     }
 }
 
+/// The recording window of every style: while the user speaks, just after the
+/// keys are released, and in a long wait for the text.
+#[test]
+fn gallery_of_the_recording_window_when_requested() {
+    use crate::visualizer::{VisualizerStyle, new_indicator};
+
+    let Some(folder) = std::env::var_os("SAYFLEX_GALLERY") else {
+        return;
+    };
+    let folder = std::path::PathBuf::from(folder);
+    fs::create_dir_all(&folder).unwrap();
+    use_the_software_renderer();
+    for index in [3, 4, 5, 6, 9] {
+        let style = VisualizerStyle::from_selectable_index(index).unwrap();
+        let (indicator, animation) = new_indicator().unwrap();
+        indicator.set_visualizer_style(index);
+        indicator.set_prepared(true);
+        indicator.show().unwrap();
+        let windows = [indicator];
+        // Two of the pictures are drawn on a thread of their own.
+        let play = |frames: usize| {
+            for _ in 0..frames {
+                std::thread::sleep(Duration::from_millis(12));
+                animation.borrow_mut().tick(&windows);
+            }
+        };
+        let shoot = |name: &str| {
+            save(
+                windows[0].window(),
+                &folder.join(format!("recording-{index}-{name}.png")),
+            );
+        };
+        animation.borrow_mut().set_style(style);
+        animation.borrow_mut().begin_listening();
+        for _ in 0..12 {
+            animation
+                .borrow_mut()
+                .set_microphone_signal(0.42, &[0.5; rust_protocol::AUDIO_SPECTRUM_BANDS]);
+            play(2);
+        }
+        shoot("1-speaking");
+        animation.borrow_mut().begin_processing();
+        play(20);
+        shoot("2-released");
+        for (name, waited) in [("3-waiting", 2.0), ("4-waiting", 2.3), ("5-waiting", 2.6)] {
+            animation.borrow_mut().waited = waited;
+            play(3);
+            shoot(name);
+        }
+    }
+}
+
 #[test]
 fn gallery_of_the_settings_pages_when_requested() {
     let Some(folder) = std::env::var_os("SAYFLEX_GALLERY") else {

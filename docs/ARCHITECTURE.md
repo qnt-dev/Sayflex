@@ -41,11 +41,17 @@ the worker and is shown in Settings.
    route that applies:
    - WezTerm: its CLI;
    - standard Win32 Edit/RichEdit controls: `EM_REPLACESEL`;
-   - with *Insertion → Type the text*: Unicode keystrokes (`SendInput`);
+   - a command line, or *Insertion → Type the text*: Unicode keystrokes
+     (`SendInput`);
    - otherwise a clipboard transaction: the previous clipboard is saved, the
-     text is offered with delayed rendering and privacy formats, the paste
-     shortcut of that application is sent, and the previous clipboard is
-     restored after the target read it or after 2.5 s.
+     text is offered with delayed rendering and privacy formats, and the paste
+     shortcut of that application is sent. The previous clipboard is restored
+     once the text is seen in the field (UI Automation) or a window of the
+     target has read it. A read by nobody in particular proves nothing: Chromium
+     reads ahead of a busy page. Without proof within 2.5 s the dictation stays
+     on the clipboard, because the paste may still be waiting in the target.
+     If the clipboard cannot be used before the shortcut is sent, a dictation
+     is typed.
 5. As soon as the paste reaches the target, InputHost reports
    `InsertionDispatched` and the visualizer disappears. A failed insertion
    shows a notice with **Insert** (into the window now in front) and **Copy**.

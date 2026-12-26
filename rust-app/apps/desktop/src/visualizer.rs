@@ -54,6 +54,20 @@ pub(crate) fn window_frame_interval(window: &slint::Window) -> Duration {
     )
 }
 
+/// Most answers come within this time. Dots that show up for a moment after
+/// every dictation would only flicker.
+const WAIT_BEFORE_DOTS: f32 = 0.7;
+
+/// How visible the running dots under the picture are.
+fn waiting_opacity(waited: f32) -> f32 {
+    ((waited - WAIT_BEFORE_DOTS) / 0.2).clamp(0.0, 1.0)
+}
+
+/// A calm breath in place of the voice, a little slower than one a second.
+fn waiting_level(waited: f32) -> f32 {
+    0.34 + (waited * std::f32::consts::TAU * 0.85).sin() * 0.16
+}
+
 thread_local! {
     static ANIMATION_WAKER: RefCell<Option<Rc<dyn Fn()>>> = RefCell::new(None);
 }
@@ -287,6 +301,8 @@ pub(crate) struct IndicatorAnimation {
     pub(crate) phase: f32,
     pub(crate) mode_progress: f32,
     pub(crate) flow_voice_impulse: f32,
+    /// Seconds since the recording ended and its text is awaited.
+    pub(crate) waited: f32,
     pub(crate) flow_sphere_palette: flow_sphere::FlowSpherePalette,
     pub(crate) pulse_matrix_palette: PulseMatrixPalette,
     pub(crate) last_frame: Instant,
@@ -521,6 +537,7 @@ pub(crate) struct IndicatorFrame {
     pub(crate) mic_near_height: f32,
     pub(crate) visual_scale: f32,
     pub(crate) visual_opacity: f32,
+    pub(crate) waiting_opacity: f32,
 }
 
 impl IndicatorAnimation {
@@ -545,6 +562,7 @@ impl IndicatorAnimation {
             flow_sphere_palette: flow_sphere::FlowSpherePalette::default(),
             pulse_matrix_palette: PulseMatrixPalette::default(),
             last_frame: Instant::now(),
+            waited: 0.0,
             pace: FramePace::default(),
             flow_sphere_renderer: None,
             pulse_matrix_renderer: None,
@@ -628,6 +646,11 @@ impl IndicatorAnimation {
 
     pub(crate) fn begin_processing(&mut self) {
         self.restart_clock();
+        // The speech worker confirms the end of a recording, and that comes
+        // here a second time.
+        if self.mode != IndicatorMode::Processing {
+            self.waited = 0.0;
+        }
         self.mode = IndicatorMode::Processing;
         self.target_level = 0.18;
         self.target_spectrum.fill(0.0);
@@ -728,6 +751,8 @@ impl IndicatorAnimation {
             indicator.set_mic_near_height(frame.mic_near_height);
             indicator.set_visual_scale(frame.visual_scale);
             indicator.set_visual_opacity(frame.visual_opacity);
+            indicator.set_waiting_opacity(frame.waiting_opacity);
+            indicator.set_waited(self.waited);
             if let Some(flow_frame) = &flow_frame {
                 indicator.set_flow_sphere_frame(flow_frame.clone());
             }
@@ -858,6 +883,17 @@ impl IndicatorAnimation {
         if self.mode == IndicatorMode::Success {
             self.mode_progress = (self.mode_progress + 0.045 * frame_scale).min(1.0);
         }
+        if self.mode == IndicatorMode::Processing {
+            self.waited += frame_scale * INDICATOR_FRAME_INTERVAL.as_secs_f32();
+            // These two are pictures of the voice. Without one they nearly
+            // stood still, and a slow answer looked like a program that hangs.
+            if matches!(
+                self.style,
+                VisualizerStyle::FlowSphere | VisualizerStyle::PulseMatrix
+            ) {
+                self.target_level = waiting_level(self.waited);
+            }
+        }
         let level_response: f32 = if self.style == VisualizerStyle::FlowSphere {
             if self.target_level > self.display_level {
                 0.34
@@ -899,6 +935,7 @@ impl IndicatorAnimation {
                 0.035 + self.display_level * 0.075
             }
             IndicatorMode::Listening => 0.29,
+            IndicatorMode::Processing if self.style == VisualizerStyle::FlowSphere => 0.3,
             IndicatorMode::Processing => 0.18,
             IndicatorMode::Success => 0.24,
             IndicatorMode::Hidden => 0.0,
@@ -989,6 +1026,11 @@ impl IndicatorAnimation {
                 IndicatorMode::Success => 1.0 - self.mode_progress,
                 IndicatorMode::Listening | IndicatorMode::Processing => 1.0,
                 IndicatorMode::Hidden => 0.0,
+            },
+            waiting_opacity: if self.mode == IndicatorMode::Processing {
+                waiting_opacity(self.waited)
+            } else {
+                0.0
             },
         }
     }
@@ -1315,6 +1357,55 @@ mod indicator_animation_tests {
 
         assert_ne!(first.heights, second.heights);
         assert_ne!(first.disc_opacity, second.disc_opacity);
+    }
+
+    #[test]
+    fn a_long_wait_shows_dots_and_a_usual_one_does_not() {
+        let mut animation = animation();
+        let frames = |seconds: f32| (seconds / INDICATOR_FRAME_INTERVAL.as_secs_f32()) as usize;
+        let opacity_after = |animation: &mut IndicatorAnimation, seconds| {
+            (0..frames(seconds))
+                .map(|_| animation.advance_frame(1.0).waiting_opacity)
+                .last()
+                .unwrap()
+        };
+        animation.begin_listening();
+        assert_eq!(opacity_after(&mut animation, 3.0), 0.0);
+        animation.begin_processing();
+        assert_eq!(opacity_after(&mut animation, 0.6), 0.0);
+        // The worker's own word about the end does not start the wait again.
+        animation.begin_processing();
+        assert_eq!(opacity_after(&mut animation, 0.6), 1.0);
+        animation.begin_listening();
+        assert_eq!(opacity_after(&mut animation, 0.1), 0.0);
+        animation.begin_processing();
+        assert_eq!(opacity_after(&mut animation, 0.6), 0.0);
+    }
+
+    #[test]
+    fn pictures_of_the_voice_keep_breathing_while_the_text_is_awaited() {
+        for style in [VisualizerStyle::FlowSphere, VisualizerStyle::PulseMatrix] {
+            let mut animation = animation();
+            animation.set_style(style);
+            animation.begin_listening();
+            animation.begin_processing();
+            // Ten seconds, one at a time: a slow answer must not end in a
+            // picture that stands still.
+            for second in 0..10 {
+                let levels = (0..62)
+                    .map(|_| {
+                        let _ = animation.advance_frame(1.0);
+                        animation.display_level
+                    })
+                    .collect::<Vec<_>>();
+                let highest = levels.iter().copied().fold(f32::MIN, f32::max);
+                let lowest = levels.iter().copied().fold(f32::MAX, f32::min);
+                assert!(
+                    highest - lowest > 0.08,
+                    "{style:?}, second {second}: {lowest} to {highest}"
+                );
+            }
+        }
     }
 
     #[test]

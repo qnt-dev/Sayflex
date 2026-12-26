@@ -57,6 +57,9 @@ a service echoes back in an error is removed before that error reaches the log.
   monitoring, clipboard history, and cloud clipboard. The original OLE data
   object is restored only while the temporary clipboard sequence is still
   current, so a newer clipboard change made by the user is never overwritten.
+  It is restored only after the text is seen in the target or the target's own
+  window has read it. Without that proof the dictation stays on the clipboard:
+  a paste that comes late must not insert the earlier contents.
   A separately captured Unicode-text fallback prevents an unavailable
   short-lived clipboard owner from leaving the clipboard empty.
 - Selected-text capture first uses UI Automation and therefore does not touch

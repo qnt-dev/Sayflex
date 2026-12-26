@@ -238,6 +238,8 @@ export component RecordingIndicator inherits Window {
     in property <float> mic-near-height: 7;
     in property <float> visual-scale: 1;
     in property <float> visual-opacity: 1;
+    in property <float> waiting-opacity: 0;
+    in property <float> waited: 0;
     in-out property <bool> prepared: false;
     // Testable native-surface contract: styles from Broadcast Mic onward do
     // not use the opaque panel that belongs to the first three styles.
@@ -272,6 +274,8 @@ export component RecordingIndicator inherits Window {
         mic-near-height: root.mic-near-height;
         visual-scale: root.visual-scale;
         visual-opacity: root.visual-opacity;
+        waiting-opacity: root.waiting-opacity;
+        waited: root.waited;
         prepared: root.prepared;
     }
 }
