@@ -25,10 +25,15 @@ Describe 'UI translation catalog validation' {
             ) | Set-Content -LiteralPath (Join-Path $folder 'sayflex-desktop.po') -Encoding utf8
         }
 
-        & pwsh -NoProfile -File $script:checker `
-            -CatalogRoot $catalogs `
-            -UiRoot $ui `
-            -TypedTextPath (Join-Path $root 'ui_texts.txt') 2>$null
+        # The checker is expected to fail and to say why on stderr. GitHub runs
+        # this under 'Stop', where Windows PowerShell would end the test there.
+        & {
+            $ErrorActionPreference = 'Continue'
+            & pwsh -NoProfile -File $script:checker `
+                -CatalogRoot $catalogs `
+                -UiRoot $ui `
+                -TypedTextPath (Join-Path $root 'ui_texts.txt') 2>$null
+        }
         $LASTEXITCODE | Should Not Be 0
     }
 }

@@ -250,11 +250,19 @@ Describe 'SayFlex public repository presentation' {
         $windowsPowerShellOutput = Join-Path $TestDrive 'notices-windows-powershell.md'
         $powerShellOutput = Join-Path $TestDrive 'notices-powershell.md'
 
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $generator `
-            -OutputPath $windowsPowerShellOutput *> $null
+        # Cargo reports downloads on stderr. Under 'Stop', Windows PowerShell turns
+        # a redirected stderr line into an error; the exit code is what counts.
+        & {
+            $ErrorActionPreference = 'Continue'
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $generator `
+                -OutputPath $windowsPowerShellOutput *> $null
+        }
         $LASTEXITCODE | Should Be 0
 
-        & pwsh.exe -NoProfile -File $generator -OutputPath $powerShellOutput *> $null
+        & {
+            $ErrorActionPreference = 'Continue'
+            & pwsh.exe -NoProfile -File $generator -OutputPath $powerShellOutput *> $null
+        }
         $LASTEXITCODE | Should Be 0
 
         (Get-FileHash -LiteralPath $windowsPowerShellOutput -Algorithm SHA256).Hash |
