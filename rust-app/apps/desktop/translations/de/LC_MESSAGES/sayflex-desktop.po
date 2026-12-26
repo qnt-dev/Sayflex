@@ -442,9 +442,6 @@ msgstr "Wird von der Anwendung selbst über alles gezeichnet, was Sie eingeben."
 msgid "Drawn on its own native surface, so it can be transparent per pixel."
 msgstr "Wird auf einer eigenen nativen Oberfläche gezeichnet, sodass es pro Pixel transparent sein kann."
 
-msgid "DUAL"
-msgstr "DUAL"
-
 msgid "Enabled"
 msgstr "Aktiviert"
 
@@ -835,9 +832,6 @@ msgstr "Übersetzer öffnen"
 msgid "OPEN-SOURCE NOTICES"
 msgstr "OPEN-SOURCE-LIZENZEN"
 
-msgid "ORIG"
-msgstr "ORIG"
-
 msgid "Original language"
 msgstr "Originalsprache"
 
@@ -861,9 +855,6 @@ msgstr "Pause/Fortsetzung"
 
 msgid "Paused · shortcuts configured: {count}"
 msgstr "Pausiert · konfigurierte Tastenkürzel: {count}"
-
-msgid "PIN"
-msgstr "PIN"
 
 msgid "Pin translation"
 msgstr "Übersetzung anheften"
@@ -1913,12 +1904,6 @@ msgstr "Prüfen Sie Zahlen, Daten und Links: Die Übersetzung kann vom Original 
 msgid "Translating"
 msgstr "Übersetzung"
 
-msgid "ON IMAGE"
-msgstr "ON IMAGE"
-
-msgid "DEL"
-msgstr "DEL"
-
 msgid "Original text"
 msgstr "Originaltext"
 
@@ -2442,3 +2427,24 @@ msgstr "Der gespeicherte Schlüssel gehört zur früheren Adresse. Geben Sie den
 
 msgid "A program on this computer, such as Ollama or LM Studio, needs no key."
 msgstr "Ein Programm auf diesem Computer, zum Beispiel Ollama oder LM Studio, braucht keinen Schlüssel."
+
+msgid "Original"
+msgstr "Original"
+
+msgid "Both"
+msgstr "Beide"
+
+msgid "On image"
+msgstr "Im Bild"
+
+msgid "Pin"
+msgstr "Anheften"
+
+msgid "Orig"
+msgstr "Orig"
+
+msgid "Dual"
+msgstr "Beide"
+
+msgid "Image"
+msgstr "Bild"

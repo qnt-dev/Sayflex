@@ -442,9 +442,6 @@ msgstr "Dibujado por la propia aplicación, sobre lo que estés escribiendo."
 msgid "Drawn on its own native surface, so it can be transparent per pixel."
 msgstr "Dibujado en su propia superficie nativa, por lo que puede ser transparente por píxel."
 
-msgid "DUAL"
-msgstr "DUAL"
-
 msgid "Enabled"
 msgstr "Habilitado"
 
@@ -821,7 +818,7 @@ msgid "Only for models trained for it"
 msgstr "Solo para modelos entrenados para ello"
 
 msgid "Only this service"
-msgstr "Solo este servicio"
+msgstr "Solo este"
 
 msgid "Open settings"
 msgstr "Abrir configuración"
@@ -834,9 +831,6 @@ msgstr "Abrir el traductor"
 
 msgid "OPEN-SOURCE NOTICES"
 msgstr "LICENCIAS DE CÓDIGO ABIERTO"
-
-msgid "ORIG"
-msgstr "ORIG"
 
 msgid "Original language"
 msgstr "Idioma original"
@@ -861,9 +855,6 @@ msgstr "Pausar/reanudar"
 
 msgid "Paused · shortcuts configured: {count}"
 msgstr "En pausa · atajos configurados: {count}"
-
-msgid "PIN"
-msgstr "PIN"
 
 msgid "Pin translation"
 msgstr "Fijar traducción"
@@ -1913,12 +1904,6 @@ msgstr "Revisa los números, fechas y enlaces: la traducción puede diferir del 
 msgid "Translating"
 msgstr "Traduciendo"
 
-msgid "ON IMAGE"
-msgstr "ON IMAGE"
-
-msgid "DEL"
-msgstr "DEL"
-
 msgid "Original text"
 msgstr "Texto original"
 
@@ -2442,3 +2427,24 @@ msgstr "La clave guardada es de la dirección anterior. Introduce la clave de la
 
 msgid "A program on this computer, such as Ollama or LM Studio, needs no key."
 msgstr "Un programa de este equipo, como Ollama o LM Studio, no necesita clave."
+
+msgid "Original"
+msgstr "Original"
+
+msgid "Both"
+msgstr "Ambos"
+
+msgid "On image"
+msgstr "En la imagen"
+
+msgid "Pin"
+msgstr "Fijar"
+
+msgid "Orig"
+msgstr "Orig"
+
+msgid "Dual"
+msgstr "Ambos"
+
+msgid "Image"
+msgstr "Imagen"

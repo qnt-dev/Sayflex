@@ -28,6 +28,9 @@ not the day it shipped.
 - Name the speech service in use on the Dictation and Overview pages. They
   called cloud recognition local.
 - Keep a word whole when a screen translation puts it into a narrow place.
+- Name the buttons of the translation card and of the screen translation window
+  in the language of the interface. A narrow window shows signs and short words,
+  and its toolbar no longer cuts the word on the copy button.
 
 ## 0.8.16
 

@@ -442,9 +442,6 @@ msgstr "Рисуется самим приложением поверх всег
 msgid "Drawn on its own native surface, so it can be transparent per pixel."
 msgstr "Отрисовывается на собственной поверхности и поддерживает попиксельную прозрачность."
 
-msgid "DUAL"
-msgstr "DUAL"
-
 msgid "Enabled"
 msgstr "Включено"
 
@@ -821,7 +818,7 @@ msgid "Only for models trained for it"
 msgstr "Только для моделей, обученных для этого"
 
 msgid "Only this service"
-msgstr "Только этот сервис"
+msgstr "Только этот"
 
 msgid "Open settings"
 msgstr "Открыть настройки"
@@ -834,9 +831,6 @@ msgstr "Открыть переводчик"
 
 msgid "OPEN-SOURCE NOTICES"
 msgstr "ЛИЦЕНЗИИ ОТКРЫТОГО ПО"
-
-msgid "ORIG"
-msgstr "ORIG"
 
 msgid "Original language"
 msgstr "Исходный язык"
@@ -861,9 +855,6 @@ msgstr "Пауза/возобновление"
 
 msgid "Paused · shortcuts configured: {count}"
 msgstr "Приостановлено · настроено сочетаний: {count}"
-
-msgid "PIN"
-msgstr "PIN"
 
 msgid "Pin translation"
 msgstr "Закрепить перевод"
@@ -1913,12 +1904,6 @@ msgstr "Проверьте числа, даты и ссылки: в перево
 msgid "Translating"
 msgstr "Переводим"
 
-msgid "ON IMAGE"
-msgstr "ON IMAGE"
-
-msgid "DEL"
-msgstr "DEL"
-
 msgid "Original text"
 msgstr "Исходный текст"
 
@@ -2442,3 +2427,24 @@ msgstr "Сохранённый ключ относится к прежнему �
 
 msgid "A program on this computer, such as Ollama or LM Studio, needs no key."
 msgstr "Программе на этом компьютере, например Ollama или LM Studio, ключ не нужен."
+
+msgid "Original"
+msgstr "Оригинал"
+
+msgid "Both"
+msgstr "Оба"
+
+msgid "On image"
+msgstr "На картинке"
+
+msgid "Pin"
+msgstr "Закрепить"
+
+msgid "Orig"
+msgstr "Ориг"
+
+msgid "Dual"
+msgstr "Оба"
+
+msgid "Image"
+msgstr "Картинка"

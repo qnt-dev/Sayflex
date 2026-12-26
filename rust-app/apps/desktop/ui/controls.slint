@@ -711,6 +711,9 @@ export component MenuButton inherits Rectangle {
     in property <length> max-panel-height: 0px;
     in property <length> panel-offset-x: root.command-menu ? root.width - max(root.width, root.panel-min-width) : 0px;
     in property <bool> icon-only: false;
+    // Drawn in place of the text.
+    in property <image> sign;
+    in property <bool> signed: false;
     property <int> active-index: 0;
     property <int> active-scroll-revision: 0;
     property <bool> framed: false;
@@ -767,9 +770,11 @@ export component MenuButton inherits Rectangle {
     horizontal-stretch: root.compact ? 0 : 1;
     border-width: focus.ring ? 2px : 1px;
     border-color: focus.ring ? (root.command-menu ? #dedad3 : Sheet.ink)
-        : root.compact && root.command-menu ? Sheet.hairline-faint : Sheet.hairline;
+        : root.command-menu ? #d7d3cc48 : Sheet.hairline;
+    // On the dark toolbar a menu looks like the buttons beside it.
+    border-radius: root.command-menu ? 6px : 0px;
     background: root.command-menu
-        ? (touch.has-hover ? #252d38 : #121820)
+        ? (touch.has-hover ? #252d38 : #0c0f1450)
         : touch.has-hover ? Sheet.raised-strong : Sheet.raised;
     opacity: root.menu-enabled ? 1 : 0.45;
 
@@ -785,8 +790,13 @@ export component MenuButton inherits Rectangle {
             vertical-alignment: center;
         }
         if !root.compact && root.label != "" : Rectangle { width: 4px; }
+        if root.signed : Image {
+            width: 14px;
+            source: root.sign;
+            colorize: root.command-menu ? #dedad3 : Sheet.ink;
+        }
         Text {
-            text: root.text;
+            text: root.signed ? "" : root.text;
             color: root.command-menu ? #dedad3 : Sheet.ink;
             font-size: root.command-menu ? 10px : Sheet.detail-size;
             font-weight: 650;

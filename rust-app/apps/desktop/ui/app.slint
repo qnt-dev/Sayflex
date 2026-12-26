@@ -1081,7 +1081,7 @@ export component TranslationPreview inherits Window {
         orig-button := Rectangle {
             x: 14px;
             y: 7px;
-            width: 44px;
+            width: max(44px, orig-word.preferred-width + 16px);
             height: 24px;
             border-radius: 6px;
             border-width: 1px;
@@ -1105,11 +1105,11 @@ export component TranslationPreview inherits Window {
                 }
             }
 
-            Text {
-                text: @tr("ORIG");
+            orig-word := Text {
+                text: @tr("Original");
                 color: root.view-mode == 1 ? #0b0e13 : root.dark-text ? #111820 : #dedad3;
                 opacity: root.view-mode == 1 ? 1 : (orig-touch.has-hover ? 0.92 : 0.62);
-                font-size: 9px;
+                font-size: 10px;
                 font-weight: 680;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -1125,9 +1125,9 @@ export component TranslationPreview inherits Window {
         }
 
         dual-button := Rectangle {
-            x: 64px;
+            x: orig-button.x + orig-button.width + 6px;
             y: 7px;
-            width: 44px;
+            width: max(44px, dual-word.preferred-width + 16px);
             height: 24px;
             border-radius: 6px;
             border-width: 1px;
@@ -1151,11 +1151,11 @@ export component TranslationPreview inherits Window {
                 }
             }
 
-            Text {
-                text: @tr("DUAL");
+            dual-word := Text {
+                text: @tr("Both");
                 color: root.view-mode == 2 ? #0b0e13 : root.dark-text ? #111820 : #dedad3;
                 opacity: root.view-mode == 2 ? 1 : (dual-touch.has-hover ? 0.92 : 0.62);
-                font-size: 9px;
+                font-size: 10px;
                 font-weight: 680;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -1403,9 +1403,9 @@ export component TranslationPreview inherits Window {
         // first press is never consumed by the content layer; the pin remains
         // outside this exact hit area.
         drag-area := TouchArea {
-            x: 114px;
+            x: dual-button.x + dual-button.width + 6px;
             y: 0;
-            width: max(0px, parent.width - self.x - 122px);
+            width: max(0px, pin-button.x - self.x - 6px);
             height: 36px;
             pointer-event(event) => {
                 if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
@@ -1415,9 +1415,9 @@ export component TranslationPreview inherits Window {
         }
 
         pin-button := Rectangle {
-            x: parent.width - 52px;
+            x: parent.width - self.width - 8px;
             y: 7px;
-            width: 44px;
+            width: max(44px, pin-word.preferred-width + 16px);
             height: 24px;
             border-radius: 6px;
             border-width: 1px;
@@ -1439,8 +1439,8 @@ export component TranslationPreview inherits Window {
                 }
             }
 
-            Text {
-                text: @tr("PIN");
+            pin-word := Text {
+                text: @tr("Pin");
                 color: root.pinned ? #0b0e13 : root.dark-text ? #111820 : #dedad3;
                 opacity: root.pin-enabled
                     ? (root.pinned ? 1 : (pin-touch.has-hover ? 0.92 : 0.62))

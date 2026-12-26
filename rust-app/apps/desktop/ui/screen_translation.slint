@@ -76,8 +76,22 @@ export struct ScreenConnectorOverlay {
     ink: color,
 }
 
+// The width a word of the toolbar needs, whether the word is shown or not.
+component ToolMeasure inherits Text {
+    out property <length> need: self.preferred-width + 16px;
+
+    visible: false;
+    accessible-role: none;
+    font-size: 10px;
+    font-weight: 680;
+}
+
 component OverlayButton inherits Rectangle {
     in property <string> label;
+    // A sign in place of the word.
+    in property <image> sign;
+    in property <bool> signed: false;
+    in property <length> label-size: root.label.character-count > 6 ? 9px : 10px;
     in property <string> accessible-name: root.label;
     in property <bool> active: false;
     in property <bool> enabled: true;
@@ -107,11 +121,19 @@ component OverlayButton inherits Rectangle {
         text: root.label;
         color: root.active ? #0b0e13 : #dedad3;
         opacity: root.active ? 1 : (touch.has-hover ? 0.92 : 0.62);
-        font-size: root.label.character-count > 6 ? 9px : 10px;
+        visible: !root.signed;
+        font-size: root.label-size;
         font-weight: 680;
         wrap: root.keyboard-focusable || root.label-inset > 0px ? word-wrap : no-wrap;
         horizontal-alignment: center;
         vertical-alignment: center;
+    }
+    if root.signed : Image {
+        width: 14px;
+        height: 14px;
+        source: root.sign;
+        colorize: root.active ? #0b0e13 : #dedad3;
+        opacity: root.active ? 1 : (touch.has-hover ? 0.92 : 0.72);
     }
     touch := TouchArea {
         enabled: root.enabled;
@@ -1009,103 +1031,189 @@ export component ScreenImageResult inherits Rectangle {
             }
         }
     }
+    // Words while they fit. A narrower window keeps the words of the three
+    // views and shows signs for the rest, the narrowest one has short words.
+    original-word := ToolMeasure { text: @tr("Original"); }
+    both-word := ToolMeasure { text: @tr("Both"); }
+    image-word := ToolMeasure { text: @tr("On image"); }
+    delete-word := ToolMeasure { text: @tr("Delete"); }
+    copy-word := ToolMeasure { text: @tr("Copy"); }
+    engine-word := ToolMeasure { text: @tr("Engine"); }
+    pin-word := ToolMeasure { text: @tr("Pin"); }
+    short-original := ToolMeasure { text: @tr("Orig"); }
+    short-both := ToolMeasure { text: @tr("Dual"); }
+    short-image := ToolMeasure { text: @tr("Image"); }
     property <bool> compact-toolbar: !root.use-fixture-blocks && root.width < 584px;
-    OverlayButton { x: root.compact-toolbar ? 3px : 14px; y: 7px; width: root.compact-toolbar ? 31px : 44px; label: @tr("ORIG"); accessible-name: @tr("Original text"); active: root.view-mode == 1; clicked => { root.view-requested(1); } }
-    OverlayButton { x: root.compact-toolbar ? 36px : 64px; y: 7px; width: root.compact-toolbar ? 31px : 44px; label: @tr("DUAL"); accessible-name: @tr("Original and translation"); active: root.view-mode == 2; clicked => { root.view-requested(2); } }
-    OverlayButton { x: root.compact-toolbar ? 69px : 114px; y: 7px; width: root.compact-toolbar ? 55px : 78px; label: @tr("ON IMAGE"); accessible-name: @tr("Translation on the image"); active: root.view-mode == 3; clicked => { root.view-requested(3); } }
-    if root.use-fixture-blocks: OverlayButton { x: 198px; y: 7px; width: 32px; label: "↓"; accessible-name: @tr("Save file"); enabled: !root.image-expired && !root.translating && !root.saving-file; clicked => { root.save-file-requested(); } }
-    if !root.use-fixture-blocks: MenuButton {
-        x: root.compact-toolbar ? 126px : 198px; y: 7px;
-        width: root.compact-toolbar ? 23px : 32px; height: 24px;
-        compact: true;
-        command-menu: true;
-        accessible-role: button;
-        label: @tr("Save file");
-        text: "↓";
-        icon-only: true;
-        panel-min-width: min(320px, root.width - 8px);
-        panel-offset-x: min(0px, root.width - self.x - self.panel-min-width - 4px);
-        menu-enabled: !root.saving-file && !root.image-expired && root.crop-image.width > 0;
-        options: [
-            { value: "original", label: @tr("Save original image"), note: "", reason: "", danger: false, separator: false },
-            { value: "translated", label: @tr("Save translated image"),
-              note: root.failed-blocks > 0 ? @tr("Translated blocks · {} / {}", root.copy-ready-blocks, root.blocks.length) : "",
-              reason: root.translating ? @tr("Translating…") : !root.can-save-translated ? @tr("No translated text is visible on the image.") : "",
-              danger: false, separator: false },
-        ];
-        chosen(kind) => {
-            if self.menu-enabled && (kind == "original" || (kind == "translated" && !root.translating && root.can-save-translated)) {
-                root.save-image-requested(kind);
+    property <bool> full-toolbar: root.width >= original-word.need + both-word.need + image-word.need
+        + delete-word.need + copy-word.need + engine-word.need + pin-word.need + 300px;
+    // What the other tools of the narrow toolbar leave for the languages.
+    property <length> language-room: root.width - short-original.need - short-both.need
+        - short-image.need - 149px;
+    languages-word := ToolMeasure {
+        text: (root.source-language-label == "" ? "AUTO" : root.source-language-label) + "→"
+            + (root.target-language-code == "" ? "AUTO" : root.target-language-code);
+    }
+    HorizontalLayout {
+        x: 0px; y: 7px; width: parent.width; height: 24px;
+        padding-left: root.compact-toolbar ? 3px : 14px;
+        padding-right: root.compact-toolbar ? 4px : 8px;
+        spacing: root.compact-toolbar ? 2px : 6px;
+
+        OverlayButton {
+            width: root.compact-toolbar ? short-original.need - 8px : original-word.need;
+            label: root.compact-toolbar ? @tr("Orig") : @tr("Original");
+            label-size: 10px;
+            accessible-name: @tr("Original text");
+            active: root.view-mode == 1;
+            clicked => { root.view-requested(1); }
+        }
+        OverlayButton {
+            width: root.compact-toolbar ? short-both.need - 8px : both-word.need;
+            label: root.compact-toolbar ? @tr("Dual") : @tr("Both");
+            label-size: 10px;
+            accessible-name: @tr("Original and translation");
+            active: root.view-mode == 2;
+            clicked => { root.view-requested(2); }
+        }
+        OverlayButton {
+            width: root.compact-toolbar ? short-image.need - 8px : image-word.need;
+            label: root.compact-toolbar ? @tr("Image") : @tr("On image");
+            label-size: 10px;
+            accessible-name: @tr("Translation on the image");
+            active: root.view-mode == 3;
+            clicked => { root.view-requested(3); }
+        }
+        if root.use-fixture-blocks: OverlayButton {
+            width: 32px;
+            label: "↓";
+            accessible-name: @tr("Save file");
+            enabled: !root.image-expired && !root.translating && !root.saving-file;
+            clicked => { root.save-file-requested(); }
+        }
+        if !root.use-fixture-blocks: MenuButton {
+            width: root.compact-toolbar ? 23px : 32px;
+            height: 24px;
+            compact: true;
+            command-menu: true;
+            accessible-role: button;
+            label: @tr("Save file");
+            text: "↓";
+            icon-only: true;
+            panel-min-width: min(320px, root.width - 8px);
+            panel-offset-x: min(0px, root.width - self.x - self.panel-min-width - 4px);
+            menu-enabled: !root.saving-file && !root.image-expired && root.crop-image.width > 0;
+            options: [
+                { value: "original", label: @tr("Save original image"), note: "", reason: "", danger: false, separator: false },
+                { value: "translated", label: @tr("Save translated image"),
+                  note: root.failed-blocks > 0 ? @tr("Translated blocks · {} / {}", root.copy-ready-blocks, root.blocks.length) : "",
+                  reason: root.translating ? @tr("Translating…") : !root.can-save-translated ? @tr("No translated text is visible on the image.") : "",
+                  danger: false, separator: false },
+            ];
+            chosen(kind) => {
+                if self.menu-enabled && (kind == "original" || (kind == "translated" && !root.translating && root.can-save-translated)) {
+                    root.save-image-requested(kind);
+                }
             }
         }
-    }
-    OverlayButton { x: root.compact-toolbar ? 151px : 236px; y: 7px; width: root.compact-toolbar ? 23px : 38px; label: @tr("DEL"); accessible-name: @tr("Delete image"); enabled: !root.image-expired && !root.translating; clicked => { root.delete-image-requested(); } }
-    if !root.use-fixture-blocks: MenuButton {
-        x: root.compact-toolbar ? parent.width - 97px : 280px; y: 7px;
-        width: root.compact-toolbar ? 31px : 72px; height: 24px;
-        compact: true;
-        command-menu: true;
-        accessible-role: AccessibleRole.button;
-        menu-enabled: !root.copy-pending && root.blocks.length > 0;
-        label: root.copy-failed ? @tr("Copy failed") : root.copied ? @tr("COPIED") : @tr("COPY TEXT");
-        text: root.compact-toolbar
-            ? (root.copy-failed ? "!" : root.copied ? "✓" : "⧉")
-            : root.copy-failed ? @tr("Copy failed") : root.copied ? @tr("COPIED") : @tr("Copy");
-        property <bool> has-selection: root.selected-block >= 0 && root.selected-block < root.blocks.length;
-        property <string> selection-kind: !self.has-selection ? ""
-            : root.blocks[root.selected-block].copy-ready ? @tr("Translation") : @tr("Original text");
-        property <string> readiness: root.source-retained ? @tr("The original text was kept.")
-            : @tr("Translated blocks · {} / {}", root.copy-ready-blocks, root.blocks.length);
-        options: [
-            { value: "selected", label: @tr("Selected block"), note: self.selection-kind,
-              reason: self.has-selection ? "" : @tr("No block selected"), danger: false, separator: false },
-            { value: "translation", label: @tr("Translation"), note: self.readiness,
-              reason: root.copy-ready-blocks > 0 ? "" : @tr("No translated blocks"), danger: false, separator: false },
-            { value: "original", label: @tr("Original text"), note: "", reason: "", danger: false, separator: false },
-            { value: "both", label: @tr("Original and translation"), note: self.readiness, reason: "", danger: false, separator: false },
-        ];
-        chosen(value) => { root.copy-text-requested(value); }
-    }
-    if !root.use-fixture-blocks: MenuButton {
-        x: root.compact-toolbar ? 176px : 358px; y: 7px;
-        width: min(156px, parent.width - self.x - (root.compact-toolbar ? 124px : 134px));
-        height: 24px;
-        compact: true;
-        command-menu: true;
-        label: @tr("Target language for this image");
-        max-panel-height: 320px;
-        icon-only: root.compact-toolbar;
-        property <string> auto-code: root.compact-toolbar ? "AUTO" : @tr("AUTO");
-        property <string> source: root.source-language-label == "" ? self.auto-code : root.source-language-label;
-        property <string> target: root.target-language-code == "" ? self.auto-code : root.target-language-code;
-        text: self.source + (root.compact-toolbar ? "→" : " → ") + self.target;
-        accessible-value: (root.source-language-label == "" ? @tr("AUTO") : self.source) + " → "
-            + (root.target-language-index >= 0
-            && root.target-language-index < root.target-language-options.length
-            ? root.target-language-options[root.target-language-index].label
-            : root.target-language-code == "" ? @tr("AUTO") : self.target);
-        value: root.target-language-code;
-        options: root.target-language-options;
-        current-index: root.target-language-index;
-        menu-enabled: self.options.length > 0 && !root.translating && !root.editor-visible
-            && !root.image-expired && !root.saving-file;
-        chosen(code) => {
-            if self.menu-enabled && code != root.target-language-code {
-                root.target-language-requested(code);
+        OverlayButton {
+            width: root.full-toolbar ? delete-word.need : root.compact-toolbar ? 23px : 28px;
+            label: @tr("Delete");
+            label-size: 10px;
+            signed: !root.full-toolbar;
+            sign: @image-url("../assets/action-delete.svg");
+            accessible-name: @tr("Delete image");
+            enabled: !root.image-expired && !root.translating;
+            clicked => { root.delete-image-requested(); }
+        }
+        if !root.use-fixture-blocks: MenuButton {
+            // The width stays when the sign for "copied" takes the word's place.
+            width: root.full-toolbar ? copy-word.need + 16px : 30px;
+            height: 24px;
+            icon-only: !root.full-toolbar;
+            compact: true;
+            command-menu: true;
+            accessible-role: AccessibleRole.button;
+            menu-enabled: !root.copy-pending && root.blocks.length > 0;
+            label: root.copy-failed ? @tr("Copy failed") : root.copied ? @tr("COPIED") : @tr("COPY TEXT");
+            text: root.copy-failed ? "!" : root.copied ? "✓" : @tr("Copy");
+            signed: !root.full-toolbar && !root.copy-failed && !root.copied;
+            sign: @image-url("../assets/action-copy.svg");
+            property <bool> has-selection: root.selected-block >= 0 && root.selected-block < root.blocks.length;
+            property <string> selection-kind: !self.has-selection ? ""
+                : root.blocks[root.selected-block].copy-ready ? @tr("Translation") : @tr("Original text");
+            property <string> readiness: root.source-retained ? @tr("The original text was kept.")
+                : @tr("Translated blocks · {} / {}", root.copy-ready-blocks, root.blocks.length);
+            options: [
+                { value: "selected", label: @tr("Selected block"), note: self.selection-kind,
+                  reason: self.has-selection ? "" : @tr("No block selected"), danger: false, separator: false },
+                { value: "translation", label: @tr("Translation"), note: self.readiness,
+                  reason: root.copy-ready-blocks > 0 ? "" : @tr("No translated blocks"), danger: false, separator: false },
+                { value: "original", label: @tr("Original text"), note: "", reason: "", danger: false, separator: false },
+                { value: "both", label: @tr("Original and translation"), note: self.readiness, reason: "", danger: false, separator: false },
+            ];
+            chosen(value) => { root.copy-text-requested(value); }
+        }
+        if !root.use-fixture-blocks: MenuButton {
+            height: 24px;
+            min-width: 40px;
+            preferred-width: 156px;
+            max-width: 156px;
+            horizontal-stretch: 1;
+            compact: true;
+            command-menu: true;
+            label: @tr("Target language for this image");
+            max-panel-height: 320px;
+            icon-only: root.compact-toolbar;
+            property <string> auto-code: root.compact-toolbar ? "AUTO" : @tr("AUTO");
+            property <string> source: root.source-language-label == "" ? self.auto-code : root.source-language-label;
+            property <string> target: root.target-language-code == "" ? self.auto-code : root.target-language-code;
+            // In the narrowest window the source gives way to the target.
+            text: !root.compact-toolbar ? self.source + " → " + self.target
+                : root.language-room >= languages-word.need ? self.source + "→" + self.target
+                : "→" + self.target;
+            accessible-value: (root.source-language-label == "" ? @tr("AUTO") : self.source) + " → "
+                + (root.target-language-index >= 0
+                && root.target-language-index < root.target-language-options.length
+                ? root.target-language-options[root.target-language-index].label
+                : root.target-language-code == "" ? @tr("AUTO") : self.target);
+            value: root.target-language-code;
+            options: root.target-language-options;
+            current-index: root.target-language-index;
+            menu-enabled: self.options.length > 0 && !root.translating && !root.editor-visible
+                && !root.image-expired && !root.saving-file;
+            chosen(code) => {
+                if self.menu-enabled && code != root.target-language-code {
+                    root.target-language-requested(code);
+                }
             }
         }
+        Rectangle { horizontal-stretch: 1; }
+        if !root.use-fixture-blocks: RouteCapabilitiesButton {
+            width: root.full-toolbar ? engine-word.need : root.compact-toolbar ? 23px : 28px;
+            label: root.full-toolbar ? @tr("Engine") : "ⓘ";
+            label-size: 10px;
+            enabled: !root.editor-visible;
+            toolbar-width: root.width;
+            translating: root.translating;
+            capabilities: root.route-capabilities;
+        }
+        OverlayButton {
+            width: root.full-toolbar ? pin-word.need : root.compact-toolbar ? 23px : 28px;
+            label: @tr("Pin");
+            label-size: 10px;
+            signed: !root.full-toolbar;
+            sign: @image-url("../assets/action-pin.svg");
+            accessible-name: root.pinned ? @tr("Unpin window") : @tr("Keep window on top");
+            active: root.pinned;
+            clicked => { root.pin-requested(); }
+        }
+        OverlayButton {
+            width: root.compact-toolbar ? 24px : 38px;
+            label: "×";
+            accessible-name: @tr("Close");
+            clicked => { root.close-requested(); }
+        }
     }
-    if !root.use-fixture-blocks: RouteCapabilitiesButton {
-        x: parent.width - (root.compact-toolbar ? 121px : parent.width >= 700px ? 168px : 130px);
-        y: 7px; width: root.compact-toolbar ? 22px : parent.width >= 700px ? 66px : 28px;
-        label: parent.width >= 700px ? @tr("Engine") : "ⓘ";
-        enabled: !root.editor-visible;
-        toolbar-width: root.width;
-        translating: root.translating;
-        capabilities: root.route-capabilities;
-    }
-    OverlayButton { x: parent.width - (root.compact-toolbar ? 64px : 96px); y: 7px; width: root.compact-toolbar ? 32px : 44px; label: @tr("PIN"); accessible-name: root.pinned ? @tr("Unpin window") : @tr("Keep window on top"); active: root.pinned; clicked => { root.pin-requested(); } }
-    OverlayButton { x: parent.width - (root.compact-toolbar ? 31px : 46px); y: 7px; width: root.compact-toolbar ? 27px : 38px; label: "×"; accessible-name: @tr("Close"); clicked => { root.close-requested(); } }
     if root.notice-height > 0px: Rectangle {
         x: 0px; y: parent.height - root.notice-height;
         width: parent.width; height: root.notice-height;

@@ -337,6 +337,20 @@ fn gallery_of_the_small_windows_when_requested() {
             save(window.window(), &path(&format!("first-run-{checked}")));
         }
 
+        // The toolbar of a screen translation has words, signs or short words,
+        // whichever the width of the window allows.
+        for width in [348.0, 440.0, 584.0, 700.0, 960.0] {
+            let window = crate::ScreenTranslationWindow::new().unwrap();
+            window.set_screen_source_language_label("EN".into());
+            window.set_screen_target_language_code(code.to_uppercase().into());
+            window.set_screen_target_language_options(ModelRc::new(VecModel::from(vec![
+                crate::MenuOption::default(),
+            ])));
+            window.show().unwrap();
+            window.window().set_size(LogicalSize::new(width, 120.0));
+            save(window.window(), &path(&format!("screen-{width}")));
+        }
+
         let window = SupportWindow::new().unwrap();
         crate::support_action::configure_support_window(&window).unwrap();
         window.show().unwrap();

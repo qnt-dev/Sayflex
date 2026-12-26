@@ -778,9 +778,7 @@ mod tests {
 
         for (language, source) in catalogs {
             let entries = catalog(source);
-            for label in [
-                "CPU", "CUDA", "Vulkan", "PIN", "ORIG", "DUAL", "ON IMAGE", "DEL",
-            ] {
+            for label in ["CPU", "CUDA", "Vulkan"] {
                 assert_eq!(
                     entries.get(label).map(String::as_str),
                     Some(label),
@@ -1243,6 +1241,57 @@ mod tests {
             assert!(separated(&cuda, &cpu), "{locale}: right column overlaps");
             assert!(separated(&vulkan, &cpu), "{locale}: bottom row overlaps");
         }
+        drop(seed);
+    }
+
+    #[test]
+    fn the_screen_translation_toolbar_fits_every_width_in_every_language() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::{ComponentHandle, LogicalSize};
+
+        i_slint_backend_testing::init_no_event_loop();
+        let seed = crate::ScreenTranslationWindow::new().unwrap();
+        for locale in ["ru", "uk", "es", "pt-BR", "de", "fr", "it", "ko"] {
+            slint::select_bundled_translation(locale).unwrap();
+            let entries = catalog(
+                &std::fs::read_to_string(format!(
+                    "{}/translations/{locale}/LC_MESSAGES/sayflex-desktop.po",
+                    env!("CARGO_MANIFEST_DIR")
+                ))
+                .unwrap(),
+            );
+            let window = crate::ScreenTranslationWindow::new().unwrap();
+            window.set_screen_source_language_label("EN".into());
+            window.set_screen_target_language_code("PT-BR".into());
+            window.show().unwrap();
+            for width in [348., 440., 583., 584., 700., 960.] {
+                window.window().set_size(LogicalSize::new(width, 420.));
+                i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
+                let mut end = 0.;
+                for label in [
+                    "Original text",
+                    "Original and translation",
+                    "Translation on the image",
+                    "Save file",
+                    "Delete image",
+                    "COPY TEXT",
+                    "Target language for this image",
+                    "Translation engine capabilities",
+                    "Keep window on top",
+                    "Close",
+                ] {
+                    let tool = ElementHandle::find_by_accessible_label(&window, &entries[label])
+                        .next()
+                        .unwrap_or_else(|| panic!("{locale}: no {label}"));
+                    let left = tool.absolute_position().x;
+                    assert!(left > end, "{locale} at {width}: {label} starts at {left}");
+                    assert!(tool.size().width >= 20.0, "{locale} at {width}: {label}");
+                    end = left + tool.size().width;
+                }
+                assert!(end <= width, "{locale} at {width}: ends at {end}");
+            }
+        }
+        slint::select_bundled_translation("en").unwrap();
         drop(seed);
     }
 
@@ -2953,9 +3002,9 @@ mod tests {
             .nth(1)
             .expect("translation preview component");
 
-        assert!(preview.contains("text: @tr(\"ORIG\")"));
-        assert!(preview.contains("text: @tr(\"DUAL\")"));
-        assert!(preview.contains("text: @tr(\"PIN\")"));
+        assert!(preview.contains("text: @tr(\"Original\")"));
+        assert!(preview.contains("text: @tr(\"Both\")"));
+        assert!(preview.contains("text: @tr(\"Pin\")"));
         assert!(
             preview.contains("visible: root.processing;"),
             "a terminal preview must remove the Translating subtree from accessibility"

@@ -442,9 +442,6 @@ msgstr "사용자가 입력하는 내용 위에 애플리케이션 자체에 의
 msgid "Drawn on its own native surface, so it can be transparent per pixel."
 msgstr "자체 기본 표면에 그려지므로 픽셀별로 투명할 수 있습니다."
 
-msgid "DUAL"
-msgstr "DUAL"
-
 msgid "Enabled"
 msgstr "활성화됨"
 
@@ -835,9 +832,6 @@ msgstr "번역기 열기"
 msgid "OPEN-SOURCE NOTICES"
 msgstr "오픈 소스 라이선스"
 
-msgid "ORIG"
-msgstr "ORIG"
-
 msgid "Original language"
 msgstr "원문 언어"
 
@@ -861,9 +855,6 @@ msgstr "일시중지/재개"
 
 msgid "Paused · shortcuts configured: {count}"
 msgstr "일시 중지됨 · 구성된 단축키: {count}"
-
-msgid "PIN"
-msgstr "PIN"
 
 msgid "Pin translation"
 msgstr "번역 고정"
@@ -1913,12 +1904,6 @@ msgstr "숫자, 날짜, 링크를 확인하세요. 번역이 원문과 다를 �
 msgid "Translating"
 msgstr "번역 중"
 
-msgid "ON IMAGE"
-msgstr "ON IMAGE"
-
-msgid "DEL"
-msgstr "DEL"
-
 msgid "Original text"
 msgstr "원문"
 
@@ -2442,3 +2427,24 @@ msgstr "저장된 키는 이전 주소의 키입니다. 새 주소의 키를 입
 
 msgid "A program on this computer, such as Ollama or LM Studio, needs no key."
 msgstr "Ollama, LM Studio 등 이 컴퓨터의 프로그램에는 키가 필요 없습니다."
+
+msgid "Original"
+msgstr "원문"
+
+msgid "Both"
+msgstr "함께"
+
+msgid "On image"
+msgstr "이미지 위"
+
+msgid "Pin"
+msgstr "고정"
+
+msgid "Orig"
+msgstr "원문"
+
+msgid "Dual"
+msgstr "함께"
+
+msgid "Image"
+msgstr "이미지"

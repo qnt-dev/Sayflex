@@ -851,10 +851,10 @@ mod tests {
     #[test]
     fn preview_surface_keeps_the_approved_actions_and_states() {
         for label in [
-            "ORIG",
-            "DUAL",
-            "ON IMAGE",
-            "PIN",
+            "@tr(\"Original\")",
+            "@tr(\"Both\")",
+            "@tr(\"On image\")",
+            "@tr(\"Pin\")",
             "Save file",
             "Delete image",
             "Save",
