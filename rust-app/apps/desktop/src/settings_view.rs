@@ -51,7 +51,7 @@ use crate::{
         has_key, locate, provider_credential_pending, provider_extra_retry_allowed,
         row_display_name_localized, save_provider_configuration, send_credential,
         show_rewrite_service_status, split_row_id, sync_provider_draft_busy, sync_providers,
-        update_provider_draft,
+        takes_recordings, update_provider_draft,
     },
     pulse_matrix::PulseMatrixPalette,
     rewriting_view,
@@ -168,6 +168,11 @@ fn settings_window_event_handler(
         let Some(settings) = settings_weak.upgrade() else {
             return EventResult::Propagate;
         };
+        // The visualizer preview rests while the window is minimized, and a
+        // window that comes back reports its size.
+        if matches!(event, WindowEvent::Resized(size) if size.width > 0 && size.height > 0) {
+            crate::visualizer::wake_animation();
+        }
         if matches!(
             wheel_scroll.borrow_mut().handle_event(&settings, event),
             EventResult::PreventDefault
@@ -1126,7 +1131,6 @@ fn downloading_now(state: &AppState) -> bool {
     })
 }
 
-/// The claim, the statement and the facts on Overview.
 /// Who turns the next recording into text, in the words of a status line.
 ///
 /// A recording that goes to a service must not be called local: the line is
@@ -1142,11 +1146,31 @@ fn speech_ready_words(state: &AppState, locale: UiLocale) -> String {
     }
 }
 
+/// The status line while a recording is recognized. No service is named: the
+/// worker passes over one that failed a moment ago or that the recording is too
+/// long for, and says who did the work when it is done.
+pub(crate) fn speech_working_words(state: &AppState) -> &'static str {
+    let locale = active_locale(state.ui_locale);
+    match state.first_transcription_provider() {
+        Some(provider) if provider.id != "local" => text(locale, UiText::RecognizingSpeech),
+        _ => text(locale, UiText::ProcessingLocally),
+    }
+}
+
+/// The output mode and everything that depends on it: not every service
+/// translates, so it can decide which one takes a recording.
+fn sync_output_change(settings: &slint::Weak<SettingsWindow>, state: &Rc<RefCell<AppState>>) {
+    sync_output_mode(settings, state);
+    sync_action_settings(settings, state);
+    sync_providers(settings, state);
+}
+
+/// The claim, the statement and the facts on Overview.
 fn sync_overview(settings: &SettingsWindow, state: &AppState) {
     let locale = active_locale(state.ui_locale);
     let leaving = departures(
         &state.transcription_chain,
-        |id| has_key(state, Kind::Speech, id),
+        |id| takes_recordings(state, id),
         &state.translation_chain,
         |id| has_key(state, Kind::Text, id),
     )
@@ -1811,7 +1835,7 @@ fn choose_speech_model(
         let _ = workers.speech.send(&SpeechWorkerCommand::SetOutputMode {
             output_mode: SpeechOutputMode::OriginalLanguage,
         });
-        sync_output_mode(settings_weak, state);
+        sync_output_change(settings_weak, state);
     }
     let _ = save_settings(&state.borrow());
     let _ = workers.speech.send(&SpeechWorkerCommand::SelectModel {
@@ -2926,6 +2950,8 @@ pub(crate) fn wire_settings(
                 .send(&SpeechWorkerCommand::SetDictationLanguage { language });
             let _ = save_settings(&state.borrow());
             sync_action_settings(&settings_weak, &state);
+            // The language can decide which service takes the recording.
+            sync_providers(&settings_weak, &state);
         });
     }
     {
@@ -2961,7 +2987,7 @@ pub(crate) fn wire_settings(
                 .speech
                 .send(&SpeechWorkerCommand::SetOutputMode { output_mode });
             let _ = save_settings(&state.borrow());
-            sync_output_mode(&settings_weak, &state);
+            sync_output_change(&settings_weak, &state);
         });
     }
     {
@@ -3249,7 +3275,7 @@ pub(crate) fn wire_settings(
 /// Slint gives a window its preferred size only when it is first shown before
 /// the event loop runs. After a `--background` start (autostart) the window is
 /// first shown from the tray or by a second launch, and it opened at its
-/// minimum size, 520 × 300, with the page cut off. Its first showing gets the
+/// minimum size, 520 × 420, with the page cut off. Its first showing gets the
 /// preferred size of settings.slint; later ones keep what the user chose.
 pub(crate) fn present_settings_window(
     settings: &SettingsWindow,
@@ -4553,6 +4579,78 @@ mod overview_lifecycle_tests {
         );
         assert!(settings.get_overview_note().contains("35%"));
         assert_eq!(settings.get_overview_note_action(), "View download");
+    }
+
+    #[test]
+    fn the_pages_name_the_service_that_can_do_what_a_recording_asks_for() {
+        let (settings, mut state) = fixture();
+        state.speech_worker_ready = true;
+        state.speech_ready = true;
+        let chain = ["azure", "groq", "local"];
+        state.transcription_chain = chain
+            .map(|id| rust_protocol::TranscriptionProviderEntry {
+                id: id.into(),
+                enabled: true,
+                endpoint: None,
+                model: None,
+                account: None,
+            })
+            .into();
+        state.transcription_providers = (0..)
+            .zip(chain)
+            .map(|(position, id)| TranscriptionProviderStatus {
+                id: id.into(),
+                position,
+                enabled: true,
+                available: true,
+                detail: String::new(),
+                has_credential: id != "local",
+                credential_hint: None,
+            })
+            .collect();
+        let named = |state: &AppState| {
+            super::sync_overview(&settings, state);
+            (
+                settings.get_overview_sub().to_string(),
+                settings.get_provider_claim().to_string(),
+                super::speech_working_words(state),
+            )
+        };
+        let cloud = "Recognizing speech…";
+
+        // Azure has to be told the language, and it only transcribes.
+        state.dictation_language = rust_protocol::DictationLanguage::from_code("ru").unwrap();
+        let (sub, claim, working) = named(&state);
+        assert!(sub.contains("Azure") && claim.contains("Azure") && working == cloud);
+        state.dictation_language = rust_protocol::DictationLanguage::Auto;
+        let (sub, claim, working) = named(&state);
+        assert!(sub.contains("Groq") && claim.contains("Groq") && working == cloud);
+        state.dictation_language = rust_protocol::DictationLanguage::from_code("ru").unwrap();
+        state.output_mode = SpeechOutputMode::TranslateToEnglish;
+        let (sub, claim, working) = named(&state);
+        assert!(sub.contains("Groq") && claim.contains("Groq") && working == cloud);
+
+        // A key that the service refused is not tried again.
+        state.output_mode = SpeechOutputMode::OriginalLanguage;
+        state.transcription_providers[0].available = false;
+        state.transcription_providers[0].detail = "Key refused: 401".into();
+        let (sub, claim, _) = named(&state);
+        assert!(sub.contains("Groq") && claim.contains("Groq"));
+        state.transcription_providers[0].available = true;
+        state.transcription_providers[0].detail = String::new();
+        state.output_mode = SpeechOutputMode::TranslateToEnglish;
+
+        // Without Groq the recording stays here, and nothing says otherwise.
+        state.transcription_chain[1].enabled = false;
+        state.transcription_providers[1].enabled = false;
+        let (_, claim, working) = named(&state);
+        assert!(!settings.get_audio_leaves_device(), "{claim}");
+        assert_eq!(working, "Processing locally…");
+
+        // When no service can do it, the list is shown as it stands.
+        state.transcription_chain[2].enabled = false;
+        state.transcription_providers[2].enabled = false;
+        assert!(named(&state).1.contains("Azure"));
     }
 
     #[test]

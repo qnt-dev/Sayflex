@@ -31,6 +31,34 @@ static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 const WM_SYNC_HOOK: u32 = WM_APP + 0x51;
 static PIN_CLICK_CAPTURED: AtomicUsize = AtomicUsize::new(0);
 static DISMISS_SENDER: OnceLock<mpsc::Sender<DismissSignal>> = OnceLock::new();
+static PIN_AREAS: Mutex<Vec<(usize, PinArea)>> = Mutex::new(Vec::new());
+
+/// Where a card draws its pin button, in logical pixels from the top right
+/// corner of the window. Its width follows the word in the interface language.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PinArea {
+    pub right: f32,
+    pub top: f32,
+    pub width: f32,
+}
+
+impl PinArea {
+    const HEIGHT: f32 = 24.0;
+    /// A card that has not said anything yet has the shortest button.
+    const DEFAULT: Self = Self {
+        right: 8.0,
+        top: 7.0,
+        width: 44.0,
+    };
+
+    fn contains(self, window: &RECT, scale: f32, point: POINT) -> bool {
+        let scaled = |length: f32| (length * scale).round() as i32;
+        let right = window.right - scaled(self.right);
+        let top = window.top + scaled(self.top);
+        (window.right - scaled(self.right + self.width)..right).contains(&point.x)
+            && (top..window.top + scaled(self.top + Self::HEIGHT)).contains(&point.y)
+    }
+}
 
 enum DismissSignal {
     Dismiss(u64),
@@ -157,12 +185,25 @@ pub fn set_popup_pinned(window_handle: u64, pinned: bool) {
         .insert(window_handle as usize, pinned);
 }
 
+pub fn set_popup_pin_area(window_handle: u64, area: PinArea) {
+    let window_handle = window_handle as usize;
+    let mut areas = PIN_AREAS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    areas.retain(|(handle, _)| *handle != window_handle);
+    areas.push((window_handle, area));
+}
+
 pub fn deactivate_popup_dismiss(window_handle: u64) {
     let window_handle = window_handle as usize;
     popup_registry()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .remove(&window_handle);
+    PIN_AREAS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|(handle, _)| *handle != window_handle);
     let _ =
         PIN_CLICK_CAPTURED.compare_exchange(window_handle, 0, Ordering::AcqRel, Ordering::Acquire);
     request_hook_sync();
@@ -170,6 +211,10 @@ pub fn deactivate_popup_dismiss(window_handle: u64) {
 
 pub fn deactivate_all_popup_dismiss() {
     popup_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    PIN_AREAS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clear();
@@ -343,11 +388,13 @@ fn point_is_in_pin(window_handle: usize, point: POINT) -> bool {
     // physical pixels so the native path remains correct on scaled monitors.
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let scale = dpi as f32 / 96.0;
-    let left = rect.right - (52.0 * scale).round() as i32;
-    let right = rect.right - (8.0 * scale).round() as i32;
-    let top = rect.top + (7.0 * scale).round() as i32;
-    let bottom = rect.top + (31.0 * scale).round() as i32;
-    point.x >= left && point.x < right && point.y >= top && point.y < bottom
+    PIN_AREAS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .find(|(handle, _)| *handle == window_handle)
+        .map_or(PinArea::DEFAULT, |(_, area)| *area)
+        .contains(&rect, scale, point)
 }
 
 fn point_is_outside(window_handle: usize, point: POINT) -> bool {
@@ -377,7 +424,7 @@ mod tests {
         activate_popup_dismiss, deactivate_all_popup_dismiss, popup_snapshot, set_popup_pinned,
     };
 
-    /// Both tests use the process-wide popup registry.
+    /// These tests use the process-wide popup registry.
     static REGISTRY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
@@ -395,6 +442,66 @@ mod tests {
         super::deactivate_popup_dismiss(91);
         super::sync_hook(&mut hook);
         assert!(hook.is_none(), "the last popup removes it");
+    }
+
+    #[test]
+    fn a_click_pins_only_where_the_card_draws_the_button() {
+        use super::{PinArea, RECT};
+
+        let window = RECT {
+            left: 100,
+            top: 200,
+            right: 604,
+            bottom: 500,
+        };
+        let point = |x, y| super::POINT { x, y };
+        // Twice the size, a long word, and an original above the card.
+        let area = PinArea {
+            right: 13.0,
+            top: 80.0,
+            width: 66.0,
+        };
+        for (x, y, inside) in [
+            (446, 360, true),
+            (577, 407, true),
+            (445, 380, false),
+            (578, 380, false),
+            (500, 359, false),
+            (500, 408, false),
+            (560, 230, false),
+        ] {
+            assert_eq!(area.contains(&window, 2.0, point(x, y)), inside, "{x} {y}");
+        }
+        assert!(PinArea::DEFAULT.contains(&window, 1.0, point(552, 207)));
+        assert!(!PinArea::DEFAULT.contains(&window, 1.0, point(551, 207)));
+        // A card that cannot be pinned yet has a button of no width.
+        let none = PinArea { width: 0.0, ..area };
+        assert!(!none.contains(&window, 2.0, point(577, 380)));
+    }
+
+    #[test]
+    fn a_closed_popup_leaves_no_pin_area_behind() {
+        use super::{PIN_AREAS, PinArea, deactivate_popup_dismiss, set_popup_pin_area};
+
+        let _registry = REGISTRY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        deactivate_all_popup_dismiss();
+        let areas = || PIN_AREAS.lock().unwrap().clone();
+        let wide = PinArea {
+            width: 66.0,
+            ..PinArea::DEFAULT
+        };
+        // The card says where its button is before it is shown, and again.
+        set_popup_pin_area(42, PinArea::DEFAULT);
+        activate_popup_dismiss(42);
+        set_popup_pin_area(42, wide);
+        set_popup_pin_area(77, wide);
+        assert_eq!(areas(), [(42, wide), (77, wide)]);
+        deactivate_popup_dismiss(42);
+        assert_eq!(areas(), [(77, wide)]);
+        deactivate_all_popup_dismiss();
+        assert!(areas().is_empty());
     }
 
     #[test]

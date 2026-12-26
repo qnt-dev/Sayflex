@@ -904,16 +904,36 @@ export component TranslationPreview inherits Window {
     callback begin-drag();
     callback begin-resize(int);
     callback pin-state-changed(bool);
+    // Where the pin button is, from the top right corner of the window.
+    out property <float> pin-right: (root.width - main-card.x - main-card.width) / 1px + 8;
+    out property <float> pin-top: main-card.y / 1px + 7;
+    // A card that is not finished cannot be pinned: it has no place to click.
+    out property <float> pin-width: root.pin-enabled ? pin-button.width / 1px : 0;
+    callback pin-area-changed();
+    changed pin-right => { root.pin-area-changed(); }
+    changed pin-top => { root.pin-area-changed(); }
+    changed pin-width => { root.pin-area-changed(); }
     callback view-mode-changed(int);
     callback reset-scroll();
     callback scroll-by(float);
     callback download-model();
     callback copy-result();
+    // A long original scrolls too, under the pointer.
+    property <bool> over-original: false;
+    property <length> original-offset: 0px;
+    property <length> original-reach:
+        max(0px, (root.original-content-height - root.original-card-height) * 1px);
+    out property <float> original-scroll-offset:
+        min(root.original-offset, root.original-reach) / 1px;
     reset-scroll => {
         result-scroll.viewport-y = 0px;
+        root.original-offset = 0px;
     }
     scroll-by(delta) => {
-        if (root.result-scrollable) {
+        if (root.view-mode == 1 && root.over-original && root.original-reach > 0px) {
+            root.original-offset = clamp(
+                root.original-scroll-offset * 1px - (delta / 120) * 48px, 0px, root.original-reach);
+        } else if (root.result-scrollable) {
             result-scroll.viewport-y = max(
                 result-scroll.height - result-scroll.viewport-height,
                 min(0px, result-scroll.viewport-y + (delta / 120) * 48px)
@@ -956,7 +976,8 @@ export component TranslationPreview inherits Window {
         x: 0;
         y: 0;
         height: 0px;
-        width: root.card-width * 1px - 38px;
+        // A pinned card keeps the size the user gave it.
+        width: (root.pinned ? root.width : root.card-width * 1px) - 38px;
         text: root.source-text;
         font-size: 13px;
         font-weight: 460;
@@ -1006,20 +1027,45 @@ export component TranslationPreview inherits Window {
             image-fit: fill;
             opacity: 0.06;
         }
-        original-text := Text {
+        Rectangle {
             x: 14px;
             y: 19px;
             width: parent.width - 28px;
             height: parent.height - 32px;
-            text: root.source-text;
-            color: root.dark-text ? #111820 : #f5f3ef;
-            font-size: 13px;
-            font-weight: 460;
-            wrap: word-wrap;
-            vertical-alignment: top;
+            clip: root.original-reach > 0px;
+
+            Text {
+                y: -root.original-scroll-offset * 1px;
+                width: parent.width;
+                height: parent.height + root.original-reach;
+                text: root.source-text;
+                color: root.dark-text ? #111820 : #f5f3ef;
+                font-size: 13px;
+                font-weight: 460;
+                wrap: word-wrap;
+                vertical-alignment: top;
+            }
+        }
+        // The same mark that a long translation has.
+        if root.original-reach > 0px: Rectangle {
+            x: parent.width - 8px;
+            y: 19px;
+            width: 2px;
+            height: parent.height - 32px;
+            border-radius: 1px;
+            background: root.dark-text ? #f4f6f880 : #080a0d80;
+
+            Rectangle {
+                width: 2px;
+                height: max(20px, parent.height * parent.height / (parent.height + root.original-reach));
+                y: root.original-scroll-offset * 1px / root.original-reach * (parent.height - self.height);
+                border-radius: 1px;
+                background: Theme.red;
+            }
         }
 
         TouchArea {
+            changed has-hover => { root.over-original = self.has-hover; }
             pointer-event(event) => {
                 if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
                     root.begin-drag();

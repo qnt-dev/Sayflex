@@ -281,6 +281,9 @@ export component ListRow inherits Rectangle {
     // Off when a second line of controls follows and belongs to this row.
     in property <bool> rule: true;
     callback moved(int);
+    callback grabbed();
+    callback dragged(length);
+    callback dropped();
 
     property <brush> tone-text: root.tone == "active"
         ? Sheet.ink
@@ -308,8 +311,10 @@ export component ListRow inherits Rectangle {
         if root.orderable : Grip {
             can-rise: root.can-rise;
             can-fall: root.can-fall;
-            row-height: root.height;
             moved(places) => { root.moved(places); }
+            grabbed => { root.grabbed(); }
+            dragged(y) => { root.dragged(y); }
+            dropped => { root.dropped(); }
         }
 
         if root.lead != "" : Text {
@@ -446,7 +451,7 @@ export component FormRow inherits Rectangle {
         VerticalLayout {
             // The words use the room that the control leaves, up to a readable
             // measure. A wide control still leaves them almost half of the row.
-            min-width: 300px;
+            min-width: 290px;
             preferred-width: 400px;
             max-width: 400px;
             alignment: center;

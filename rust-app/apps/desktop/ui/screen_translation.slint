@@ -1,5 +1,5 @@
 import { Theme } from "overlay_theme.slint";
-import { MenuButton, MenuOption, ScrollRail } from "controls.slint";
+import { KeyFocus, MenuButton, MenuOption, ScrollRail } from "controls.slint";
 
 export struct ScreenRouteCapabilities {
     reported: bool,
@@ -101,8 +101,8 @@ component OverlayButton inherits Rectangle {
 
     height: 24px;
     border-radius: 6px;
-    border-width: button-focus.has-focus ? 2px : 1px;
-    border-color: button-focus.has-focus ? Theme.text : root.active ? Theme.red : #d7d3cc48;
+    border-width: button-focus.ring ? 2px : 1px;
+    border-color: button-focus.ring ? Theme.text : root.active ? Theme.red : #d7d3cc48;
     background: root.active
         ? Theme.red
         : touch.has-hover ? Theme.red-soft : #0c0f1450;
@@ -139,8 +139,15 @@ component OverlayButton inherits Rectangle {
         enabled: root.enabled;
         clicked => { root.clicked(); }
     }
-    button-focus := FocusScope {
-        width: 0px; height: 0px;
+    property <bool> framed: false;
+    /// A panel that closes gives the focus back, and the frame with it.
+    public function take-focus-back() {
+        root.framed = button-focus.by-keyboard;
+        button-focus.focus();
+        button-focus.by-keyboard = root.framed;
+    }
+    button-focus := KeyFocus {
+        height: 0px;
         enabled: root.keyboard-focusable && root.enabled;
         key-pressed(event) => {
             if event.text == Key.Return || event.text == " " {
@@ -179,7 +186,7 @@ component RouteCapabilitiesButton inherits OverlayButton {
         forward-focus: popup-focus;
         popup-focus := FocusScope {
             key-pressed(event) => {
-                if event.text == Key.Escape { info.close(); root.focus(); return accept; }
+                if event.text == Key.Escape { info.close(); root.take-focus-back(); return accept; }
                 reject
             }
             Rectangle {
@@ -1045,7 +1052,7 @@ export component ScreenImageResult inherits Rectangle {
     short-image := ToolMeasure { text: @tr("Image"); }
     property <bool> compact-toolbar: !root.use-fixture-blocks && root.width < 584px;
     property <bool> full-toolbar: root.width >= original-word.need + both-word.need + image-word.need
-        + delete-word.need + copy-word.need + engine-word.need + pin-word.need + 300px;
+        + delete-word.need + copy-word.need + engine-word.need + pin-word.need + 312px;
     // What the other tools of the narrow toolbar leave for the languages.
     property <length> language-room: root.width - short-original.need - short-both.need
         - short-image.need - 149px;
@@ -1101,6 +1108,8 @@ export component ScreenImageResult inherits Rectangle {
             icon-only: true;
             panel-min-width: min(320px, root.width - 8px);
             panel-offset-x: min(0px, root.width - self.x - self.panel-min-width - 4px);
+            // A short picture makes a short window; the menu scrolls inside it.
+            max-panel-height: root.height;
             menu-enabled: !root.saving-file && !root.image-expired && root.crop-image.width > 0;
             options: [
                 { value: "original", label: @tr("Save original image"), note: "", reason: "", danger: false, separator: false },
@@ -1126,16 +1135,21 @@ export component ScreenImageResult inherits Rectangle {
             clicked => { root.delete-image-requested(); }
         }
         if !root.use-fixture-blocks: MenuButton {
-            // The width stays when the sign for "copied" takes the word's place.
-            width: root.full-toolbar ? copy-word.need + 16px : 30px;
+            // There is always room for the sign of the last answer.
+            width: root.full-toolbar ? copy-word.need + 28px : 30px;
             height: 24px;
             icon-only: !root.full-toolbar;
             compact: true;
             command-menu: true;
+            panel-min-width: min(240px, root.width - 8px);
+            panel-offset-x: max(self.width - self.panel-min-width, 4px - self.x);
+            max-panel-height: root.height;
             accessible-role: AccessibleRole.button;
             menu-enabled: !root.copy-pending && root.blocks.length > 0;
             label: root.copy-failed ? @tr("Copy failed") : root.copied ? @tr("COPIED") : @tr("COPY TEXT");
-            text: root.copy-failed ? "!" : root.copied ? "✓" : @tr("Copy");
+            property <string> answer: root.copy-failed ? "!" : root.copied ? "✓" : "";
+            text: !root.full-toolbar && self.answer != "" ? self.answer
+                : (self.answer == "" ? "" : self.answer + " ") + @tr("Copy");
             signed: !root.full-toolbar && !root.copy-failed && !root.copied;
             sign: @image-url("../assets/action-copy.svg");
             property <bool> has-selection: root.selected-block >= 0 && root.selected-block < root.blocks.length;
@@ -1162,7 +1176,7 @@ export component ScreenImageResult inherits Rectangle {
             compact: true;
             command-menu: true;
             label: @tr("Target language for this image");
-            max-panel-height: 320px;
+            max-panel-height: min(320px, root.height);
             icon-only: root.compact-toolbar;
             property <string> auto-code: root.compact-toolbar ? "AUTO" : @tr("AUTO");
             property <string> source: root.source-language-label == "" ? self.auto-code : root.source-language-label;

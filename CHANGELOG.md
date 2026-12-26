@@ -11,22 +11,32 @@ not the day it shipped.
 
 - Draw the recording visualizer smoothly. A second, hidden window drew the same
   frames and held up the visible one, and a second check of the time dropped
-  some of the frames. The visualizer now follows the display: a new picture on
-  every refresh, up to 200 a second, and on every second refresh above that.
+  some of the frames. The visualizer now follows the display: a new picture for
+  every refresh, up to 200 a second. A minimized settings window draws none.
 - Draw a picture of the Pulse Matrix visualizer in less than half the time.
 - Show and unpin a screen translation reliably while another window changes its
   place in the window order. Windows can then report success and leave the window
   always on top, and the translation was not shown.
-- Note in the log how many pictures a recording showed and the longest gap
+- Note in the log how many new pictures a recording drew and the longest gap
   between two of them.
 - Straighten the look of every page and window. Switches, buttons and states of
   a list stand in columns, headings start at one height, and long words of all
   nine interface languages no longer push the controls out of line or get cut.
-- Show the keyboard focus frame only after the Tab key, and in one shape on all
-  controls.
+- Show the keyboard focus frame of the settings only after the Tab key, and in
+  one shape on all controls.
 - Scroll a long translation in the translator window.
-- Name the speech service in use on the Dictation and Overview pages. They
-  called cloud recognition local.
+- Name the speech service in use on the Overview page. It called cloud
+  recognition local. A service that cannot translate speech into English, or
+  that needs to be told the language, is no longer named when it is passed over.
+- Say "Processing locally" only when this computer recognizes the recording. The
+  line at the bottom of the settings said so for a cloud service too.
+- Keep the question about deleting the screen captures inside the window. Its
+  "Yes" and "No" were cut off in a window of the usual size.
+- Move a provider to the row where it is dropped. Rows of different heights
+  made it stop short of that row.
+- Scroll a long original on the translation card. Its end was cut off. A click
+  in the corner of the original no longer pins the card, and a translation that
+  is not finished cannot be pinned.
 - Keep a word whole when a screen translation puts it into a narrow place.
 - Name the buttons of the translation card and of the screen translation window
   in the language of the interface. A narrow window shows signs and short words,

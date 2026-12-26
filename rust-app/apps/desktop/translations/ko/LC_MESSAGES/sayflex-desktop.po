@@ -2448,3 +2448,6 @@ msgstr "함께"
 
 msgid "Image"
 msgstr "이미지"
+
+msgid "Recognizing speech…"
+msgstr "음성 인식 중…"

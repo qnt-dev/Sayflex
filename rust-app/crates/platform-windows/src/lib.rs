@@ -63,8 +63,8 @@ pub use overlay::{
 };
 #[cfg(windows)]
 pub use popup_dismiss::{
-    PopupDismissMonitor, activate_popup_dismiss, deactivate_all_popup_dismiss,
-    deactivate_popup_dismiss, set_popup_pinned,
+    PinArea, PopupDismissMonitor, activate_popup_dismiss, deactivate_all_popup_dismiss,
+    deactivate_popup_dismiss, set_popup_pin_area, set_popup_pinned,
 };
 #[cfg(windows)]
 pub use private_directory::protect_private_directory;
@@ -592,6 +592,17 @@ pub fn deactivate_all_popup_dismiss() {}
 
 #[cfg(not(windows))]
 pub fn set_popup_pinned(_window_handle: u64, _pinned: bool) {}
+
+#[cfg(not(windows))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PinArea {
+    pub right: f32,
+    pub top: f32,
+    pub width: f32,
+}
+
+#[cfg(not(windows))]
+pub fn set_popup_pin_area(_window_handle: u64, _area: PinArea) {}
 
 #[cfg(not(windows))]
 pub fn configure_screen_result_window(_window_handle: u64, _pinned: bool) -> Result<(), String> {

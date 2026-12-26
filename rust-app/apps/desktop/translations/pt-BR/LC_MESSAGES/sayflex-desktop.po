@@ -2448,3 +2448,6 @@ msgstr "Ambos"
 
 msgid "Image"
 msgstr "Imagem"
+
+msgid "Recognizing speech…"
+msgstr "Reconhecendo a fala…"

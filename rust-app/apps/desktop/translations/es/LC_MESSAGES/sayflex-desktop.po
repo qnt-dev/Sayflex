@@ -281,10 +281,10 @@ msgid "Clear history"
 msgstr "Borrar historial"
 
 msgid "Cloud speech · availability follows your Azure account"
-msgstr "Cloud Speech: la disponibilidad depende de tu cuenta de Azure"
+msgstr "Reconocimiento de voz en la nube · la disponibilidad depende de tu cuenta de Azure"
 
 msgid "Cloud speech · availability follows your Cloudflare account"
-msgstr "Cloud Speech: la disponibilidad depende de tu cuenta de Cloudflare"
+msgstr "Reconocimiento de voz en la nube · la disponibilidad depende de tu cuenta de Cloudflare"
 
 msgid "Cloud speech · availability follows your Deepgram account"
 msgstr "Reconocimiento de voz en la nube · la disponibilidad depende de tu cuenta de Deepgram"
@@ -2448,3 +2448,6 @@ msgstr "Ambos"
 
 msgid "Image"
 msgstr "Imagen"
+
+msgid "Recognizing speech…"
+msgstr "Reconociendo la voz…"

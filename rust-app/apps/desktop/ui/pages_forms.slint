@@ -277,13 +277,14 @@ export component TranslationPage inherits VerticalLayout {
     FormRow {
         label: @tr("Stored screen captures");
         hint: @tr("Open the latest saved screen translation, or delete temporary images. Text translations and personal glossary entries remain available.");
-        RowAction {
+        if !captures.asking : RowAction {
             label: @tr("Open latest");
             clicked => { root.open-latest-screen-translation(); }
         }
-        ConfirmAction {
+        captures := ConfirmAction {
             label: @tr("Delete now");
             question: @tr("Delete every temporary screen capture?");
+            question-room: 150px;
             confirmed => { root.delete-screenshots-now(); }
         }
     }
@@ -298,6 +299,8 @@ export component TranslationPage inherits VerticalLayout {
         }
     }
 
+    // A tall window has more room than the rows need. It stays below them.
+    Rectangle { vertical-stretch: 1; }
 }
 
 // ── Hotkeys ──────────────────────────────────────────────

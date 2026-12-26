@@ -902,7 +902,7 @@ msgid "PROCESSING MODE"
 msgstr "РЕЖИМ ОБРОБКИ"
 
 msgid "Provider order"
-msgstr "Порядок сервісів"
+msgstr "Порядок провайдерів"
 
 msgid "Providers"
 msgstr "Провайдери"
@@ -2448,3 +2448,6 @@ msgstr "Разом"
 
 msgid "Image"
 msgstr "Картинка"
+
+msgid "Recognizing speech…"
+msgstr "Розпізнавання мовлення…"

@@ -2448,3 +2448,6 @@ msgstr "Оба"
 
 msgid "Image"
 msgstr "Картинка"
+
+msgid "Recognizing speech…"
+msgstr "Распознавание речи…"

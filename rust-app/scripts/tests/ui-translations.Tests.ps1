@@ -27,13 +27,28 @@ Describe 'UI translation catalog validation' {
 
         # The checker is expected to fail and to say why on stderr. GitHub runs
         # this under 'Stop', where Windows PowerShell would end the test there.
-        & {
+        $said = & {
             $ErrorActionPreference = 'Continue'
             & pwsh -NoProfile -File $script:checker `
                 -CatalogRoot $catalogs `
                 -UiRoot $ui `
-                -TypedTextPath (Join-Path $root 'ui_texts.txt') 2>$null
-        }
+                -TypedTextPath (Join-Path $root 'ui_texts.txt') 2>&1
+        } | Out-String
         $LASTEXITCODE | Should Not Be 0
+        # An error is coloured and wrapped to the width of the console.
+        $said = $said -replace '\x1b\[[0-9;]*m', '' -replace '[\s|]+', ' '
+        $said | Should Match "ko: placeholders changed in 'Hello"
+        $said | Should Match "ko: stale 'Removed control'"
+
+        # The same catalogs without the two mistakes pass.
+        Get-ChildItem -LiteralPath $catalogs -Recurse -Filter '*.po' | ForEach-Object {
+            @('msgid ""', 'msgstr ""', '', 'msgid "Hello {name}"', 'msgstr "Hi {name}"') |
+                Set-Content -LiteralPath $_.FullName -Encoding utf8
+        }
+        & pwsh -NoProfile -File $script:checker `
+            -CatalogRoot $catalogs `
+            -UiRoot $ui `
+            -TypedTextPath (Join-Path $root 'ui_texts.txt') | Out-Null
+        $LASTEXITCODE | Should Be 0
     }
 }

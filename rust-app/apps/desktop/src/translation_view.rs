@@ -257,6 +257,21 @@ pub(crate) fn is_sentence_abbreviation(token: &str) -> bool {
     )
 }
 
+/// Tells the mouse hook where the card draws its pin button. The hook takes
+/// that click itself, and the button moves with the view and the language.
+fn report_pin_area(preview: &TranslationPreview) {
+    if let Some(window_handle) = slint_window_handle(preview.window()) {
+        rust_platform_windows::set_popup_pin_area(
+            window_handle,
+            rust_platform_windows::PinArea {
+                right: preview.get_pin_right(),
+                top: preview.get_pin_top(),
+                width: preview.get_pin_width(),
+            },
+        );
+    }
+}
+
 pub(crate) fn wire_translation_preview(preview: &TranslationPreview, presenter: &OverlayPresenter) {
     let drag_active = Arc::new(AtomicBool::new(false));
     preview.on_download_model(|| {
@@ -282,6 +297,14 @@ pub(crate) fn wire_translation_preview(preview: &TranslationPreview, presenter: 
                     window_handle,
                     pinned,
                 });
+            }
+        });
+    }
+    {
+        let preview_weak = preview.as_weak();
+        preview.on_pin_area_changed(move || {
+            if let Some(preview) = preview_weak.upgrade() {
+                report_pin_area(&preview);
             }
         });
     }
@@ -698,6 +721,7 @@ pub(crate) fn apply_translation_preview_layout(
     result_text: &str,
 ) {
     preview.set_card_width(translation_preview_card_width(result_text));
+    report_pin_area(preview);
     if preview.get_pinned() {
         return;
     }
@@ -1124,6 +1148,57 @@ mod adaptive_popup_tests {
             stream.observe("Короткий законченный фрагмент. Начало нового", 2),
             Some("Короткий законченный фрагмент.".to_owned())
         );
+    }
+
+    #[test]
+    fn a_long_original_scrolls_under_the_pointer_and_moves_the_pin() {
+        use slint::platform::WindowEvent;
+
+        i_slint_backend_testing::init_no_event_loop();
+        let preview = TranslationPreview::new().unwrap();
+        let source = "The passenger answers in French and closes the door again. ".repeat(60);
+        preview.set_prepared(true);
+        preview.set_source_text(source.clone().into());
+        preview.set_translated_text("Коротко.".into());
+        preview.set_view_mode(1);
+        preview.show().unwrap();
+        for _ in 0..2 {
+            super::apply_translation_preview_layout(&preview, &source, "Коротко.");
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(preview.get_original_card_height(), 240.0);
+        let hidden = preview.get_original_content_height() - 240.0;
+        assert!(
+            hidden > 100.0,
+            "the original is longer than its card: {hidden}"
+        );
+        assert_eq!(preview.get_pin_top(), 240.0 + 18.0 + 7.0);
+        assert_eq!(preview.get_pin_right(), 13.0);
+
+        let point_at = |y: f32| {
+            preview.window().dispatch_event(WindowEvent::PointerMoved {
+                position: slint::LogicalPosition::new(60.0, y),
+            });
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(20));
+        };
+        point_at(100.0);
+        preview.invoke_scroll_by(-120.0);
+        assert_eq!(preview.get_original_scroll_offset(), 48.0);
+        for _ in 0..200 {
+            preview.invoke_scroll_by(-120.0);
+        }
+        assert!((preview.get_original_scroll_offset() - hidden).abs() < 0.01);
+        // Over the translation the wheel leaves the original alone.
+        point_at(300.0);
+        preview.invoke_scroll_by(120.0);
+        assert!((preview.get_original_scroll_offset() - hidden).abs() < 0.01);
+        preview.invoke_reset_scroll();
+        assert_eq!(preview.get_original_scroll_offset(), 0.0);
+        preview.set_view_mode(0);
+        assert_eq!((preview.get_pin_right(), preview.get_pin_top()), (8.0, 7.0));
+        assert!(preview.get_pin_width() >= 44.0);
+        preview.set_pin_enabled(false);
+        assert_eq!(preview.get_pin_width(), 0.0, "nothing to click yet");
     }
 
     #[test]

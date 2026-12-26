@@ -301,7 +301,7 @@ pub(crate) struct IndicatorAnimation {
 /// how many frames there had been.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct FramePace {
-    started: bool,
+    last: Option<Instant>,
     frames: u32,
     total: Duration,
     longest: Duration,
@@ -310,10 +310,11 @@ pub(crate) struct FramePace {
 impl FramePace {
     /// The first frame only starts the count: the time before it went into
     /// showing the window, not into the movement.
-    fn record(&mut self, elapsed: Duration) {
-        if !std::mem::replace(&mut self.started, true) {
+    fn record(&mut self, now: Instant) {
+        let Some(last) = self.last.replace(now) else {
             return;
-        }
+        };
+        let elapsed = now.duration_since(last);
         self.frames += 1;
         self.total += elapsed;
         self.longest = self.longest.max(elapsed);
@@ -665,11 +666,9 @@ impl IndicatorAnimation {
     }
 
     pub(crate) fn tick(&mut self, indicators: &[RecordingIndicator]) {
-        let previous = self.last_frame;
         let Some(frame) = self.next_frame() else {
             return;
         };
-        self.pace.record(self.last_frame.duration_since(previous));
 
         let flow_frame = if self.style == VisualizerStyle::FlowSphere {
             self.flow_sphere_renderer.as_ref().and_then(|renderer| {
@@ -697,6 +696,17 @@ impl IndicatorAnimation {
         } else {
             None
         };
+
+        // Two styles are drawn on a thread of their own. While a picture is not
+        // ready the old one stays on the screen, and that is no new frame.
+        let new_picture = match self.style {
+            VisualizerStyle::FlowSphere => flow_frame.is_some(),
+            VisualizerStyle::PulseMatrix => pulse_matrix_frame.is_some(),
+            _ => true,
+        };
+        if new_picture {
+            self.pace.record(self.last_frame);
+        }
 
         for indicator in indicators
             .iter()
@@ -758,7 +768,9 @@ impl IndicatorAnimation {
     /// choices remain comparable without starting a recording.
     pub(crate) fn tick_settings_preview(&mut self, settings: &SettingsWindow) {
         let selected = VisualizerStyle::from_selectable_index(settings.get_selected_visualizer());
+        // A minimized window still counts as visible.
         if !settings.window().is_visible()
+            || settings.window().is_minimized()
             || settings.get_active_page() != 5
             || selected.is_none_or(|style| !style.has_live_settings_preview())
         {
@@ -1446,13 +1458,39 @@ mod indicator_animation_tests {
     }
 
     #[test]
+    fn the_settings_preview_rests_while_the_window_is_minimized() {
+        use slint::ComponentHandle;
+
+        i_slint_backend_testing::init_no_event_loop();
+        let settings = crate::SettingsWindow::new().unwrap();
+        settings.set_active_page(5);
+        settings.set_selected_visualizer(
+            (0..20)
+                .find(|index| {
+                    VisualizerStyle::from_selectable_index(*index)
+                        .is_some_and(VisualizerStyle::has_live_settings_preview)
+                })
+                .unwrap(),
+        );
+        settings.show().unwrap();
+        let mut preview = animation();
+        for (minimized, rests) in [(false, false), (true, true), (false, false)] {
+            settings.window().set_minimized(minimized);
+            preview.tick_settings_preview(&settings);
+            assert_eq!(preview.is_hidden(), rests, "minimized: {minimized}");
+        }
+    }
+
+    #[test]
     fn the_log_says_how_even_the_frames_were() {
         let mut pace = FramePace::default();
         let style = VisualizerStyle::FlowSphere;
         assert_eq!(pace.summary(style), None);
         // The first one is the time it took to show the window.
+        let mut now = std::time::Instant::now();
         for milliseconds in [300, 8, 8, 9, 75] {
-            pace.record(Duration::from_millis(milliseconds));
+            now += Duration::from_millis(milliseconds);
+            pace.record(now);
         }
         assert_eq!(
             pace.summary(style).unwrap(),

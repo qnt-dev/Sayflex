@@ -897,7 +897,8 @@ fn measure_glyphs(
             })
         };
         // The arm of an "r" can end one or two thin columns later still. A
-        // border fills its column from top to bottom, a letter's tip does not.
+        // border fills its column from top to bottom, a letter's tip does not,
+        // and there is no gap between the tip and the letter.
         let thin = |x: i64| {
             let marked = (scan_top..scan_bottom)
                 .filter(|&y| {
@@ -909,6 +910,7 @@ fn measure_glyphs(
         };
         if let Some(start) = (x..limit.min(x + 3)).find(|&x| plain(x))
             && (x..start).all(thin)
+            && !(right..start).any(plain)
         {
             x = start;
         }
@@ -2006,6 +2008,25 @@ mod tests {
         let tip = glyph_metrics(&picture(16..17), rect(16, 10, 46, 32), (0, 160)).unwrap();
         assert_eq!(tip.extent.right, 42);
         assert_eq!(tip.free_right, 86, "twice the text's width at most");
+    }
+
+    #[test]
+    fn a_dot_beside_the_text_is_not_the_tip_of_a_letter() {
+        // Three stems and, after two empty columns, a dot of the artwork.
+        let frame = frame(160, 50, |x, y| {
+            let stem = [20, 30, 40]
+                .iter()
+                .any(|left| (*left..left + 2).contains(&x));
+            if ((15..27).contains(&y) && stem) || ((44..46).contains(&x) && y == 20) {
+                [40, 40, 40]
+            } else {
+                [248, 248, 246]
+            }
+        });
+
+        let metrics = glyph_metrics(&frame, rect(16, 10, 46, 32), (0, 160)).unwrap();
+        assert_eq!(metrics.extent.right, 42);
+        assert_eq!(metrics.free_right, 42, "nothing may cover the dot");
     }
 
     #[test]

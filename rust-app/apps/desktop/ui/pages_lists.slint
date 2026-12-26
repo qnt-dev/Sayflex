@@ -179,6 +179,26 @@ export component ProvidersPage inherits VerticalLayout {
     property <bool> form-closed: false;
     changed editing => { root.form-closed = root.editing == ""; }
 
+    // The row that is dragged, where the pointer is, and the row it has
+    // reached. A row stays in its own order, so past the end the last counts.
+    property <int> drag-from: -1;
+    property <length> drag-y;
+    property <int> drag-to: -1;
+    // A quick hand lets go before the rows have seen where the pointer went.
+    // They see it before this timer runs.
+    property <bool> dropped: false;
+    Timer {
+        interval: 1ms;
+        running: root.dropped;
+        triggered => {
+            root.dropped = false;
+            if (root.drag-to != root.drag-from) {
+                root.move-provider(root.drag-from, root.drag-to);
+            }
+            root.drag-from = -1;
+        }
+    }
+
     spacing: 0px;
 
     ListHead {
@@ -266,6 +286,23 @@ export component ProvidersPage inherits VerticalLayout {
                     moved(places) => {
                         root.move-provider(index, clamp(index + places, 0, root.rows.length - 1));
                     }
+                    // Which side of the upper edge of this row the pointer is
+                    // on: 1 below it, 2 above it. Every row that was passed
+                    // answers, however fast the pointer went by.
+                    property <int> drag-side: root.drag-from < 0 ? 0
+                        : root.drag-y >= self.absolute-position.y ? 1 : 2;
+                    changed drag-side => {
+                        if (self.drag-side != 0 && root.rows[root.drag-from].section == row.section) {
+                            root.drag-to = self.drag-side == 1 ? max(root.drag-to, index)
+                                : min(root.drag-to, self.can-rise ? index - 1 : index);
+                        }
+                    }
+                    grabbed => {
+                        root.drag-from = index;
+                        root.drag-to = index;
+                    }
+                    dragged(y) => { root.drag-y = y; }
+                    dropped => { root.dropped = true; }
 
                     Toggle {
                         checked: row.enabled;
@@ -760,10 +797,12 @@ export component GlossaryPage inherits VerticalLayout {
                     rule: root.editing-id != row.entry-id;
                     detail: row.context == "" ? row.example : row.context + " · " + row.example;
                     tag: row.languages;
-                    state-text: row.origin == "confirmed" ? @tr("Confirmed") : @tr("Corrected");
+                    // The question must leave room for what it is about.
+                    state-text: removal.asking ? ""
+                        : row.origin == "confirmed" ? @tr("Confirmed") : @tr("Corrected");
                     tone: "resting";
                     controls-width: 150px;
-                    RowAction {
+                    if !removal.asking : RowAction {
                         label: root.editing-id == row.entry-id ? @tr("Cancel") : @tr("Edit");
                         clicked => {
                             if root.editing-id == row.entry-id {
@@ -775,7 +814,7 @@ export component GlossaryPage inherits VerticalLayout {
                             }
                         }
                     }
-                    ConfirmAction {
+                    removal := ConfirmAction {
                         label: @tr("Delete");
                         question: @tr("Delete this glossary entry?");
                         confirmed => { root.delete-entry(row.entry-id); }

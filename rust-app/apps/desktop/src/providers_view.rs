@@ -620,6 +620,24 @@ pub(crate) fn has_key(state: &AppState, kind: Kind, id: &str) -> bool {
     }
 }
 
+/// Whether the worker would send the next recording to this service: it has a
+/// key that was not refused and can do what is asked. A list where no service
+/// can is shown as it stands.
+pub(crate) fn takes_recordings(state: &AppState, id: &str) -> bool {
+    let ready = |id: &str| {
+        (id == "local" || has_key(state, Kind::Speech, id))
+            && !state
+                .transcription_providers
+                .iter()
+                .any(|status| status.id == id && status.enabled && !status.available)
+    };
+    ready(id)
+        && (state.speech_service_serves(id)
+            || !state.transcription_chain.iter().any(|entry| {
+                entry.enabled && ready(&entry.id) && state.speech_service_serves(&entry.id)
+            }))
+}
+
 /// Stores or removes a key. The worker answers with `CredentialSaved`.
 /// `address` is the server that the key of a rewriting service is for.
 pub(crate) fn send_credential(
@@ -923,7 +941,7 @@ pub(crate) fn sync_providers(
     };
     let state = state.borrow();
     let locale = active_locale(state.ui_locale);
-    let has_credential = |id: &str| has_key(&state, Kind::Speech, id);
+    let has_credential = |id: &str| takes_recordings(&state, id);
     let has_text_credential = |id: &str| has_key(&state, Kind::Text, id);
     // Where the walk starts and where it stops, worked out once for the whole
     // list: a row cannot say "in use" while another row says the same.
@@ -1414,5 +1432,203 @@ mod transcription_provider_tests {
         assert!(audio_departure(&[], |_| true).is_none());
         let off = chain(&[("groq", false), ("local", false)]);
         assert!(audio_departure(&off, |_| true).is_none());
+    }
+}
+
+#[cfg(test)]
+mod provider_page_tests {
+    use std::{cell::RefCell, rc::Rc, time::Duration};
+
+    use i_slint_backend_testing::ElementHandle;
+    use slint::{
+        ComponentHandle, LogicalPosition, LogicalSize,
+        platform::{PointerEventButton, WindowEvent},
+    };
+
+    use crate::{SettingsWindow, localization::UiLocale, visual_gallery};
+
+    fn page(index: i32, size: LogicalSize) -> (SettingsWindow, Rc<RefCell<crate::AppState>>) {
+        let settings = SettingsWindow::new().unwrap();
+        let state = Rc::new(RefCell::new(visual_gallery::state()));
+        settings.set_active_page(index);
+        settings.show().unwrap();
+        settings.window().set_size(size);
+        (settings, state)
+    }
+
+    #[test]
+    fn a_dragged_provider_lands_on_the_row_under_the_pointer() {
+        i_slint_backend_testing::init_no_event_loop();
+        let (settings, state) = page(4, LogicalSize::new(1000.0, 1400.0));
+        slint::select_bundled_translation("ru").unwrap();
+        state.borrow_mut().ui_locale = UiLocale::Russian;
+        super::sync_providers(&settings.as_weak(), &state);
+        i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+        let moves = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&moves);
+        settings.on_move_provider(move |from, to| seen.borrow_mut().push((from, to)));
+        let label = "Переместить элемент вверх или вниз";
+        let centres = ElementHandle::find_by_accessible_label(&settings, label)
+            .map(|grip| {
+                let (at, size) = (grip.absolute_position(), grip.size());
+                LogicalPosition::new(at.x + size.width / 2.0, at.y + size.height / 2.0)
+            })
+            .collect::<Vec<_>>();
+        let speech = state.borrow().transcription_chain.len();
+        assert!(centres.len() > speech, "both lists are on the page");
+        let gaps = centres[..speech]
+            .windows(2)
+            .map(|pair| pair[1].y - pair[0].y)
+            .collect::<Vec<_>>();
+        assert!(
+            gaps.iter().any(|gap| (gap - gaps[0]).abs() > 4.0),
+            "the rows of this test differ in height: {gaps:?}"
+        );
+        let drag = |from: usize, to: LogicalPosition| {
+            let send = |event| {
+                settings.window().dispatch_event(event);
+                i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(20));
+            };
+            let start = centres[from];
+            let button = PointerEventButton::Left;
+            send(WindowEvent::PointerMoved { position: start });
+            send(WindowEvent::PointerPressed {
+                position: start,
+                button,
+            });
+            for step in 1..=20 {
+                let part = step as f32 / 20.0;
+                send(WindowEvent::PointerMoved {
+                    position: LogicalPosition::new(start.x, start.y + (to.y - start.y) * part),
+                });
+            }
+            send(WindowEvent::PointerReleased {
+                position: to,
+                button,
+            });
+        };
+        for from in 0..speech {
+            for (to, centre) in centres[..speech].iter().enumerate() {
+                moves.borrow_mut().clear();
+                drag(from, *centre);
+                let expected = if from == to {
+                    vec![]
+                } else {
+                    vec![(from as i32, to as i32)]
+                };
+                assert_eq!(*moves.borrow(), expected, "{from} to {to}");
+            }
+        }
+        // Past the end of its own list the last row counts.
+        moves.borrow_mut().clear();
+        drag(0, centres[speech]);
+        assert_eq!(*moves.borrow(), [(0, speech as i32 - 1)]);
+
+        // A quick hand: the whole gesture arrives before anything is drawn.
+        for (from, to, reached) in [
+            (0, 3, 3),
+            (4, 1, 1),
+            (1, speech + 1, speech - 1),
+            (speech + 2, 1, speech),
+        ] {
+            moves.borrow_mut().clear();
+            let button = PointerEventButton::Left;
+            let (start, end) = (centres[from], centres[to]);
+            for event in [
+                WindowEvent::PointerMoved { position: start },
+                WindowEvent::PointerPressed {
+                    position: start,
+                    button,
+                },
+                WindowEvent::PointerMoved { position: end },
+                WindowEvent::PointerReleased {
+                    position: end,
+                    button,
+                },
+            ] {
+                settings.window().dispatch_event(event);
+            }
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(20));
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(20));
+            assert_eq!(*moves.borrow(), [(from as i32, reached as i32)]);
+        }
+        slint::select_bundled_translation("en").unwrap();
+    }
+
+    #[test]
+    fn the_answers_to_a_deleting_question_stay_inside_the_window() {
+        i_slint_backend_testing::init_no_event_loop();
+        // The narrowest window that shows a page without panning. A page ends
+        // 40 before the window does.
+        let (settings, state) = page(2, LogicalSize::new(940.0, 1700.0));
+        for locale in UiLocale::ALL {
+            if locale == UiLocale::System {
+                continue;
+            }
+            let code = locale.code();
+            slint::select_bundled_translation(code).unwrap();
+            state.borrow_mut().ui_locale = locale;
+            crate::settings_view::sync_action_settings(&settings.as_weak(), &state);
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(20));
+            let button = |message: &str| {
+                let label = visual_gallery::in_language(code, message);
+                ElementHandle::find_by_accessible_label(&settings, &label)
+                    .next()
+                    .unwrap_or_else(|| panic!("{code}: {label} is not on the page"))
+            };
+            let right_edge =
+                |button: &ElementHandle| button.absolute_position().x + button.size().width;
+            let ends = |message| {
+                let edge = right_edge(&button(message));
+                assert!(
+                    (edge - 900.0).abs() < 1.0,
+                    "{code}: {message} ends at {edge}"
+                );
+            };
+            ends("Delete now");
+            button("Delete now").invoke_accessible_default_action();
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(20));
+            ends("No");
+            button("Yes");
+            button("No").invoke_accessible_default_action();
+        }
+        slint::select_bundled_translation("en").unwrap();
+    }
+
+    #[test]
+    fn the_smallest_window_leaves_room_for_every_list() {
+        i_slint_backend_testing::init_no_event_loop();
+        let (settings, state) = page(4, LogicalSize::new(520.0, 420.0));
+        for locale in UiLocale::ALL {
+            if locale == UiLocale::System {
+                continue;
+            }
+            slint::select_bundled_translation(locale.code()).unwrap();
+            state.borrow_mut().ui_locale = locale;
+            crate::settings_view::sync_models(&settings.as_weak(), &state);
+            crate::settings_view::sync_history(&settings.as_weak(), &state);
+            crate::settings_view::sync_action_settings(&settings.as_weak(), &state);
+            super::sync_providers(&settings.as_weak(), &state);
+            for (index, shown) in [
+                (
+                    3,
+                    SettingsWindow::get_models_scroll_shown_height as fn(&_) -> f32,
+                ),
+                (4, SettingsWindow::get_providers_scroll_shown_height),
+                (6, SettingsWindow::get_history_scroll_shown_height),
+                (8, SettingsWindow::get_hotkeys_scroll_shown_height),
+            ] {
+                settings.set_active_page(index);
+                i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(20));
+                let height = shown(&settings);
+                // Topline, footer and the space above a page take 196.
+                assert!(
+                    (36.0..=224.0).contains(&height),
+                    "{} page {index}: {height}",
+                    locale.code()
+                );
+            }
+        }
+        slint::select_bundled_translation("en").unwrap();
     }
 }

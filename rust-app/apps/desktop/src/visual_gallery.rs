@@ -9,6 +9,7 @@
 
 use std::{cell::RefCell, fs, io::BufWriter, path::Path, rc::Rc, time::Duration};
 
+use i_slint_backend_testing::ElementHandle;
 use rust_protocol::{
     HistoryEntry, ModelSummary, SessionId, SpeechOutputMode, Transcript, TranscriptionLatency,
     TranscriptionProviderEntry, TranscriptionProviderStatus, TranslationModelSummary,
@@ -20,6 +21,21 @@ use crate::{
     AppState, SavedSettings, SettingsWindow, SpeechBackend, localization::UiLocale,
     settings_projection::Download,
 };
+
+/// How a message reads in the catalog of a language.
+pub(crate) fn in_language(code: &str, message: &str) -> String {
+    let catalog = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("translations")
+        .join(code)
+        .join("LC_MESSAGES/sayflex-desktop.po");
+    let Ok(catalog) = fs::read_to_string(catalog) else {
+        return message.into();
+    };
+    let start = format!("msgid \"{message}\"");
+    let mut lines = catalog.lines().skip_while(|line| *line != start);
+    let value = lines.nth(1).and_then(|line| line.strip_prefix("msgstr \""));
+    value.unwrap().trim_end_matches('"').into()
+}
 
 fn speech_models() -> Vec<ModelSummary> {
     let catalog: serde_json::Value = serde_json::from_str(include_str!(
@@ -84,7 +100,7 @@ fn translation_models() -> Vec<TranslationModelSummary> {
 
 /// Dictation through a service, translation through another one, and models on
 /// the disk: the arrangement with the longest texts.
-fn state() -> AppState {
+pub(crate) fn state() -> AppState {
     let mut state = AppState::new(
         "whisper-large-v3-turbo".into(),
         SpeechOutputMode::OriginalLanguage,
@@ -446,14 +462,17 @@ fn gallery_of_the_small_windows_when_requested() {
             "short",
             "result",
             "original",
+            "long-original",
             "dual",
             "processing",
             "offer",
             "dark",
         ] {
             let window = TranslationPreview::new().unwrap();
+            let long = SOURCE.repeat(8);
             let (source, result) = match name {
                 "short" => ("Settings", "Настройки"),
+                "long-original" => (long.as_str(), TRANSLATION),
                 _ => (SOURCE, TRANSLATION),
             };
             window.set_source_text(source.into());
@@ -471,7 +490,7 @@ fn gallery_of_the_small_windows_when_requested() {
             )));
             window.set_dark_text(name == "dark");
             window.set_view_mode(match name {
-                "original" => 1,
+                "original" | "long-original" => 1,
                 "dual" => 2,
                 _ => 0,
             });
@@ -558,16 +577,22 @@ fn gallery_of_the_settings_pages_when_requested() {
             "word-form",
             "glossary-form",
             "empty-history",
+            "ask-captures",
+            "ask-key",
+            "ask-history",
+            "ask-entry",
+            "ask-word",
         ] {
             if pages.is_some() {
                 break;
             }
             let (page, problem) = match name {
-                "key-form" | "rewrite-form" => (4, ""),
+                "key-form" | "rewrite-form" | "ask-key" => (4, ""),
                 "key-refused" => (4, "Key refused: 401"),
                 "capture" => (8, ""),
-                "word-form" => (11, ""),
-                "glossary-form" => (7, ""),
+                "word-form" | "ask-word" => (11, ""),
+                "glossary-form" | "ask-entry" => (7, ""),
+                "ask-captures" => (2, ""),
                 _ => (6, ""),
             };
             settings.set_active_page(page);
@@ -598,6 +623,23 @@ fn gallery_of_the_settings_pages_when_requested() {
                 settings.set_glossary_editing_id(row.entry_id);
                 settings.set_glossary_draft_source(row.source);
                 settings.set_glossary_draft_translation(row.translation);
+            }
+            // The question that a deleting button asks before it does anything.
+            if let Some(message) = match name {
+                "ask-captures" => Some("Delete now"),
+                "ask-key" => Some("Remove key"),
+                "ask-history" => Some("Clear history"),
+                "ask-entry" | "ask-word" => Some("Delete"),
+                _ => None,
+            } {
+                let label = in_language(code, message);
+                let _ = settings.window().take_snapshot();
+                // A low window does not show every one of these buttons.
+                if let Some(button) =
+                    ElementHandle::find_by_accessible_label(&settings, &label).next()
+                {
+                    button.invoke_accessible_default_action();
+                }
             }
             let rows = settings.get_history_rows();
             if name == "empty-history" {

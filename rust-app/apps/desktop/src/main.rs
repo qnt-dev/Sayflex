@@ -1407,11 +1407,25 @@ impl AppState {
         }
     }
 
+    /// The provider that gets the next recording. When none can do what is
+    /// asked, the worker says why, so the first one stands for all of them.
+    ///
+    /// A service that rests after an error is still named, though the worker
+    /// tries the others first. Nobody reports the end of that rest, and naming
+    /// the computer while the next recording goes to the service would be worse.
     fn first_transcription_provider(&self) -> Option<&TranscriptionProviderStatus> {
         self.transcription_providers
             .iter()
             .filter(|status| status.enabled && status.available)
-            .min_by_key(|status| status.position)
+            .min_by_key(|status| (!self.speech_service_serves(&status.id), status.position))
+    }
+
+    /// Whether this service can do what a recording asks for now. The worker
+    /// passes over one that cannot: `rust_cloud_speech::capabilities`.
+    fn speech_service_serves(&self, id: &str) -> bool {
+        (self.output_mode == SpeechOutputMode::OriginalLanguage
+            || matches!(id, "local" | "groq" | "custom"))
+            && (id != "azure" || self.dictation_language.code().is_some())
     }
 
     fn local_speech_enabled(&self) -> bool {
@@ -3658,14 +3672,15 @@ fn start_indicator_animation_with_optional_settings_preview(
         // reaches its display only after the first frame, so ask again.
         if display_checked.is_none_or(|checked| checked.elapsed() >= DISPLAY_CHECK_INTERVAL) {
             display_checked = Some(Instant::now());
-            let recording = live.iter().find(|indicator| animation.draws_on(indicator));
-            let interval = recording
+            // The recording comes first when both are shown on two displays:
+            // frames its display cannot show would hold it up.
+            let interval = live
+                .iter()
+                .find(|indicator| animation.draws_on(indicator))
                 .map(|indicator| visualizer::window_frame_interval(indicator.window()))
-                .into_iter()
-                .chain(
-                    previewing.map(|settings| visualizer::window_frame_interval(settings.window())),
-                )
-                .min()
+                .or_else(|| {
+                    previewing.map(|settings| visualizer::window_frame_interval(settings.window()))
+                })
                 .unwrap_or(INDICATOR_FRAME_INTERVAL);
             if timer.interval() != interval {
                 timer.set_interval(interval);
@@ -7733,7 +7748,8 @@ fn handle_input_event(event: InputHostEvent, runtime: &RuntimeUi) {
                     indicator.set_signal_opacity(0.72);
                     indicator.set_disc_opacity(0.82);
                 }
-                set_indicator_status(settings, state_text(state, UiText::ProcessingLocally));
+                let words = settings_view::speech_working_words(&state.borrow());
+                set_indicator_status(settings, words);
             }
         }
         InputHostEvent::InsertLastRequested { target } => {
@@ -10231,9 +10247,14 @@ delivery={} target_pid={}",
             rust_app_core::diagnostics::log_line(&format!(
                 "transcription session={session_id} provider={provider_id}"
             ));
+            let provider = providers_view::row_display_name_localized(
+                providers_view::Kind::Speech,
+                &provider_id,
+                active_locale(state.borrow().ui_locale),
+            );
             set_indicator_status(
                 settings,
-                &state_message(state, UiText::TranscribedBy, &[("provider", &provider_id)]),
+                &state_message(state, UiText::TranscribedBy, &[("provider", &provider)]),
             );
         }
         SpeechWorkerEvent::Cancelled { session_id } => {

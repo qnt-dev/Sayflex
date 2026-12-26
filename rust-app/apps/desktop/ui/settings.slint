@@ -136,9 +136,10 @@ export component SettingsWindow inherits Window {
     // Small enough to be worth dragging to. The pages are still drawn at the
     // size they were designed for; the workspace scrolls to whatever is left,
     // so this number decides how small the window may get and nothing else.
-    // The topline and the footer are the only parts that must always fit.
+    // The topline and the footer always fit, and so does a piece of the list on
+    // the pages whose heading stays in place.
     min-width: 520px;
-    min-height: 300px;
+    min-height: 420px;
     // Without these the window opens at whatever the current page happens to
     // need and changes size when the page does, which is the interface moving
     // under the pointer.
@@ -817,9 +818,12 @@ export component SettingsWindow inherits Window {
                 clip: true;
                 property <length> content-width: max(self.width, Sheet.workspace-min-width);
                 property <length> horizontal-offset: 0px;
+                // A window that grows again leaves less to pan over.
+                property <length> shown-offset: min(self.horizontal-offset,
+                    max(0px, self.content-width - self.width));
 
                 HorizontalLayout {
-                    x: -parent.horizontal-offset;
+                    x: -parent.shown-offset;
                     width: parent.content-width;
                     height: parent.height;
                     padding-left: Sheet.workspace-pad;
@@ -1022,7 +1026,7 @@ export component SettingsWindow inherits Window {
                     track: parent.width;
                     content: parent.content-width;
                     shown: parent.width;
-                    offset: parent.horizontal-offset;
+                    offset: parent.shown-offset;
                     scrolled(next) => { parent.horizontal-offset = next; }
                 }
             }

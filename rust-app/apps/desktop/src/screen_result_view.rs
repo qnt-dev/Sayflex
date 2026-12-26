@@ -3079,11 +3079,10 @@ fn words_stay_whole(
 ) -> bool {
     text.split_whitespace()
         .flat_map(|word| word.split_inclusive(['-', '/']))
-        .filter(|part| {
-            !part
-                .chars()
-                .any(|c| matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}'))
+        .flat_map(|part| {
+            part.split(|c| matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}'))
         })
+        .filter(|part| !part.is_empty())
         .all(|part| {
             measurer
                 .measure(part, UNBOUNDED_WIDTH, font_size, bold)

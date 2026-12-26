@@ -811,8 +811,8 @@ fn apply_overlay_ex_style(hwnd: HWND, click_through: bool) -> Result<(), String>
 ///
 /// One call is not enough. When another window, also one of another program,
 /// leaves that group at the same moment, `SetWindowPos` can report success and
-/// change nothing: 7 of 100 calls were lost next to one busy window. A state
-/// that already holds is never lost, so it only has to be reached once.
+/// change nothing: 7 of 100 calls were lost next to one busy window. A call for
+/// a state that already holds succeeds at once.
 ///
 /// Returns whether the window got there.
 fn set_always_on_top(hwnd: HWND, on_top: bool, flags: u32) -> Result<bool, String> {
@@ -2429,20 +2429,30 @@ mod screen_result_contract_tests {
 
     #[test]
     fn always_on_top_changes_while_other_windows_change_it_too() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicBool, AtomicU32, Ordering},
+        };
 
         let window = TestWindow::create();
         let stop = AtomicBool::new(false);
+        let ready = Barrier::new(3);
+        let changes = AtomicU32::new(0);
         let lost = std::thread::scope(|scope| {
             for _ in 0..2 {
                 scope.spawn(|| {
                     let other = TestWindow::create();
+                    ready.wait();
                     while !stop.load(Ordering::Relaxed) {
-                        let _ = set_always_on_top(other.0, true, 0);
-                        let _ = set_always_on_top(other.0, false, 0);
+                        for on_top in [true, false] {
+                            if set_always_on_top(other.0, on_top, 0) == Ok(true) {
+                                changes.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                     }
                 });
             }
+            ready.wait();
             let lost = (0..300).find_map(|step| {
                 let on_top = step % 2 == 0;
                 let result = set_always_on_top(window.0, on_top, 0);
@@ -2453,6 +2463,8 @@ mod screen_result_contract_tests {
             lost
         });
         assert_eq!(lost, None);
+        // Without the other windows this would prove nothing.
+        assert!(changes.into_inner() > 100, "the other windows stood still");
     }
 
     #[test]

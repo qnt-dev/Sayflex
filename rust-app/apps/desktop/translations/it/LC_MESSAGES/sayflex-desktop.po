@@ -2448,3 +2448,6 @@ msgstr "Due"
 
 msgid "Image"
 msgstr "Immagine"
+
+msgid "Recognizing speech…"
+msgstr "Riconoscimento vocale in corso…"

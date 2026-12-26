@@ -157,9 +157,12 @@ export component VerbMeasure inherits Text {
 export component Grip inherits Rectangle {
     in property <bool> can-rise: true;
     in property <bool> can-fall: true;
-    // How tall one row is, so a drag can be turned into a number of places.
-    in property <length> row-height: 56px;
     callback moved(int);
+    /// Where the pointer is in the window while it drags, and when it lets go.
+    /// The rows have different heights, so only they know which one that is.
+    callback grabbed();
+    callback dragged(length);
+    callback dropped();
 
     forward-focus: focus;
     accessible-role: button;
@@ -199,18 +202,16 @@ export component Grip inherits Rectangle {
     }
 
     touch := TouchArea {
-        property <length> pressed-at: 0px;
         mouse-cursor: grab;
+        moved => { root.dragged(self.absolute-position.y + self.mouse-y); }
         pointer-event(event) => {
             if (event.kind == PointerEventKind.down) {
                 focus.from-pointer();
-                self.pressed-at = self.mouse-y;
+                root.grabbed();
+                root.dragged(self.absolute-position.y + self.mouse-y);
             }
             if (event.kind == PointerEventKind.up) {
-                // The handle reports how far the pointer travelled; turning
-                // that into places is the row's business, since the row is
-                // what knows how tall it is.
-                root.moved(round((self.mouse-y - self.pressed-at) / root.row-height));
+                root.dropped();
             }
         }
     }
@@ -224,8 +225,11 @@ export component Grip inherits Rectangle {
 export component ConfirmAction inherits Rectangle {
     in property <string> label;
     in property <string> question;
+    // A question that is longer than this takes a second line.
+    in property <length> question-room: 1000px;
     callback confirmed();
-    property <bool> asking: false;
+    /// While it asks, its neighbours make room for the question.
+    out property <bool> asking: false;
 
     height: 26px;
     width: layout.preferred-width;
@@ -240,9 +244,12 @@ export component ConfirmAction inherits Rectangle {
         }
 
         if root.asking : Text {
+            width: min(self.preferred-width, root.question-room);
             text: root.question;
             color: Sheet.signal-text;
             font-size: Sheet.detail-size;
+            wrap: word-wrap;
+            horizontal-alignment: right;
             vertical-alignment: center;
         }
         if root.asking : RowAction {
