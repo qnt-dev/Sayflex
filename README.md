@@ -2,7 +2,7 @@
 
 SayFlex is a local-first Windows utility for voice dictation, selected-text
 translation, and RU/EN keyboard-layout correction. The current Rust/Slint
-release candidate is version **0.8.16**.
+release candidate is version **0.8.17**.
 
 Audio, local speech recognition, layout correction, and installed translation
 models run on the user's computer by default. Optional cloud providers remain

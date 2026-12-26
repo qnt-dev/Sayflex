@@ -15,13 +15,44 @@ use std::{
 
 use rust_protocol::AUDIO_SPECTRUM_BANDS;
 use serde::{Deserialize, Serialize};
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, ModelRc, VecModel, winit_030::WinitWindowAccessor};
 
 use crate::{
     RecordingIndicator, SettingsWindow, SlateLine, flow_sphere, pulse_matrix::PulseMatrixPalette,
 };
 
+/// The time between two frames on an ordinary 60 Hz display. The animation
+/// formulas are written for this step; a shorter or longer frame moves them by
+/// its share of it.
 pub(crate) const INDICATOR_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+/// No display gets frames faster than this: they would cost processor time
+/// without adding anything to the movement of a picture this small.
+const SHORTEST_FRAME_MICROSECONDS: u64 = 5_000;
+
+/// The time between two frames on a display with this refresh rate: one refresh
+/// or, on a very fast display, a whole number of them. A step that does not fit
+/// the refreshes keeps one picture on the screen twice as long as the next, and
+/// the movement trembles. Rounded down, because the timer counts milliseconds
+/// and the display holds a frame that comes early, but not one that comes late.
+fn frame_interval(refresh_rate_millihertz: Option<u32>) -> Duration {
+    refresh_rate_millihertz
+        .and_then(|rate| 1_000_000_000_u64.checked_div(rate.into()))
+        .filter(|refresh| *refresh > 0)
+        .map_or(INDICATOR_FRAME_INTERVAL, |refresh| {
+            let step = refresh * SHORTEST_FRAME_MICROSECONDS.div_ceil(refresh);
+            Duration::from_millis(step / 1_000).min(INDICATOR_FRAME_INTERVAL)
+        })
+}
+
+/// The time between two frames on the display this window stands on.
+pub(crate) fn window_frame_interval(window: &slint::Window) -> Duration {
+    frame_interval(
+        window
+            .with_winit_window(|window| window.current_monitor()?.refresh_rate_millihertz())
+            .flatten(),
+    )
+}
 
 thread_local! {
     static ANIMATION_WAKER: RefCell<Option<Rc<dyn Fn()>>> = RefCell::new(None);
@@ -33,8 +64,8 @@ pub(crate) fn set_animation_waker(waker: Rc<dyn Fn()>) {
 }
 
 /// Restarts the frame timer if nothing was animating. The timer stops itself
-/// when no visualizer and no settings preview is on screen: a 60 Hz timer that
-/// never stopped woke the interface thread with nothing to draw.
+/// when no visualizer and no settings preview is on screen: a timer that never
+/// stopped woke the interface thread with nothing to draw.
 pub(crate) fn wake_animation() {
     let waker = ANIMATION_WAKER.with(|slot| slot.borrow().clone());
     if let Some(waker) = waker {
@@ -155,6 +186,16 @@ impl WritingSlateSurface {
 }
 
 impl VisualizerStyle {
+    /// What one of the two recording windows draws while this style is chosen.
+    /// The other window gets nothing: it would draw every frame out of sight.
+    pub(crate) fn on_window(self, transparent: bool) -> Self {
+        if self.uses_transparent_window() == transparent {
+            self
+        } else {
+            Self::Off
+        }
+    }
+
     pub(crate) const fn released_or_default(self) -> Self {
         match self {
             Self::VoiceOrb | Self::SymmetricSpectrum | Self::FluidRibbon => Self::BroadcastMic,
@@ -249,9 +290,45 @@ pub(crate) struct IndicatorAnimation {
     pub(crate) flow_sphere_palette: flow_sphere::FlowSpherePalette,
     pub(crate) pulse_matrix_palette: PulseMatrixPalette,
     pub(crate) last_frame: Instant,
+    pub(crate) pace: FramePace,
     pub(crate) flow_sphere_renderer: Option<flow_sphere::FlowSphereRenderer>,
     pub(crate) pulse_matrix_renderer: Option<crate::pulse_matrix::PulseMatrixRenderer>,
     pub(crate) writing_slate: WritingSlateAnimation,
+}
+
+/// How evenly the frames of one recording followed each other. Jerky movement
+/// was reported twice and could not be traced afterwards, because nothing said
+/// how many frames there had been.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct FramePace {
+    started: bool,
+    frames: u32,
+    total: Duration,
+    longest: Duration,
+}
+
+impl FramePace {
+    /// The first frame only starts the count: the time before it went into
+    /// showing the window, not into the movement.
+    fn record(&mut self, elapsed: Duration) {
+        if !std::mem::replace(&mut self.started, true) {
+            return;
+        }
+        self.frames += 1;
+        self.total += elapsed;
+        self.longest = self.longest.max(elapsed);
+    }
+
+    fn summary(self, style: VisualizerStyle) -> Option<String> {
+        (self.frames > 0).then(|| {
+            format!(
+                "recording_visualizer style={style:?} frames={} per_second={:.0} longest_gap_ms={}",
+                self.frames,
+                f64::from(self.frames) / self.total.as_secs_f64().max(0.001),
+                self.longest.as_millis()
+            )
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -467,6 +544,7 @@ impl IndicatorAnimation {
             flow_sphere_palette: flow_sphere::FlowSpherePalette::default(),
             pulse_matrix_palette: PulseMatrixPalette::default(),
             last_frame: Instant::now(),
+            pace: FramePace::default(),
             flow_sphere_renderer: None,
             pulse_matrix_renderer: None,
             writing_slate: WritingSlateAnimation::default(),
@@ -497,6 +575,8 @@ impl IndicatorAnimation {
     }
 
     pub(crate) fn begin_listening(&mut self) {
+        self.log_pace();
+        self.restart_clock();
         self.mode = IndicatorMode::Listening;
         self.target_level = 0.08;
         self.display_level = self.display_level.max(0.08);
@@ -508,8 +588,22 @@ impl IndicatorAnimation {
             self.writing_slate.reset();
             self.slate_lines.set_vec(Vec::new());
         }
-        self.last_frame = Instant::now() - INDICATOR_FRAME_INTERVAL;
         wake_animation();
+    }
+
+    /// The first frame after a pause moves by one ordinary step. While frames
+    /// already follow each other the clock keeps running: setting it back made
+    /// the picture jump when a recording turned into processing.
+    fn restart_clock(&mut self) {
+        if self.is_hidden() {
+            self.last_frame = Instant::now() - INDICATOR_FRAME_INTERVAL;
+        }
+    }
+
+    fn log_pace(&mut self) {
+        if let Some(summary) = std::mem::take(&mut self.pace).summary(self.style) {
+            rust_app_core::diagnostics::log_line(&summary);
+        }
     }
 
     pub(crate) fn is_hidden(&self) -> bool {
@@ -532,6 +626,7 @@ impl IndicatorAnimation {
     }
 
     pub(crate) fn begin_processing(&mut self) {
+        self.restart_clock();
         self.mode = IndicatorMode::Processing;
         self.target_level = 0.18;
         self.target_spectrum.fill(0.0);
@@ -540,21 +635,21 @@ impl IndicatorAnimation {
         if self.style == VisualizerStyle::WritingSlate {
             self.writing_slate.stop_input();
         }
-        self.last_frame = Instant::now() - INDICATOR_FRAME_INTERVAL;
         wake_animation();
     }
 
     pub(crate) fn begin_success(&mut self) {
+        self.restart_clock();
         self.mode = IndicatorMode::Success;
         self.target_level = 0.0;
         self.target_spectrum.fill(0.0);
         self.mode_progress = 0.0;
         self.flow_voice_impulse = 0.0;
-        self.last_frame = Instant::now() - INDICATOR_FRAME_INTERVAL;
         wake_animation();
     }
 
     pub(crate) fn stop(&mut self) {
+        self.log_pace();
         self.mode = IndicatorMode::Hidden;
         self.target_level = 0.08;
         self.target_spectrum.fill(0.0);
@@ -562,10 +657,19 @@ impl IndicatorAnimation {
         self.flow_voice_impulse = 0.0;
     }
 
+    /// Whether this is the window that shows the recording now. A hidden window
+    /// must not get frames: Windows makes it wait for each one, about 47 ms, on
+    /// the thread that also draws the visible window.
+    pub(crate) fn draws_on(&self, indicator: &RecordingIndicator) -> bool {
+        !self.is_hidden() && indicator.get_visualizer_style() == self.style.index()
+    }
+
     pub(crate) fn tick(&mut self, indicators: &[RecordingIndicator]) {
+        let previous = self.last_frame;
         let Some(frame) = self.next_frame() else {
             return;
         };
+        self.pace.record(self.last_frame.duration_since(previous));
 
         let flow_frame = if self.style == VisualizerStyle::FlowSphere {
             self.flow_sphere_renderer.as_ref().and_then(|renderer| {
@@ -594,8 +698,10 @@ impl IndicatorAnimation {
             None
         };
 
-        for indicator in indicators {
-            indicator.set_visualizer_style(self.style.index());
+        for indicator in indicators
+            .iter()
+            .filter(|indicator| self.draws_on(indicator))
+        {
             indicator.set_processing(self.mode == IndicatorMode::Processing);
             indicator.set_signal_opacity(frame.signal_opacity);
             indicator.set_disc_opacity(frame.disc_opacity);
@@ -622,16 +728,17 @@ impl IndicatorAnimation {
     }
 
     fn next_frame(&mut self) -> Option<IndicatorFrame> {
-        if self.mode == IndicatorMode::Hidden
-            || self.last_frame.elapsed() < INDICATOR_FRAME_INTERVAL
-        {
+        if self.mode == IndicatorMode::Hidden {
             return None;
         }
 
-        let elapsed = self.last_frame.elapsed();
-        self.last_frame = Instant::now();
-        let frame_scale =
-            (elapsed.as_secs_f32() / INDICATOR_FRAME_INTERVAL.as_secs_f32()).clamp(0.5, 2.5);
+        // The timer sets the pace. A second check of the time here dropped the
+        // frames whose timer came a fraction of a millisecond early, one in
+        // five, and the picture stood still for twice as long.
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_frame);
+        self.last_frame = now;
+        let frame_scale = (elapsed.as_secs_f32() / INDICATOR_FRAME_INTERVAL.as_secs_f32()).min(2.5);
         let frame = self.advance_frame(frame_scale);
         self.bars.set_vec(frame.heights.clone());
         self.spectrum.set_vec(frame.spectrum_heights.clone());
@@ -926,6 +1033,17 @@ pub(crate) fn new_indicator()
     Ok((indicator, animation))
 }
 
+/// Gives the chosen style to the window that can show it, and nothing to the
+/// other one. `indicators` pairs each window with whether it is transparent.
+pub(crate) fn set_recording_style(
+    indicators: [(&RecordingIndicator, bool); 2],
+    style: VisualizerStyle,
+) {
+    for (indicator, transparent) in indicators {
+        indicator.set_visualizer_style(style.on_window(transparent).index());
+    }
+}
+
 pub(crate) fn new_recording_indicators() -> Result<
     (
         RecordingIndicator,
@@ -1032,14 +1150,15 @@ pub(crate) fn indicator_preview_slate_surface_for_argument(
 
 #[cfg(test)]
 mod indicator_animation_tests {
-    use std::rc::Rc;
+    use std::{rc::Rc, time::Duration};
 
     use rust_protocol::AUDIO_SPECTRUM_BANDS;
     use slint::VecModel;
 
     use super::{
-        CircularSpectrumPalette, IndicatorAnimation, IndicatorMode, RecordingSurface, SlateLine,
-        VisualizerStyle, WritingSlateAnimation, WritingSlateSurface, flow_sphere,
+        CircularSpectrumPalette, FramePace, INDICATOR_FRAME_INTERVAL, IndicatorAnimation,
+        IndicatorMode, RecordingSurface, SlateLine, VisualizerStyle, WritingSlateAnimation,
+        WritingSlateSurface, flow_sphere, frame_interval,
         indicator_preview_pulse_matrix_palette_for_argument,
         indicator_preview_slate_surface_for_argument, indicator_preview_style_for_argument,
     };
@@ -1184,6 +1303,161 @@ mod indicator_animation_tests {
 
         assert_ne!(first.heights, second.heights);
         assert_ne!(first.disc_opacity, second.disc_opacity);
+    }
+
+    #[test]
+    fn a_fast_display_gets_more_frames() {
+        let milliseconds = |rate| frame_interval(rate).as_millis();
+        assert_eq!(milliseconds(None), 16);
+        assert_eq!(milliseconds(Some(0)), 16);
+        assert_eq!(milliseconds(Some(50_000)), 16);
+        assert_eq!(milliseconds(Some(59_940)), 16);
+        assert_eq!(milliseconds(Some(60_000)), 16);
+        assert_eq!(milliseconds(Some(75_000)), 13);
+        assert_eq!(milliseconds(Some(120_000)), 8);
+        assert_eq!(milliseconds(Some(144_000)), 6);
+        assert_eq!(milliseconds(Some(170_000)), 5);
+        // Every second refresh.
+        assert_eq!(milliseconds(Some(240_000)), 8);
+        assert_eq!(milliseconds(Some(360_000)), 5);
+        // Values no display has must not stop or overrun the timer.
+        assert_eq!(milliseconds(Some(1)), 16);
+        assert_eq!(milliseconds(Some(u32::MAX)), 16);
+    }
+
+    #[test]
+    fn a_timer_that_comes_early_still_gets_its_frame() {
+        let mut animation = animation();
+        assert!(animation.next_frame().is_none());
+        animation.begin_listening();
+        for _ in 0..5 {
+            assert!(animation.next_frame().is_some());
+        }
+    }
+
+    #[test]
+    fn a_running_animation_does_not_jump_when_its_state_changes() {
+        let mut animation = animation();
+        animation.begin_listening();
+        assert!(animation.last_frame.elapsed() >= INDICATOR_FRAME_INTERVAL);
+        for change in [
+            IndicatorAnimation::begin_processing,
+            IndicatorAnimation::begin_success,
+            IndicatorAnimation::begin_listening,
+        ] {
+            let _ = animation.next_frame();
+            let before = animation.last_frame;
+            change(&mut animation);
+            assert_eq!(animation.last_frame, before);
+        }
+    }
+
+    #[test]
+    fn more_frames_do_not_make_the_movement_faster() {
+        for style in [
+            VisualizerStyle::BroadcastMic,
+            VisualizerStyle::CircularSpectrum,
+            VisualizerStyle::FlowSphere,
+            VisualizerStyle::PulseMatrix,
+        ] {
+            for begin in [
+                IndicatorAnimation::begin_listening,
+                IndicatorAnimation::begin_processing,
+                IndicatorAnimation::begin_success,
+            ] {
+                // A quarter of a second, while everything still moves.
+                let after = |frames: u16, scale: f32| {
+                    let mut animation = animation();
+                    animation.set_style(style);
+                    animation.begin_listening();
+                    animation.set_microphone_signal(0.2, &[0.5; AUDIO_SPECTRUM_BANDS]);
+                    begin(&mut animation);
+                    if animation.mode == IndicatorMode::Listening {
+                        animation.set_microphone_signal(0.2, &[0.5; AUDIO_SPECTRUM_BANDS]);
+                    }
+                    for _ in 0..frames {
+                        let _ = animation.advance_frame(scale);
+                    }
+                    [
+                        animation.phase,
+                        animation.display_level,
+                        animation.display_spectrum[3],
+                        animation.flow_voice_impulse,
+                        animation.mode_progress,
+                    ]
+                };
+                let slow = after(15, 1.0);
+                let fast = after(45, 1.0 / 3.0);
+                for (slow_value, fast_value) in slow.iter().zip(fast) {
+                    assert!(
+                        (slow_value - fast_value).abs() <= slow_value.abs() * 0.05 + 0.005,
+                        "{style:?}: {slow:?} {fast:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_one_recording_window_draws_a_style() {
+        for index in [3, 4, 5, 6, 9] {
+            let style = VisualizerStyle::from_selectable_index(index).unwrap();
+            assert_eq!(style.on_window(true), style);
+            assert_eq!(style.on_window(false), VisualizerStyle::Off);
+        }
+        assert_eq!(VisualizerStyle::Off.on_window(true), VisualizerStyle::Off);
+        assert_eq!(VisualizerStyle::Off.on_window(false), VisualizerStyle::Off);
+    }
+
+    #[test]
+    fn the_hidden_recording_window_gets_no_frames() {
+        i_slint_backend_testing::init_no_event_loop();
+        let (panel, transparent, animation) =
+            super::new_recording_indicators().expect("recording indicators");
+        let style = VisualizerStyle::BroadcastMic;
+        super::set_recording_style([(&panel, false), (&transparent, true)], style);
+        let mut animation = animation.borrow_mut();
+        animation.set_style(style);
+        assert!(!animation.draws_on(&transparent), "nothing is recorded yet");
+        animation.begin_listening();
+        animation.set_microphone_signal(0.8, &[]);
+
+        let windows = [panel, transparent];
+        let before = windows.each_ref().map(|window| {
+            (
+                window.get_mic_middle_height(),
+                window.get_signal_opacity(),
+                window.get_visualizer_style(),
+            )
+        });
+        animation.tick(&windows);
+        let after = windows.each_ref().map(|window| {
+            (
+                window.get_mic_middle_height(),
+                window.get_signal_opacity(),
+                window.get_visualizer_style(),
+            )
+        });
+        assert_eq!(before[0], after[0]);
+        assert_ne!(before[1].0, after[1].0);
+        assert_eq!(before[1].2, after[1].2);
+        assert_eq!(after[0].2, VisualizerStyle::Off.index());
+        assert_eq!(after[1].2, style.index());
+    }
+
+    #[test]
+    fn the_log_says_how_even_the_frames_were() {
+        let mut pace = FramePace::default();
+        let style = VisualizerStyle::FlowSphere;
+        assert_eq!(pace.summary(style), None);
+        // The first one is the time it took to show the window.
+        for milliseconds in [300, 8, 8, 9, 75] {
+            pace.record(Duration::from_millis(milliseconds));
+        }
+        assert_eq!(
+            pace.summary(style).unwrap(),
+            "recording_visualizer style=FlowSphere frames=4 per_second=40 longest_gap_ms=75"
+        );
     }
 
     #[test]
@@ -1337,6 +1611,21 @@ mod indicator_animation_tests {
             "phase advanced too quickly: {}",
             animation.phase
         );
+    }
+
+    #[test]
+    fn more_frames_do_not_make_the_slate_write_faster() {
+        let after_two_seconds = |frames: u16, scale: f32| {
+            let mut slate = WritingSlateAnimation::default();
+            for _ in 0..frames {
+                let _ = slate.advance(scale, IndicatorMode::Listening, 0.6);
+            }
+            slate.sequence_index
+        };
+        let slow = after_two_seconds(125, 1.0);
+        let fast = after_two_seconds(375, 1.0 / 3.0);
+        assert!(slow >= 5, "{slow} lines");
+        assert!(slow.abs_diff(fast) <= 1, "{slow} and {fast} lines");
     }
 
     #[test]

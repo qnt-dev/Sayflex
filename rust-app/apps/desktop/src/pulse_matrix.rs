@@ -171,31 +171,7 @@ fn render_pulse_matrix_buffer(
         );
     }
 
-    // Nearly-black glass core with cyan energy held inside the circumference.
-    let edge_fade_width = 1.5 * raster_scale;
-    for y in 0..raster_size {
-        for x in 0..raster_size {
-            let dx = x as f32 + 0.5 - center;
-            let dy = y as f32 + 0.5 - center;
-            let distance = (dx * dx + dy * dy).sqrt();
-            if distance > radius + edge_fade_width {
-                continue;
-            }
-            let normalized = distance / radius;
-            let edge_coverage =
-                1.0 - smoothstep(radius - edge_fade_width, radius + edge_fade_width, distance);
-            let rim = smoothstep(0.55, 1.0, normalized).powf(1.55);
-            let lower = smoothstep(-0.35, 0.95, dy / radius);
-            let side = (dx / radius).abs().powf(1.4);
-            let energy_bias = (0.78 + lower * 0.16 + side * 0.06).clamp(0.0, 1.0);
-            let mut color = mix_rgb(colors.center, colors.shell, rim * energy_bias);
-            let inner_line =
-                smoothstep(0.92, 0.96, normalized) * (1.0 - smoothstep(0.976, 1.006, normalized));
-            color = mix_rgb(color, colors.highlight, inner_line * 0.72);
-            color = mix_rgb(color, colors.edge, smoothstep(0.982, 1.025, normalized));
-            canvas.blend_pixel(x as i32, y as i32, color, fade * edge_coverage);
-        }
-    }
+    draw_core(&mut canvas, radius, &colors, fade);
 
     let spacing = radius * 0.128;
     for row in -3_i32..=3 {
@@ -236,6 +212,47 @@ fn render_pulse_matrix_buffer(
     }
 
     downsample_premultiplied(buffer, PULSE_MATRIX_RASTER_SCALE)
+}
+
+/// Nearly-black glass core with cyan energy held inside the circumference.
+///
+/// What is on the canvas before it must mirror from left to right, because
+/// each colour is worked out once and copied to the other half.
+fn draw_core(canvas: &mut RasterCanvas, radius: f32, colors: &PulseMatrixColors, fade: f32) {
+    let raster_size = canvas.width;
+    let raster_scale = PULSE_MATRIX_RASTER_SCALE as f32;
+    let center = raster_size as f32 / 2.0;
+    let edge_fade_width = 1.5 * raster_scale;
+    let sides: Vec<f32> = (0..raster_size / 2)
+        .map(|x| ((x as f32 + 0.5 - center) / radius).abs().powf(1.4))
+        .collect();
+    for y in 0..raster_size {
+        let dy = y as f32 + 0.5 - center;
+        let lower = smoothstep(-0.35, 0.95, dy / radius);
+        for x in 0..raster_size / 2 {
+            let dx = x as f32 + 0.5 - center;
+            let distance = (dx * dx + dy * dy).sqrt();
+            if distance > radius + edge_fade_width {
+                continue;
+            }
+            let normalized = distance / radius;
+            let edge_coverage =
+                1.0 - smoothstep(radius - edge_fade_width, radius + edge_fade_width, distance);
+            let rim = match smoothstep(0.55, 1.0, normalized) {
+                0.0 => 0.0,
+                rim => rim.powf(1.55),
+            };
+            let side = sides[x as usize];
+            let energy_bias = (0.78 + lower * 0.16 + side * 0.06).clamp(0.0, 1.0);
+            let mut color = mix_rgb(colors.center, colors.shell, rim * energy_bias);
+            let inner_line =
+                smoothstep(0.92, 0.96, normalized) * (1.0 - smoothstep(0.976, 1.006, normalized));
+            color = mix_rgb(color, colors.highlight, inner_line * 0.72);
+            color = mix_rgb(color, colors.edge, smoothstep(0.982, 1.025, normalized));
+            canvas.blend_pixel(x as i32, y as i32, color, fade * edge_coverage);
+            canvas.mirror_pixel(x, y);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -338,10 +355,24 @@ impl RasterCanvas<'_> {
         let reach = radius + half_width + 1.0;
         let minimum = (center - reach).floor().max(0.0) as i32;
         let maximum = (center + reach).ceil().min(self.width as f32 - 1.0) as i32;
+        // The ring is a few pixels wide and the square around it is not. Each
+        // row looks only at the two places where it crosses the ring, a pixel
+        // wider on both sides than the line reaches.
+        let hole = radius - half_width - 1.75;
+        let outside = radius + half_width + 1.75;
         for y in minimum..=maximum {
-            for x in minimum..=maximum {
+            let dy = y as f32 + 0.5 - center;
+            let half_chord = |radius: f32| (radius * radius - dy * dy).max(0.0).sqrt();
+            let far = half_chord(outside);
+            let near = if hole > 0.0 { half_chord(hole) } else { 0.0 };
+            let left = (center - far).floor() as i32..=(center - near).ceil() as i32;
+            let right = (center + near).floor() as i32..=(center + far).ceil() as i32;
+            let right = *right.start().max(&(left.end() + 1))..=*right.end();
+            for x in left.chain(right) {
+                if x < minimum || x > maximum {
+                    continue;
+                }
                 let dx = x as f32 + 0.5 - center;
-                let dy = y as f32 + 0.5 - center;
                 let edge = ((dx * dx + dy * dy).sqrt() - radius).abs();
                 let coverage = (half_width + 0.75 - edge).clamp(0.0, 1.0);
                 if coverage > 0.0 {
@@ -373,6 +404,14 @@ impl RasterCanvas<'_> {
         }
     }
 
+    /// Copies a pixel of the left half to its place in the right half.
+    fn mirror_pixel(&mut self, x: u32, y: u32) {
+        let row = y * self.width;
+        let from = ((row + x) * 4) as usize;
+        let to = ((row + self.width - 1 - x) * 4) as usize;
+        self.pixels.copy_within(from..from + 4, to);
+    }
+
     fn blend_pixel(&mut self, x: i32, y: i32, color: [u8; 3], alpha: f32) {
         if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
             return;
@@ -387,18 +426,27 @@ impl RasterCanvas<'_> {
         for (channel, source) in color.into_iter().enumerate() {
             let destination = self.pixels[offset + channel] as f32 / 255.0;
             let premultiplied = source as f32 / 255.0 * source_alpha + destination * inverse;
-            self.pixels[offset + channel] = (premultiplied * 255.0).round() as u8;
+            self.pixels[offset + channel] = round_to_byte(premultiplied * 255.0);
         }
         let out_alpha = source_alpha + destination_alpha * inverse;
-        self.pixels[offset + 3] = (out_alpha * 255.0).round() as u8;
+        self.pixels[offset + 3] = round_to_byte(out_alpha * 255.0);
     }
 }
 
 fn mix_rgb(from: [u8; 3], to: [u8; 3], amount: f32) -> [u8; 3] {
     let amount = amount.clamp(0.0, 1.0);
     std::array::from_fn(|index| {
-        (from[index] as f32 + (to[index] as f32 - from[index] as f32) * amount).round() as u8
+        round_to_byte(from[index] as f32 + (to[index] as f32 - from[index] as f32) * amount)
     })
+}
+
+/// `value.round() as u8` for a value that is not negative. `round` is a call
+/// into the C library on the processors this is built for, and one picture
+/// needs more than half a million of them.
+fn round_to_byte(value: f32) -> u8 {
+    let whole = value as i32;
+    let up = value - whole as f32 >= 0.5;
+    whole.saturating_add(i32::from(up)).clamp(0, 255) as u8
 }
 
 fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
@@ -412,7 +460,135 @@ fn fractional(value: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{PULSE_MATRIX_IMAGE_SIZE, PulseMatrixPalette, render_pulse_matrix_buffer};
+    use super::{
+        PULSE_MATRIX_IMAGE_SIZE, PULSE_MATRIX_RASTER_SCALE, PulseMatrixPalette, RasterCanvas,
+        draw_core, mix_rgb, palette_colors, render_pulse_matrix_buffer, round_to_byte, smoothstep,
+    };
+
+    #[test]
+    fn the_core_drawn_by_halves_is_the_whole_core() {
+        const SIZE: u32 = PULSE_MATRIX_IMAGE_SIZE * PULSE_MATRIX_RASTER_SCALE;
+        for (radius, palette, fade) in [
+            (136.1, PulseMatrixPalette::Cyan, 1.0),
+            (138.0, PulseMatrixPalette::GraphiteSilver, 0.5),
+            (139.9, PulseMatrixPalette::RedAmber, 0.93),
+            (139.9, PulseMatrixPalette::RedAmber, 0.0),
+        ] {
+            let colors = palette_colors(palette);
+            let rings = |pixels: &mut Vec<u8>| {
+                let mut canvas = RasterCanvas {
+                    pixels,
+                    width: SIZE,
+                    height: SIZE,
+                };
+                canvas.draw_ring(radius * 1.02, 5.0, colors.ring_shadow, 0.5);
+                canvas.draw_ring(radius * 0.99, 2.0, colors.ring_highlight, 0.4);
+            };
+            let mut drawn = vec![0; (SIZE * SIZE * 4) as usize];
+            rings(&mut drawn);
+            let mut expected = drawn.clone();
+            draw_core(
+                &mut RasterCanvas {
+                    pixels: &mut drawn,
+                    width: SIZE,
+                    height: SIZE,
+                },
+                radius,
+                &colors,
+                fade,
+            );
+
+            let mut canvas = RasterCanvas {
+                pixels: &mut expected,
+                width: SIZE,
+                height: SIZE,
+            };
+            let center = SIZE as f32 / 2.0;
+            let soft = 1.5 * PULSE_MATRIX_RASTER_SCALE as f32;
+            for y in 0..SIZE {
+                for x in 0..SIZE {
+                    let dx = x as f32 + 0.5 - center;
+                    let dy = y as f32 + 0.5 - center;
+                    let distance = (dx * dx + dy * dy).sqrt();
+                    if distance > radius + soft {
+                        continue;
+                    }
+                    let normalized = distance / radius;
+                    let rim = smoothstep(0.55, 1.0, normalized).powf(1.55);
+                    let lower = smoothstep(-0.35, 0.95, dy / radius);
+                    let side = (dx / radius).abs().powf(1.4);
+                    let bias = (0.78 + lower * 0.16 + side * 0.06).clamp(0.0, 1.0);
+                    let line = smoothstep(0.92, 0.96, normalized)
+                        * (1.0 - smoothstep(0.976, 1.006, normalized));
+                    let mut color = mix_rgb(colors.center, colors.shell, rim * bias);
+                    color = mix_rgb(color, colors.highlight, line * 0.72);
+                    color = mix_rgb(color, colors.edge, smoothstep(0.982, 1.025, normalized));
+                    let coverage = 1.0 - smoothstep(radius - soft, radius + soft, distance);
+                    canvas.blend_pixel(x as i32, y as i32, color, fade * coverage);
+                }
+            }
+            assert!(drawn == expected, "{palette:?}, radius {radius}, {fade}");
+        }
+    }
+
+    #[test]
+    fn a_ring_drawn_by_its_edges_is_the_whole_ring() {
+        const SIZE: u32 = 96;
+        for (radius, line_width) in [
+            (40.3, 3.5),
+            (47.9, 6.0),
+            (60.0, 2.0),
+            (12.4, 0.5),
+            (0.8, 4.0),
+        ] {
+            let mut drawn = vec![0; (SIZE * SIZE * 4) as usize];
+            RasterCanvas {
+                pixels: &mut drawn,
+                width: SIZE,
+                height: SIZE,
+            }
+            .draw_ring(radius, line_width, [200, 120, 40], 0.7);
+
+            let mut expected = vec![0; drawn.len()];
+            let mut canvas = RasterCanvas {
+                pixels: &mut expected,
+                width: SIZE,
+                height: SIZE,
+            };
+            let center = SIZE as f32 / 2.0;
+            for y in 0..SIZE as i32 {
+                for x in 0..SIZE as i32 {
+                    let dx = x as f32 + 0.5 - center;
+                    let dy = y as f32 + 0.5 - center;
+                    let edge = ((dx * dx + dy * dy).sqrt() - radius).abs();
+                    let coverage = (line_width * 0.5 + 0.75 - edge).clamp(0.0, 1.0);
+                    if coverage > 0.0 {
+                        canvas.blend_pixel(x, y, [200, 120, 40], 0.7 * coverage);
+                    }
+                }
+            }
+            assert!(drawn == expected, "radius {radius}, line {line_width}");
+        }
+    }
+
+    #[test]
+    fn cheap_rounding_matches_the_exact_one() {
+        for step in 0..=2_600_000_u32 {
+            let value = step as f32 / 10_000.0;
+            assert_eq!(round_to_byte(value), value.round() as u8, "{value}");
+        }
+        for value in [
+            0.499_999_97_f32,
+            0.5,
+            254.499_98,
+            254.5,
+            255.0,
+            1.0e9,
+            1.0e12,
+        ] {
+            assert_eq!(round_to_byte(value), value.round() as u8, "{value}");
+        }
+    }
 
     fn luma(red: f32, green: f32, blue: f32) -> f32 {
         red * 0.2126 + green * 0.7152 + blue * 0.0722

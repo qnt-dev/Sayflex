@@ -7,6 +7,16 @@ new entries belong here.
 Format: newest first, grouped by product. Dates are the day the work landed,
 not the day it shipped.
 
+## 0.8.17
+
+- Draw the recording visualizer smoothly. A second, hidden window drew the same
+  frames and held up the visible one, and a second check of the time dropped
+  some of the frames. The visualizer now follows the display: a new picture on
+  every refresh, up to 200 a second, and on every second refresh above that.
+- Draw a picture of the Pulse Matrix visualizer in less than half the time.
+- Note in the log how many pictures a recording showed and the longest gap
+  between two of them.
+
 ## 0.8.16
 
 - Choose what rewrites text with `Ctrl + Alt + R`: the local Qwen model, a model

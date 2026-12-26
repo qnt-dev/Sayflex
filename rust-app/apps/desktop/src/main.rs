@@ -614,9 +614,11 @@ impl RecordingOverlays {
     }
 
     fn set_style(&self, style: VisualizerStyle) {
-        for overlay in [&self.panel, &self.transparent] {
-            overlay.indicator.set_visualizer_style(style.index());
-        }
+        visualizer::set_recording_style(
+            [&self.panel, &self.transparent]
+                .map(|overlay| (&*overlay.indicator, overlay.transparent)),
+            style,
+        );
     }
 
     fn set_circular_palette(&self, palette: CircularSpectrumPalette) {
@@ -3588,6 +3590,9 @@ fn finish_delete_stored_screenshots(result: Result<usize, String>, runtime: &Run
     }
 }
 
+/// How often the frame timer asks which display it is drawing for.
+const DISPLAY_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
 fn start_indicator_animation(
     indicators: Vec<slint::Weak<RecordingIndicator>>,
     indicator_animation: &Rc<RefCell<IndicatorAnimation>>,
@@ -3615,32 +3620,54 @@ fn start_indicator_animation_with_optional_settings_preview(
 ) -> Rc<Timer> {
     let timer = Rc::new(Timer::default());
     let indicator_animation = Rc::clone(indicator_animation);
-    // One buffer, refilled. This ran sixty times a second on the same thread
-    // that draws the interface and handles its events, and allocated two
+    // One buffer, refilled. This runs on every frame on the same thread that
+    // draws the interface and handles its events, and allocated two
     // vectors every time round: one for the upgraded handles and one holding
     // references into the first.
     let live = RefCell::new(Vec::with_capacity(indicators.len()));
-    let sleeping_timer = Rc::downgrade(&timer);
+    let own_timer = Rc::downgrade(&timer);
+    let mut display_checked = None::<Instant>;
     timer.start(TimerMode::Repeated, INDICATOR_FRAME_INTERVAL, move || {
         let mut live = live.borrow_mut();
         live.clear();
         live.extend(indicators.iter().filter_map(slint::Weak::upgrade));
         indicator_animation.borrow_mut().tick(&live);
-        let mut preview_hidden = true;
+        let mut previewing = None;
         if let Some((settings, settings_preview_animation)) = &settings_preview
             && let Some(settings) = settings.upgrade()
         {
             let mut preview = settings_preview_animation.borrow_mut();
             preview.tick_settings_preview(&settings);
-            preview_hidden = preview.is_hidden();
+            if !preview.is_hidden() {
+                previewing = Some(settings);
+            }
         }
+        let Some(timer) = own_timer.upgrade() else {
+            return;
+        };
+        let animation = indicator_animation.borrow();
         // Nothing on screen moves: sleep until a recording starts or the
         // visualizer page is shown (`visualizer::wake_animation`).
-        if preview_hidden
-            && indicator_animation.borrow().is_hidden()
-            && let Some(timer) = sleeping_timer.upgrade()
-        {
+        if previewing.is_none() && animation.is_hidden() {
             timer.stop();
+            return;
+        }
+        // The display decides how many frames can be seen. The recording window
+        // reaches its display only after the first frame, so ask again.
+        if display_checked.is_none_or(|checked| checked.elapsed() >= DISPLAY_CHECK_INTERVAL) {
+            display_checked = Some(Instant::now());
+            let recording = live.iter().find(|indicator| animation.draws_on(indicator));
+            let interval = recording
+                .map(|indicator| visualizer::window_frame_interval(indicator.window()))
+                .into_iter()
+                .chain(
+                    previewing.map(|settings| visualizer::window_frame_interval(settings.window())),
+                )
+                .min()
+                .unwrap_or(INDICATOR_FRAME_INTERVAL);
+            if timer.interval() != interval {
+                timer.set_interval(interval);
+            }
         }
     });
     let waking_timer = Rc::downgrade(&timer);
