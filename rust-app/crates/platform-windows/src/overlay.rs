@@ -786,9 +786,7 @@ fn apply_overlay_contract(hwnd: HWND, use_backdrop: bool) -> Result<(), String> 
 }
 
 fn apply_overlay_ex_style(hwnd: HWND, click_through: bool) -> Result<(), String> {
-    // SAFETY: hwnd is a live top-level window owned by this process. The
-    // FRAMECHANGED call makes the rewritten extended style effective before
-    // the following contract verification and does not activate the window.
+    // SAFETY: hwnd is a live top-level window owned by this process.
     unsafe {
         let current_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let base_style = (current_style & !(WS_EX_APPWINDOW as isize))
@@ -801,8 +799,9 @@ fn apply_overlay_ex_style(hwnd: HWND, click_through: bool) -> Result<(), String>
         };
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired_style);
     }
-    // An overlay that Windows keeps below other windows is still better than
-    // none, so only a refused call counts.
+    // FRAMECHANGED makes the rewritten extended style effective before the
+    // contract is verified. An overlay that Windows keeps below other windows
+    // is still better than none, so only a refused call counts.
     set_always_on_top(hwnd, true, SWP_FRAMECHANGED)
         .map(|_| ())
         .map_err(|error| format!("{error} while reconciling overlay contract"))
@@ -823,8 +822,8 @@ fn set_always_on_top(hwnd: HWND, on_top: bool, flags: u32) -> Result<bool, Strin
         if attempt >= 10 {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        // SAFETY: both calls only take the handle of a window of this process
-        // and report an error for a handle that is no longer valid.
+        // SAFETY: both calls only take the handle of a window of this process.
+        // For a handle that is no longer valid the first one fails.
         unsafe {
             if SetWindowPos(
                 hwnd,
@@ -843,6 +842,10 @@ fn set_always_on_top(hwnd: HWND, on_top: bool, flags: u32) -> Result<bool, Strin
             }
         }
     }
+    rust_app_core::diagnostics::log_line(&format!(
+        "window_order always_on_top={on_top} reached=false attempts={ATTEMPTS} hwnd={}",
+        hwnd as usize
+    ));
     Ok(false)
 }
 
@@ -938,6 +941,10 @@ fn apply_screen_result_window_contract(hwnd: HWND, pinned: bool) -> Result<(), S
     if hwnd.is_null() {
         return Err("screen-result window handle is not available".to_owned());
     }
+    // Slint's `no-frame` property is implemented by winit's window
+    // procedure. Rewriting GWL_STYLE here competes with that owner: winit
+    // may restore its caption-capable styles on a later state update,
+    // briefly exposing native chrome while this window moves.
     unsafe {
         let current_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let desired_style = (current_style
@@ -946,10 +953,6 @@ fn apply_screen_result_window_contract(hwnd: HWND, pinned: bool) -> Result<(), S
             & !(WS_EX_NOACTIVATE as isize))
             | WS_EX_TOOLWINDOW as isize;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired_style);
-        // Slint's `no-frame` property is implemented by winit's window
-        // procedure. Rewriting GWL_STYLE here competes with that owner: winit
-        // may restore its caption-capable styles on a later state update,
-        // briefly exposing native chrome while this window moves.
     }
     // `verify_screen_result_window_contract` reports a window that did not
     // get there.
@@ -2428,8 +2431,9 @@ mod screen_result_contract_tests {
     fn always_on_top_changes_while_other_windows_change_it_too() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
+        let window = TestWindow::create();
         let stop = AtomicBool::new(false);
-        std::thread::scope(|scope| {
+        let lost = std::thread::scope(|scope| {
             for _ in 0..2 {
                 scope.spawn(|| {
                     let other = TestWindow::create();
@@ -2439,16 +2443,16 @@ mod screen_result_contract_tests {
                     }
                 });
             }
-            let window = TestWindow::create();
-            let changed = (0..150).all(|_| {
-                [true, false].into_iter().all(|on_top| {
-                    set_always_on_top(window.0, on_top, 0) == Ok(true)
-                        && window.is_topmost() == on_top
-                })
+            let lost = (0..300).find_map(|step| {
+                let on_top = step % 2 == 0;
+                let result = set_always_on_top(window.0, on_top, 0);
+                (result != Ok(true) || window.is_topmost() != on_top)
+                    .then_some((step, on_top, result))
             });
             stop.store(true, Ordering::Relaxed);
-            assert!(changed);
+            lost
         });
+        assert_eq!(lost, None);
     }
 
     #[test]
