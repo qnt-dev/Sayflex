@@ -338,7 +338,7 @@ msgid "Correct keyboard layout"
 msgstr "Corregir la distribución del teclado"
 
 msgid "CORRECT LAYOUT"
-msgstr "DISPOSICIÓN CORRECTA"
+msgstr "CORREGIR DISTRIBUCIÓN"
 
 msgid "Could not apply shortcuts: {error}"
 msgstr "No se pudieron aplicar los atajos: {error}"
@@ -378,9 +378,6 @@ msgstr "No se pudo traducir: {error}"
 
 msgid "CPU"
 msgstr "CPU"
-
-msgid "CTRL + ALT + F"
-msgstr "CTRL + ALT + F"
 
 msgid "CUDA"
 msgstr "CUDA"
@@ -1076,8 +1073,8 @@ msgid "Spanish"
 msgstr "Español"
 
 
-msgid "Speech"
-msgstr "Voz"
+msgid "SPEECH"
+msgstr "VOZ"
 
 msgid "SPEECH — WHAT TRANSCRIBES A RECORDING"
 msgstr "DICTADO — SERVICIOS DE RECONOCIMIENTO DE VOZ"

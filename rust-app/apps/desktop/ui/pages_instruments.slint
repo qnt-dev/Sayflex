@@ -9,7 +9,7 @@
 // not; that is a caption under a heading.
 
 import { Sheet } from "sheet.slint";
-import { Fact, ListHead, StageHeading, FactList, Note, GroupLabel, SideNote, PageLede, ClaimLine, FormRow } from "parts.slint";
+import { Fact, ListHead, StageHeading, FactList, Note, FieldHint, FieldLabel, GroupLabel, SideNote, PageLede, ClaimLine, FormRow } from "parts.slint";
 import { RowAction, Toggle, ChoiceTile, MenuButton, MenuOption } from "controls.slint";
 import { RecordingVisual, SlateLine } from "recording_visual.slint";
 import { ResourceRow } from "rows.slint";
@@ -182,19 +182,22 @@ export component DictationPage inherits HorizontalLayout {
             horizontal-alignment: center;
         }
         Text {
-            height: 34px;
             text: root.caption;
             color: Sheet.muted;
             font-size: Sheet.detail-size;
             horizontal-alignment: center;
+            wrap: word-wrap;
         }
 
-        Rectangle { height: 16px; }
+        Rectangle { height: 34px; }
         Rectangle {
+            // As high as its words. A card that took the rest of the page put
+            // its button in the middle of an empty field.
+            height: card.preferred-height;
             background: Sheet.raised;
             border-width: 1px;
             border-color: Sheet.hairline;
-            VerticalLayout {
+            card := VerticalLayout {
                 padding: 16px;
                 spacing: 10px;
                 Text {
@@ -204,13 +207,13 @@ export component DictationPage inherits HorizontalLayout {
                     font-weight: 650;
                     wrap: word-wrap;
                 }
-                Text {
+                if root.cuda-status != "" : Text {
                     text: root.cuda-status;
                     color: Sheet.ink;
                     font-size: Sheet.detail-size;
                     wrap: word-wrap;
                 }
-                Text {
+                if root.cuda-description != "" : Text {
                     text: root.cuda-description;
                     color: Sheet.muted;
                     font-size: Sheet.detail-size;
@@ -244,7 +247,7 @@ export component DictationPage inherits HorizontalLayout {
                     font-size: Sheet.detail-size;
                     wrap: word-wrap;
                 }
-                HorizontalLayout {
+                if root.cuda-can-download || root.cuda-can-cancel || root.cuda-can-activate : HorizontalLayout {
                     if root.cuda-can-download : RowAction {
                         label: root.cuda-download-label;
                         primary: true;
@@ -271,14 +274,14 @@ export component DictationPage inherits HorizontalLayout {
         width: 282px;
         spacing: 0px;
 
-        GroupLabel { text: @tr("ENGINE"); height: 24px; }
+        FieldLabel { text: @tr("ENGINE"); first: true; }
 
         // Auto, CUDA, Vulkan, CPU: the four the application really has. Seeing
         // them at once matters more here than saving the space, because the
         // one in force is the answer to "why is this slow".
         GridLayout {
             height: 148px;
-            spacing: 7px;
+            spacing: 6px;
             Row {
                 ChoiceTile {
                     label: @tr("Auto");
@@ -313,12 +316,9 @@ export component DictationPage inherits HorizontalLayout {
             }
         }
 
-        SideNote {
-            height: 46px;
-            text: root.engine-note;
-        }
+        if root.engine-note != "" : FieldHint { text: root.engine-note; }
 
-        GroupLabel { text: @tr("DICTATION LANGUAGE"); height: 30px; }
+        FieldLabel { text: @tr("DICTATION LANGUAGE"); }
         MenuButton {
             text: root.dictation-language;
             value: root.dictation-language-value;
@@ -356,7 +356,7 @@ export component DictationPage inherits HorizontalLayout {
             chosen(value) => { root.set-dictation-language(value); }
         }
 
-        GroupLabel { text: @tr("TRANSCRIPT LANGUAGE"); height: 30px; }
+        FieldLabel { text: @tr("TRANSCRIPT LANGUAGE"); }
         MenuButton {
             text: root.output-mode;
             value: root.output-mode-value;
@@ -375,7 +375,7 @@ export component DictationPage inherits HorizontalLayout {
             chosen(value) => { root.set-output-mode(value); }
         }
 
-        GroupLabel { text: @tr("PROCESSING MODE"); height: 30px; }
+        FieldLabel { text: @tr("PROCESSING MODE"); }
         MenuButton {
             text: root.release-mode;
             value: root.release-mode-value;
@@ -395,11 +395,9 @@ export component DictationPage inherits HorizontalLayout {
             ];
             chosen(value) => { root.set-release-mode(value); }
         }
-        if root.release-mode-note != "" : SideNote {
-            text: root.release-mode-note;
-        }
+        if root.release-mode-note != "" : FieldHint { text: root.release-mode-note; }
 
-        GroupLabel { text: @tr("MANUAL INSERTION"); height: 30px; }
+        FieldLabel { text: @tr("MANUAL INSERTION"); }
         MenuButton {
             text: root.insertion-mode-value == "typed"
                 ? @tr("Type the text")
@@ -420,9 +418,9 @@ export component DictationPage inherits HorizontalLayout {
             ];
             chosen(value) => { root.set-insertion-mode(value); }
         }
-        SideNote { text: @tr("Applies to the Insert button in the dictation recovery card."); }
+        FieldHint { text: @tr("Applies to the Insert button in the dictation recovery card."); }
 
-        GroupLabel { text: @tr("HISTORY"); height: 30px; }
+        FieldLabel { text: @tr("HISTORY"); }
         Toggle {
             checked: root.keeping-history;
             on-label: @tr("Kept on this device");
@@ -430,12 +428,10 @@ export component DictationPage inherits HorizontalLayout {
             toggled(next) => { root.set-keeping-history(next); }
         }
 
+        Rectangle { height: 14px; }
         Rectangle { vertical-stretch: 1; }
 
-        SideNote {
-            height: 34px;
-            text: @tr("Hold {} anywhere in Windows.", root.hotkey);
-        }
+        SideNote { text: @tr("Hold {} anywhere in Windows.", root.hotkey); }
     }
 }
 
@@ -543,11 +539,11 @@ export component VisualsPage inherits HorizontalLayout {
         }
 
         Text {
-            height: 44px;
             text: root.caption;
             color: Sheet.muted;
             font-size: Sheet.detail-size;
             horizontal-alignment: center;
+            wrap: word-wrap;
         }
 
         Rectangle { vertical-stretch: 1; }
@@ -557,33 +553,34 @@ export component VisualsPage inherits HorizontalLayout {
         width: 282px;
         spacing: 0px;
 
-        GroupLabel { text: @tr("STYLE"); height: 24px; }
+        FieldLabel { text: @tr("STYLE"); first: true; }
 
         // Only the approved release styles, plus off. The three retired panel
         // styles remain readable from old settings solely for migration.
+        // Two in a row, like the engines on the Dictation page: three left no
+        // room for the longer names, and they broke inside a word.
         GridLayout {
-            height: 124px;
+            height: 162px;
             spacing: 6px;
             Row {
                 ChoiceTile { label: @tr("Broadcast mic"); selected: root.selected == 3; clicked => { root.select-visualizer(3); } }
                 ChoiceTile { label: @tr("Circular"); selected: root.selected == 4; clicked => { root.select-visualizer(4); } }
-                ChoiceTile { label: @tr("Flow sphere"); selected: root.selected == 5; clicked => { root.select-visualizer(5); } }
             }
             Row {
+                ChoiceTile { label: @tr("Flow sphere"); selected: root.selected == 5; clicked => { root.select-visualizer(5); } }
                 ChoiceTile { label: @tr("Writing slate"); selected: root.selected == 6; clicked => { root.select-visualizer(6); } }
+            }
+            Row {
                 ChoiceTile { label: @tr("Pulse matrix"); selected: root.selected == 9; clicked => { root.select-visualizer(9); } }
                 ChoiceTile { label: @tr("Off"); selected: root.selected == 8; clicked => { root.select-visualizer(8); } }
             }
         }
 
-        SideNote {
-            height: 46px;
-            text: root.side-note;
-        }
+        if root.side-note != "" : FieldHint { text: root.side-note; }
 
         // A palette belongs to the style that has one, so it appears only when
         // that style is chosen rather than sitting greyed out for the others.
-        if root.selected == 3 : GroupLabel { text: @tr("COLOUR"); height: 30px; }
+        if root.selected == 3 : FieldLabel { text: @tr("COLOUR"); }
         if root.selected == 3 : MenuButton {
             text: root.broadcast-mic-palette == 0 ? @tr("White")
                 : root.broadcast-mic-palette == 1 ? @tr("Blue") : @tr("Red");
@@ -597,7 +594,7 @@ export component VisualsPage inherits HorizontalLayout {
             chosen(value) => { root.select-broadcast-mic-palette(value == "0" ? 0 : value == "1" ? 1 : 2); }
         }
 
-        if root.selected == 4 : GroupLabel { text: @tr("PALETTE"); height: 30px; }
+        if root.selected == 4 : FieldLabel { text: @tr("PALETTE"); }
         if root.selected == 4 : MenuButton {
             text: root.circular-palette == 0 ? @tr("Sunset")
                 : root.circular-palette == 1 ? @tr("Arctic") : @tr("Monochrome");
@@ -611,7 +608,7 @@ export component VisualsPage inherits HorizontalLayout {
             chosen(value) => { root.select-circular-palette(value == "0" ? 0 : value == "1" ? 1 : 2); }
         }
 
-        if root.selected == 5 : GroupLabel { text: @tr("PALETTE"); height: 30px; }
+        if root.selected == 5 : FieldLabel { text: @tr("PALETTE"); }
         if root.selected == 5 : MenuButton {
             text: root.sphere-palette == 0 ? @tr("Reference") : @tr("Black and yellow");
             value: root.sphere-palette == 0 ? "0" : "1";
@@ -623,7 +620,7 @@ export component VisualsPage inherits HorizontalLayout {
             chosen(value) => { root.select-sphere-palette(value == "0" ? 0 : 1); }
         }
 
-        if root.selected == 9 : GroupLabel { text: @tr("PALETTE"); height: 30px; }
+        if root.selected == 9 : FieldLabel { text: @tr("PALETTE"); }
         if root.selected == 9 : MenuButton {
             text: root.pulse-matrix-palette == 0 ? @tr("Cyan")
                 : root.pulse-matrix-palette == 1 ? @tr("Graphite and silver") : @tr("Red and amber");
@@ -637,7 +634,7 @@ export component VisualsPage inherits HorizontalLayout {
             chosen(value) => { root.select-pulse-matrix-palette(value == "0" ? 0 : value == "1" ? 1 : 2); }
         }
 
-        if root.selected == 6 : GroupLabel { text: @tr("SURFACE"); height: 30px; }
+        if root.selected == 6 : FieldLabel { text: @tr("SURFACE"); }
         if root.selected == 6 : MenuButton {
             text: root.slate-surface == 0 ? @tr("Dark panel")
                 : root.slate-surface == 1 ? @tr("Matte glass") : @tr("Blue glass");
@@ -706,13 +703,12 @@ export component ResourcesPage inherits VerticalLayout {
 
         HorizontalLayout {
             padding-left: 12px;
-            padding-right: 4px;
             spacing: 14px;
+            cross-axis-alignment: center;
 
             Rectangle {
                 width: 9px;
                 height: 9px;
-                y: (parent.height - self.height) / 2;
                 background: row.tone == "working" || row.tone == "releasing"
                     ? Sheet.signal : (row.can-unload ? Sheet.ink : transparent);
                 border-width: row.can-unload ? 0px : 1px;
@@ -757,7 +753,7 @@ export component ResourcesPage inherits VerticalLayout {
         }
     }
 
-    Rectangle { height: 18px; }
+    Rectangle { height: 14px; }
 
     HorizontalLayout {
         Rectangle { horizontal-stretch: 1; }
@@ -905,6 +901,7 @@ export component AboutPage inherits VerticalLayout {
         label: @tr("Check for new versions");
         hint: @tr("SayFlex asks GitHub when it starts and once a day");
         Toggle {
+            label-first: true;
             checked: root.update-automatic;
             toggled(next) => { root.set-update-automatic(next); }
         }
@@ -917,7 +914,6 @@ export component AboutPage inherits VerticalLayout {
             label: @tr("What is new");
             clicked => { root.update-action("notes"); }
         }
-        if root.update-state == "available" || root.update-state == "ready" : Rectangle { width: 8px; }
         // One button for every step, so the keyboard stays on it.
         RowAction {
             property <string> action: root.update-state == "available" ? "download"
@@ -956,9 +952,8 @@ export component AboutPage inherits VerticalLayout {
                 Text {
                     text: "Made with Slint";
                     color: Sheet.ink;
-                    opacity: 0.55;
-                    font-size: 9px;
-                    font-weight: 600;
+                    font-size: Sheet.body-size;
+                    font-weight: 650;
                 }
             }
             Rectangle { width: 1px; background: Sheet.hairline-faint; }
@@ -976,7 +971,7 @@ export component AboutPage inherits VerticalLayout {
                 Text {
                     text: "THIRD_PARTY_NOTICES.md";
                     color: Sheet.ink;
-                    font-size: Sheet.detail-size;
+                    font-size: Sheet.body-size;
                     font-weight: 650;
                     overflow: elide;
                 }

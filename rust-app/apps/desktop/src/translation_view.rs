@@ -516,7 +516,7 @@ pub(crate) fn configure_slint_translation_resize(
     use slint::winit_030::winit::dpi::LogicalSize;
 
     let minimum_height = if preview.get_view_mode() == 1 {
-        f64::from(preview.get_original_card_height()) + 98.0
+        f64::from(preview.get_original_card_height()) + 104.0
     } else {
         80.0
     };
@@ -681,7 +681,7 @@ pub(crate) fn translation_window_height(
     view_mode: i32,
 ) -> f32 {
     let alongside = if view_mode == 1 {
-        original_card_height + 18.0
+        original_card_height + 24.0
     } else {
         0.0
     };
@@ -964,7 +964,7 @@ mod adaptive_popup_tests {
         // for scripts whose glyphs take two columns.
         assert_eq!(translation_window_height(140.0, 96.0, 0), 140.0);
         assert_eq!(translation_window_height(140.0, 96.0, 2), 140.0);
-        assert_eq!(translation_window_height(140.0, 96.0, 1), 254.0);
+        assert_eq!(translation_window_height(140.0, 96.0, 1), 260.0);
     }
 
     #[test]

@@ -379,9 +379,6 @@ msgstr "Übersetzung fehlgeschlagen: {error}"
 msgid "CPU"
 msgstr "CPU"
 
-msgid "CTRL + ALT + F"
-msgstr "STRG + ALT + F"
-
 msgid "CUDA"
 msgstr "CUDA"
 
@@ -479,7 +476,7 @@ msgid "Fast response"
 msgstr "Schnelle Antwort"
 
 msgid "Fastest available"
-msgstr "Schnellste verfügbare Option"
+msgstr "Schnellste Option"
 
 msgid "Finish the active dictation before changing shortcuts."
 msgstr "Beenden Sie das aktive Diktat, bevor Sie Tastenkürzel ändern."
@@ -667,13 +664,13 @@ msgid "Local model"
 msgstr "Lokales Modell"
 
 msgid "Local speech"
-msgstr "Lokale Sprachausgabe"
+msgstr "Lokale Spracherkennung"
 
 msgid "Local speech · ready"
-msgstr "Lokale Sprachausgabe · bereit"
+msgstr "Lokale Spracherkennung · bereit"
 
 msgid "Local speech · starting"
-msgstr "Lokale Sprachausgabe · wird gestartet"
+msgstr "Lokale Spracherkennung · wird gestartet"
 
 msgid "Local voice and translation history cleared."
 msgstr "Lokaler Sprach- und Übersetzungsverlauf gelöscht."
@@ -824,7 +821,7 @@ msgid "Only for models trained for it"
 msgstr "Nur für dafür trainierte Modelle"
 
 msgid "Only this service"
-msgstr "Nur dieser Dienst"
+msgstr "Nur diesen"
 
 msgid "Open settings"
 msgstr "Einstellungen öffnen"
@@ -1076,8 +1073,8 @@ msgid "Spanish"
 msgstr "Spanisch"
 
 
-msgid "Speech"
-msgstr "Sprache"
+msgid "SPEECH"
+msgstr "SPRACHERKENNUNG"
 
 msgid "SPEECH — WHAT TRANSCRIBES A RECORDING"
 msgstr "DIKTAT — DIENSTE ZUR SPRACHERKENNUNG"

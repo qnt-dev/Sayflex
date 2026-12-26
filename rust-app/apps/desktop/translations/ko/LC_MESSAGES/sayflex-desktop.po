@@ -379,9 +379,6 @@ msgstr "번역할 수 없습니다: {error}"
 msgid "CPU"
 msgstr "CPU"
 
-msgid "CTRL + ALT + F"
-msgstr "CTRL + ALT + F"
-
 msgid "CUDA"
 msgstr "CUDA"
 
@@ -1076,7 +1073,7 @@ msgid "Spanish"
 msgstr "스페인어"
 
 
-msgid "Speech"
+msgid "SPEECH"
 msgstr "음성"
 
 msgid "SPEECH — WHAT TRANSCRIBES A RECORDING"
@@ -1424,10 +1421,10 @@ msgid "Yes"
 msgstr "예"
 
 msgid "{provider} rejected the API key. Check or replace it in Providers."
-msgstr "{provider}에서 API 키를 거부했습니다. 공급자에서 키를 확인하거나 교체하세요."
+msgstr "{provider}에서 API 키를 거부했습니다. 서비스에서 키를 확인하거나 교체하세요."
 
 msgid "{provider} needs different settings. Check it in Providers."
-msgstr "{provider}에 다른 설정이 필요합니다. 공급자에서 확인하세요."
+msgstr "{provider}에 다른 설정이 필요합니다. 서비스에서 확인하세요."
 
 msgid "{provider} has no quota left."
 msgstr "{provider} 할당량이 소진되었습니다."
@@ -1845,7 +1842,7 @@ msgid "Activate NVIDIA"
 msgstr "NVIDIA 활성화"
 
 msgid "Have an NVIDIA GPU? After setup, open Settings → Dictation to download optional NVIDIA acceleration separately."
-msgstr "NVIDIA GPU가 있나요? 설정 후 설정 → 받아쓰기에서 선택 사항인 NVIDIA 가속을 별도로 다운로드하세요."
+msgstr "NVIDIA GPU가 있나요? 설정 후 설정 → 음성 입력에서 선택 사항인 NVIDIA 가속을 별도로 다운로드하세요."
 
 msgid "NVIDIA is selected. A ready local speech model is required for CUDA dictation."
 msgstr "NVIDIA가 선택되었습니다. CUDA 받아쓰기에는 준비된 로컬 음성 모델이 필요합니다."

@@ -6,8 +6,8 @@
 import { ListView } from "std-widgets.slint";
 import { Sheet } from "sheet.slint";
 import { ModelRow, ProviderRow, HistoryRow, GlossaryRow, WordRow } from "rows.slint";
-import { RowAction, ConfirmAction, Toggle, Field, FieldNote, MenuButton, MenuOption, ScrollRail } from "controls.slint";
-import { FormRow, ListHead, ListRow, Note, GroupLabel, PageLede } from "parts.slint";
+import { RowAction, ConfirmAction, Toggle, Field, FieldNote, MenuButton, MenuOption, ScrollRail, VerbMeasure } from "controls.slint";
+import { FormEnd, FormRow, ListGroup, ListHead, ListRow, Note, GroupLabel, PageLede, SideNote } from "parts.slint";
 
 // ── Models ───────────────────────────────────────────────
 export component ModelsPage inherits VerticalLayout {
@@ -46,6 +46,11 @@ export component ModelsPage inherits VerticalLayout {
     Rectangle {
         vertical-stretch: 1;
 
+        install-verb := VerbMeasure { text: @tr("Install"); }
+        use-verb := VerbMeasure { text: @tr("Use"); }
+        cancel-verb := VerbMeasure { text: @tr("Cancel"); }
+        remove-verb := VerbMeasure { text: @tr("Remove"); }
+
         list := ListView {
             width: 100%;
             height: 100%;
@@ -66,10 +71,8 @@ export component ModelsPage inherits VerticalLayout {
                 width: list.width;
                 spacing: 0px;
 
-                if index == 0 || root.rows[index - 1].section != row.section : GroupLabel {
+                if index == 0 || root.rows[index - 1].section != row.section : ListGroup {
                     text: row.section;
-                    height: index == 0 ? 26px : 38px;
-                    vertical-alignment: bottom;
                 }
 
                 ListRow {
@@ -80,10 +83,15 @@ export component ModelsPage inherits VerticalLayout {
                     tone: row.tone;
                     show-progress: row.progress > 0;
                     progress: row.progress;
-                    controls-width: row.removable && row.action != "" ? 196px : 132px;
+                    // Every row keeps the room for both verbs, so the states
+                    // stand in one column.
+                    controls-width: max(install-verb.need, use-verb.need, cancel-verb.need)
+                        + 9px + remove-verb.need;
+                    wrap-detail: true;
 
                     if row.action != "" && root.confirming-remove != row.catalog-id : RowAction {
                         label: row.action;
+                        column: max(install-verb.need, use-verb.need, cancel-verb.need);
                         clicked => {
                             if (row.action-key == "cancel") {
                                 root.cancel-install(row.catalog-id);
@@ -189,6 +197,18 @@ export component ProvidersPage inherits VerticalLayout {
     Rectangle {
         vertical-stretch: 1;
 
+        // The verbs of this list, measured once for all its rows.
+        local-verb := VerbMeasure { text: @tr("Locally"); }
+        only-verb := VerbMeasure { text: @tr("Only this service"); }
+        add-verb := VerbMeasure { text: @tr("Add key"); }
+        replace-verb := VerbMeasure { text: @tr("Replace key"); }
+        setup-verb := VerbMeasure { text: @tr("Set up"); }
+        key-column := Rectangle {
+            visible: false;
+            width: max(add-verb.need, replace-verb.need, setup-verb.need);
+            height: 0px;
+        }
+
         list := ListView {
             width: 100%;
             height: 100%;
@@ -213,17 +233,12 @@ export component ProvidersPage inherits VerticalLayout {
 
                 // Three separate orders with separate keys and separate
                 // allowances, drawn as one list so they scroll together.
-                if index == 0 || root.rows[index - 1].section != row.section : GroupLabel {
+                if index == 0 || root.rows[index - 1].section != row.section : ListGroup {
                     text: row.section == "SPEECH"
                         ? @tr("SPEECH — WHAT TRANSCRIBES A RECORDING")
                         : row.section == "TEXT"
                             ? @tr("TEXT — WHAT TRANSLATES A SELECTION")
                             : @tr("REWRITING — WHAT TURNS TEXT INTO CLEAR WRITING");
-                    // One height for every heading. A height that varied with the
-                    // row's index made the list's own estimate of how tall an item
-                    // is wrong, and the first heading was scrolled out of sight
-                    // before anything had been scrolled.
-                    height: 34px;
                 }
 
                 ListRow {
@@ -232,10 +247,12 @@ export component ProvidersPage inherits VerticalLayout {
                     // Provider rows already carry three controls. Keeping a
                     // fixed 108px status column beside them made translated
                     // key actions leave the list. The state belongs with the
-                    // provider identity and leaves the action edge stable.
-                    tag: row.state;
-                    state-text: "";
+                    // provider identity and leaves the action edge stable. The
+                    // switch already says that a provider is off.
+                    title-state: row.enabled ? row.state : "";
+                    rule: root.editing != row.id;
                     tone: row.tone;
+                    wrap-detail: true;
                     controls-width: 208px;
                     orderable: true;
                     // A row can only move inside its own order. The two lists
@@ -252,12 +269,14 @@ export component ProvidersPage inherits VerticalLayout {
 
                     Toggle {
                         checked: row.enabled;
+                        label-first: true;
                         on-label: @tr("On");
                         off-label: @tr("Off");
                         toggled(next) => { root.toggle-provider(index); }
                     }
 
                     RowAction {
+                        column: max(local-verb.need, only-verb.need);
                         label: row.id == "speech:local" || row.id == "text:local"
                             || row.id == "rewrite:local"
                             ? @tr("Locally")
@@ -270,6 +289,7 @@ export component ProvidersPage inherits VerticalLayout {
                     // The form of a rewriting service also holds the model, so it
                     // is more than a place for a key.
                     if row.needs-key || (row.section == "REWRITE" && row.id != "rewrite:local") : RowAction {
+                        column: key-column.width;
                         label: row.needs-key && row.key-hint == ""
                             ? @tr("Add key")
                             : row.section == "REWRITE" ? @tr("Set up") : @tr("Replace key");
@@ -281,6 +301,14 @@ export component ProvidersPage inherits VerticalLayout {
                             }
                         }
                     }
+
+                    // The model on this computer has nothing to set up here.
+                    // Its row keeps the empty place, so every switch stands in
+                    // one column.
+                    if !(row.needs-key || (row.section == "REWRITE" && row.id != "rewrite:local")) : Rectangle {
+                        width: key-column.width;
+                        height: 1px;
+                    }
                 }
 
                 // The form opens in the row it belongs to. There are no modal dialogs
@@ -288,6 +316,8 @@ export component ProvidersPage inherits VerticalLayout {
                 // wrong place.
                 if root.editing == row.id : Rectangle {
                     height: editor.preferred-height + 22px;
+
+                    FormEnd { y: parent.height - 1px; }
 
                     editor := VerticalLayout {
                         padding-left: 34px;
@@ -318,7 +348,7 @@ export component ProvidersPage inherits VerticalLayout {
                             text: @tr("Stored encrypted with Windows DPAPI, in its own file and never in settings.json. Once saved it is never shown again — only the last four characters.");
                         }
 
-                        if row.field-label != "" : GroupLabel { text: row.field-label; }
+                        if row.field-label != "" : GroupLabel { text: row.field-label.to-uppercase(); }
                         extra := Field {
                             width: 340px;
                             // Kept in the tree rather than behind an `if`, so Save
@@ -475,9 +505,9 @@ export component HistoryPage inherits VerticalLayout {
     }
 
     HorizontalLayout {
-        height: 44px;
+        height: 26px;
         spacing: 10px;
-        alignment: start;
+        cross-axis-alignment: center;
         Toggle {
             checked: root.keeping;
             on-label: @tr("Kept on this device");
@@ -496,11 +526,17 @@ export component HistoryPage inherits VerticalLayout {
         }
     }
 
+    Rectangle { height: 14px; }
+
     // The list scrolls, so it says so. A list cut off at the bottom
     // edge with nothing on it reads as a list that ends there, which
     // is how rows below the fold go unread.
     Rectangle {
         vertical-stretch: 1;
+
+        sent-words := SideNote { visible: false; accessible-role: none; wrap: no-wrap; text: @tr("Sent to a service"); }
+        kept-words := SideNote { visible: false; accessible-role: none; wrap: no-wrap; text: @tr("On this device"); }
+        copy-verb := VerbMeasure { text: @tr("Copy"); }
 
         // Nothing kept yet, drawn as the shape of what will be.
         //
@@ -620,6 +656,8 @@ export component HistoryPage inherits VerticalLayout {
                 detail: row.detail;
                 state-text: row.origin == "remote" ? @tr("Sent to a service") : @tr("On this device");
                 tone: row.origin == "remote" ? "refused" : "resting";
+                state-width: max(sent-words.preferred-width, kept-words.preferred-width) + 1px;
+                controls-width: copy-verb.need;
 
                 RowAction {
                     label: @tr("Copy");
@@ -669,9 +707,9 @@ export component GlossaryPage inherits VerticalLayout {
     }
 
     HorizontalLayout {
-        height: 44px;
+        height: 30px;
         spacing: 10px;
-        alignment: start;
+        cross-axis-alignment: center;
         Field {
             width: 360px;
             value <=> root.query;
@@ -683,9 +721,12 @@ export component GlossaryPage inherits VerticalLayout {
         RowAction { label: @tr("Refresh"); clicked => { root.search(root.query); } }
     }
 
+    Rectangle { height: 14px; }
+
     if root.problem != "": HorizontalLayout {
         height: 34px;
         spacing: 10px;
+        cross-axis-alignment: center;
         FieldNote { width: 520px; problem: true; text: root.problem; }
         if root.can-retry: RowAction { label: @tr("Retry"); clicked => { root.retry(); } }
     }
@@ -716,6 +757,7 @@ export component GlossaryPage inherits VerticalLayout {
                 spacing: 0px;
                 ListRow {
                     title: row.source + "  →  " + row.translation;
+                    rule: root.editing-id != row.entry-id;
                     detail: row.context == "" ? row.example : row.context + " · " + row.example;
                     tag: row.languages;
                     state-text: row.origin == "confirmed" ? @tr("Confirmed") : @tr("Corrected");
@@ -744,6 +786,7 @@ export component GlossaryPage inherits VerticalLayout {
                     spacing: 8px;
                     GroupLabel { text: @tr("SOURCE PHRASE"); }
                     Field { width: 360px; value <=> root.draft-source; }
+                    Rectangle { height: 0px; vertical-stretch: 0; }
                     GroupLabel { text: @tr("APPROVED TRANSLATION"); }
                     Field { width: 360px; value <=> root.draft-translation; }
                     HorizontalLayout {
@@ -755,6 +798,7 @@ export component GlossaryPage inherits VerticalLayout {
                         RowAction { label: @tr("Cancel"); clicked => { root.editing-id = ""; } }
                     }
                 }
+                if root.editing-id == row.entry-id: FormEnd { }
             }
         }
 
@@ -790,6 +834,8 @@ component WordFields inherits VerticalLayout {
             accepted => { root.submitted(); }
         }
     }
+    // A label stands nearer to its own field than to the field above.
+    Rectangle { height: 0px; vertical-stretch: 0; }
     GroupLabel { text: @tr("INSTEAD OF"); }
     HorizontalLayout {
         alignment: start;
@@ -886,6 +932,7 @@ export component WordsPage inherits VerticalLayout {
         spacing: 0px;
         FormRow {
             label: row.written;
+            rule: root.editing != index;
             hint: row.heard == "" ? @tr("Only the spelling") : @tr("Instead of: {}", row.heard);
             RowAction {
                 label: root.editing == index ? @tr("Cancel") : @tr("Edit");
@@ -900,7 +947,6 @@ export component WordsPage inherits VerticalLayout {
                     }
                 }
             }
-            Rectangle { width: 8px; }
             ConfirmAction {
                 label: @tr("Delete");
                 question: @tr("Delete this word?");
@@ -933,6 +979,7 @@ export component WordsPage inherits VerticalLayout {
                 }
             }
         }
+        if root.editing == index : FormEnd { }
     }
 
     Rectangle { vertical-stretch: 1; }

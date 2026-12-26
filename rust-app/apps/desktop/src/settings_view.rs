@@ -568,16 +568,7 @@ pub(crate) fn sync_action_settings(
     settings.set_output_mode_locked(!state.speech_translation_supported());
     settings.set_dictation_subtitle(
         if state.speech_path_ready() {
-            match state.first_transcription_provider() {
-                Some(provider) if provider.id != "local" => {
-                    format!(
-                        "{} · {}",
-                        row_display_name_localized(Kind::Speech, &provider.id, locale),
-                        text(locale, UiText::Ready)
-                    )
-                }
-                _ => text(locale, UiText::LocalSpeechReady).to_owned(),
-            }
+            speech_ready_words(&state, locale)
         } else if state.speech_waits_for_local() {
             text(locale, UiText::LocalSpeechStarting).to_owned()
         } else {
@@ -1136,6 +1127,21 @@ fn downloading_now(state: &AppState) -> bool {
 }
 
 /// The claim, the statement and the facts on Overview.
+/// Who turns the next recording into text, in the words of a status line.
+///
+/// A recording that goes to a service must not be called local: the line is
+/// where people look to learn where their voice goes.
+fn speech_ready_words(state: &AppState, locale: UiLocale) -> String {
+    match state.first_transcription_provider() {
+        Some(provider) if provider.id != "local" => format!(
+            "{} · {}",
+            row_display_name_localized(Kind::Speech, &provider.id, locale),
+            text(locale, UiText::Ready)
+        ),
+        _ => text(locale, UiText::LocalSpeechReady).to_owned(),
+    }
+}
+
 fn sync_overview(settings: &SettingsWindow, state: &AppState) {
     let locale = active_locale(state.ui_locale);
     let leaving = departures(
@@ -1176,7 +1182,7 @@ fn sync_overview(settings: &SettingsWindow, state: &AppState) {
     let (statement, sub) = if speech_path_ready {
         (
             text(locale, UiText::ReadyTitle).to_owned(),
-            text(locale, UiText::LocalSpeechReady).to_owned(),
+            speech_ready_words(state, locale),
         )
     } else if let Some(progress) = &selected_download {
         progress.clone()
@@ -1249,11 +1255,11 @@ fn sync_overview(settings: &SettingsWindow, state: &AppState) {
         settings.set_overview_note_signal(true);
     } else if downloading_now(state) {
         settings.set_overview_note(text(locale, UiText::ModelDownloadResume).into());
-        settings.set_overview_note_action(text(locale, UiText::Refresh).into());
+        settings.set_overview_note_action(text(locale, UiText::OpenModels).into());
         settings.set_overview_note_signal(true);
     } else if state.translation_enabled && !state.translation_path_ready() {
         settings.set_overview_note(text(locale, UiText::TranslationRouteNotReady).into());
-        settings.set_overview_note_action(text(locale, UiText::Refresh).into());
+        settings.set_overview_note_action(text(locale, UiText::OpenModels).into());
         settings.set_overview_note_signal(false);
     } else {
         settings.set_overview_note("".into());
@@ -4540,6 +4546,11 @@ mod overview_lifecycle_tests {
         );
         super::sync_overview(&settings, &state);
         assert_eq!(settings.get_overview_statement(), "Ready");
+        assert!(
+            settings.get_overview_sub().starts_with("Groq"),
+            "a recording that goes to Groq is not local speech: {}",
+            settings.get_overview_sub()
+        );
         assert!(settings.get_overview_note().contains("35%"));
         assert_eq!(settings.get_overview_note_action(), "View download");
     }

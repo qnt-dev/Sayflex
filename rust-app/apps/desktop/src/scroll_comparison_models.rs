@@ -161,7 +161,7 @@ mod tests {
     #[test]
     fn comparison_uses_localized_production_model_labels() {
         let rows = rows(UiLocale::Russian).unwrap();
-        assert_eq!(rows[0].section.as_str(), "Речь");
+        assert_eq!(rows[0].section.as_str(), "РЕЧЬ");
         assert_eq!(rows[0].state.as_str(), "Не установлено");
         assert_eq!(rows[2].state.as_str(), "В использовании");
         assert_eq!(rows[4].title.as_str(), "NVIDIA Parakeet v3");

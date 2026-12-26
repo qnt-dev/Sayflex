@@ -56,7 +56,7 @@ SomeSentToService|Kept: {count} · sent to a service: {remote}
 ShowingSomeSent|Shown: {count} · sent to a service: {remote}
 EnglishToCyrillic|English keys → Cyrillic layout
 CyrillicToLatin|Cyrillic keys → Latin layout
-SpeechSection|Speech
+SpeechSection|SPEECH
 TranslationSection|Translation
 Recommended|recommended
 RecommendedForSystemLanguage|recommended for your system language

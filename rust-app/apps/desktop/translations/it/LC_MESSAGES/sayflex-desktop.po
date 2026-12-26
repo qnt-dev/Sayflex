@@ -338,7 +338,7 @@ msgid "Correct keyboard layout"
 msgstr "Correggi il layout della tastiera"
 
 msgid "CORRECT LAYOUT"
-msgstr "CORREGGERE LA DISPOSIZIONE"
+msgstr "CORREGGI IL LAYOUT"
 
 msgid "Could not apply shortcuts: {error}"
 msgstr "Impossibile applicare le scorciatoie: {error}"
@@ -378,9 +378,6 @@ msgstr "Impossibile tradurre: {error}"
 
 msgid "CPU"
 msgstr "CPU"
-
-msgid "CTRL + ALT + F"
-msgstr "CTRL + ALT + F"
 
 msgid "CUDA"
 msgstr "CUDA"
@@ -824,7 +821,7 @@ msgid "Only for models trained for it"
 msgstr "Solo per i modelli addestrati a tale scopo"
 
 msgid "Only this service"
-msgstr "Solo questo servizio"
+msgstr "Solo questo"
 
 msgid "Open settings"
 msgstr "Apri impostazioni"
@@ -1076,8 +1073,8 @@ msgid "Spanish"
 msgstr "Spagnolo"
 
 
-msgid "Speech"
-msgstr "Voce"
+msgid "SPEECH"
+msgstr "VOCE"
 
 msgid "SPEECH — WHAT TRANSCRIBES A RECORDING"
 msgstr "DETTATURA — SERVIZI DI RICONOSCIMENTO VOCALE"

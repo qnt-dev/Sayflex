@@ -868,6 +868,7 @@ pub(crate) fn run_action_palette_preview() -> Result<(), Box<dyn Error>> {
     let source =
         "A compact command surface should fit the selected text and preserve editor focus.";
     palette.set_source_text(source.into());
+    palette.set_hotkey("Ctrl + Alt + F".into());
     palette.set_source_panel_height(adaptive_text_panel_height(source, 70, 2, 4, 15.0, 16.0));
     palette.set_translation_enabled(true);
     palette.set_layout_enabled(true);

@@ -896,6 +896,22 @@ fn measure_glyphs(
                     .is_some_and(|pixel| distance(pixel, background) <= PLAIN_BACKGROUND)
             })
         };
+        // The arm of an "r" can end one or two thin columns later still. A
+        // border fills its column from top to bottom, a letter's tip does not.
+        let thin = |x: i64| {
+            let marked = (scan_top..scan_bottom)
+                .filter(|&y| {
+                    rgb(frame, x, y)
+                        .is_none_or(|pixel| distance(pixel, background) > PLAIN_BACKGROUND)
+                })
+                .count() as i64;
+            marked * 3 <= scan_bottom - scan_top
+        };
+        if let Some(start) = (x..limit.min(x + 3)).find(|&x| plain(x))
+            && (x..start).all(thin)
+        {
+            x = start;
+        }
         while x < limit && plain(x) {
             x += 1;
         }
@@ -1969,6 +1985,27 @@ mod tests {
 
         assert_eq!(metrics.continues, (false, false));
         assert_eq!(metrics.free_right, 58, "up to the border, not over it");
+    }
+
+    #[test]
+    fn the_thin_tip_of_the_last_letter_does_not_hide_the_room_after_it() {
+        // Three stems; the last one has a one-pixel arm three columns long.
+        let picture = |arm: std::ops::Range<u32>| {
+            frame(160, 50, move |x, y| {
+                let stem = [20, 30, 40]
+                    .iter()
+                    .any(|left| (*left..left + 2).contains(&x));
+                if ((15..27).contains(&y) && stem) || ((42..45).contains(&x) && arm.contains(&y)) {
+                    [40, 40, 40]
+                } else {
+                    [248, 248, 246]
+                }
+            })
+        };
+
+        let tip = glyph_metrics(&picture(16..17), rect(16, 10, 46, 32), (0, 160)).unwrap();
+        assert_eq!(tip.extent.right, 42);
+        assert_eq!(tip.free_right, 86, "twice the text's width at most");
     }
 
     #[test]

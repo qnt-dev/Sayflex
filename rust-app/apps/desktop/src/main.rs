@@ -176,6 +176,8 @@ mod translator_copy;
 mod translator_direction;
 mod translator_status;
 mod updates_view;
+#[cfg(test)]
+mod visual_gallery;
 mod visualizer;
 mod wheel_scroll;
 mod words_view;
@@ -8407,6 +8409,7 @@ error={error}"
         };
         palette.set_source_panel_height(adaptive_text_panel_height(&text, 70, 2, 4, 15.0, 16.0));
         palette.set_source_text(text.into());
+        palette.set_hotkey(format_hotkey(state.borrow().hotkeys.translate.spec).into());
         palette.set_translation_enabled(translation_enabled);
         palette.set_layout_enabled(layout_enabled);
         let configured = slint_window_handle(palette.window())

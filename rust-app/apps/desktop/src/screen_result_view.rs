@@ -2802,8 +2802,9 @@ impl Placement {
 }
 
 /// The source's type size first, a little smaller next, then wrapped at the
-/// source's width, then smaller still. Overlapping OCR rows are not a reason
-/// to detach a translation from its source.
+/// source's width, then smaller still. A word is cut in two only when no size
+/// keeps it whole. Overlapping OCR rows are not a reason to detach a
+/// translation from its source.
 fn in_place_candidate(
     text: &str,
     placement: &Placement,
@@ -2825,29 +2826,34 @@ fn in_place_candidate(
             return (Some(rect), size, true);
         }
     }
+    let wrap = |size| {
+        wrapped(text, placement, viewport, size, bold, measurer).filter(|rect| accepts(*rect))
+    };
+    let wrap_between_words = |size| {
+        wrap(size).filter(|_| {
+            let room = placement.right - placement.x - TEXT_HORIZONTAL_PADDING;
+            words_stay_whole(text, room, size, bold, measurer)
+        })
+    };
     for &size in &sizes {
-        if let Some(rect) =
-            wrapped(text, placement, viewport, size, bold, measurer).filter(|rect| accepts(*rect))
-        {
+        if let Some(rect) = wrap_between_words(size) {
             return (Some(rect), size, true);
         }
     }
     let mut size = sizes.last().copied().unwrap_or(MIN_FONT_SIZE) * 0.9;
     while size > MIN_FONT_SIZE {
-        if let Some(rect) = fit_single_line(size) {
+        if let Some(rect) = fit_single_line(size).or_else(|| wrap_between_words(size)) {
             return (Some(rect), size, true);
         }
         size *= 0.9;
     }
-    for wrap in [false, true] {
-        let candidate = if wrap {
-            wrapped(text, placement, viewport, MIN_FONT_SIZE, bold, measurer)
-                .filter(|rect| accepts(*rect))
-        } else {
-            fit_single_line(MIN_FONT_SIZE)
-        };
-        if let Some(rect) = candidate {
-            return (Some(rect), MIN_FONT_SIZE, true);
+    if let Some(rect) = fit_single_line(MIN_FONT_SIZE).or_else(|| wrap_between_words(MIN_FONT_SIZE))
+    {
+        return (Some(rect), MIN_FONT_SIZE, true);
+    }
+    for &size in sizes.iter().chain(&[MIN_FONT_SIZE]) {
+        if let Some(rect) = wrap(size) {
+            return (Some(rect), size, true);
         }
     }
 
@@ -3060,6 +3066,30 @@ fn fit_between_neighbours(
         }
     }
     (above && below && top <= bottom).then(|| (x, y.clamp(top, bottom), width, height))
+}
+
+/// Whether every word fits on a line of this width. Text may also break after
+/// a hyphen or a slash, and Chinese and Japanese may break anywhere.
+fn words_stay_whole(
+    text: &str,
+    width: f32,
+    font_size: f32,
+    bold: bool,
+    measurer: &dyn ScreenTextMeasurer,
+) -> bool {
+    text.split_whitespace()
+        .flat_map(|word| word.split_inclusive(['-', '/']))
+        .filter(|part| {
+            !part
+                .chars()
+                .any(|c| matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}'))
+        })
+        .all(|part| {
+            measurer
+                .measure(part, UNBOUNDED_WIDTH, font_size, bold)
+                .width
+                <= width + 0.5
+        })
 }
 
 /// The text wrapped within the source's width, its first line where the
@@ -7557,6 +7587,56 @@ mod tests {
             &IntrinsicWidth,
         );
         assert_eq!(rect, Some((20.0, 6.0, 96.0, 50.0)));
+    }
+
+    #[test]
+    fn a_word_is_cut_in_two_only_when_no_size_keeps_it_whole() {
+        // Every letter is 0.6 of the type size wide and lines break anywhere.
+        struct EvenLetters;
+        impl ScreenTextMeasurer for EvenLetters {
+            fn measure(&self, text: &str, width: f32, size: f32, _: bool) -> LogicalTextSize {
+                let letter = size * 0.6;
+                let per_line = (width / letter).floor().max(1.0);
+                let letters = text.chars().count() as f32;
+                LogicalTextSize {
+                    width: letter * letters.min(per_line),
+                    height: (letters / per_line).ceil() * size,
+                }
+            }
+        }
+        let place = |text: &str, room: f32| {
+            let placement = super::Placement {
+                x: 20.0,
+                top: 6.0,
+                band_top: 6.0,
+                band_height: 20.0,
+                baseline: None,
+                right: 20.0 + room + 8.0,
+                growth_right: 20.0 + room + 8.0,
+                bottom: 90.0,
+                source_height: 20.0,
+                stacked: false,
+            };
+            super::in_place_candidate(
+                text,
+                &placement,
+                (300.0, 100.0),
+                20.0,
+                false,
+                &EvenLetters,
+                &|_| true,
+            )
+        };
+
+        // Five letters: 60 px at the source's 20 px, 38 px at 12.8 px.
+        let (rect, size, fitted) = place("Позже", 40.0);
+        assert!(fitted && size < 14.0, "smaller, not cut: {size}");
+        assert!(rect.unwrap().3 < 2.0 * size, "one line");
+        // Two short words wrap at the source's own size instead.
+        let (_, size, fitted) = place("Да нет", 45.0);
+        assert!(fitted && size > 13.0, "{size}");
+        // A word that no size keeps whole is still shown.
+        assert!(place("Конфиденциальность", 40.0).2);
     }
 
     #[test]

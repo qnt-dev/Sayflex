@@ -379,9 +379,6 @@ msgstr "Não foi possível traduzir: {error}"
 msgid "CPU"
 msgstr "CPU"
 
-msgid "CTRL + ALT + F"
-msgstr "CTRL + ALT + F"
-
 msgid "CUDA"
 msgstr "CUDA"
 
@@ -1076,8 +1073,8 @@ msgid "Spanish"
 msgstr "Espanhol"
 
 
-msgid "Speech"
-msgstr "Fala"
+msgid "SPEECH"
+msgstr "FALA"
 
 msgid "SPEECH — WHAT TRANSCRIBES A RECORDING"
 msgstr "DITADO — SERVIÇOS DE RECONHECIMENTO DE VOZ"

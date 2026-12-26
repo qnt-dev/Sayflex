@@ -133,10 +133,13 @@ export component FilesPage inherits VerticalLayout {
                 spacing: 16px;
                 Text {
                     width: 62px;
+                    // On the first line of the words, whose letters are larger.
+                    height: 17px;
                     text: row.time;
                     color: Sheet.muted;
                     font-size: Sheet.detail-size;
                     font-family: "Consolas";
+                    vertical-alignment: center;
                 }
                 Text {
                     min-width: 0px;

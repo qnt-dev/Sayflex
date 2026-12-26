@@ -379,9 +379,6 @@ msgstr "Impossible de traduire : {error}"
 msgid "CPU"
 msgstr "CPU"
 
-msgid "CTRL + ALT + F"
-msgstr "CTRL + ALT + F"
-
 msgid "CUDA"
 msgstr "CUDA"
 
@@ -1076,8 +1073,8 @@ msgid "Spanish"
 msgstr "Espagnol"
 
 
-msgid "Speech"
-msgstr "Parole"
+msgid "SPEECH"
+msgstr "RECONNAISSANCE VOCALE"
 
 msgid "SPEECH — WHAT TRANSCRIBES A RECORDING"
 msgstr "DICTÉE — SERVICES DE RECONNAISSANCE VOCALE"
@@ -1424,10 +1421,10 @@ msgid "Yes"
 msgstr "Oui"
 
 msgid "{provider} rejected the API key. Check or replace it in Providers."
-msgstr "{provider} a refusé la clé API. Vérifiez-la ou remplacez-la dans Fournisseurs."
+msgstr "{provider} a refusé la clé API. Vérifiez-la ou remplacez-la dans Services."
 
 msgid "{provider} needs different settings. Check it in Providers."
-msgstr "{provider} nécessite d’autres paramètres. Vérifiez-les dans Fournisseurs."
+msgstr "{provider} nécessite d’autres paramètres. Vérifiez-les dans Services."
 
 msgid "{provider} has no quota left."
 msgstr "Le quota de {provider} est épuisé."

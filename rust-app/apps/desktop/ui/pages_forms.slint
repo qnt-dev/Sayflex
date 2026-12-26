@@ -70,6 +70,7 @@ export component TranslationPage inherits VerticalLayout {
         hint: @tr("Allow the selection shortcut to translate text");
         Toggle {
             checked: root.enabled;
+            label-first: true;
             on-label: @tr("Enabled");
             off-label: @tr("Disabled");
             toggled(next) => { root.set-enabled(next); }
@@ -81,6 +82,7 @@ export component TranslationPage inherits VerticalLayout {
         hint: @tr("English → Russian takes every selected text for English");
         Toggle {
             checked: root.selection-english-to-russian;
+            label-first: true;
             on-label: @tr("English → Russian");
             off-label: @tr("Auto-detect");
             toggled(next) => { root.set-selection-english-to-russian(next); }
@@ -200,6 +202,7 @@ export component TranslationPage inherits VerticalLayout {
         hint: @tr("Keep the model loaded for faster translations");
         Toggle {
             checked: root.warm;
+            label-first: true;
             on-label: @tr("Keep ready");
             off-label: @tr("Load when needed");
             toggled(next) => { root.set-warm(next); }
@@ -257,36 +260,38 @@ export component TranslationPage inherits VerticalLayout {
         Toggle {
             checked: root.screenshot-retention-enabled;
             enabled: root.screenshot-retention-available || root.screenshot-retention-enabled;
+            label-first: true;
             on-label: @tr("Keep temporarily");
             off-label: @tr("Do not keep");
             toggled(next) => { root.set-screenshot-retention-enabled(next); }
         }
     }
 
-    if !root.screenshot-retention-enabled : SideNote {
-        text: @tr("Captures that are stored already stay until they expire. “Delete now” removes them.");
+    if !root.screenshot-retention-enabled : VerticalLayout {
+        padding-top: 8px;
+        SideNote {
+            text: @tr("Captures that are stored already stay until they expire. “Delete now” removes them.");
+        }
     }
 
     FormRow {
         label: @tr("Stored screen captures");
         hint: @tr("Open the latest saved screen translation, or delete temporary images. Text translations and personal glossary entries remain available.");
-        HorizontalLayout {
-            spacing: 8px;
-            RowAction {
-                label: @tr("Open latest");
-                clicked => { root.open-latest-screen-translation(); }
-            }
-            ConfirmAction {
-                label: @tr("Delete now");
-                question: @tr("Delete every temporary screen capture?");
-                confirmed => { root.delete-screenshots-now(); }
-            }
+        RowAction {
+            label: @tr("Open latest");
+            clicked => { root.open-latest-screen-translation(); }
+        }
+        ConfirmAction {
+            label: @tr("Delete now");
+            question: @tr("Delete every temporary screen capture?");
+            confirmed => { root.delete-screenshots-now(); }
         }
     }
 
     HorizontalLayout {
-        height: 54px;
+        height: 62px;
         alignment: start;
+        cross-axis-alignment: center;
         RowAction {
             label: @tr("Open the translator");
             clicked => { root.open-translator(); }
@@ -296,6 +301,27 @@ export component TranslationPage inherits VerticalLayout {
 }
 
 // ── Hotkeys ──────────────────────────────────────────────
+// The second line of a row: how the command behaves. It starts under the name
+// and ends at the right edge, like the row above it.
+component ModeLine inherits Rectangle {
+    in property <string> text;
+
+    height: 44px;
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Sheet.hairline-faint;
+    }
+    HorizontalLayout {
+        padding-left: 146px;
+        padding-bottom: 14px;
+        cross-axis-alignment: center;
+        GroupLabel { text: root.text; }
+        Rectangle { horizontal-stretch: 1; }
+        @children
+    }
+}
+
 export component HotkeysPage inherits VerticalLayout {
     /// How far past the page's own right edge the rail sits.
     ///
@@ -360,13 +386,7 @@ export component HotkeysPage inherits VerticalLayout {
                 VerticalLayout {
                     horizontal-stretch: 1;
                     spacing: 5px;
-                    Text {
-                        text: root.capture-label;
-                        color: Sheet.muted;
-                        font-size: Sheet.label-size;
-                        font-weight: 700;
-                        letter-spacing: 1.2px;
-                    }
+                    GroupLabel { text: root.capture-label.to-uppercase(); }
                     shortcut-field := Rectangle {
                         height: 30px;
                         background: Sheet.canvas;
@@ -392,15 +412,24 @@ export component HotkeysPage inherits VerticalLayout {
                         }
                     }
                 }
-                RowAction {
-                    label: @tr("Save");
-                    enabled: root.capture-valid;
-                    reason: @tr("Press a valid shortcut first");
-                    clicked => { root.save-capture(); }
-                }
-                RowAction {
-                    label: @tr("Cancel");
-                    clicked => { root.cancel-capture(); }
+                // Level with the field, not with the name above it.
+                VerticalLayout {
+                    alignment: end;
+                    HorizontalLayout {
+                        height: shortcut-field.height;
+                        spacing: 9px;
+                        cross-axis-alignment: center;
+                        RowAction {
+                            label: @tr("Save");
+                            enabled: root.capture-valid;
+                            reason: @tr("Press a valid shortcut first");
+                            clicked => { root.save-capture(); }
+                        }
+                        RowAction {
+                            label: @tr("Cancel");
+                            clicked => { root.cancel-capture(); }
+                        }
+                    }
                 }
             }
         }
@@ -426,12 +455,16 @@ export component HotkeysPage inherits VerticalLayout {
                     title: row.name;
                     detail: row.detail;
                     tone: row.tone;
-                    wrap-detail: row.problem;
+                    wrap-detail: true;
+                    problem: row.problem;
+                    // The line under the row comes after its second line.
+                    rule: !(row.enabled && (row.mode == "recording" || row.mode == "text-action"));
                     controls-width: 246px;
 
                     Toggle {
                         checked: row.enabled;
                         enabled: row.toggle-enabled;
+                        label-first: true;
                         on-label: @tr("On");
                         off-label: @tr("Off");
                         toggled(next) => { root.toggle-row(index, next); }
@@ -454,17 +487,8 @@ export component HotkeysPage inherits VerticalLayout {
                     }
                 }
 
-                if row.mode == "recording" && row.enabled : HorizontalLayout {
-                    height: 42px;
-                    padding-left: 110px;
-                    padding-bottom: 10px;
-                    alignment: end;
-                    spacing: 12px;
-                    GroupLabel {
-                        text: @tr("RECORDING");
-                        vertical-alignment: center;
-                    }
-                    Rectangle { horizontal-stretch: 1; }
+                if row.mode == "recording" && row.enabled : ModeLine {
+                    text: @tr("RECORDING");
                     MenuButton {
                         compact: true;
                         text: row.mode-value;
@@ -478,17 +502,8 @@ export component HotkeysPage inherits VerticalLayout {
                     }
                 }
 
-                if row.mode == "text-action" && row.enabled : HorizontalLayout {
-                    height: 42px;
-                    padding-left: 110px;
-                    padding-bottom: 10px;
-                    alignment: end;
-                    spacing: 12px;
-                    GroupLabel {
-                        text: @tr("ACTION");
-                        vertical-alignment: center;
-                    }
-                    Rectangle { horizontal-stretch: 1; }
+                if row.mode == "text-action" && row.enabled : ModeLine {
+                    text: @tr("ACTION");
                     MenuButton {
                         compact: true;
                         text: row.mode-value;

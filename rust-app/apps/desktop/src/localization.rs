@@ -176,7 +176,9 @@ mod tests {
         assert!(source.contains("THIRD_PARTY_NOTICES.md"));
         assert!(!source.contains("AboutSlint"));
         assert!(source.contains("text: \"Made with Slint\""));
-        assert!(source.contains("font-size: 9px"));
+        // The credit is one fact among the others, in their size.
+        let credit = source.split("text: \"Made with Slint\"").nth(1).unwrap();
+        assert!(credit.trim_start()[..120].contains("font-size: Sheet.body-size"));
         assert!(!source.contains("licenses-panel"));
     }
 
@@ -319,7 +321,7 @@ mod tests {
                 include_str!("../translations/ru/LC_MESSAGES/sayflex-desktop.po"),
                 [
                     ("Locally", "Локально"),
-                    ("Fastest available", "Самый быстрый из доступных"),
+                    ("Fastest available", "Самый быстрый"),
                     ("Modern GPU", "Современная видеокарта"),
                     ("Custom endpoint", "Свой сервер"),
                     ("Providers", "Провайдеры"),
@@ -369,7 +371,7 @@ mod tests {
                 include_str!("../translations/uk/LC_MESSAGES/sayflex-desktop.po"),
                 [
                     ("Locally", "Локально"),
-                    ("Fastest available", "Найшвидший із доступних"),
+                    ("Fastest available", "Найшвидший"),
                     ("Modern GPU", "Сучасна відеокарта"),
                     ("Custom endpoint", "Власний сервер"),
                     ("Providers", "Провайдери"),
@@ -522,7 +524,7 @@ mod tests {
                 include_str!("../translations/de/LC_MESSAGES/sayflex-desktop.po"),
                 [
                     ("Locally", "Lokal"),
-                    ("Fastest available", "Schnellste verfügbare Option"),
+                    ("Fastest available", "Schnellste Option"),
                     ("Modern GPU", "Moderne GPU"),
                     ("Custom endpoint", "Eigener Server"),
                     ("Providers", "Anbieter"),
@@ -1783,7 +1785,7 @@ mod tests {
             let settings = crate::SettingsWindow::new().expect("settings surface");
             settings.set_model_rows(ModelRc::new(VecModel::from(vec![crate::ModelRow {
                 catalog_id: "whisper-large-v3-turbo".into(),
-                section: entries["Speech"].clone().into(),
+                section: entries["SPEECH"].clone().into(),
                 title: "Whisper Large v3 Turbo".into(),
                 detail: entries["Preparing model"].clone().into(),
                 size: "1.6 GB".into(),
@@ -1873,7 +1875,7 @@ mod tests {
             let settings = crate::SettingsWindow::new().expect("settings surface");
             settings.set_model_rows(ModelRc::new(VecModel::from(vec![crate::ModelRow {
                 catalog_id: "whisper-medium".into(),
-                section: entries["Speech"].clone().into(),
+                section: entries["SPEECH"].clone().into(),
                 title: "Whisper Medium".into(),
                 detail: "Installed model".into(),
                 size: "1.5 GB".into(),

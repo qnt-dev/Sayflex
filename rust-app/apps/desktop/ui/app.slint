@@ -8,7 +8,7 @@ import { SettingsWindow } from "settings.slint";
 import { SupportWindow } from "support.slint";
 import { ModelRow, ProviderRow, HistoryRow, GlossaryRow, WordRow, FileTranscriptRow, HotkeyRow, ResourceRow } from "rows.slint";
 import { Fact } from "parts.slint";
-import { MenuOption, RowAction } from "controls.slint";
+import { KeyFocus, MenuOption, RowAction, ScrollRail } from "controls.slint";
 import { Sheet } from "sheet.slint";
 import { RecordingVisual, SlateLine } from "recording_visual.slint";
 import { ScreenBlockOverlay, ScreenConnectorOverlay, ScreenRouteCapabilities, ScreenOcrRowClip, ScreenSplitBoundary, ScreenImageExportWindow, ScreenTranslationPreviewWindow, ScreenTranslationWindow } from "screen_translation.slint";
@@ -85,17 +85,25 @@ component ActionButton inherits Rectangle {
         vertical-alignment: center;
     }
 
+    if focus.ring : Rectangle {
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        border-radius: parent.border-radius + 3px;
+        border-width: 2px;
+        border-color: Theme.text;
+    }
+
     touch := TouchArea {
         enabled: root.enabled;
         clicked => {
-            focus.focus();
+            focus.from-pointer();
             root.clicked();
         }
     }
 
-    focus := FocusScope {
-        x: 0px;
-        width: 0px;
+    focus := KeyFocus {
         enabled: root.enabled;
         key-pressed(event) => {
             if (event.text == " " || event.text == "\n") {
@@ -116,8 +124,8 @@ component IconAction inherits Rectangle {
     forward-focus: focus;
     width: 30px;
     height: 26px;
-    border-width: focus.has-focus ? 2px : 1px;
-    border-color: focus.has-focus ? Sheet.ink : Sheet.hairline;
+    border-width: focus.ring ? 2px : 1px;
+    border-color: focus.ring ? Sheet.ink : Sheet.hairline;
     background: touch.has-hover && root.enabled ? Sheet.raised-strong : transparent;
     opacity: root.enabled ? 1 : 0.42;
     accessible-role: button;
@@ -137,12 +145,10 @@ component IconAction inherits Rectangle {
     touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
-        clicked => { focus.focus(); root.clicked(); }
+        clicked => { focus.from-pointer(); root.clicked(); }
     }
 
-    focus := FocusScope {
-        x: 0px;
-        width: 0px;
+    focus := KeyFocus {
         enabled: root.enabled;
         key-pressed(event) => {
             if (event.text == " " || event.text == Key.Return) {
@@ -416,6 +422,8 @@ export component ActionPalette inherits Window {
     default-font-family: "Segoe UI Variable Text";
 
     in property <string> source-text;
+    /// The combination that opens this window, as the user has set it.
+    in property <string> hotkey;
     in-out property <bool> prepared: false;
     in-out property <float> source-panel-height: 54;
     in property <bool> translation-enabled: false;
@@ -445,7 +453,7 @@ export component ActionPalette inherits Window {
                     font-weight: 720;
                 }
                 Rectangle { horizontal-stretch: 1; }
-                Eyebrow { text: @tr("CTRL + ALT + F"); }
+                Eyebrow { text: root.hotkey; vertical-alignment: center; }
             }
 
             Rectangle {
@@ -567,7 +575,7 @@ component NoticeCard inherits Rectangle {
                 background: #77797c;
             }
             Text {
-                max-width: 420px;
+                horizontal-stretch: 1;
                 text: root.preview;
                 color: Theme.text;
                 font-size: 16px;
@@ -816,7 +824,9 @@ export component TranslationPreview inherits Window {
     title: @tr("Translation preview");
     preferred-width: root.card-width * 1px;
     preferred-height: root.main-card-height * 1px
-        + (root.view-mode == 1 ? root.original-card-height * 1px + 18px : 0px);
+        // 18 above the card and 6 below it. Without the 6 the card was shorter
+        // than its own text, and the scrollbar stood there for nothing.
+        + (root.view-mode == 1 ? root.original-card-height * 1px + 24px : 0px);
     min-width: 252px;
     min-height: root.preferred-height;
     no-frame: true;
@@ -1731,6 +1741,16 @@ export component TranslatorWindow inherits Window {
                         }
                     }
                 }
+
+                ScrollRail {
+                    x: parent.width - 9px;
+                    y: input-scroll.y;
+                    track: input-scroll.height;
+                    content: input-scroll.viewport-height;
+                    shown: input-scroll.height;
+                    offset: -input-scroll.viewport-y;
+                    scrolled(next) => { input-scroll.viewport-y = -next; }
+                }
             }
         }
 
@@ -1746,22 +1766,50 @@ export component TranslatorWindow inherits Window {
                 letter-spacing: 1.7px;
             }
             Rectangle {
+                // The accent marks a result that is there. An error leaves the
+                // panel empty, and the line below says what went wrong.
+                property <bool> marked: !source-input.has-focus
+                    && (root.presentation-state == 2 || root.presentation-state == 3)
+                    && root.result-text != "";
                 vertical-stretch: 1;
-                border-width: !source-input.has-focus && root.presentation-state >= 2 ? 2px : 1px;
-                border-color: !source-input.has-focus && root.presentation-state >= 2
-                    ? Sheet.signal
-                    : Sheet.hairline;
+                clip: true;
+                border-width: self.marked ? 2px : 1px;
+                border-color: self.marked ? Sheet.signal : Sheet.hairline;
                 background: Sheet.raised;
-                Text {
+
+                // A translation is often longer than the panel. It scrolls like
+                // the text above it; before, the rest of it was cut off.
+                result-scroll := Flickable {
                     x: 12px;
                     y: 10px;
                     width: parent.width - 24px;
                     height: parent.height - 20px;
-                    text: root.processing ? @tr("Translating…") : root.result-text;
-                    color: root.processing ? Sheet.muted : Sheet.ink;
-                    font-size: Sheet.body-size;
-                    wrap: word-wrap;
-                    accessible-label: @tr("Translation result");
+                    viewport-width: self.width;
+                    viewport-height: max(self.height, result-words.preferred-height);
+
+                    result-words := Text {
+                        // A short text begins at the top, like the one above.
+                        x: 0px;
+                        y: 0px;
+                        width: result-scroll.width;
+                        text: root.processing ? @tr("Translating…") : root.result-text;
+                        color: root.processing ? Sheet.muted : Sheet.ink;
+                        font-size: Sheet.body-size;
+                        wrap: word-wrap;
+                        accessible-label: @tr("Translation result");
+                        // Each new translation is read from its first line.
+                        changed text => { result-scroll.viewport-y = 0px; }
+                    }
+                }
+
+                ScrollRail {
+                    x: parent.width - 9px;
+                    y: result-scroll.y;
+                    track: result-scroll.height;
+                    content: result-scroll.viewport-height;
+                    shown: result-scroll.height;
+                    offset: -result-scroll.viewport-y;
+                    scrolled(next) => { result-scroll.viewport-y = -next; }
                 }
             }
         }
@@ -1770,17 +1818,15 @@ export component TranslatorWindow inherits Window {
             height: 52px;
             vertical-stretch: 0;
             spacing: 10px;
+            cross-axis-alignment: center;
             HorizontalLayout {
                 horizontal-stretch: 1;
                 spacing: 9px;
+                cross-axis-alignment: center;
                 Rectangle {
                     width: 8px;
-                    Rectangle {
-                        width: 8px;
-                        height: 8px;
-                        y: (parent.height - self.height) / 2;
-                        background: root.presentation-state >= 3 ? Sheet.signal : Sheet.hairline;
-                    }
+                    height: 8px;
+                    background: root.presentation-state >= 3 ? Sheet.signal : Sheet.hairline;
                 }
                 VerticalLayout {
                     alignment: center;
@@ -1901,7 +1947,7 @@ export component FirstRunWindow inherits Window {
 
         choice := Rectangle {
             height: 86px;
-            border-width: choice-focus.has-focus ? 2px : 1px;
+            border-width: choice-focus.ring ? 2px : 1px;
             border-color: root.download-recommended ? Sheet.signal : Sheet.hairline;
             background: root.download-recommended ? Sheet.signal-soft : Sheet.raised;
             accessible-role: checkbox;
@@ -1954,11 +2000,11 @@ export component FirstRunWindow inherits Window {
             choice-touch := TouchArea {
                 mouse-cursor: pointer;
                 clicked => {
-                    choice-focus.focus();
+                    choice-focus.from-pointer();
                     root.download-recommended = !root.download-recommended;
                 }
             }
-            choice-focus := FocusScope {
+            choice-focus := KeyFocus {
                 key-pressed(event) => {
                     if event.text == " " || event.text == Key.Return {
                         root.download-recommended = !root.download-recommended;

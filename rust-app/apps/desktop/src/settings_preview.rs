@@ -718,7 +718,7 @@ fn fill_models(settings: &SettingsWindow) {
     settings.set_model_rows(ModelRc::new(VecModel::from(vec![
         ModelRow {
             catalog_id: "whisper-large-v3-turbo".into(),
-            section: "Speech".into(),
+            section: "SPEECH".into(),
             title: "Whisper Large v3 Turbo".into(),
             detail: "Fastest large model \u{b7} recommended".into(),
             size: "1.6 GB".into(),
@@ -736,7 +736,7 @@ fn fill_models(settings: &SettingsWindow) {
         },
         ModelRow {
             catalog_id: "whisper-large-v3".into(),
-            section: "Speech".into(),
+            section: "SPEECH".into(),
             title: "Whisper Large v3".into(),
             detail: "Most accurate, slower".into(),
             size: "3.1 GB".into(),
@@ -754,7 +754,7 @@ fn fill_models(settings: &SettingsWindow) {
         },
         ModelRow {
             catalog_id: "whisper-medium".into(),
-            section: "Speech".into(),
+            section: "SPEECH".into(),
             title: "Whisper Medium".into(),
             detail: "Half the memory".into(),
             size: "1.5 GB".into(),
@@ -772,7 +772,7 @@ fn fill_models(settings: &SettingsWindow) {
         },
         ModelRow {
             catalog_id: "whisper-small".into(),
-            section: "Speech".into(),
+            section: "SPEECH".into(),
             title: "Whisper Small".into(),
             detail: "For older machines".into(),
             size: "480 MB".into(),
@@ -1141,7 +1141,7 @@ fn fill_files(settings: &SettingsWindow) {
     settings.set_file_rows(file_rows());
 }
 
-fn fill_update(settings: &SettingsWindow, locale: crate::localization::UiLocale) {
+pub(crate) fn fill_update(settings: &SettingsWindow, locale: crate::localization::UiLocale) {
     use crate::localization::{UiText, render};
 
     let ready = std::env::args().any(|argument| argument == "--settings-preview=14");
@@ -1243,7 +1243,7 @@ fn fill_hotkeys(settings: &SettingsWindow) {
     ])));
 }
 
-fn fill_resources(settings: &SettingsWindow) {
+pub(crate) fn fill_resources(settings: &SettingsWindow) {
     settings.set_resources_can_unload(true);
     settings.set_resource_rows(ModelRc::new(VecModel::from(vec![
         ResourceRow {

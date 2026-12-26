@@ -8,7 +8,7 @@
 import { Sheet } from "sheet.slint";
 import { Fact } from "parts.slint";
 import { ModelRow, ProviderRow, HistoryRow, GlossaryRow, WordRow, FileTranscriptRow, HotkeyRow, ResourceRow } from "rows.slint";
-import { MenuOption, RowAction, ScrollRail } from "controls.slint";
+import { KeyFocus, MenuOption, RowAction, ScrollRail } from "controls.slint";
 import { ModelsPage, ProvidersPage, HistoryPage, GlossaryPage, WordsPage } from "pages_lists.slint";
 import { FilesPage } from "pages_files.slint";
 import { TranslationPage, HotkeysPage } from "pages_forms.slint";
@@ -30,12 +30,24 @@ component NavItem inherits Rectangle {
     accessible-item-selected: root.active;
     accessible-action-default => { root.clicked(); }
 
-    height: 42px;
-    border-width: focus.has-focus ? 2px : 0px;
+    // All thirteen pages and the heading fit beside a page in a window of the
+    // default height. At 42px the last two stood below the footer.
+    height: 36px;
+    border-width: focus.ring && !root.active ? 2px : 0px;
     border-color: Sheet.ink;
     background: root.active
         ? Sheet.ink
         : (touch.has-hover ? Sheet.raised : transparent);
+
+    // The open page is ink already, so its frame is drawn inside it.
+    if focus.ring && root.active : Rectangle {
+        x: 3px;
+        y: 3px;
+        width: parent.width - 6px;
+        height: parent.height - 6px;
+        border-width: 1px;
+        border-color: Sheet.on-ink;
+    }
 
     HorizontalLayout {
         padding-left: 15px;
@@ -70,12 +82,10 @@ component NavItem inherits Rectangle {
 
     touch := TouchArea {
         mouse-cursor: pointer;
-        clicked => { focus.focus(); root.clicked(); }
+        clicked => { focus.from-pointer(); root.clicked(); }
     }
 
-    focus := FocusScope {
-        x: 0px;
-        width: 0px;
+    focus := KeyFocus {
         key-pressed(event) => {
             if (event.text == " " || event.text == "\n") {
                 root.clicked();
@@ -92,7 +102,7 @@ component SettingsNavigation inherits VerticalLayout {
     callback select-page(int);
 
     width: Sheet.nav-width;
-    spacing: 6px;
+    spacing: 2px;
 
     Text {
         text: @tr("Tools");
@@ -422,6 +432,7 @@ export component SettingsWindow inherits Window {
             padding-left: 40px;
             padding-right: 40px;
             padding-top: 26px;
+            cross-axis-alignment: center;
 
             HorizontalLayout {
                 spacing: 20px;
@@ -836,6 +847,17 @@ export component SettingsWindow inherits Window {
                                 work.viewport-y = 0px;
                             }
                         }
+
+                        // In a short window it says that there is more below.
+                        ScrollRail {
+                            x: list-navigation.width - 5px;
+                            y: -list-navigation.viewport-y;
+                            track: list-navigation.height;
+                            content: list-navigation.viewport-height;
+                            shown: list-navigation.height;
+                            offset: -list-navigation.viewport-y;
+                            scrolled(next) => { list-navigation.viewport-y = -next; }
+                        }
                     }
 
                     VerticalLayout {
@@ -1054,9 +1076,8 @@ export component SettingsWindow inherits Window {
             HorizontalLayout {
                 padding-left: 40px;
                 padding-right: 40px;
-                padding-top: 20px;
-                padding-bottom: 26px;
                 spacing: 26px;
+                cross-axis-alignment: center;
 
                 Rectangle {
                     width: 60px;
@@ -1083,7 +1104,8 @@ export component SettingsWindow inherits Window {
                 }
 
                 VerticalLayout {
-                    alignment: end;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
                     spacing: 5px;
                     // The words come from the same reading of the two lists
                     // that the claim in the corner does, so the bottom of the
@@ -1096,51 +1118,43 @@ export component SettingsWindow inherits Window {
                         font-size: Sheet.label-size;
                         font-weight: parent.anything-leaves ? 700 : 400;
                         letter-spacing: 1.6px;
-                    }
-                    Text {
-                        text: root.runtime-status;
-                        color: Sheet.ink;
-                        font-size: 11px;
-                        font-weight: 650;
-                        letter-spacing: 1.4px;
                         overflow: elide;
                     }
-                }
-
-                // What the application is doing or has just failed to do. This
-                // is where the accent earns its keep: a refused insertion, a
-                // backend that would not start, a model that would not
-                // download. Without it the interface knows and does not say.
-                HorizontalLayout {
-                    horizontal-stretch: 1;
-                    padding-left: 18px;
-                    alignment: start;
-                    VerticalLayout {
-                        alignment: end;
-                        HorizontalLayout {
-                            spacing: 9px;
-                            Rectangle {
-                                width: 8px;
-                                Rectangle {
-                                    width: 8px;
-                                    height: 8px;
-                                    y: parent.height - self.height - 4px;
-                                    background: root.status-is-a-problem
-                                        ? Sheet.signal
-                                        : Sheet.hairline;
-                                    border-width: root.status-is-a-problem ? 0px : 1px;
-                                    border-color: Sheet.hairline;
-                                }
-                            }
-                            Text {
-                                text: root.indicator-status;
-                                color: root.status-is-a-problem
-                                    ? Sheet.signal-text
-                                    : Sheet.muted;
-                                font-size: Sheet.detail-size;
-                                font-weight: root.status-is-a-problem ? 650 : 400;
-                                overflow: elide;
-                            }
+                    HorizontalLayout {
+                        spacing: 9px;
+                        cross-axis-alignment: center;
+                        Text {
+                            text: root.runtime-status;
+                            color: Sheet.ink;
+                            font-size: 11px;
+                            font-weight: 650;
+                            letter-spacing: 1.4px;
+                            overflow: elide;
+                        }
+                        Rectangle { width: 26px; height: 1px; }
+                        // What the application is doing or has just failed to
+                        // do. This is where the accent earns its keep: a
+                        // refused insertion, a backend that would not start, a
+                        // model that would not download. Without it the
+                        // interface knows and does not say.
+                        Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            background: root.status-is-a-problem
+                                ? Sheet.signal
+                                : Sheet.hairline;
+                            border-width: root.status-is-a-problem ? 0px : 1px;
+                            border-color: Sheet.hairline;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.indicator-status;
+                            color: root.status-is-a-problem
+                                ? Sheet.signal-text
+                                : Sheet.muted;
+                            font-size: Sheet.detail-size;
+                            font-weight: root.status-is-a-problem ? 650 : 400;
+                            overflow: elide;
                         }
                     }
                 }

@@ -19,6 +19,15 @@ not the day it shipped.
   always on top, and the translation was not shown.
 - Note in the log how many pictures a recording showed and the longest gap
   between two of them.
+- Straighten the look of every page and window. Switches, buttons and states of
+  a list stand in columns, headings start at one height, and long words of all
+  nine interface languages no longer push the controls out of line or get cut.
+- Show the keyboard focus frame only after the Tab key, and in one shape on all
+  controls.
+- Scroll a long translation in the translator window.
+- Name the speech service in use on the Dictation and Overview pages. They
+  called cloud recognition local.
+- Keep a word whole when a screen translation puts it into a narrow place.
 
 ## 0.8.16
 

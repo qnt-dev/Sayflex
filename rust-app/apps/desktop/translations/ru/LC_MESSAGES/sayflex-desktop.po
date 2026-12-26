@@ -379,9 +379,6 @@ msgstr "Не удалось перевести: {error}"
 msgid "CPU"
 msgstr "CPU"
 
-msgid "CTRL + ALT + F"
-msgstr "CTRL + ALT + F"
-
 msgid "CUDA"
 msgstr "CUDA"
 
@@ -479,7 +476,7 @@ msgid "Fast response"
 msgstr "Быстрый ответ"
 
 msgid "Fastest available"
-msgstr "Самый быстрый из доступных"
+msgstr "Самый быстрый"
 
 msgid "Finish the active dictation before changing shortcuts."
 msgstr "Завершите текущую диктовку перед изменением сочетаний клавиш."
@@ -1076,8 +1073,8 @@ msgid "Spanish"
 msgstr "Испанский"
 
 
-msgid "Speech"
-msgstr "Речь"
+msgid "SPEECH"
+msgstr "РЕЧЬ"
 
 msgid "SPEECH — WHAT TRANSCRIBES A RECORDING"
 msgstr "ДИКТОВКА — СЕРВИСЫ РАСПОЗНАВАНИЯ РЕЧИ"

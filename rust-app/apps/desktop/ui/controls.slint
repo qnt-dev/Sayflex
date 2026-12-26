@@ -21,6 +21,35 @@ export struct MenuOption {
     separator: bool,
 }
 
+// ── where the keyboard is ────────────────────────────────
+//
+// The frame around a control tells a person at the keyboard what Space will
+// press. After a click it says nothing: the hand is already on the control, and
+// the frame stayed behind on whatever was clicked last. So the frame appears
+// only when the focus came from the Tab key.
+export component KeyFocus inherits FocusScope {
+    in-out property <bool> by-keyboard: false;
+    out property <bool> ring: self.has-focus && self.by-keyboard;
+
+    /// The focus follows a click, and the frame does not.
+    public function from-pointer() {
+        self.by-keyboard = false;
+        self.focus();
+    }
+
+    x: 0px;
+    width: 0px;
+
+    focus-gained(reason) => {
+        if (reason == FocusReason.tab-navigation) {
+            self.by-keyboard = true;
+        } else if (reason != FocusReason.window-activation
+            && reason != FocusReason.popup-activation) {
+            self.by-keyboard = false;
+        }
+    }
+}
+
 // ── the plain verb in a row ──────────────────────────────
 //
 // The verb belongs to the row it acts on. One action per row at rest; a second
@@ -33,6 +62,11 @@ export component RowAction inherits Rectangle {
     // Why it cannot be pressed. A disabled control with no reason is a dead
     // end; with one it is an explanation.
     in property <string> reason;
+    // The verbs of one column share a width, so the rows line up. A page that
+    // has such a column measures its longest verb and passes it here.
+    in property <length> column: 0px;
+    /// The width that this verb needs by itself.
+    out property <length> own-width: caption.preferred-width + 22px;
     callback clicked();
 
     forward-focus: focus;
@@ -42,9 +76,9 @@ export component RowAction inherits Rectangle {
     accessible-action-default => { if (root.enabled) { root.clicked(); } }
 
     height: 26px;
-    width: caption.preferred-width + 22px;
-    border-width: focus.has-focus ? 2px : 1px;
-    border-color: focus.has-focus ? Sheet.ink : (root.enabled
+    width: max(root.column, root.own-width);
+    border-width: focus.ring ? 2px : 1px;
+    border-color: focus.ring ? Sheet.ink : (root.enabled
         ? (root.primary || root.danger ? Sheet.signal : Sheet.hairline)
         : Sheet.hairline-faint);
     background: !root.enabled
@@ -73,12 +107,10 @@ export component RowAction inherits Rectangle {
     touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
-        clicked => { focus.focus(); root.clicked(); }
+        clicked => { focus.from-pointer(); root.clicked(); }
     }
 
-    focus := FocusScope {
-        x: 0px;
-        width: 0px;
+    focus := KeyFocus {
         enabled: root.enabled;
         key-pressed(event) => {
             if (event.text == " " || event.text == "\n") {
@@ -104,6 +136,18 @@ export component RowAction inherits Rectangle {
     }
 }
 
+// How wide a verb is before any row shows it. A list page places these out of
+// sight and gives the widest one to the whole column.
+export component VerbMeasure inherits Text {
+    out property <length> need: self.preferred-width + 22px;
+
+    visible: false;
+    accessible-role: none;
+    font-size: Sheet.label-size;
+    font-weight: 700;
+    letter-spacing: 1px;
+}
+
 // ── the handle that sets an order ────────────────────────
 //
 // It takes focus and answers to the arrow keys as well as to a drag, because a
@@ -125,8 +169,8 @@ export component Grip inherits Rectangle {
     accessible-action-decrement => { if (root.can-rise) { root.moved(-1); } }
 
     width: 22px;
-    background: focus.has-focus ? Sheet.raised-strong : (touch.has-hover ? Sheet.raised : transparent);
-    border-width: focus.has-focus ? 1px : 0px;
+    background: focus.ring ? Sheet.raised-strong : (touch.has-hover ? Sheet.raised : transparent);
+    border-width: focus.ring ? 2px : 0px;
     border-color: Sheet.ink;
 
     VerticalLayout {
@@ -140,7 +184,7 @@ export component Grip inherits Rectangle {
         }
     }
 
-    focus := FocusScope {
+    focus := KeyFocus {
         key-pressed(event) => {
             if (event.text == Key.UpArrow && root.can-rise) {
                 root.moved(-1);
@@ -159,7 +203,7 @@ export component Grip inherits Rectangle {
         mouse-cursor: grab;
         pointer-event(event) => {
             if (event.kind == PointerEventKind.down) {
-                focus.focus();
+                focus.from-pointer();
                 self.pressed-at = self.mouse-y;
             }
             if (event.kind == PointerEventKind.up) {
@@ -218,12 +262,29 @@ export component ConfirmAction inherits Rectangle {
 
 // ── on or off, in force immediately ──────────────────────
 //
-// The label states what is true now, not what pressing it would do.
+// The label states what is true now, not what pressing it would do. It keeps the
+// width of the longer of its two words: the switch must not move away from the
+// pointer that has just pressed it.
+component ToggleCaption inherits Text {
+    in property <bool> checked;
+    in property <bool> at-end;
+    accessible-role: none;
+    color: root.checked ? Sheet.ink : Sheet.muted;
+    font-size: Sheet.detail-size;
+    font-weight: root.checked ? 650 : 400;
+    horizontal-alignment: root.at-end ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+    vertical-alignment: center;
+}
+
 export component Toggle inherits Rectangle {
     in property <string> on-label: @tr("On");
     in property <string> off-label: @tr("Off");
     in property <bool> checked: false;
     in property <bool> enabled: true;
+    // At the right edge of a row the words come first. Their lengths differ,
+    // and the switches still stand in one column.
+    in property <bool> label-first: false;
+    property <length> caption-width: max(on-words.preferred-width, off-words.preferred-width);
     callback toggled(bool);
 
     forward-focus: focus;
@@ -238,13 +299,31 @@ export component Toggle inherits Rectangle {
     width: layout.preferred-width;
     opacity: root.enabled ? 1.0 : 0.5;
 
+    on-words := ToggleCaption {
+        visible: false;
+        text: root.on-label;
+        checked: true;
+    }
+    off-words := ToggleCaption {
+        visible: false;
+        text: root.off-label;
+        checked: false;
+    }
+
     layout := HorizontalLayout {
         spacing: 8px;
+        cross-axis-alignment: center;
+
+        if root.label-first : ToggleCaption {
+            width: root.caption-width;
+            text: root.checked ? root.on-label : root.off-label;
+            checked: root.checked;
+            at-end: true;
+        }
 
         Rectangle {
             width: 34px;
             height: 18px;
-            y: (parent.height - self.height) / 2;
             border-width: 1px;
             border-color: root.checked ? Sheet.ink : Sheet.hairline;
             background: root.checked ? Sheet.ink : transparent;
@@ -257,26 +336,32 @@ export component Toggle inherits Rectangle {
                 background: root.checked ? Sheet.on-ink : Sheet.muted;
                 animate x { duration: 140ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
             }
+
+            // Around the switch, not over the words beside it.
+            if focus.ring : Rectangle {
+                x: -4px;
+                y: -4px;
+                width: parent.width + 8px;
+                height: parent.height + 8px;
+                border-width: 2px;
+                border-color: Sheet.ink;
+            }
         }
 
-        Text {
+        if !root.label-first : ToggleCaption {
+            width: root.caption-width;
             text: root.checked ? root.on-label : root.off-label;
-            color: root.checked ? Sheet.ink : Sheet.muted;
-            font-size: Sheet.detail-size;
-            font-weight: root.checked ? 650 : 400;
-            vertical-alignment: center;
+            checked: root.checked;
         }
     }
 
     TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
-        clicked => { focus.focus(); root.toggled(!root.checked); }
+        clicked => { focus.from-pointer(); root.toggled(!root.checked); }
     }
 
-    focus := FocusScope {
-        x: 0px;
-        width: 0px;
+    focus := KeyFocus {
         enabled: root.enabled;
         key-pressed(event) => {
             if (event.text == " " || event.text == "\n") {
@@ -285,10 +370,6 @@ export component Toggle inherits Rectangle {
             }
             reject
         }
-    }
-    if focus.has-focus : Rectangle {
-        border-width: 2px;
-        border-color: Sheet.ink;
     }
 }
 
@@ -310,7 +391,7 @@ export component Stepper inherits Rectangle {
     accessible-action-increment => { if (root.value < root.maximum) { root.changed(root.value + 1); } }
     accessible-action-decrement => { if (root.value > root.minimum) { root.changed(root.value - 1); } }
 
-    height: 24px;
+    height: 26px;
     width: layout.preferred-width;
 
     layout := HorizontalLayout {
@@ -355,7 +436,7 @@ export component Field inherits Rectangle {
 
     height: 30px;
     border-width: 1px;
-    border-color: root.invalid ? Sheet.signal : Sheet.hairline;
+    border-color: root.invalid ? Sheet.signal : input.has-focus ? Sheet.ink : Sheet.hairline;
     background: Sheet.raised;
 
     HorizontalLayout {
@@ -404,10 +485,12 @@ export component ChoiceTile inherits Rectangle {
     in property <bool> busy: false;
     callback clicked();
 
-    // Three translated visualizer names share one row. Without a floor the
-    // grid squeezed its middle column to the shortest English label, leaving
-    // Cyrillic names split into a dangling final syllable.
+    // The tiles of one grid are equally wide, whatever their words are. A
+    // column that took its width from its words made one tile half again as
+    // wide as the tile beside it.
     min-width: 88px;
+    preferred-width: 138px;
+    horizontal-stretch: 1;
 
     forward-focus: focus;
     accessible-role: radio-button;
@@ -417,12 +500,22 @@ export component ChoiceTile inherits Rectangle {
     accessible-checked: root.selected;
     accessible-action-default => { if (root.enabled) { root.clicked(); } }
 
-    border-width: focus.has-focus ? 2px : 1px;
-    border-color: root.selected ? Sheet.ink : Sheet.hairline;
+    border-width: focus.ring && !root.selected ? 2px : 1px;
+    border-color: root.selected || focus.ring ? Sheet.ink : Sheet.hairline;
     background: root.selected
         ? Sheet.ink
         : (touch.has-hover && root.enabled ? Sheet.raised-strong : Sheet.raised);
     opacity: root.enabled ? 1.0 : 0.35;
+
+    // The chosen tile is ink already, so its frame is drawn inside it.
+    if focus.ring && root.selected : Rectangle {
+        x: 3px;
+        y: 3px;
+        width: parent.width - 6px;
+        height: parent.height - 6px;
+        border-width: 1px;
+        border-color: Sheet.on-ink;
+    }
 
     VerticalLayout {
         padding: 9px;
@@ -448,12 +541,10 @@ export component ChoiceTile inherits Rectangle {
     touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : not-allowed;
-        clicked => { focus.focus(); root.clicked(); }
+        clicked => { focus.from-pointer(); root.clicked(); }
     }
 
-    focus := FocusScope {
-        x: 0px;
-        width: 0px;
+    focus := KeyFocus {
         enabled: root.enabled;
         key-pressed(event) => {
             if (event.text == " " || event.text == "\n") {
@@ -549,7 +640,7 @@ export component ScrollRail inherits Rectangle {
         width: root.horizontal ? root.thumb-length : parent.width;
         height: root.horizontal ? parent.height : root.thumb-length;
         background: Sheet.muted;
-        opacity: grip.pressed ? 0.85 : (grip.has-hover ? 0.6 : 0.34);
+        opacity: grip.pressed || focus.has-focus ? 0.85 : (grip.has-hover ? 0.6 : 0.34);
     }
 
     grip := TouchArea {
@@ -622,6 +713,7 @@ export component MenuButton inherits Rectangle {
     in property <bool> icon-only: false;
     property <int> active-index: 0;
     property <int> active-scroll-revision: 0;
+    property <bool> framed: false;
     callback chosen(string);
 
     function open-menu() {
@@ -640,8 +732,12 @@ export component MenuButton inherits Rectangle {
     }
 
     function close-menu() {
+        // The menu gives the focus back. A menu that was opened from the
+        // keyboard also gives back the frame.
+        root.framed = focus.by-keyboard;
         panel.close();
         focus.focus();
+        focus.by-keyboard = root.framed;
     }
 
     function choose-active() {
@@ -669,8 +765,9 @@ export component MenuButton inherits Rectangle {
     // The full form fills the settings column it is placed in.
     min-width: root.command-menu ? 0px : face.preferred-width + 26px;
     horizontal-stretch: root.compact ? 0 : 1;
-    border-width: focus.has-focus ? 2px : 1px;
-    border-color: root.compact ? Sheet.hairline-faint : Sheet.hairline;
+    border-width: focus.ring ? 2px : 1px;
+    border-color: focus.ring ? (root.command-menu ? #dedad3 : Sheet.ink)
+        : root.compact && root.command-menu ? Sheet.hairline-faint : Sheet.hairline;
     background: root.command-menu
         ? (touch.has-hover ? #252d38 : #121820)
         : touch.has-hover ? Sheet.raised-strong : Sheet.raised;
@@ -681,13 +778,13 @@ export component MenuButton inherits Rectangle {
         padding-right: root.icon-only ? 2px : root.command-menu ? 5px : root.compact ? 9px : 12px;
         spacing: root.icon-only ? 0px : root.command-menu ? 4px : 10px;
 
-        if !root.compact : Text {
+        if !root.compact && root.label != "" : Text {
             text: root.label;
             color: Sheet.muted;
             font-size: Sheet.detail-size;
             vertical-alignment: center;
         }
-        if !root.compact : Rectangle { width: 4px; }
+        if !root.compact && root.label != "" : Rectangle { width: 4px; }
         Text {
             text: root.text;
             color: root.command-menu ? #dedad3 : Sheet.ink;
@@ -719,12 +816,10 @@ export component MenuButton inherits Rectangle {
     touch := TouchArea {
         enabled: root.menu-enabled;
         mouse-cursor: pointer;
-        clicked => { focus.focus(); root.open-menu(); }
+        clicked => { focus.from-pointer(); root.open-menu(); }
     }
 
-    focus := FocusScope {
-        x: 0px;
-        width: 0px;
+    focus := KeyFocus {
         enabled: root.menu-enabled;
         key-pressed(event) => {
             if (event.text == " " || event.text == "\n" || event.text == Key.DownArrow) {

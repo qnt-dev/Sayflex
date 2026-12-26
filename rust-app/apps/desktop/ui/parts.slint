@@ -64,28 +64,27 @@ export component ClaimLine inherits Rectangle {
 
     min-width: 0px;
     horizontal-stretch: 1;
-    height: max(18px, layout.preferred-height);
+    height: words.preferred-height;
 
-    layout := HorizontalLayout {
-        width: root.width;
-        spacing: 8px;
-        Rectangle {
-            width: 8px;
-            height: 8px;
-            y: (parent.height - self.height) / 2;
-            background: root.signal ? Sheet.signal : Sheet.ink;
-        }
-        Text {
-            min-width: 0px;
-            horizontal-stretch: 1;
-            text: root.text;
-            color: root.signal ? Sheet.signal-text : Sheet.muted;
-            font-size: Sheet.detail-size;
-            font-weight: root.signal ? 650 : 400;
-            horizontal-alignment: right;
-            vertical-alignment: center;
-            wrap: word-wrap;
-        }
+    // The mark stands right before the words, on their first line. The words
+    // take the width they need, and wrap when the head has less.
+    words := Text {
+        x: root.width - self.width;
+        y: 0px;
+        width: min(self.preferred-width, max(0px, root.width - 16px));
+        text: root.text;
+        color: root.signal ? Sheet.signal-text : Sheet.muted;
+        font-size: Sheet.detail-size;
+        font-weight: root.signal ? 650 : 400;
+        horizontal-alignment: right;
+        wrap: word-wrap;
+    }
+    Rectangle {
+        x: words.x - 16px;
+        y: 4px;
+        width: 8px;
+        height: 8px;
+        background: root.signal ? Sheet.signal : Sheet.ink;
     }
 }
 
@@ -98,12 +97,14 @@ export component ListHead inherits VerticalLayout {
     in property <bool> claim-signal: false;
 
     spacing: 0px;
+    vertical-stretch: 0;
 
     HorizontalLayout {
         spacing: 24px;
         VerticalLayout {
-            spacing: 7px;
-            PageIndex { text: root.index; }
+            spacing: 4px;
+            // As high as the line of the claim opposite, so the two stand level.
+            PageIndex { height: 16px; text: root.index; vertical-alignment: center; }
             PageTitle { text: root.title; }
         }
         if root.claim != "" : ClaimLine {
@@ -111,8 +112,9 @@ export component ListHead inherits VerticalLayout {
             signal: root.claim-signal;
         }
     }
+    if root.lede != "" : Rectangle { height: 7px; vertical-stretch: 0; }
     if root.lede != "" : PageLede {
-        height: self.preferred-height + 26px;
+        height: self.preferred-height + 24px;
         text: root.lede;
     }
 }
@@ -123,15 +125,23 @@ export component StageHeading inherits VerticalLayout {
     in property <string> title;
     in property <string> subtitle;
 
-    spacing: 6px;
+    // The same steps as in ListHead: the headings of all pages stand on one line.
+    // A Rectangle asks its layout for spare height even when its own is fixed,
+    // and the heading grew with the window. Here nothing asks for more.
+    spacing: 0px;
+    vertical-stretch: 0;
     PageIndex {
+        height: 16px;
         text: root.index;
         horizontal-alignment: center;
+        vertical-alignment: center;
     }
+    Rectangle { height: 4px; vertical-stretch: 0; }
     PageTitle {
         text: root.title;
         horizontal-alignment: center;
     }
+    Rectangle { height: 7px; vertical-stretch: 0; }
     Text {
         text: root.subtitle;
         color: Sheet.muted;
@@ -157,15 +167,12 @@ export component Note inherits Rectangle {
         padding-top: 10px;
         padding-bottom: 10px;
         spacing: 11px;
+        cross-axis-alignment: center;
 
         Rectangle {
             width: 8px;
-            Rectangle {
-                width: 8px;
-                height: 8px;
-                y: (parent.height - self.height) / 2;
-                background: root.signal ? Sheet.signal : Sheet.ink;
-            }
+            height: 8px;
+            background: root.signal ? Sheet.signal : Sheet.ink;
         }
         Text {
             horizontal-stretch: 1;
@@ -182,16 +189,76 @@ export component Note inherits Rectangle {
     }
 }
 
+// ── the small caption above a group in the side column ───
+export component GroupLabel inherits Text {
+    color: Sheet.muted;
+    font-size: Sheet.label-size;
+    font-weight: 650;
+    letter-spacing: 1.6px;
+}
+
+// ── the caption of a field in the side column ────────────
+//
+// It stands near its own field and away from the field above.
+export component FieldLabel inherits Rectangle {
+    in property <string> text;
+    // The first caption of a column starts level with the page number.
+    in property <bool> first: false;
+
+    height: root.first ? 23px : 36px;
+    GroupLabel {
+        x: 0px;
+        y: parent.height - self.height - 7px;
+        text: root.text;
+    }
+}
+
+// ── the heading of a group of rows ───────────────────────
+//
+// It stands close to the rows that it names and away from the rows above it.
+// Every heading has one height. A height that varied with the row's index made
+// the list's own estimate of how tall an item is wrong, and the first heading
+// was scrolled out of sight before anything had been scrolled.
+export component ListGroup inherits Rectangle {
+    in property <string> text;
+
+    height: 44px;
+    GroupLabel {
+        x: 0px;
+        y: parent.height - self.height - 9px;
+        width: parent.width;
+        text: root.text;
+        overflow: elide;
+    }
+}
+
+// The square that says what state a row is in.
+component StateMark inherits Rectangle {
+    in property <string> tone;
+
+    width: 8px;
+    height: 8px;
+    background: root.tone == "active"
+        ? Sheet.ink
+        : (root.tone == "working" || root.tone == "refused"
+            ? Sheet.signal
+            : transparent);
+    border-width: root.tone == "resting" || root.tone == "off" ? 1px : 0px;
+    border-color: Sheet.muted;
+}
+
 // ── one row of a list ────────────────────────────────────
 //
-// Rows are one line of detail by design. A refusal that needs two lines is a
-// refusal that has not been edited.
+// A row is one line of name and one line of detail by default. The controls
+// stand on the middle line of the row, and so do the handle and the state.
 export component ListRow inherits Rectangle {
     in property <string> lead;
     in property <string> title;
     in property <string> tag;
     in property <string> detail;
     in property <string> state-text;
+    // The state beside the name, for a row that has no room for a column.
+    in property <string> title-state;
     // resting · active · working · refused · off
     in property <string> tone: "resting";
     in property <bool> show-progress: false;
@@ -200,20 +267,32 @@ export component ListRow inherits Rectangle {
     // provider row has a switch, two arrows and a button. Reserving the larger
     // on every page would squeeze the titles for no reason.
     in property <length> controls-width: 132px;
+    // The state column. A state that is longer takes a second line.
+    in property <length> state-width: 112px;
     // A row in a list whose order matters carries the handle that sets it.
     in property <bool> orderable: false;
     in property <bool> can-rise: true;
     in property <bool> can-fall: true;
-    // A detail that reports a problem the user has to act on wraps instead of
-    // being cut off; the row grows for it. Ordinary details keep one line.
+    // A detail that has to be read to the end wraps instead of being cut off;
+    // the row grows for it.
     in property <bool> wrap-detail: false;
+    // The detail reports a problem that the user has to act on.
+    in property <bool> problem: false;
+    // Off when a second line of controls follows and belongs to this row.
+    in property <bool> rule: true;
     callback moved(int);
+
+    property <brush> tone-text: root.tone == "active"
+        ? Sheet.ink
+        : (root.tone == "working" || root.tone == "refused"
+            ? Sheet.signal-text
+            : Sheet.muted);
 
     height: root.wrap-detail
         ? max(Sheet.row-height, identity.preferred-height + 22px)
         : Sheet.row-height;
 
-    Rectangle {
+    if root.rule : Rectangle {
         y: parent.height - 1px;
         height: 1px;
         background: Sheet.hairline-faint;
@@ -229,7 +308,7 @@ export component ListRow inherits Rectangle {
         if root.orderable : Grip {
             can-rise: root.can-rise;
             can-fall: root.can-fall;
-            row-height: Sheet.row-height;
+            row-height: root.height;
             moved(places) => { root.moved(places); }
         }
 
@@ -257,6 +336,7 @@ export component ListRow inherits Rectangle {
                 min-width: 0px;
                 spacing: 9px;
                 alignment: start;
+                cross-axis-alignment: center;
                 Text {
                     min-width: 0px;
                     horizontal-stretch: 1;
@@ -267,20 +347,30 @@ export component ListRow inherits Rectangle {
                     overflow: elide;
                 }
                 if root.tag != "" : Text {
-                    max-width: 108px;
                     text: root.tag;
                     color: Sheet.muted;
                     font-size: Sheet.label-size;
                     font-weight: 650;
                     letter-spacing: 1.2px;
-                    vertical-alignment: center;
                     overflow: elide;
                 }
+                if root.title-state != "" : HorizontalLayout {
+                    spacing: 6px;
+                    cross-axis-alignment: center;
+                    StateMark { tone: root.tone; }
+                    Text {
+                        text: root.title-state;
+                        color: root.tone-text;
+                        font-size: Sheet.detail-size;
+                        font-weight: root.tone == "active" || root.tone == "refused" ? 650 : 400;
+                        overflow: elide;
+                    }
+                }
             }
-            Text {
+            if root.detail != "" : Text {
                 min-width: 0px;
                 text: root.detail;
-                color: Sheet.muted;
+                color: root.problem ? Sheet.signal-text : Sheet.muted;
                 font-size: Sheet.detail-size;
                 wrap: root.wrap-detail ? word-wrap : no-wrap;
                 overflow: elide;
@@ -290,48 +380,32 @@ export component ListRow inherits Rectangle {
         actions := HorizontalLayout {
             alignment: end;
             spacing: 9px;
-            Rectangle {
-                width: root.show-progress ? 72px : 0px;
+            cross-axis-alignment: center;
+            if root.show-progress : Rectangle {
+                width: 72px;
+                height: 3px;
+                background: Sheet.hairline;
                 Rectangle {
-                    height: 3px;
-                    y: (parent.height - self.height) / 2;
-                    background: Sheet.hairline;
-                    Rectangle {
-                        x: 0;
-                        width: parent.width * root.progress;
-                        height: parent.height;
-                        background: Sheet.signal;
-                    }
+                    x: 0;
+                    width: parent.width * root.progress;
+                    height: parent.height;
+                    background: Sheet.signal;
                 }
             }
-            Rectangle {
-                width: 8px;
-                height: 8px;
-                y: (parent.height - self.height) / 2;
-                background: root.tone == "active"
-                    ? Sheet.ink
-                    : (root.tone == "working" || root.tone == "refused"
-                        ? Sheet.signal
-                        : transparent);
-                border-width: root.tone == "resting" || root.tone == "off" ? 1px : 0px;
-                border-color: Sheet.hairline;
-            }
-            // A row whose switch already says "On" does not need a word beside
-            // it saying "Held": an empty state gives its column back to the
-            // line that has something to say.
-            Text {
-                width: root.state-text == "" ? 0px : 108px;
-                text: root.state-text;
-                color: root.tone == "active"
-                    ? Sheet.ink
-                    : (root.tone == "working" || root.tone == "refused"
-                        ? Sheet.signal-text
-                        : Sheet.muted);
-                font-size: Sheet.detail-size;
-                font-weight: root.tone == "active" ? 650 : 400;
-                horizontal-alignment: right;
-                vertical-alignment: center;
-                overflow: elide;
+            // The mark stands right before its word, and both start on one line
+            // down the whole list.
+            if root.state-text != "" : HorizontalLayout {
+                spacing: 8px;
+                cross-axis-alignment: center;
+                StateMark { tone: root.tone; }
+                Text {
+                    width: root.state-width;
+                    text: root.state-text;
+                    color: root.tone-text;
+                    font-size: Sheet.detail-size;
+                    font-weight: root.tone == "active" ? 650 : 400;
+                    wrap: word-wrap;
+                }
             }
             // The verbs get a column too. Without one, a row with fewer of them
             // pulled its state word right and the column read as a ragged edge.
@@ -342,6 +416,7 @@ export component ListRow inherits Rectangle {
                 min-width: root.controls-width;
                 alignment: end;
                 spacing: 9px;
+                cross-axis-alignment: center;
                 @children
             }
         }
@@ -352,10 +427,12 @@ export component ListRow inherits Rectangle {
 export component FormRow inherits Rectangle {
     in property <string> label;
     in property <string> hint;
+    // Off while a form is open under the row: the line then ends the form.
+    in property <bool> rule: true;
 
     height: max(48px, layout.preferred-height + 14px);
 
-    Rectangle {
+    if root.rule : Rectangle {
         y: parent.height - 1px;
         height: 1px;
         background: Sheet.hairline-faint;
@@ -367,7 +444,11 @@ export component FormRow inherits Rectangle {
         spacing: 20px;
 
         VerticalLayout {
-            width: 46%;
+            // The words use the room that the control leaves, up to a readable
+            // measure. A wide control still leaves them almost half of the row.
+            min-width: 300px;
+            preferred-width: 400px;
+            max-width: 400px;
             alignment: center;
             spacing: 3px;
             Text {
@@ -375,6 +456,7 @@ export component FormRow inherits Rectangle {
                 color: Sheet.ink;
                 font-size: Sheet.body-size;
                 font-weight: 650;
+                wrap: word-wrap;
             }
             if root.hint != "" : Text {
                 text: root.hint;
@@ -387,9 +469,18 @@ export component FormRow inherits Rectangle {
         HorizontalLayout {
             horizontal-stretch: 1;
             alignment: end;
+            spacing: 8px;
+            cross-axis-alignment: center;
             @children
         }
     }
+}
+
+// ── the line under a form that is open in a row ──────────
+export component FormEnd inherits Rectangle {
+    vertical-stretch: 0;
+    height: 1px;
+    background: Sheet.hairline-faint;
 }
 
 // ── the facts under a summary ────────────────────────────
@@ -437,16 +528,16 @@ export component FactList inherits VerticalLayout {
     }
 }
 
-// ── the small caption above a group in the side column ───
-export component GroupLabel inherits Text {
-    color: Sheet.muted;
-    font-size: Sheet.label-size;
-    font-weight: 650;
-    letter-spacing: 1.6px;
-}
-
 export component SideNote inherits Text {
     color: Sheet.muted;
     font-size: Sheet.detail-size;
     wrap: word-wrap;
+}
+
+// The words under a field explain that field, so they stand near it.
+export component FieldHint inherits VerticalLayout {
+    in property <string> text;
+
+    padding-top: 7px;
+    SideNote { text: root.text; }
 }
