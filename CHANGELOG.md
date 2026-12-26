@@ -14,6 +14,9 @@ not the day it shipped.
   some of the frames. The visualizer now follows the display: a new picture on
   every refresh, up to 200 a second, and on every second refresh above that.
 - Draw a picture of the Pulse Matrix visualizer in less than half the time.
+- Show and unpin a screen translation reliably while another window changes its
+  place in the window order. Windows can then report success and leave the window
+  always on top, and the translation was not shown.
 - Note in the log how many pictures a recording showed and the longest gap
   between two of them.
 

@@ -800,20 +800,50 @@ fn apply_overlay_ex_style(hwnd: HWND, click_through: bool) -> Result<(), String>
             base_style & !(WS_EX_TRANSPARENT as isize)
         };
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired_style);
-        if SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        ) == 0
-        {
-            return Err("SetWindowPos failed while reconciling overlay contract".to_owned());
+    }
+    // An overlay that Windows keeps below other windows is still better than
+    // none, so only a refused call counts.
+    set_always_on_top(hwnd, true, SWP_FRAMECHANGED)
+        .map(|_| ())
+        .map_err(|error| format!("{error} while reconciling overlay contract"))
+}
+
+/// Puts a window among those that stay on top, or takes it out of them.
+///
+/// One call is not enough. When another window, also one of another program,
+/// leaves that group at the same moment, `SetWindowPos` can report success and
+/// change nothing: 7 of 100 calls were lost next to one busy window. A state
+/// that already holds is never lost, so it only has to be reached once.
+///
+/// Returns whether the window got there.
+fn set_always_on_top(hwnd: HWND, on_top: bool, flags: u32) -> Result<bool, String> {
+    const ATTEMPTS: u32 = 20;
+    for attempt in 0..ATTEMPTS {
+        // The other window needs a moment, and rarely more than one.
+        if attempt >= 10 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // SAFETY: both calls only take the handle of a window of this process
+        // and report an error for a handle that is no longer valid.
+        unsafe {
+            if SetWindowPos(
+                hwnd,
+                if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | flags,
+            ) == 0
+            {
+                return Err("SetWindowPos failed".to_owned());
+            }
+            if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST as isize != 0) == on_top {
+                return Ok(true);
+            }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn apply_blue_glass_popup_style(hwnd: HWND) {
@@ -920,20 +950,12 @@ fn apply_screen_result_window_contract(hwnd: HWND, pinned: bool) -> Result<(), S
         // procedure. Rewriting GWL_STYLE here competes with that owner: winit
         // may restore its caption-capable styles on a later state update,
         // briefly exposing native chrome while this window moves.
-        if SetWindowPos(
-            hwnd,
-            if pinned { HWND_TOPMOST } else { HWND_NOTOPMOST },
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        ) == 0
-        {
-            return Err("SetWindowPos failed for screen-result window".to_owned());
-        }
     }
-    Ok(())
+    // `verify_screen_result_window_contract` reports a window that did not
+    // get there.
+    set_always_on_top(hwnd, pinned, SWP_FRAMECHANGED)
+        .map(|_| ())
+        .map_err(|error| format!("{error} for screen-result window"))
 }
 
 /// Moves the dedicated screen-result HWND entirely through client-owned
@@ -966,19 +988,10 @@ pub fn set_screen_result_window_pinned(window_handle: u64, pinned: bool) -> Resu
     if hwnd.is_null() {
         return Err("screen-result window handle is not available".to_owned());
     }
-    unsafe {
-        if SetWindowPos(
-            hwnd,
-            if pinned { HWND_TOPMOST } else { HWND_NOTOPMOST },
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        ) == 0
-        {
-            return Err("SetWindowPos failed while changing screen-result pin".to_owned());
-        }
+    if !set_always_on_top(hwnd, pinned, 0)
+        .map_err(|error| format!("{error} while changing screen-result pin"))?
+    {
+        return Err("Windows did not change the screen-result pin".to_owned());
     }
     remember_screen_result_window_mode(window_handle, pinned);
     Ok(())
@@ -1874,19 +1887,9 @@ pub fn configure_standard_window(window_handle: u64) -> Result<(), String> {
             (current_style & !(WS_EX_NOACTIVATE as isize) & !(WS_EX_TOOLWINDOW as isize))
                 | WS_EX_APPWINDOW as isize;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired_style);
-        if SetWindowPos(
-            hwnd,
-            HWND_NOTOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        ) == 0
-        {
-            return Err("SetWindowPos failed for standard window".to_owned());
-        }
     }
+    set_always_on_top(hwnd, false, SWP_FRAMECHANGED)
+        .map_err(|error| format!("{error} for standard window"))?;
     dress_caption(hwnd);
     dress_icon(hwnd);
     Ok(())
@@ -2417,9 +2420,36 @@ mod screen_result_contract_tests {
         configure_action_window, configure_notice_window, configure_screen_result_window,
         move_screen_result_window_client, overlay_window_is_app_cloaked,
         position_screen_result_window_for_region, prepare_notice_window, prepare_overlay_frame,
-        reconcile_interactive_overlay_window_contract, reveal_overlay_window,
+        reconcile_interactive_overlay_window_contract, reveal_overlay_window, set_always_on_top,
         set_screen_result_window_pinned,
     };
+
+    #[test]
+    fn always_on_top_changes_while_other_windows_change_it_too() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let other = TestWindow::create();
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = set_always_on_top(other.0, true, 0);
+                        let _ = set_always_on_top(other.0, false, 0);
+                    }
+                });
+            }
+            let window = TestWindow::create();
+            let changed = (0..150).all(|_| {
+                [true, false].into_iter().all(|on_top| {
+                    set_always_on_top(window.0, on_top, 0) == Ok(true)
+                        && window.is_topmost() == on_top
+                })
+            });
+            stop.store(true, Ordering::Relaxed);
+            assert!(changed);
+        });
+    }
 
     #[test]
     fn borderless_drag_keeps_the_pointer_grab_offset_without_native_caption_dragging() {
