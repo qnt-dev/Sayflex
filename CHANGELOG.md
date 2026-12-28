@@ -13,13 +13,14 @@ not the day it shipped.
   reason and the time from which it takes dictations again, for example
   "Groq: the limit of your account is used up until about 17:20". It used to
   say only that no service returned a text.
-- Tell a used up daily limit from too many requests in a short time, and rest
-  the service for as long as it asks.
+- Tell a used up daily limit from too many requests in a short time.
 - Update the Providers page right after a dictation and, while it is open,
   every 30 seconds. It shows "Limit used up" with the time, and how many
   requests are left when the service reports it.
 - Warn when the last tenth of the requests to Groq is reached, and again after
   the last one. The warning says which service comes next, or that none does.
+- Update `field-offset`, a library of the user interface, to 0.3.8. Its author
+  withdrew the versions 0.3.2 to 0.3.7; the new one corrects its use of memory.
 
 ## 0.8.18
 
