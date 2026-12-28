@@ -24,15 +24,16 @@ use std::{
 use anyhow::Result;
 use rust_app_core::credentials::CredentialStore;
 use rust_cloud_speech::{
-    Chain, HttpExecutor, LanguageHint, ProviderEntry, ProviderId, RouteOutcome, Router,
-    TranscriptionRequest, Unavailable,
+    AttemptOutcome, Chain, HttpExecutor, LanguageHint, ProviderEntry, ProviderFailure, ProviderId,
+    RouteOutcome, Router, TranscriptionRequest, Unavailable,
     audio::{UPLOAD_SAMPLE_RATE_HZ, encode_wav, upload_duration_ms},
     http::DEFAULT_TIMEOUT,
 };
 use rust_platform_windows::credentials::DpapiCipher;
 use rust_protocol::{
-    DictationLanguage, RequestId, SessionId, SpeechOutputMode, SpeechWorkerEvent, Transcript,
-    TranscriptionLatency, TranscriptionProviderEntry, TranscriptionProviderStatus,
+    DictationLanguage, RequestAllowance, RequestId, SessionId, SpeechOutputMode, SpeechWorkerEvent,
+    Transcript, TranscriptionLatency, TranscriptionProviderEntry, TranscriptionProviderStatus,
+    TranslationAttemptReport, TranslationFailureKind,
 };
 
 use crate::transcription_mailbox::{
@@ -104,6 +105,7 @@ impl TranscriptionActor {
                 code: "transcription_control_overload".to_owned(),
                 message: "The transcription control queue is full.".to_owned(),
                 retryable: true,
+                attempts: Vec::new(),
             });
         }
     }
@@ -133,6 +135,7 @@ pub fn start(
     let actor_events = events.clone();
     let network = NetworkWorker::start()?;
     let (network_result_sender, network_results) = mpsc::channel();
+    let routing = commands.clone();
     thread::Builder::new()
         .name("speech-transcription-router".to_owned())
         .spawn(move || {
@@ -151,6 +154,7 @@ pub fn start(
                 network,
                 network_results,
                 network_result_sender,
+                routing,
             };
             if let Some(message) = state.credentials.take_recovery_message() {
                 let _ = state.events.send(SpeechWorkerEvent::Failed {
@@ -158,6 +162,7 @@ pub fn start(
                     code: "credentials_unreadable".to_owned(),
                     message,
                     retryable: false,
+                    attempts: Vec::new(),
                 });
             }
             while let Some(item) = requests.recv_next() {
@@ -208,6 +213,8 @@ struct NetworkJob {
     inference: InferenceHandle,
     cancelled: SessionCancellationSet,
     results: Sender<NetworkLedger>,
+    /// Asks the routing thread to take over the ledger and to report it.
+    routing: Option<TranscriptionMailbox<TranscriptionCommand, TranscriptionCommand>>,
 }
 
 struct NetworkWorker {
@@ -465,13 +472,33 @@ impl NetworkJob {
                         },
                     )
                 };
-                self.publish_failure(session_id, &watcher, "transcription_failed", message);
+                let refusals = if attempts.is_empty() {
+                    self.unasked_services()
+                } else {
+                    attempts
+                        .iter()
+                        .map(|attempt| attempt_report(attempt, &self.secrets))
+                        .collect()
+                };
+                self.publish_refusal(
+                    session_id,
+                    &watcher,
+                    "transcription_failed",
+                    message,
+                    refusals,
+                );
             }
         }
+        report_allowances(&self.router);
         let _ = self.results.send(NetworkLedger {
             revision: self.revision,
             ledger: self.router.into_ledger(),
         });
+        // The Providers page shows what this recording taught us about a
+        // service. It used to wait there until the next recording.
+        if let Some(routing) = &self.routing {
+            let _ = routing.send_control(TranscriptionCommand::ReportStatus);
+        }
         if !terminal_transferred {
             watcher.complete();
         }
@@ -512,17 +539,102 @@ impl NetworkJob {
         code: &str,
         message: impl Into<String>,
     ) {
+        self.publish_refusal(session_id, watcher, code, message, Vec::new());
+    }
+
+    /// Services that are switched on but were not even asked.
+    fn unasked_services(&self) -> Vec<TranslationAttemptReport> {
+        self.router
+            .chain()
+            .status(self.router.ledger(), Instant::now(), |id| {
+                !id.needs_credential() || self.secrets.contains_key(id.as_str())
+            })
+            .into_iter()
+            .filter_map(|status| {
+                let kind = match status.unavailable? {
+                    Unavailable::CredentialRefused(_) => TranslationFailureKind::Credential,
+                    Unavailable::MissingCredential => TranslationFailureKind::Misconfigured,
+                    _ => return None,
+                };
+                Some(TranslationAttemptReport {
+                    provider_id: status.id.to_string(),
+                    kind,
+                    retry_after_ms: None,
+                    detail: String::new(),
+                })
+            })
+            .collect()
+    }
+
+    fn publish_refusal(
+        &self,
+        session_id: SessionId,
+        watcher: &SessionPublicationGuard,
+        code: &str,
+        message: impl Into<String>,
+        attempts: Vec<TranslationAttemptReport>,
+    ) {
         if !watcher.try_publish(|| {
             let _ = self.events.send(SpeechWorkerEvent::Failed {
                 session_id: Some(session_id),
                 code: code.to_owned(),
                 message: message.into(),
                 retryable: true,
+                attempts,
             });
         }) {
             let _ = self
                 .events
                 .send(SpeechWorkerEvent::Cancelled { session_id });
+        }
+    }
+}
+
+fn attempt_report(
+    attempt: &rust_cloud_speech::Attempt,
+    secrets: &HashMap<String, String>,
+) -> TranslationAttemptReport {
+    let (kind, retry_after) = match &attempt.outcome {
+        AttemptOutcome::Skipped(_) => (TranslationFailureKind::UnsupportedRequest, None),
+        AttemptOutcome::Failed(failure) => (failure_kind(failure), failure.retry_after()),
+    };
+    TranslationAttemptReport {
+        provider_id: attempt.provider.to_string(),
+        kind,
+        retry_after_ms: retry_after.map(milliseconds),
+        detail: redacted_reason(attempt, secrets),
+    }
+}
+
+const fn failure_kind(failure: &ProviderFailure) -> TranslationFailureKind {
+    match failure {
+        ProviderFailure::Credential(_) => TranslationFailureKind::Credential,
+        ProviderFailure::QuotaExhausted { .. } => TranslationFailureKind::QuotaExhausted,
+        ProviderFailure::RateLimited { .. } => TranslationFailureKind::RateLimited,
+        ProviderFailure::Unavailable(_) => TranslationFailureKind::Unavailable,
+        ProviderFailure::Rejected(_) => TranslationFailureKind::Rejected,
+        ProviderFailure::NoSpeech => TranslationFailureKind::NoText,
+    }
+}
+
+fn milliseconds(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Notes in the log what each service said about its allowance.
+fn report_allowances(router: &Router) {
+    for status in router
+        .chain()
+        .status(router.ledger(), Instant::now(), |_| true)
+    {
+        if let Some(allowance) = status.allowance {
+            eprintln!(
+                "transcription provider={} requests_left={} of={} full_again_in_s={}",
+                status.id,
+                allowance.remaining,
+                allowance.limit,
+                allowance.full_again_in.as_secs()
+            );
         }
     }
 }
@@ -567,6 +679,8 @@ struct State {
     network: NetworkWorker,
     network_results: Receiver<NetworkLedger>,
     network_result_sender: Sender<NetworkLedger>,
+    /// This thread's own mailbox, for the network thread to answer into.
+    routing: TranscriptionMailbox<TranscriptionCommand, TranscriptionCommand>,
 }
 
 impl State {
@@ -634,6 +748,7 @@ impl State {
                             code: "credential_store".to_owned(),
                             message: format!("The key could not be stored: {error}"),
                             retryable: false,
+                            attempts: Vec::new(),
                         });
                     }
                 }
@@ -699,6 +814,7 @@ impl State {
             inference: self.inference.clone(),
             cancelled: self.cancelled.clone(),
             results: self.network_result_sender.clone(),
+            routing: Some(self.routing.clone()),
         };
         if let Some(replaced) = self.network.submit(job) {
             let session_id = replaced.recording.session_id;
@@ -745,6 +861,25 @@ impl State {
                 has_credential: self.credentials.has(status.id.as_str()),
                 credential_hint: self.credentials.hint(status.id.as_str()),
                 position: status.position,
+                failure: match &status.unavailable {
+                    Some(Unavailable::CoolingDown { reason, .. }) => Some(failure_kind(reason)),
+                    Some(Unavailable::CredentialRefused(_)) => {
+                        Some(TranslationFailureKind::Credential)
+                    }
+                    _ => None,
+                },
+                retry_after_ms: match &status.unavailable {
+                    Some(Unavailable::CoolingDown {
+                        retry_in: Some(retry_in),
+                        ..
+                    }) => Some(milliseconds(*retry_in)),
+                    _ => None,
+                },
+                allowance: status.allowance.map(|allowance| RequestAllowance {
+                    remaining: allowance.remaining,
+                    limit: allowance.limit,
+                    next_request_ms: allowance.next_request_in().map(milliseconds),
+                }),
                 id: status.id.to_string(),
             })
             .collect();
@@ -783,7 +918,9 @@ fn describe(unavailable: &Option<rust_cloud_speech::Unavailable>) -> String {
         Some(Unavailable::MissingCredential) => "No key stored".to_owned(),
         Some(Unavailable::Unsupported) => "Not supported by this version".to_owned(),
         Some(Unavailable::CredentialRefused(detail)) => format!("Key refused: {detail}"),
-        Some(Unavailable::CoolingDown { remaining, reason }) => format!(
+        Some(Unavailable::CoolingDown {
+            remaining, reason, ..
+        }) => format!(
             "{reason}; available again in about {} min",
             remaining.as_secs().div_ceil(60)
         ),

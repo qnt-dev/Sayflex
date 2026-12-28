@@ -631,7 +631,22 @@ mod tests {
         GetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
     };
 
-    use super::{configure_process_error_mode, replace_file_atomically};
+    use super::{configure_process_error_mode, local_time_after, replace_file_atomically};
+
+    #[test]
+    fn a_later_time_is_given_as_a_clock_shows_it() {
+        let hour = std::time::Duration::from_secs(3_600);
+        let now = local_time_after(std::time::Duration::ZERO).unwrap();
+        let later = local_time_after(hour).unwrap();
+
+        assert_ne!(now, later);
+        assert!(
+            later.chars().filter(char::is_ascii_digit).count() >= 3,
+            "{later}"
+        );
+        assert!(later.chars().count() <= 12, "{later}");
+        assert_eq!(local_time_after(std::time::Duration::MAX), None);
+    }
 
     #[test]
     fn atomic_replace_overwrites_an_existing_backup_without_a_missing_backup_window() {
@@ -849,6 +864,55 @@ pub fn local_date_line_for_locale(locale: &str) -> String {
     String::from_utf16_lossy(&output[..written as usize - 1])
 }
 
+/// The local time after `wait` in the user's own format, for example `17:20`
+/// or `5:20 PM`.
+#[cfg(windows)]
+#[must_use]
+pub fn local_time_after(wait: std::time::Duration) -> Option<String> {
+    use std::ptr;
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, SYSTEMTIME},
+        Globalization::{GetTimeFormatEx, TIME_NOSECONDS},
+        System::{
+            SystemInformation::GetSystemTimeAsFileTime,
+            Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+        },
+    };
+
+    let mut now = FILETIME::default();
+    // SAFETY: the call only writes the FILETIME it is given.
+    unsafe { GetSystemTimeAsFileTime(&raw mut now) };
+    // Windows counts in steps of 100 nanoseconds.
+    let steps = u64::try_from(wait.as_nanos() / 100).ok()?;
+    let then =
+        (u64::from(now.dwHighDateTime) << 32 | u64::from(now.dwLowDateTime)).checked_add(steps)?;
+    let then = FILETIME {
+        dwLowDateTime: then as u32,
+        dwHighDateTime: (then >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    let mut output = [0u16; 32];
+    // SAFETY: every pointer names a live local of the documented type. Null
+    // selects the user's time zone, locale and time format.
+    let written = unsafe {
+        if FileTimeToSystemTime(&raw const then, &raw mut utc) == 0
+            || SystemTimeToTzSpecificLocalTime(ptr::null(), &raw const utc, &raw mut local) == 0
+        {
+            return None;
+        }
+        GetTimeFormatEx(
+            ptr::null(),
+            TIME_NOSECONDS,
+            &raw const local,
+            ptr::null(),
+            output.as_mut_ptr(),
+            output.len() as i32,
+        )
+    };
+    (written > 1).then(|| String::from_utf16_lossy(&output[..written as usize - 1]))
+}
+
 /// BCP-47 locale selected for the current Windows user.
 #[cfg(windows)]
 #[must_use]
@@ -1017,6 +1081,12 @@ pub fn local_date_line() -> String {
 #[cfg(not(windows))]
 pub fn local_date_line_for_locale(_locale: &str) -> String {
     local_date_line()
+}
+
+#[cfg(not(windows))]
+#[must_use]
+pub fn local_time_after(_wait: std::time::Duration) -> Option<String> {
+    None
 }
 
 #[cfg(not(windows))]

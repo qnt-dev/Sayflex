@@ -116,6 +116,7 @@ fn main() -> Result<()> {
             code: "worker_fatal".to_owned(),
             message: format!("{error:#}"),
             retryable: false,
+            attempts: Vec::new(),
         });
         return Err(error);
     }
@@ -313,6 +314,7 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
                         code: "microphone_stream".to_owned(),
                         message: "The microphone stopped before any audio was captured.".to_owned(),
                         retryable: true,
+                        attempts: Vec::new(),
                     });
                     inference.complete_cancelled_session(session_id);
                     continue;
@@ -348,6 +350,7 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
                     code: "invalid_command".to_owned(),
                     message: error.to_string(),
                     retryable: false,
+                    attempts: Vec::new(),
                 });
                 continue;
             }
@@ -438,6 +441,7 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
                             code: code.to_owned(),
                             message,
                             retryable: true,
+                            attempts: Vec::new(),
                         });
                     }
                 }
@@ -473,6 +477,7 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
                             code: "recording_end".to_owned(),
                             message: error.to_string(),
                             retryable: true,
+                            attempts: Vec::new(),
                         });
                         inference.complete_cancelled_session(session_id);
                     }
@@ -502,6 +507,7 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
                             "Finish the active transcription before releasing its local model."
                                 .to_owned(),
                         retryable: true,
+                        attempts: Vec::new(),
                     });
                 } else {
                     inference.unload_model_for_memory();
@@ -558,6 +564,7 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
                         code: "model_select".to_owned(),
                         message: format!("unknown model: {catalog_id}"),
                         retryable: false,
+                        attempts: Vec::new(),
                     });
                     continue;
                 }
@@ -586,6 +593,7 @@ fn run(events: Sender<SpeechWorkerEvent>, protocol_smoke: bool) -> Result<()> {
                         message: "Switch off the local speech provider before removing its selected model."
                             .to_owned(),
                         retryable: true,
+                        attempts: Vec::new(),
                     });
                 } else {
                     models.remove(catalog_id);
@@ -684,6 +692,7 @@ fn run_protocol_smoke(
                     code: "invalid_command".to_owned(),
                     message: error.to_string(),
                     retryable: false,
+                    attempts: Vec::new(),
                 });
                 continue;
             }
@@ -715,6 +724,7 @@ fn run_protocol_smoke(
                     code: "protocol_smoke".to_owned(),
                     message: "this diagnostic mode records nothing".to_owned(),
                     retryable: false,
+                    attempts: Vec::new(),
                 });
             }
             SpeechWorkerCommand::GetHistory { .. } => {

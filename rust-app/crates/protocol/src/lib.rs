@@ -27,7 +27,7 @@ use uuid::Uuid;
 /// happily. A desktop and a worker from those two builds would have agreed they
 /// understood each other and then quietly disagreed about where a translation
 /// came from.
-pub const PROTOCOL_VERSION: u32 = 47;
+pub const PROTOCOL_VERSION: u32 = 48;
 /// Source identity injected by the release builder. Development builds say so
 /// explicitly instead of pretending to belong to an arbitrary checkout.
 pub const BUILD_COMMIT: &str = match option_env!("SAYFLEX_BUILD_COMMIT") {
@@ -308,7 +308,7 @@ pub struct TranscriptionProviderEntry {
 ///
 /// A key never travels in this direction: `credential_hint` is a masked tail,
 /// enough to recognise which key is stored and useless for anything else.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptionProviderStatus {
     pub id: String,
     pub position: usize,
@@ -320,6 +320,25 @@ pub struct TranscriptionProviderStatus {
     pub has_credential: bool,
     #[serde(default)]
     pub credential_hint: Option<String>,
+    /// The failure that made the service rest. `None` when it takes recordings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<TranslationFailureKind>,
+    /// Until the service takes recordings again, when it named a time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowance: Option<RequestAllowance>,
+}
+
+/// The requests a service still takes today, in its own numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestAllowance {
+    pub remaining: u64,
+    pub limit: u64,
+    /// Until one more request comes back. `None` when the service named no
+    /// time or nothing is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_request_ms: Option<u64>,
 }
 
 /// One row of the user's ordered translation list.
@@ -2350,6 +2369,10 @@ pub enum SpeechWorkerEvent {
         code: String,
         message: String,
         retryable: bool,
+        /// The services that refused this recording, in the order they were
+        /// asked. Empty when the reason is not a service.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attempts: Vec<TranslationAttemptReport>,
     },
 }
 
@@ -3311,8 +3334,8 @@ mod wire_schema_tests {
     #[test]
     fn the_wire_shape_belongs_to_this_version() {
         assert_eq!(
-            PROTOCOL_VERSION, 47,
-            "the wire schema below belongs to protocol 47: if a shape \
+            PROTOCOL_VERSION, 48,
+            "the wire schema below belongs to protocol 48: if a shape \
              changes, this number changes with it"
         );
     }
@@ -3749,6 +3772,13 @@ mod complete_wire_schema_tests {
             detail: "detail".to_owned(),
             has_credential: true,
             credential_hint: Some("hint".to_owned()),
+            failure: Some(TranslationFailureKind::QuotaExhausted),
+            retry_after_ms: Some(1),
+            allowance: Some(RequestAllowance {
+                remaining: 1,
+                limit: 2,
+                next_request_ms: Some(3),
+            }),
         }
     }
 
@@ -4559,6 +4589,12 @@ mod complete_wire_schema_tests {
                 code: "code".to_owned(),
                 message: "message".to_owned(),
                 retryable: true,
+                attempts: vec![TranslationAttemptReport {
+                    provider_id: "provider".to_owned(),
+                    kind: TranslationFailureKind::QuotaExhausted,
+                    retry_after_ms: Some(1),
+                    detail: "detail".to_owned(),
+                }],
             },
         ]
     }
@@ -4963,7 +4999,7 @@ mod complete_wire_schema_tests {
         }
         assert_eq!(
             stable_hash(&schema),
-            0xe59f_874b_e4c2_d0e9,
+            0x12f8_2d99_99c9_9671,
             "protocol {PROTOCOL_VERSION} wire schema changed:\n{}",
             schema.join("\n")
         );

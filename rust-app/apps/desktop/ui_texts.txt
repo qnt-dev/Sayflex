@@ -479,3 +479,15 @@ RewriteNoText|{provider} returned no text. Try a shorter part or another model.
 RewriteNoProvider|Nothing is switched on for rewriting. Switch on a service with a key, or This computer, in Providers.
 RewriteOwnServerAbout|Any OpenAI-compatible address, such as OpenRouter or Ollama
 RewriteKeyForNewAddress|The stored key belongs to the earlier address. Enter the key for the new one.
+DictationProviderLimitUntil|{provider}: the limit of your account is used up until about {time}.
+DictationProviderWait|{provider} asks to wait {seconds} s.
+DictationProviderRefused|{provider} did not take this recording.
+ProviderLimitUsedUp|Limit used up
+ProviderTakesAgainAt|Takes dictations again at about {time}
+ProviderRequestsLeft|Requests left: {remaining} of {limit}
+FewRequestsLeft|Few requests to {provider} left
+NoRequestsLeft|No more requests to {provider}
+RequestsLeftThenStops|Requests left: {remaining} of {limit}. After them dictation stops until the limit recovers. Switch on another service as a reserve.
+RequestsLeftThenNext|Requests left: {remaining} of {limit}. Next in the order: {next}.
+LastRequestThenStops|This dictation was the last one. The next is possible at about {time}. Switch on another service as a reserve.
+LastRequestThenNext|The next request is possible at about {time}. Until then: {next}.

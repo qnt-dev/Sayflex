@@ -7,6 +7,20 @@ new entries belong here.
 Format: newest first, grouped by product. Dates are the day the work landed,
 not the day it shipped.
 
+## 0.8.19
+
+- Say why a speech service gave no text. The notice names the service, the
+  reason and the time from which it takes dictations again, for example
+  "Groq: the limit of your account is used up until about 17:20". It used to
+  say only that no service returned a text.
+- Tell a used up daily limit from too many requests in a short time, and rest
+  the service for as long as it asks.
+- Update the Providers page right after a dictation and, while it is open,
+  every 30 seconds. It shows "Limit used up" with the time, and how many
+  requests are left when the service reports it.
+- Warn when the last tenth of the requests to Groq is reached, and again after
+  the last one. The warning says which service comes next, or that none does.
+
 ## 0.8.18
 
 - Insert a dictation whole again. Since 0.8.14 it was typed, and browsers and

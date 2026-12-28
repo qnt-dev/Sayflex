@@ -8,10 +8,17 @@ use std::{
 };
 
 use rust_cloud_speech::{Chain, HttpExecutor, ProviderEntry, ProviderId, Router};
-use rust_protocol::{DictationLanguage, SessionId, SpeechOutputMode, SpeechWorkerEvent};
+use rust_protocol::{
+    DictationLanguage, SessionId, SpeechOutputMode, SpeechWorkerEvent, TranslationFailureKind,
+};
 
-use super::{NetworkJob, SpeechActivity};
-use crate::{audio::RecordedAudio, history_actor::HistoryCommand, inference::InferenceHandle};
+use super::{NetworkJob, SpeechActivity, TranscriptionCommand};
+use crate::{
+    audio::RecordedAudio,
+    history_actor::HistoryCommand,
+    inference::InferenceHandle,
+    transcription_mailbox::{MailboxItem, TranscriptionMailbox},
+};
 
 fn job() -> (
     NetworkJob,
@@ -48,6 +55,7 @@ fn job() -> (
             cancelled: inference.cancellations(),
             inference,
             results,
+            routing: None,
         },
         received_events,
         received_history,
@@ -100,6 +108,17 @@ fn provider_response(
     body: &'static str,
     before_response: impl FnOnce() + Send + 'static,
 ) -> thread::JoinHandle<()> {
+    provider_reply(job, status, "", body, before_response)
+}
+
+/// `headers` are whole lines, each with its line end.
+fn provider_reply(
+    job: &mut NetworkJob,
+    status: u16,
+    headers: &'static str,
+    body: &'static str,
+    before_response: impl FnOnce() + Send + 'static,
+) -> thread::JoinHandle<()> {
     let listener = provider_listener(job, false);
     thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -144,7 +163,7 @@ fn provider_response(
             }
         }
         before_response();
-        write!(socket, "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        write!(socket, "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}", body.len()).unwrap();
     })
 }
 
@@ -277,6 +296,74 @@ fn cloud_exhaustion_releases_session() {
     server.join().unwrap();
     assert!(events.try_iter().any(|event| matches!(event, SpeechWorkerEvent::Failed { code, .. } if code == "transcription_failed")));
     assert!(!inference.has_active_session());
+    inference.shutdown();
+}
+
+#[test]
+fn a_used_up_limit_is_reported_with_its_service_time_and_rest() {
+    let (mut job, events, _) = job();
+    let inference = job.inference.clone();
+    let (routing, routed) = TranscriptionMailbox::bounded(4);
+    let (results, ledgers) = mpsc::channel();
+    job.routing = Some(routing);
+    job.results = results;
+    let server = provider_reply(
+        &mut job,
+        429,
+        "Retry-After: 864\r\nx-ratelimit-limit-requests: 100\r\n\
+         x-ratelimit-remaining-requests: 0\r\nx-ratelimit-reset-requests: 24h0m0s\r\n",
+        r#"{"error":{"message":"Rate limit reached in organization `org_1`"}}"#,
+        || {},
+    );
+    let chain = job.router.chain().clone();
+    job.run(verified_speech_fixture);
+    server.join().unwrap();
+
+    let attempts = events
+        .try_iter()
+        .find_map(|event| match event {
+            SpeechWorkerEvent::Failed { code, attempts, .. } if code == "transcription_failed" => {
+                Some(attempts)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].provider_id, "groq");
+    assert_eq!(attempts[0].kind, TranslationFailureKind::QuotaExhausted);
+    assert_eq!(attempts[0].retry_after_ms, Some(864_000));
+
+    // The routing thread takes over the ledger and tells the desktop at once.
+    let ledger = ledgers.try_recv().unwrap().ledger;
+    let status = &chain.status(&ledger, Instant::now(), |_| true)[0];
+    assert_eq!(status.allowance.unwrap().limit, 100);
+    assert!(matches!(
+        routed.recv_next(),
+        Some(MailboxItem::Control(TranscriptionCommand::ReportStatus))
+    ));
+    inference.shutdown();
+}
+
+#[test]
+fn a_service_without_a_key_is_named_although_nobody_asked_it() {
+    let (mut job, events, _) = job();
+    let inference = job.inference.clone();
+    let listener = provider_listener(&mut job, false);
+    job.secrets.clear();
+
+    job.run(verified_speech_fixture);
+
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(events.try_iter().any(|event| matches!(
+        event,
+        SpeechWorkerEvent::Failed { attempts, .. }
+            if attempts.len() == 1
+                && attempts[0].provider_id == "groq"
+                && attempts[0].kind == TranslationFailureKind::Misconfigured
+    )));
     inference.shutdown();
 }
 

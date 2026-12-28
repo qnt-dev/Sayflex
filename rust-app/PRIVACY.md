@@ -33,9 +33,9 @@ SayFlex stores its data in `%LOCALAPPDATA%\SayFlex`:
 - **Downloaded models and runtimes** (`models`, `translation-models`,
   `runtimes`) and, until it is installed, a new version (`updates`).
 - **Diagnostic logs** (`logs`). Logs record timings, window classes, process
-  names and error codes. They do not contain dictated or translated text,
-  window titles, or keys; an insertion is identified by its length and a
-  SHA-256 fingerprint only.
+  names, error codes and how many requests a speech service still accepts.
+  They do not contain dictated or translated text, window titles, or keys; an
+  insertion is identified by its length and a SHA-256 fingerprint only.
 
 ## Network connections
 

@@ -15,6 +15,8 @@
 
 use std::time::Duration;
 
+use crate::allowance::Allowance;
+
 /// Everything a provider can tell us about why it did not answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderFailure {
@@ -61,15 +63,46 @@ impl ProviderFailure {
     #[must_use]
     pub fn cooldown(&self) -> Option<Duration> {
         match self {
-            Self::RateLimited { retry_after } => Some(*retry_after),
+            Self::RateLimited { retry_after } => Some((*retry_after).min(MAX_COOLDOWN)),
             Self::QuotaExhausted { retry_after } => {
                 // A service that does not say when it resets is assumed to be
                 // on a daily allowance; an hour is short enough to recover
                 // quickly and long enough not to hammer it.
-                Some(retry_after.unwrap_or(DEFAULT_QUOTA_COOLDOWN))
+                Some(
+                    retry_after
+                        .unwrap_or(DEFAULT_QUOTA_COOLDOWN)
+                        .min(MAX_COOLDOWN),
+                )
             }
             Self::Unavailable(_) => Some(UNAVAILABLE_COOLDOWN),
             Self::Credential(_) | Self::Rejected(_) | Self::NoSpeech => None,
+        }
+    }
+
+    /// When the service said it would answer again. Unlike the cooldown this is
+    /// never our own guess, so it can be shown to the user.
+    #[must_use]
+    pub const fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::RateLimited { retry_after } => Some(*retry_after),
+            Self::QuotaExhausted { retry_after } => *retry_after,
+            _ => None,
+        }
+    }
+
+    /// Reads the failure together with the allowance of the same reply: with no
+    /// request left it is the allowance that ended, whatever the text says.
+    #[must_use]
+    pub fn with_allowance(self, allowance: Option<&Allowance>) -> Self {
+        match self {
+            Self::RateLimited { retry_after }
+                if allowance.is_some_and(|allowance| allowance.remaining == 0) =>
+            {
+                Self::QuotaExhausted {
+                    retry_after: Some(retry_after),
+                }
+            }
+            other => other,
         }
     }
 }
@@ -79,13 +112,22 @@ const UNAVAILABLE_COOLDOWN: Duration = Duration::from_secs(30);
 /// A service can ask to be left alone for a while; it cannot ask to be left
 /// alone until the process restarts, and an unbounded value would also
 /// overflow the instant it is added to.
-const MAX_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
+const MAX_COOLDOWN: Duration = Duration::from_secs(60 * 60);
 
 impl std::fmt::Display for ProviderFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Credential(detail) => write!(formatter, "the key was refused: {detail}"),
-            Self::QuotaExhausted { .. } => formatter.write_str("the free allowance is used up"),
+            Self::QuotaExhausted {
+                retry_after: Some(retry_after),
+            } => write!(
+                formatter,
+                "the allowance is used up, retry in {} s",
+                retry_after.as_secs()
+            ),
+            Self::QuotaExhausted { retry_after: None } => {
+                formatter.write_str("the allowance is used up")
+            }
             Self::RateLimited { retry_after } => write!(
                 formatter,
                 "too many requests, retry in {} s",
@@ -111,7 +153,6 @@ pub fn classify_response(
     body: &str,
 ) -> ProviderFailure {
     let detail = summarize(body);
-    let retry_after = retry_after.map(|delay| delay.min(MAX_RETRY_AFTER));
     match status {
         401 => ProviderFailure::Credential(detail),
         // A 403 is not always a bad key: Cloudflare also uses it for account,
@@ -163,6 +204,10 @@ fn mentions_exhausted_allowance(body: &str) -> bool {
         "out of neurons",
         "daily limit",
         "monthly limit",
+        // Groq names the limit it applied, for example "on requests per day
+        // (RPD): Limit 100, Used 100".
+        "per day",
+        "per hour",
     ]
     .iter()
     .any(|marker| body.contains(marker))
@@ -221,6 +266,7 @@ mod tests {
     use std::time::Duration;
 
     use super::{ProviderFailure, classify_response};
+    use crate::allowance::Allowance;
 
     #[test]
     fn a_refused_key_stops_that_provider_but_still_tries_the_next() {
@@ -245,6 +291,39 @@ mod tests {
         );
         assert_eq!(spent, ProviderFailure::QuotaExhausted { retry_after: None });
         assert_eq!(spent.cooldown(), Some(Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn a_daily_limit_is_a_spent_allowance_with_a_time() {
+        let wait = Duration::from_secs(864);
+        let spent = ProviderFailure::QuotaExhausted {
+            retry_after: Some(wait),
+        };
+        let named = classify_response(
+            429,
+            Some(wait),
+            "Rate limit reached for model `whisper-large-v3-turbo` on requests per day (RPD): \
+             Limit 100, Used 100, Requested 1. Please try again in 14m24s.",
+        );
+        let per_minute = classify_response(
+            429,
+            Some(Duration::from_secs(6)),
+            "Rate limit reached on requests per minute (RPM): Limit 10, Used 10, Requested 1.",
+        );
+
+        assert_eq!(named, spent);
+        assert_eq!(named.retry_after(), Some(wait));
+        assert!(matches!(per_minute, ProviderFailure::RateLimited { .. }));
+
+        let left = |remaining| Allowance {
+            remaining,
+            limit: 100,
+            full_again_in: Duration::from_secs(80_000),
+        };
+        let unnamed = classify_response(429, Some(wait), "slow down");
+        assert_eq!(unnamed.clone().with_allowance(Some(&left(0))), spent);
+        assert_eq!(unnamed.clone().with_allowance(Some(&left(5))), unnamed);
+        assert_eq!(unnamed.clone().with_allowance(None), unnamed);
     }
 
     #[test]
@@ -289,6 +368,11 @@ mod tests {
         let failure = classify_response(429, Some(Duration::from_secs(60 * 60 * 24)), "slow down");
 
         assert_eq!(failure.cooldown(), Some(Duration::from_secs(60 * 60)));
+        assert_eq!(
+            failure.retry_after(),
+            Some(Duration::from_secs(60 * 60 * 24)),
+            "the user is told what the service said"
+        );
     }
 
     #[test]

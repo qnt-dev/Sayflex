@@ -7,8 +7,8 @@
 //! computed inside a Slint callback is a claim that cannot be tested.
 //!
 //! The vocabulary is not invented here either. Provider availability comes back
-//! from the worker already worded (`describe` in the speech worker), and the
-//! protocol carries no remaining-quota figure, so none is drawn.
+//! from the worker (`report_status` in the speech worker), and so does the
+//! number of requests a service still takes. Nothing here is estimated.
 
 use rust_protocol::{
     HistoryEntry, ModelSummary, RewriteProviderEntry, TranscriptionProviderEntry,
@@ -20,6 +20,7 @@ use crate::{
     HistoryRow, ModelRow, ProviderRow,
     localization::{UiLocale, UiText, render, text},
     providers_view::provider_display_name,
+    service_limits,
 };
 
 const SPEECH_PROVIDER_SECTION: &str = "SPEECH";
@@ -478,6 +479,15 @@ pub(crate) fn provider_row_localized(
         locale,
     );
     let _ = unavailable_reason;
+    let used_up = entry.enabled && status.is_some_and(service_limits::limit_is_used_up);
+    let (state, tone) = if used_up {
+        (
+            service_limits::used_up_label(locale).to_owned(),
+            tone::WORKING,
+        )
+    } else {
+        (state, tone)
+    };
 
     ProviderRow {
         id: qualified_row_id("speech", &entry.id).into(),
@@ -665,14 +675,18 @@ fn translation_provider_detail(
 
 /// What the service is, plus the masked tail of the key if one is stored.
 ///
-/// No counter: `TranscriptionProviderStatus` carries no remaining quota, and a
-/// number this window makes up is a number it then has to defend.
+/// The requests that are left stand in place of the description when the
+/// service itself reports them. A number this window makes up would be a
+/// number it then has to defend.
 fn provider_detail(
     entry: &TranscriptionProviderEntry,
     status: Option<&TranscriptionProviderStatus>,
     locale: UiLocale,
 ) -> String {
-    let about = provider_about(&entry.id, entry, locale);
+    let about = status
+        .filter(|_| entry.enabled)
+        .and_then(|status| service_limits::row_note(locale, status))
+        .unwrap_or_else(|| provider_about(&entry.id, entry, locale));
     match status.and_then(|status| status.credential_hint.as_deref()) {
         Some(hint) if !hint.is_empty() => {
             let extra = entry
@@ -1154,6 +1168,7 @@ mod tests {
             detail: String::new(),
             has_credential: true,
             credential_hint: Some("\u{2022}\u{2022}\u{2022}\u{2022}9c07".to_owned()),
+            ..TranscriptionProviderStatus::default()
         }
     }
 

@@ -144,6 +144,12 @@ pub(crate) fn state() -> AppState {
             credential_hint: ["groq", "azure"]
                 .contains(&entry.id.as_str())
                 .then(|| "\u{2022}\u{2022}\u{2022}\u{2022}Ab12".into()),
+            allowance: (entry.id == "groq").then_some(rust_protocol::RequestAllowance {
+                remaining: 57,
+                limit: 100,
+                next_request_ms: Some(864_000),
+            }),
+            ..TranscriptionProviderStatus::default()
         })
         .collect();
     for entry in &mut state.translation_chain {
@@ -428,6 +434,19 @@ fn gallery_of_the_small_windows_when_requested() {
             save(window.window(), &path(&format!("notice-message-{working}")));
         }
 
+        // What a dictation is told about the limit of a speech service.
+        for name in ["refused", "few", "few-next", "last", "last-next"] {
+            let window = MessageNotice::new().unwrap();
+            let (heading, reason) = crate::preview_modes::service_notice(locale, name);
+            window.set_heading(heading.into());
+            window.set_reason(reason.into());
+            window.set_caution(name != "refused");
+            window.set_primary_label(text(locale, UiText::OpenProviders).into());
+            window.set_prepared(true);
+            window.show().unwrap();
+            save(window.window(), &path(&format!("notice-service-{name}")));
+        }
+
         let window = ActionPalette::new().unwrap();
         window.set_source_text(TRANSLATION.into());
         window.set_source_panel_height(adaptive_text_panel_height(
@@ -622,6 +641,7 @@ fn gallery_of_the_settings_pages_when_requested() {
         crate::settings_preview::fill_update(&settings, UiLocale::from_code(code).unwrap());
         // Forms and bars that open inside a page.
         for name in [
+            "limit-used-up",
             "key-form",
             "rewrite-form",
             "key-refused",
@@ -639,7 +659,7 @@ fn gallery_of_the_settings_pages_when_requested() {
                 break;
             }
             let (page, problem) = match name {
-                "key-form" | "rewrite-form" | "ask-key" => (4, ""),
+                "limit-used-up" | "key-form" | "rewrite-form" | "ask-key" => (4, ""),
                 "key-refused" => (4, "Key refused: 401"),
                 "capture" => (8, ""),
                 "word-form" | "ask-word" => (11, ""),
@@ -648,7 +668,18 @@ fn gallery_of_the_settings_pages_when_requested() {
                 _ => (6, ""),
             };
             settings.set_active_page(page);
-            if page == 4 {
+            let reported = state.borrow().transcription_providers.clone();
+            if name == "limit-used-up" {
+                for status in &mut state.borrow_mut().transcription_providers {
+                    if status.id == "groq" {
+                        status.detail = "available again in about 15 min".into();
+                        status.failure =
+                            Some(rust_protocol::TranslationFailureKind::QuotaExhausted);
+                        status.retry_after_ms = Some(864_000);
+                    }
+                }
+                crate::providers_view::sync_providers(&settings.as_weak(), &state);
+            } else if page == 4 {
                 let row = if name == "rewrite-form" {
                     "rewrite:custom"
                 } else {
@@ -702,6 +733,8 @@ fn gallery_of_the_settings_pages_when_requested() {
                 &folder.join(format!("{code}-form-{name}.png")),
             );
             settings.set_history_rows(rows);
+            state.borrow_mut().transcription_providers = reported;
+            crate::providers_view::sync_providers(&settings.as_weak(), &state);
             settings.set_provider_editing("".into());
             settings.set_provider_problem("".into());
             settings.set_hotkey_capture_index(-1);

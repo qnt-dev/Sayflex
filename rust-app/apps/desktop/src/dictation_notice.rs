@@ -156,20 +156,60 @@ impl DictationNoticeController {
         remedy: Option<Remedy>,
         locale: UiLocale,
     ) {
+        rust_app_core::diagnostics::log_line(&format!(
+            "dictation_notice action=show title={title:?} remedy={remedy:?}"
+        ));
+        self.present(text(locale, title), reason, false, remedy, locale);
+    }
+
+    /// Warns about something that has not failed yet. Returns whether it did:
+    /// a message about a failure stays where it is.
+    pub(crate) fn warn(
+        &self,
+        heading: &str,
+        reason: &str,
+        remedy: Remedy,
+        locale: UiLocale,
+    ) -> bool {
+        if self.window.get_prepared() {
+            return false;
+        }
+        rust_app_core::diagnostics::log_line(&format!(
+            "dictation_notice action=warn remedy={remedy:?}"
+        ));
+        self.present(heading, reason, true, Some(remedy), locale)
+    }
+
+    fn present(
+        &self,
+        heading: &str,
+        reason: &str,
+        caution: bool,
+        remedy: Option<Remedy>,
+        locale: UiLocale,
+    ) -> bool {
         self.hide("replaced");
-        self.window.set_heading(text(locale, title).into());
+        self.window.set_heading(heading.into());
         self.window.set_reason(reason.into());
+        self.window.set_caution(caution);
         self.window.set_primary_label(
             remedy
                 .map_or("", |remedy| text(locale, remedy.label()))
                 .into(),
         );
         self.remedy.set(remedy);
-        rust_app_core::diagnostics::log_line(&format!(
-            "dictation_notice action=show title={title:?} remedy={remedy:?}"
-        ));
-        if present(&self.window, &self.presenter, OVERLAY) {
+        let shown = present(&self.window, &self.presenter, OVERLAY);
+        if shown {
             self.arm_timer();
+        }
+        shown
+    }
+
+    /// Makes room for a message about something that did fail: every notice
+    /// stands beside the pointer.
+    pub(crate) fn withdraw_warning(&self) {
+        if self.window.get_caution() {
+            self.hide("made_room");
         }
     }
 

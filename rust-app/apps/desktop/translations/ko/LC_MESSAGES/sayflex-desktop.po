@@ -2451,3 +2451,39 @@ msgstr "이미지"
 
 msgid "Recognizing speech…"
 msgstr "음성 인식 중…"
+
+msgid "{provider}: the limit of your account is used up until about {time}."
+msgstr "{provider}: 계정 한도가 소진되었습니다. 약 {time}까지 사용할 수 없습니다."
+
+msgid "{provider} asks to wait {seconds} s."
+msgstr "{provider}에서 {seconds}초 기다리도록 요청했습니다."
+
+msgid "{provider} did not take this recording."
+msgstr "{provider}에서 이 녹음을 받지 않았습니다."
+
+msgid "Limit used up"
+msgstr "한도 소진"
+
+msgid "Takes dictations again at about {time}"
+msgstr "약 {time}부터 다시 받아쓰기 가능"
+
+msgid "Requests left: {remaining} of {limit}"
+msgstr "남은 요청: {limit}개 중 {remaining}개"
+
+msgid "Few requests to {provider} left"
+msgstr "{provider}: 남은 요청이 적습니다"
+
+msgid "No more requests to {provider}"
+msgstr "{provider}: 남은 요청이 없습니다"
+
+msgid "Requests left: {remaining} of {limit}. After them dictation stops until the limit recovers. Switch on another service as a reserve."
+msgstr "남은 요청: {limit}개 중 {remaining}개. 이후에는 한도가 회복될 때까지 받아쓰기가 중단됩니다. 예비 서비스를 켜세요."
+
+msgid "Requests left: {remaining} of {limit}. Next in the order: {next}."
+msgstr "남은 요청: {limit}개 중 {remaining}개. 다음 순서: {next}."
+
+msgid "This dictation was the last one. The next is possible at about {time}. Switch on another service as a reserve."
+msgstr "마지막 받아쓰기였습니다. 다음 받아쓰기는 약 {time}에 가능합니다. 예비 서비스를 켜세요."
+
+msgid "The next request is possible at about {time}. Until then: {next}."
+msgstr "다음 요청은 약 {time}에 가능합니다. 그때까지: {next}."

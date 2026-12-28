@@ -241,6 +241,7 @@ pub fn start(
                                     "Finish the active transcription before removing its local model."
                                         .to_owned(),
                                 retryable: true,
+                                attempts: Vec::new(),
                             });
                             continue;
                         }
@@ -270,6 +271,7 @@ pub fn start(
                                     code: "model_remove".to_owned(),
                                     message: format!("{error:#}"),
                                     retryable: true,
+                                    attempts: Vec::new(),
                                 });
                             }
                         }

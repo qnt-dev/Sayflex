@@ -356,6 +356,7 @@ fn speech_model_inventory_distinguishes_unchecked_files_and_keeps_current_select
                 has_credential: true,
                 detail: String::new(),
                 credential_hint: None,
+                ..TranscriptionProviderStatus::default()
             });
         assert!(app.speech_path_ready());
     }
@@ -468,6 +469,7 @@ fn speech_install_terminal_events_affect_only_the_matching_request_and_model() {
                 detail: String::new(),
                 has_credential: true,
                 credential_hint: None,
+                ..TranscriptionProviderStatus::default()
             });
     }
     settings.set_runtime_status("Ready".into());
@@ -643,6 +645,85 @@ fn a_lost_speech_process_leaves_no_dictation_that_waits_for_it() {
     // The next dictation must not be refused because of the old one.
     assert!(!app.speech_worker_is_in_use());
     assert!(app.registry.begin(SessionId::new(), 3).is_ok());
+}
+
+#[test]
+fn a_refused_dictation_says_what_the_services_answered() {
+    use rust_protocol::{TranslationAttemptReport, TranslationFailureKind};
+
+    use super::{
+        dictation_notice::{Remedy, failure},
+        failure_in_words,
+        localization::UiLocale,
+    };
+
+    let refused = TranslationAttemptReport {
+        provider_id: "groq".into(),
+        kind: TranslationFailureKind::QuotaExhausted,
+        retry_after_ms: Some(864_000),
+        detail: String::new(),
+    };
+    let said = |code: &str, attempts: &[TranslationAttemptReport]| {
+        failure_in_words(UiLocale::English, failure(code).unwrap(), attempts)
+    };
+
+    let (reason, remedy) = said("transcription_failed", &[refused]);
+    assert!(reason.starts_with("Groq: the limit"), "{reason}");
+    assert_eq!(remedy, Some(Remedy::Providers));
+    // A failure without services keeps its own sentence.
+    let (reason, remedy) = said("recording_begin", &[]);
+    assert!(!reason.contains("Groq"), "{reason}");
+    assert_eq!(remedy, Some(Remedy::SoundSettings));
+}
+
+#[test]
+fn the_reserve_is_a_service_that_can_really_take_over() {
+    use rust_protocol::{ModelSummary, TranscriptionProviderEntry, TranscriptionProviderStatus};
+
+    let mut app = test_state();
+    app.transcription_chain = ["local", "groq", "deepgram"]
+        .map(|id| TranscriptionProviderEntry {
+            id: id.into(),
+            enabled: true,
+            endpoint: None,
+            model: None,
+            account: None,
+        })
+        .into();
+    app.transcription_providers = ["local", "groq", "deepgram"]
+        .iter()
+        .enumerate()
+        .map(|(position, id)| TranscriptionProviderStatus {
+            id: (*id).into(),
+            position,
+            enabled: true,
+            available: true,
+            has_credential: *id == "groq",
+            ..TranscriptionProviderStatus::default()
+        })
+        .collect();
+
+    // No local model on the disk and no key for the other service.
+    assert_eq!(app.speech_service_beside("groq"), None);
+
+    app.transcription_providers[2].has_credential = true;
+    assert_eq!(app.speech_service_beside("groq"), Some("deepgram"));
+
+    app.models.push(ModelSummary {
+        catalog_id: app.selected_model_id.clone(),
+        display_name: "Whisper".into(),
+        description: String::new(),
+        size_bytes: 100,
+        installed: true,
+        selected: true,
+        recommended: false,
+        supports_speech_translation: true,
+    });
+    assert_eq!(app.speech_service_beside("groq"), Some("local"));
+
+    app.transcription_chain[0].enabled = false;
+    app.transcription_chain[2].enabled = false;
+    assert_eq!(app.speech_service_beside("groq"), None);
 }
 
 #[test]

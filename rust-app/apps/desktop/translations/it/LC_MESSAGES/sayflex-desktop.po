@@ -2451,3 +2451,39 @@ msgstr "Immagine"
 
 msgid "Recognizing speech…"
 msgstr "Riconoscimento vocale in corso…"
+
+msgid "{provider}: the limit of your account is used up until about {time}."
+msgstr "{provider}: il limite del tuo account è esaurito fino alle {time} circa."
+
+msgid "{provider} asks to wait {seconds} s."
+msgstr "{provider} chiede di attendere {seconds} s."
+
+msgid "{provider} did not take this recording."
+msgstr "{provider} non ha accettato questa registrazione."
+
+msgid "Limit used up"
+msgstr "Limite esaurito"
+
+msgid "Takes dictations again at about {time}"
+msgstr "Accetterà di nuovo dettature verso le {time}"
+
+msgid "Requests left: {remaining} of {limit}"
+msgstr "Richieste rimaste: {remaining} di {limit}"
+
+msgid "Few requests to {provider} left"
+msgstr "{provider}: restano poche richieste"
+
+msgid "No more requests to {provider}"
+msgstr "{provider}: richieste terminate"
+
+msgid "Requests left: {remaining} of {limit}. After them dictation stops until the limit recovers. Switch on another service as a reserve."
+msgstr "Richieste rimaste: {remaining} di {limit}. Poi la dettatura si ferma finché il limite non si ripristina. Attiva un servizio di riserva."
+
+msgid "Requests left: {remaining} of {limit}. Next in the order: {next}."
+msgstr "Richieste rimaste: {remaining} di {limit}. Prossimo nell’elenco: {next}."
+
+msgid "This dictation was the last one. The next is possible at about {time}. Switch on another service as a reserve."
+msgstr "Questa era l’ultima dettatura. La prossima sarà possibile verso le {time}. Attiva un servizio di riserva."
+
+msgid "The next request is possible at about {time}. Until then: {next}."
+msgstr "La prossima richiesta sarà possibile verso le {time}. Fino ad allora: {next}."

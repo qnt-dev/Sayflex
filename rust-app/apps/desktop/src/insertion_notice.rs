@@ -241,6 +241,10 @@ impl InsertionNoticeController {
         }
     }
 
+    pub(crate) fn is_shown(&self) -> bool {
+        self.window.get_prepared()
+    }
+
     /// Hides the notice for this session, if it is the one shown: a later
     /// successful insertion of the same text makes it obsolete.
     pub(crate) fn resolve(&self, session_id: rust_protocol::SessionId) {

@@ -19,6 +19,8 @@ use crate::{
 };
 
 const RESOURCES_PAGE: i32 = 9;
+const PROVIDERS_PAGE: i32 = 4;
+const PROVIDERS_REFRESH: Duration = Duration::from_secs(30);
 const SPEECH_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const TRANSLATION_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const OCR_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -211,6 +213,7 @@ pub(crate) fn wire_resources(
         let workers = Rc::clone(workers);
         let screen_translation = Rc::clone(screen_translation);
         let residency_policy = Rc::clone(&residency_policy);
+        let mut providers_asked: Option<Instant> = None;
         timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
             let Some(settings) = settings.upgrade() else {
                 return;
@@ -235,6 +238,16 @@ pub(crate) fn wire_resources(
                     &workers,
                     screen_translation.borrow().has_active_work(),
                 );
+            }
+            // What a service still takes changes with the time, so an open
+            // Providers page asks again.
+            if !settings.window().is_visible() || settings.get_active_page() != PROVIDERS_PAGE {
+                providers_asked = None;
+            } else if providers_asked.is_none_or(|asked| asked.elapsed() >= PROVIDERS_REFRESH) {
+                providers_asked = Some(Instant::now());
+                let _ = workers
+                    .speech
+                    .send(&SpeechWorkerCommand::GetTranscriptionProviders);
             }
             if settings.window().is_visible() && settings.get_active_page() == RESOURCES_PAGE {
                 sync(

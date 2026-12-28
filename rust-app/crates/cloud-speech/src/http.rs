@@ -11,10 +11,11 @@ use std::{io::Read, time::Duration};
 use reqwest::blocking::{Client, multipart};
 
 use crate::{
+    allowance::Allowance,
     failure::ProviderFailure,
     provider::ProviderId,
     request::{RequestBody, RequestPlan, read_transcript},
-    router::RequestExecutor,
+    router::{Answer, RequestExecutor},
 };
 
 /// Client default. Each routed request supplies its own timeout.
@@ -46,12 +47,21 @@ impl HttpExecutor {
 }
 
 impl RequestExecutor for HttpExecutor {
-    fn execute(
+    fn execute(&self, id: &ProviderId, plan: RequestPlan, budget: Duration) -> Answer {
+        match self.request(id, plan, budget) {
+            Ok(answer) => answer,
+            Err(failure) => Err(failure).into(),
+        }
+    }
+}
+
+impl HttpExecutor {
+    fn request(
         &self,
         id: &ProviderId,
         plan: RequestPlan,
         budget: Duration,
-    ) -> Result<String, ProviderFailure> {
+    ) -> Result<Answer, ProviderFailure> {
         let mut request = self.client.post(&plan.url).timeout(budget);
         for (name, value) in &plan.headers {
             request = request.header(name, value);
@@ -83,6 +93,12 @@ impl RequestExecutor for HttpExecutor {
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|value| value.to_str().ok())
             .and_then(parse_retry_after);
+        let allowance = Allowance::from_headers(id, |name| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+        });
         // The body is read even for an error status: every service in the
         // catalogue explains itself there, and one of them reports failures
         // with a success status. It is read with a limit, because how much a
@@ -93,7 +109,9 @@ impl RequestExecutor for HttpExecutor {
             .read_to_string(&mut body)
             .map_err(|error| ProviderFailure::Unavailable(error.to_string()))?;
 
-        read_transcript(id, status, retry_after, &body)
+        let result = read_transcript(id, status, retry_after, &body)
+            .map_err(|failure| failure.with_allowance(allowance.as_ref()));
+        Ok(Answer { result, allowance })
     }
 }
 

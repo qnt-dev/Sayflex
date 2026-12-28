@@ -2213,6 +2213,7 @@ mod worker_lifecycle_tests {
                     code: code.to_owned(),
                     message: String::new(),
                     retryable: true,
+                    attempts: Vec::new(),
                 },
                 deadline,
             );
@@ -2246,6 +2247,7 @@ mod worker_lifecycle_tests {
                     code: code.to_owned(),
                     message: String::new(),
                     retryable: true,
+                    attempts: Vec::new(),
                 },
                 deadline,
             );

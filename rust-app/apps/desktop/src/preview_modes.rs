@@ -805,6 +805,54 @@ pub(crate) fn run_rewrite_message_preview(working: bool) -> Result<(), Box<dyn E
     run_notice_preview(&notice)
 }
 
+/// Heading and reason of a notice about the limit of a speech service.
+pub(crate) fn service_notice(
+    locale: crate::localization::UiLocale,
+    name: &str,
+) -> (String, String) {
+    use crate::{localization, localization::UiText, service_limits};
+    const NEXT_REQUEST: Duration = Duration::from_secs(864);
+    if name == "refused" {
+        let refused = rust_protocol::TranslationAttemptReport {
+            provider_id: "groq".to_owned(),
+            kind: rust_protocol::TranslationFailureKind::QuotaExhausted,
+            retry_after_ms: Some(864_000),
+            detail: String::new(),
+        };
+        return (
+            localization::text(locale, UiText::DictationFailed).to_owned(),
+            service_limits::dictation_reason(locale, &[refused]).unwrap_or_default(),
+        );
+    }
+    let next = name
+        .ends_with("-next")
+        .then(|| crate::settings_projection::provider_display_name_localized("local", locale));
+    service_limits::RunningOut {
+        provider_id: "groq".to_owned(),
+        remaining: if name.starts_with("last") { 0 } else { 9 },
+        limit: 100,
+        next_request: Some(NEXT_REQUEST),
+    }
+    .message(locale, next.as_deref())
+}
+
+/// `--service-notice-preview=refused|few|few-next|last|last-next`
+pub(crate) fn run_service_notice_preview(name: &str) -> Result<(), Box<dyn Error>> {
+    let _single_instance =
+        rust_platform_windows::SingleInstanceGuard::acquire("Local\\SayFlex.ServiceNoticePreview")?;
+    let (locale, notice) = localized_notice(MessageNotice::new)?;
+    let (heading, reason) = service_notice(locale, name);
+    notice.set_heading(heading.into());
+    notice.set_reason(reason.into());
+    notice.set_caution(name != "refused");
+    notice.set_primary_label(
+        crate::localization::text(locale, crate::localization::UiText::OpenProviders).into(),
+    );
+    notice.on_primary(quit_preview);
+    notice.on_dismiss(quit_preview);
+    run_notice_preview(&notice)
+}
+
 fn quit_preview() {
     let _ = slint::quit_event_loop();
 }

@@ -22,7 +22,7 @@ resolver = "3"
 exclude = ["vendor/fxtranslate"]
 
 [workspace.package]
-version = "0.8.18"
+version = "0.8.19"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -65,6 +65,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_IpHelper",

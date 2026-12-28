@@ -9,6 +9,7 @@
 use std::time::{Duration, Instant};
 
 use crate::{
+    allowance::Allowance,
     capability::{TranscriptionRequest, capabilities},
     chain::{Chain, Ledger},
     failure::ProviderFailure,
@@ -21,12 +22,24 @@ use crate::{
 pub trait RequestExecutor {
     /// `budget` bounds one request and never exceeds the remaining time for
     /// the whole recording.
-    fn execute(
-        &self,
-        id: &ProviderId,
-        plan: RequestPlan,
-        budget: Duration,
-    ) -> Result<String, ProviderFailure>;
+    fn execute(&self, id: &ProviderId, plan: RequestPlan, budget: Duration) -> Answer;
+}
+
+/// What came back from a service: the words or the reason there are none, and
+/// how many requests the service still takes, when it says so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    pub result: Result<String, ProviderFailure>,
+    pub allowance: Option<Allowance>,
+}
+
+impl From<Result<String, ProviderFailure>> for Answer {
+    fn from(result: Result<String, ProviderFailure>) -> Self {
+        Self {
+            result,
+            allowance: None,
+        }
+    }
 }
 
 /// Asked between providers so a cancelled dictation stops the walk instead of
@@ -238,7 +251,11 @@ impl Router {
                 continue;
             };
 
-            match executor.execute(&id, plan, budget.min(per_provider_limit)) {
+            let answer = executor.execute(&id, plan, budget.min(per_provider_limit));
+            if let Some(allowance) = answer.allowance {
+                self.ledger.record_allowance(&id, allowance, Instant::now());
+            }
+            match answer.result {
                 Ok(text) => {
                     self.ledger.record_success(&id);
                     return RouteOutcome::Transcribed {
@@ -302,7 +319,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use super::{AttemptOutcome, RequestExecutor, RouteOutcome, Router, TOTAL_DEADLINE};
+    use super::{Answer, AttemptOutcome, RequestExecutor, RouteOutcome, Router, TOTAL_DEADLINE};
     use crate::{
         audio::upload_duration_ms,
         capability::{LanguageHint, TranscriptionRequest},
@@ -362,18 +379,14 @@ mod tests {
     }
 
     impl RequestExecutor for ScriptedExecutor {
-        fn execute(
-            &self,
-            id: &ProviderId,
-            _: RequestPlan,
-            budget: Duration,
-        ) -> Result<String, ProviderFailure> {
+        fn execute(&self, id: &ProviderId, _: RequestPlan, budget: Duration) -> Answer {
             self.asked.borrow_mut().push((id.to_string(), budget));
             self.answers
                 .iter()
                 .find(|(candidate, _)| candidate == id.as_str())
                 .map(|(_, result)| result.clone())
                 .unwrap_or_else(|| Err(ProviderFailure::Unavailable("not scripted".to_owned())))
+                .into()
         }
     }
 

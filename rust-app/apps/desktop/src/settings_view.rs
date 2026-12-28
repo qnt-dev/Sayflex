@@ -4562,6 +4562,7 @@ mod overview_lifecycle_tests {
                 detail: String::new(),
                 has_credential: true,
                 credential_hint: None,
+                ..TranscriptionProviderStatus::default()
             });
         state.downloads.insert(
             state.selected_model_id.clone(),
@@ -4606,6 +4607,7 @@ mod overview_lifecycle_tests {
                 detail: String::new(),
                 has_credential: id != "local",
                 credential_hint: None,
+                ..TranscriptionProviderStatus::default()
             })
             .collect();
         let named = |state: &AppState| {

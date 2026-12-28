@@ -516,6 +516,7 @@ fn inference_loop(
                             code: preparation_failure(&path).to_owned(),
                             message: format!("{error:#}"),
                             retryable: true,
+                            attempts: Vec::new(),
                         });
                     }
                 }
@@ -557,6 +558,7 @@ fn inference_loop(
                             code: preparation_failure(&path).to_owned(),
                             message: format!("{error:#}"),
                             retryable: true,
+                            attempts: Vec::new(),
                         });
                     }
                 }
@@ -737,6 +739,7 @@ fn inference_loop(
                                 code: code.to_owned(),
                                 message: format!("{error:#}"),
                                 retryable: true,
+                                attempts: Vec::new(),
                             });
                         }) {
                             let _ = events.send(SpeechWorkerEvent::Cancelled { session_id });

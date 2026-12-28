@@ -39,10 +39,11 @@ use rust_protocol::{
     ModelSummary, PROTOCOL_VERSION, PhysicalRect, RequestId, RewriteProviderEntry,
     RewriteProviderStatus, SessionId, SpeechOutputMode, SpeechWorkerCommand, SpeechWorkerEvent,
     TargetSnapshot, TextActionIntent, Transcript, TranscriptionProviderEntry,
-    TranscriptionProviderStatus, TranslationFailureKind, TranslationFailureReport,
-    TranslationHistoryEntry, TranslationLanguage, TranslationLanguagePolicy,
-    TranslationModelSummary, TranslationProviderEntry, TranslationProviderStatus,
-    TranslationResult, TranslationTier, TranslationWorkerCommand, TranslationWorkerEvent,
+    TranscriptionProviderStatus, TranslationAttemptReport, TranslationFailureKind,
+    TranslationFailureReport, TranslationHistoryEntry, TranslationLanguage,
+    TranslationLanguagePolicy, TranslationModelSummary, TranslationProviderEntry,
+    TranslationProviderStatus, TranslationResult, TranslationTier, TranslationWorkerCommand,
+    TranslationWorkerEvent,
 };
 #[cfg(feature = "screen-translation")]
 use rust_protocol::{
@@ -160,6 +161,7 @@ mod screen_translation;
 mod screen_translation_preview;
 #[cfg(feature = "screen-translation")]
 mod screenshot_store;
+mod service_limits;
 mod settings_document;
 mod settings_preview;
 mod settings_projection;
@@ -1238,6 +1240,8 @@ struct AppState {
     // way out, and every terminal event calls it.
     /// The ordered transcription list as the worker reports it, for Settings.
     transcription_providers: Vec<TranscriptionProviderStatus>,
+    /// Which warnings about a nearly used up allowance were shown.
+    allowance_watch: service_limits::AllowanceWatch,
     /// The same list as configured and persisted, which is what is sent to the
     /// worker and written back to settings.
     transcription_chain: Vec<TranscriptionProviderEntry>,
@@ -1391,6 +1395,7 @@ impl AppState {
             downloads: HashMap::new(),
             removing_models: HashSet::new(),
             transcription_providers: Vec::new(),
+            allowance_watch: service_limits::AllowanceWatch::default(),
             transcription_chain: saved_settings.transcription_providers.clone(),
             translation_providers: Vec::new(),
             translation_chain: saved_settings.translation_providers.clone(),
@@ -1422,6 +1427,21 @@ impl AppState {
             .iter()
             .filter(|status| status.enabled && status.available)
             .min_by_key(|status| (!self.speech_service_serves(&status.id), status.position))
+    }
+
+    /// The enabled service that takes over when `id` refuses.
+    fn speech_service_beside(&self, id: &str) -> Option<&str> {
+        self.transcription_chain
+            .iter()
+            .filter(|entry| entry.enabled && entry.id != id)
+            .map(|entry| entry.id.as_str())
+            .find(|other| {
+                providers_view::takes_recordings(self, other)
+                    && (*other != "local"
+                        || self.models.iter().any(|model| {
+                            model.catalog_id == self.selected_model_id && model.installed
+                        }))
+            })
     }
 
     /// Whether this service can do what a recording asks for now. The worker
@@ -1958,6 +1978,7 @@ fn diagnostic_launch_argument(argument: &str) -> bool {
             | "--microphone-notice-preview"
             | "--rewrite-notice-preview"
             | "--rewrite-message-preview"
+            | "--service-notice-preview"
             | "--translation-preview"
             | "--layout-preview"
             | "--first-run-preview"
@@ -2057,6 +2078,13 @@ fn run_desktop() -> Result<(), Box<dyn Error>> {
         env::args().find(|argument| argument.starts_with("--rewrite-message-preview"))
     {
         return preview_modes::run_rewrite_message_preview(argument.ends_with("=working"));
+    }
+    if let Some(name) = env::args().find_map(|argument| {
+        argument
+            .strip_prefix("--service-notice-preview=")
+            .map(str::to_owned)
+    }) {
+        return preview_modes::run_service_notice_preview(&name);
     }
     if let Some(long_text) = translation_preview_mode() {
         return run_translation_preview(long_text);
@@ -3918,12 +3946,17 @@ fn apply_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
                 SpeechWorkerEvent::Failed {
                     session_id: Some(session_id),
                     code,
+                    attempts,
                     ..
                 } if runtime.state.borrow().indicator_session == Some(*session_id) => {
+                    let locale = active_locale(runtime.state.borrow().ui_locale);
                     dictation_notice::failure(code)
+                        .map(|failure| failure_in_words(locale, failure, attempts))
                 }
                 _ => None,
             };
+            let allowances_reported =
+                matches!(&event, SpeechWorkerEvent::TranscriptionProviders { .. });
             let recording_before = runtime.state.borrow().indicator_session.is_some();
             let backend_failed = matches!(&event, SpeechWorkerEvent::Failed { session_id: None, code, .. }
                 if code == "model_prepare");
@@ -3938,19 +3971,21 @@ fn apply_runtime_event(event: RuntimeEvent, runtime: &RuntimeUi) {
             let recording_lost = backend_failed
                 && recording_before
                 && runtime.state.borrow().indicator_session.is_none();
+            let locale = active_locale(runtime.state.borrow().ui_locale);
             if let Some((reason, remedy)) = failure.or_else(|| {
-                recording_lost.then_some((
-                    UiText::DictationModelFailed,
-                    Some(dictation_notice::Remedy::Models),
-                ))
+                recording_lost.then(|| {
+                    (
+                        localization::text(locale, UiText::DictationModelFailed).to_owned(),
+                        Some(dictation_notice::Remedy::Models),
+                    )
+                })
             }) {
-                let locale = active_locale(runtime.state.borrow().ui_locale);
-                runtime.dictation_notice.show(
-                    UiText::DictationFailed,
-                    localization::text(locale, reason),
-                    remedy,
-                    locale,
-                );
+                runtime
+                    .dictation_notice
+                    .show(UiText::DictationFailed, &reason, remedy, locale);
+            }
+            if allowances_reported {
+                warn_about_allowance(runtime);
             }
         }
         RuntimeEvent::SpeechAudioLevel { instance_id } => {
@@ -6350,6 +6385,102 @@ fn handle_worker_exit(
     }
 }
 
+/// The reason for the user: what the services said when they were the reason,
+/// else the sentence for the worker's code.
+fn failure_in_words(
+    locale: UiLocale,
+    (reason, remedy): (UiText, Option<dictation_notice::Remedy>),
+    attempts: &[TranslationAttemptReport],
+) -> (String, Option<dictation_notice::Remedy>) {
+    (
+        service_limits::dictation_reason(locale, attempts)
+            .unwrap_or_else(|| localization::text(locale, reason).to_owned()),
+        remedy,
+    )
+}
+
+/// The dictation that brought the news is still being inserted. The warning
+/// waits, so that nothing appears on the screen in the middle of that.
+const ALLOWANCE_WARNING_DELAY: std::time::Duration = std::time::Duration::from_millis(1_500);
+/// How often the warning looks again whether the screen is free for it.
+const ALLOWANCE_WARNING_TRIES: u32 = 10;
+
+/// Warns when a speech service will soon refuse dictations.
+fn warn_about_allowance(runtime: &RuntimeUi) {
+    let running_out = {
+        let mut state = runtime.state.borrow_mut();
+        let state = &mut *state;
+        state
+            .allowance_watch
+            .observe(&state.transcription_providers)
+    };
+    if let Some(running_out) = running_out {
+        AllowanceWarning {
+            running_out,
+            state: Rc::clone(&runtime.state),
+            notice: Rc::clone(&runtime.dictation_notice),
+            insertion_notice: Rc::clone(&runtime.insertion_notice),
+            microphone_notice: Rc::clone(&runtime.microphone_notice),
+            rewrite: Rc::clone(&runtime.rewrite),
+        }
+        .show_later(ALLOWANCE_WARNING_TRIES);
+    }
+}
+
+/// A warning that waits until it hides nothing: every notice stands beside the
+/// pointer.
+struct AllowanceWarning {
+    running_out: service_limits::RunningOut,
+    state: Rc<RefCell<AppState>>,
+    notice: Rc<dictation_notice::DictationNoticeController>,
+    insertion_notice: Rc<insertion_notice::InsertionNoticeController>,
+    microphone_notice: Rc<microphone_notice::MicrophoneNoticeController>,
+    rewrite: Rc<rewrite::RewriteController>,
+}
+
+impl AllowanceWarning {
+    fn show_later(self, tries: u32) {
+        Timer::single_shot(ALLOWANCE_WARNING_DELAY, move || {
+            if self.show() {
+                return;
+            }
+            if tries > 1 {
+                self.show_later(tries - 1);
+            } else {
+                // The answer to the next dictation brings it again.
+                self.state
+                    .borrow_mut()
+                    .allowance_watch
+                    .not_shown(&self.running_out.provider_id);
+            }
+        });
+    }
+
+    fn show(&self) -> bool {
+        let state = self.state.borrow();
+        if state.indicator_session.is_some()
+            || self.insertion_notice.is_shown()
+            || self.microphone_notice.is_shown()
+            || self.rewrite.is_shown()
+        {
+            return false;
+        }
+        let locale = active_locale(state.ui_locale);
+        let next = state
+            .speech_service_beside(&self.running_out.provider_id)
+            .map(|id| {
+                providers_view::row_display_name_localized(providers_view::Kind::Speech, id, locale)
+            });
+        let (heading, reason) = self.running_out.message(locale, next.as_deref());
+        self.notice.warn(
+            &heading,
+            &reason,
+            dictation_notice::Remedy::Providers,
+            locale,
+        )
+    }
+}
+
 /// Says that a dictation ended with the process that worked on it.
 fn report_lost_dictation(
     kind: WorkerKind,
@@ -8170,6 +8301,7 @@ speculative_reuse={} method={} delivery={}",
             });
             if let Some((transcript, reason, locale)) = notice {
                 set_indicator_status(settings, text(locale, reason));
+                runtime.dictation_notice.withdraw_warning();
                 runtime.insertion_notice.show(transcript, reason, locale);
                 return;
             }
@@ -10354,6 +10486,7 @@ delivery={} target_pid={}",
             code,
             message,
             retryable,
+            attempts,
         } => {
             if session_id.is_none() && code == "model_busy" && state.borrow().speech_unloading {
                 let mut state = state.borrow_mut();
@@ -10449,9 +10582,11 @@ retryable={retryable} message={message}"
                 set_indicator_status(settings, state_text(state, UiText::NoSpeechHeard));
             } else if session_id.is_some() {
                 // The log keeps the technical text. Here it only hid what to do.
-                let reason = dictation_notice::failure(&code)
-                    .map_or(UiText::DictationFailed, |(reason, _)| reason);
-                set_status_problem(settings, state_text(state, reason));
+                let failure =
+                    dictation_notice::failure(&code).unwrap_or((UiText::DictationFailed, None));
+                let locale = active_locale(state.borrow().ui_locale);
+                let (reason, _) = failure_in_words(locale, failure, &attempts);
+                set_status_problem(settings, &reason);
             } else if insert_was_waiting {
                 set_indicator_status(
                     settings,
@@ -12199,6 +12334,7 @@ fn offer_unplaced_replacement(request_id: RequestId, reason: UiText, runtime: &R
         .insert(transcript.session_id, transcript.clone());
     let locale = active_locale(state.ui_locale);
     drop(state);
+    runtime.dictation_notice.withdraw_warning();
     runtime.insertion_notice.show(transcript, reason, locale);
     true
 }
@@ -12697,6 +12833,7 @@ mod provider_path_readiness_tests {
             detail: String::new(),
             has_credential: id != "local",
             credential_hint: None,
+            ..TranscriptionProviderStatus::default()
         }
     }
 

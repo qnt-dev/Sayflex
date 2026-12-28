@@ -77,6 +77,7 @@ pub fn queue_completion(
             code: "history_unavailable".to_owned(),
             message: "The transcription history worker is unavailable.".to_owned(),
             retryable: true,
+            attempts: Vec::new(),
         });
     }) {
         let _ = events.send(SpeechWorkerEvent::Cancelled { session_id });
@@ -129,6 +130,7 @@ pub fn start(path: PathBuf, events: Sender<SpeechWorkerEvent>) -> Result<History
             code: "history_recovered".to_owned(),
             message,
             retryable: true,
+            attempts: Vec::new(),
         });
     }
     let mut enabled = true;

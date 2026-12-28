@@ -112,6 +112,10 @@ impl MicrophoneNoticeController {
         }
     }
 
+    pub(crate) fn is_shown(&self) -> bool {
+        self.window.get_prepared()
+    }
+
     /// Sound arrived after all, so the message about this recording is wrong.
     pub(crate) fn resolve(&self, session_id: SessionId) {
         if *self.session.borrow() == Some(session_id) {

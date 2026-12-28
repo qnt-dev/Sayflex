@@ -2451,3 +2451,39 @@ msgstr "Картинка"
 
 msgid "Recognizing speech…"
 msgstr "Распознавание речи…"
+
+msgid "{provider}: the limit of your account is used up until about {time}."
+msgstr "{provider}: лимит вашей учётной записи исчерпан примерно до {time}."
+
+msgid "{provider} asks to wait {seconds} s."
+msgstr "{provider} просит подождать {seconds} с."
+
+msgid "{provider} did not take this recording."
+msgstr "{provider} отклонил эту запись."
+
+msgid "Limit used up"
+msgstr "Лимит исчерпан"
+
+msgid "Takes dictations again at about {time}"
+msgstr "Снова примет диктовку примерно в {time}"
+
+msgid "Requests left: {remaining} of {limit}"
+msgstr "Осталось запросов: {remaining} из {limit}"
+
+msgid "Few requests to {provider} left"
+msgstr "{provider}: осталось мало запросов"
+
+msgid "No more requests to {provider}"
+msgstr "{provider}: запросы закончились"
+
+msgid "Requests left: {remaining} of {limit}. After them dictation stops until the limit recovers. Switch on another service as a reserve."
+msgstr "Осталось запросов: {remaining} из {limit}. Потом диктовка остановится, пока лимит не восстановится. Включите запасной сервис."
+
+msgid "Requests left: {remaining} of {limit}. Next in the order: {next}."
+msgstr "Осталось запросов: {remaining} из {limit}. Дальше по списку: {next}."
+
+msgid "This dictation was the last one. The next is possible at about {time}. Switch on another service as a reserve."
+msgstr "Эта диктовка была последней. Следующая возможна примерно в {time}. Включите запасной сервис."
+
+msgid "The next request is possible at about {time}. Until then: {next}."
+msgstr "Следующий запрос возможен примерно в {time}. До этого работает: {next}."

@@ -346,6 +346,11 @@ impl RewriteController {
         }
     }
 
+    /// Whether one of its two notices is on the screen.
+    pub(crate) fn is_shown(&self) -> bool {
+        self.message.get_prepared() || self.result.get_prepared()
+    }
+
     pub(crate) fn is_busy(&self) -> bool {
         self.operation.borrow().is_some()
     }

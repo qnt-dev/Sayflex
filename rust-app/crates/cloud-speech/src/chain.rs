@@ -11,6 +11,7 @@ use std::{
 };
 
 use crate::{
+    allowance::Allowance,
     failure::ProviderFailure,
     provider::{ProviderEntry, ProviderId},
 };
@@ -23,6 +24,9 @@ pub enum Unavailable {
     /// down. Carries the remaining wait so Settings can show it.
     CoolingDown {
         remaining: Duration,
+        /// Until the time the service itself named. Longer than `remaining`
+        /// when we ask again sooner than that, `None` when it named no time.
+        retry_in: Option<Duration>,
         reason: ProviderFailure,
     },
     /// The key was refused. Only the user can fix this.
@@ -39,8 +43,11 @@ pub enum Unavailable {
 #[derive(Debug, Default, Clone)]
 struct ProviderState {
     cooling_until: Option<Instant>,
+    retry_at: Option<Instant>,
     cooling_reason: Option<ProviderFailure>,
     refused_credential: Option<String>,
+    /// The last allowance the service reported, and when.
+    allowance: Option<(Allowance, Instant)>,
 }
 
 /// Remembers what each provider did last, so the chain does not keep walking
@@ -58,14 +65,31 @@ impl Ledger {
         }
         if let Some(cooldown) = failure.cooldown() {
             state.cooling_until = Some(now + cooldown);
+            state.retry_at = failure
+                .retry_after()
+                .and_then(|retry_after| now.checked_add(retry_after));
             state.cooling_reason = Some(failure.clone());
         }
     }
 
-    /// A success clears everything: an allowance that reset, a service that
-    /// came back, or a key the user corrected.
+    /// A success clears every reason to wait: an allowance that reset, a
+    /// service that came back, or a key the user corrected.
     pub fn record_success(&mut self, id: &ProviderId) {
-        self.states.remove(id);
+        if let Some(state) = self.states.get_mut(id) {
+            *state = ProviderState {
+                allowance: state.allowance,
+                ..ProviderState::default()
+            };
+        }
+    }
+
+    pub fn record_allowance(&mut self, id: &ProviderId, allowance: Allowance, now: Instant) {
+        self.states.entry(id.clone()).or_default().allowance = Some((allowance, now));
+    }
+
+    fn allowance(&self, id: &ProviderId, now: Instant) -> Option<Allowance> {
+        let (allowance, reported) = self.states.get(id)?.allowance?;
+        Some(allowance.after(now.saturating_duration_since(reported)))
     }
 
     /// Starts afresh with a key the user has just replaced: neither the
@@ -86,6 +110,9 @@ impl Ledger {
         }
         Some(Unavailable::CoolingDown {
             remaining,
+            retry_in: state
+                .retry_at
+                .map(|retry_at| retry_at.saturating_duration_since(now)),
             reason: state
                 .cooling_reason
                 .clone()
@@ -100,6 +127,8 @@ pub struct ProviderStatus {
     pub id: ProviderId,
     pub position: usize,
     pub unavailable: Option<Unavailable>,
+    /// Requests the service still takes by now, when it says so.
+    pub allowance: Option<Allowance>,
 }
 
 impl ProviderStatus {
@@ -237,6 +266,7 @@ impl Chain {
                 id: entry.id.clone(),
                 position,
                 unavailable: self.unavailable_reason(entry, ledger, now, &has_credential),
+                allowance: ledger.allowance(&entry.id, now),
             })
             .collect()
     }
@@ -290,6 +320,7 @@ mod tests {
 
     use super::{Chain, Ledger, Unavailable};
     use crate::{
+        allowance::Allowance,
         failure::ProviderFailure,
         provider::{ProviderEntry, ProviderId},
     };
@@ -322,6 +353,55 @@ mod tests {
                 .map(ProviderId::as_str)
                 .collect::<Vec<_>>(),
             [ProviderId::AZURE, ProviderId::GROQ, ProviderId::LOCAL]
+        );
+    }
+
+    #[test]
+    fn a_resting_service_reports_its_own_time_and_what_is_left() {
+        let chain = chain_of(&[(ProviderId::GROQ, true)]);
+        let groq = ProviderId::new(ProviderId::GROQ);
+        let now = Instant::now();
+        let mut ledger = Ledger::default();
+        ledger.record_allowance(
+            &groq,
+            Allowance {
+                remaining: 0,
+                limit: 100,
+                full_again_in: Duration::from_secs(86_400),
+            },
+            now,
+        );
+        ledger.record_failure(
+            &groq,
+            &ProviderFailure::QuotaExhausted {
+                retry_after: Some(Duration::from_secs(7_200)),
+            },
+            now,
+        );
+
+        let later = now + Duration::from_secs(1_728);
+        let status = &chain.status(&ledger, later, everything_has_a_key)[0];
+        assert!(matches!(
+            status.unavailable,
+            Some(Unavailable::CoolingDown { remaining, retry_in: Some(retry_in), .. })
+                if remaining == Duration::from_secs(3_600 - 1_728)
+                    && retry_in == Duration::from_secs(7_200 - 1_728)
+        ));
+        assert_eq!(status.allowance.unwrap().remaining, 2);
+
+        ledger.record_success(&groq);
+        let status = &chain.status(&ledger, later, everything_has_a_key)[0];
+        assert!(status.unavailable.is_none());
+        assert!(
+            status.allowance.is_some(),
+            "a success does not forget what is left"
+        );
+
+        ledger.credential_replaced(&groq);
+        let status = &chain.status(&ledger, later, everything_has_a_key)[0];
+        assert!(
+            status.allowance.is_none(),
+            "a new key may belong to another account"
         );
     }
 

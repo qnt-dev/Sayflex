@@ -727,6 +727,8 @@ export component MessageNotice inherits Window {
     in property <string> heading;
     in property <string> reason;
     in property <bool> working: false;
+    /// A warning: nothing failed yet.
+    in property <bool> caution: false;
     in property <string> primary-label;
     in-out property <bool> prepared: false;
     out property <bool> hovered: hover.has-hover;
@@ -743,8 +745,9 @@ export component MessageNotice inherits Window {
         height: parent.height - 30px;
         title: root.heading;
         reason: root.reason;
-        mark: root.working ? "…" : "×";
-        mark-color: root.working ? Theme.text-muted : #ee7775;
+        mark: root.working ? "…" : root.caution ? "!" : "×";
+        mark-size: root.caution ? 18px : 23px;
+        mark-color: root.working ? Theme.text-muted : root.caution ? #e3b05c : #ee7775;
         prepared: root.prepared;
 
         if root.primary-label != "": NoticePrimaryButton {
